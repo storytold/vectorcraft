@@ -1510,13 +1510,60 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 fn placed_drawn_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     let type_art = type_art.within(n);
     let shown = |c: &Node| if c.visible { piece_bounds(symbols, &piece_as_drawn(n, c), type_art) } else { None };
-    effects::measuring_effects(|| {
+    let measure = || {
         if is_blend_on_spine(n) {
-            effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
+            expand_to_measure(symbols, n)?.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
         } else {
             placed_effect_bounds(symbols, n, &shown)
         }
-    })
+    };
+    sharing_measured_art(|| effects::measuring_effects(measure))
+}
+
+/// Most objects that evaluating a live object and those inside it can make for one measure of what
+/// they draw ([`placed_drawn_bounds`], [`blend_steps_reach`], [`drawn_type_reach`]). Past it, the
+/// blends, envelopes and repeats left are measured by their own boxes and the reach of the effects in
+/// them.
+const MAX_MEASURED_ART: usize = 1 << 20;
+
+thread_local! {
+    /// How many objects the measure under way can still make ([`MAX_MEASURED_ART`]), or `None`
+    /// outside one.
+    static MEASURED_ART_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `measure`, in which every [`expand_to_measure`] takes from one count of [`MAX_MEASURED_ART`]
+/// objects: that of the measure around it, when there is one.
+fn sharing_measured_art<T>(measure: impl FnOnce() -> T) -> T {
+    struct Outermost;
+    impl Drop for Outermost {
+        fn drop(&mut self) {
+            MEASURED_ART_LEFT.set(None);
+        }
+    }
+    let _outermost = MEASURED_ART_LEFT.get().is_none().then(|| {
+        MEASURED_ART_LEFT.set(Some(MAX_MEASURED_ART));
+        Outermost
+    });
+    measure()
+}
+
+/// One level of evaluation of live object `n` ([`effects::expand_live`]), for a measure of its art.
+/// `None` when it would make more objects than [`sharing_measured_art`] has left, which leaves none
+/// for the objects after it. Without a limit outside [`sharing_measured_art`].
+fn expand_to_measure(symbols: &SymbolBoxes, n: &Node) -> Option<Vec<Node>> {
+    let expand = || effects::expand_live(Some(symbols.document()), n);
+    let Some(mut left) = MEASURED_ART_LEFT.get() else { return Some(expand()) };
+    if left == 0 {
+        return None;
+    }
+    let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        let art = expand();
+        let used = art.iter().map(Node::count_with_masks).sum::<usize>().max(1);
+        (art, used)
+    });
+    MEASURED_ART_LEFT.set(Some(if made.is_some() { left } else { 0 }));
+    made.map(|(art, _)| art)
 }
 
 /// `c`, a piece that live object `n` places, as the layers in it draw it ([`as_layers_draw`]). A piece
@@ -1540,39 +1587,48 @@ fn is_blend_on_spine(n: &Node) -> bool {
 /// own effects ([`evaluated_bounds`]). `type_art` is how the art around `n` draws the type in it. A
 /// Grid Repeat is measured by one of its copies, which all reach as far. 0 for a blend on a spine
 /// ([`is_blend_on_spine`]) and the other repeats, whose steps and copies [`placed_drawn_bounds`]
-/// measures, and for any other object.
+/// measures, for any other object, and past [`MAX_MEASURED_ART`].
 fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
     let mut passes = false;
     n.walk_art(&mut |c| passes = passes || steps_pass_keys(c));
-    if !passes || is_blend_on_spine(n) {
+    if !passes || is_blend_on_spine(n) || (matches!(n.kind, NodeKind::Repeat(_)) && !is_grid(n) && holds_effects(symbols, n)) {
         return 0.0;
     }
-    let mut one = None;
-    if let NodeKind::Repeat(r) = &n.kind {
-        if let vectorcraft_doc::RepeatKind::Grid { .. } = r.kind {
-            let mut copy = n.clone();
-            if let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { rows, cols, .. }, .. }) = &mut copy.kind {
-                (*rows, *cols) = (1, 1);
-            }
-            one = Some(copy);
-        } else if holds_effects(symbols, n) {
-            return 0.0;
+    sharing_measured_art(|| evaluated_reach(symbols, n, type_art)).unwrap_or(0.0)
+}
+
+/// Is `n` a Grid Repeat, whose copies are moved and flipped without being turned or scaled?
+fn is_grid(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { .. }))
+}
+
+/// How far the art that live object `n` draws reaches past its visual bounds, for
+/// [`blend_steps_reach`], a Grid Repeat measured by one of its copies. `None` past
+/// [`MAX_MEASURED_ART`].
+fn evaluated_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<f64> {
+    let one = is_grid(n).then(|| {
+        let mut one = n.clone();
+        if let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { rows, cols, .. }, .. }) = &mut one.kind {
+            (*rows, *cols) = (1, 1);
         }
-    }
+        one
+    });
     let n = one.as_ref().unwrap_or(n);
     let type_art = type_art.within(n);
     let drawn = effects::measuring_effects(|| {
-        let pieces = effects::expand_live(Some(symbols.document()), n);
+        let pieces = expand_to_measure(symbols, n)?;
         let shown = |c: &Node| evaluated_bounds(symbols, &piece_as_drawn(n, c), type_art);
-        pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
-    });
-    past_box(drawn, n.visual_bounds_with(symbols))
+        Some(pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, shown(c))))
+    })?;
+    Some(past_box(drawn, n.visual_bounds_with(symbols)))
 }
 
 /// [`piece_bounds`] of `n`, with the blends, envelopes and repeats in it measured by the art they
 /// draw, not by their own boxes, which leave room for the longest miter spikes that their strokes
-/// could have. An object with effects of its own is measured whole, and so is a Shaper group, whose
-/// first member is not drawn.
+/// could have. A Grid Repeat is measured by its own box and how far one of its copies draws past it
+/// ([`evaluated_reach`]), so grids inside one another do not multiply the copies measured. An object
+/// with effects of its own is measured whole, and so are a Shaper group, whose first member is not
+/// drawn, and a live object past [`MAX_MEASURED_ART`].
 fn evaluated_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     let inner = type_art.within(n);
     let shown = |c: &Node| if c.visible { evaluated_bounds(symbols, c, inner) } else { None };
@@ -1581,9 +1637,14 @@ fn evaluated_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Optio
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
             children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
         }
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-            effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
-        }
+        NodeKind::Repeat(_) if is_grid(n) => match evaluated_reach(symbols, n, type_art) {
+            Some(past) => n.visual_bounds_with(symbols).map(|b| b.inflate(past, past)),
+            None => piece_bounds(symbols, n, type_art),
+        },
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => match expand_to_measure(symbols, n) {
+            Some(art) => art.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c))),
+            None => piece_bounds(symbols, n, type_art),
+        },
         _ => piece_bounds(symbols, n, type_art),
     }
 }
@@ -1611,7 +1672,8 @@ fn steps_pass_keys(n: &Node) -> bool {
 /// placed or bent art, so their reach on the source need not cover what they paint: Transform at 200%
 /// adds twice as much to art that an envelope makes twice as wide, and so does a zoom Radial Blur.
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
-/// steps; `n`'s own effects run on the placed whole and are measured by the caller.
+/// steps; `n`'s own effects run on the placed whole and are measured by the caller. `None` past
+/// [`MAX_MEASURED_ART`] too, which holds for a measure of what is drawn, not for culling.
 fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     // With Distorted on, the boundary's geometry effects run on the copies as one group, clipped
     // or not, so they can move the copies past the boundary.
@@ -1645,7 +1707,7 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
     if !distorted && !matches!(n.kind, NodeKind::Envelope { .. }) && !holds_effects(symbols, n) {
         return None;
     }
-    effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+    expand_to_measure(symbols, n)?.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
 }
 
 /// Does `n` have a visible effect, its own or on a fill or stroke of its own, whose reach can depend
@@ -1753,8 +1815,10 @@ fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
             }
             // A step between keys whose characters have strokes can take the weight of one and the
             // joins of another, and draw longer miter spikes than either.
-            let steps = effects::measuring_effects(|| effects::expand_live(Some(symbols.document()), n));
-            steps.iter().map(|c| drawn_type_reach(symbols, c)).fold(reach, f64::max)
+            sharing_measured_art(|| {
+                let steps = effects::measuring_effects(|| expand_to_measure(symbols, n)).unwrap_or_default();
+                steps.iter().map(|c| drawn_type_reach(symbols, c)).fold(reach, f64::max)
+            })
         }
         _ => n.children().map_or(0.0, |c| members(c)),
     }
@@ -3252,6 +3316,84 @@ mod tests {
                 assert!(measured <= highest + 0.5, "{limits:?}: copies of {what} are measured from {measured}, a step from {highest}");
             }
         }
+    }
+
+    /// A blend of two triangles, each with a hard shadow 20 pt to the right, whose steps draw longer
+    /// miter spikes than either ([`steps_pass_keys`]).
+    fn spiked_blend() -> Node {
+        use vectorcraft_color::{Color, Paint};
+        let triangle = |id: u64, x: f64, half: f64, weight: f64, limit: f64| {
+            let points = [(x - half, 150.0), (x, 50.0), (x + half, 150.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+            let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight));
+            n.appearance.stroke_mut().unwrap().miter_limit = limit;
+            n.appearance.effects.push(shadow(20.0));
+            Arc::new(n)
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+        let children = vec![triangle(1, 50.0, 8.75, 20.0, 2.0), triangle(2, 150.0, 26.8, 1.0, 20.0)];
+        Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::new(spec) })
+    }
+
+    /// `art` in a Grid Repeat of 10 rows and 10 columns.
+    fn in_grid(art: Node) -> Node {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(art)], 10.0, 10.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (10, 10);
+        Node::new(NodeId(94), NodeKind::Repeat(spec))
+    }
+
+    /// The reach of the blend steps in `live` when measuring can make `limit` objects, and how many of
+    /// them it takes.
+    fn steps_within(symbols: &SymbolBoxes, live: &Node, limit: usize) -> (f64, usize) {
+        MEASURED_ART_LEFT.set(Some(limit));
+        let reach = blend_steps_reach(symbols, live, TypeArt::Live);
+        let left = MEASURED_ART_LEFT.take().expect("the measure around this one keeps the count");
+        (reach, limit - left)
+    }
+
+    /// One copy of each of three Grid Repeats inside one another is measured, not 100 copies of each,
+    /// and the art in them reaches as far as in one grid.
+    #[test]
+    fn grid_repeats_inside_one_another_are_measured_by_one_copy_of_each() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let one = in_grid(spiked_blend());
+        let (reach, made) = steps_within(&symbols, &one, MAX_MEASURED_ART);
+        assert!(reach > 20.0, "the steps pass the keys' shadows: {reach}");
+        // A copy of the blend and its keys, and the 9 steps with the keys.
+        assert!((11..100).contains(&made), "one grid makes {made} objects");
+        let nested = in_grid(in_grid(one));
+        let (nested_reach, nested_made) = steps_within(&symbols, &nested, MAX_MEASURED_ART);
+        assert!((nested_reach - reach).abs() < 1e-6, "{nested_reach} in three grids, {reach} in one");
+        assert!(nested_made < made + 100, "three grids make {nested_made} objects, one makes {made}");
+    }
+
+    /// The copies of Radial Repeats inside one another multiply, and all of them take from one count
+    /// of objects.
+    #[test]
+    fn live_objects_inside_one_another_share_one_count_of_measured_objects() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let radial = |art: Node| Node::new(NodeId(95), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(art)], 8, Some(200.0))));
+        let nested = in_grid(radial(radial(spiked_blend())));
+        let (_, made) = steps_within(&symbols, &nested, MAX_MEASURED_ART);
+        assert!(made > 8 * 8 * 9, "64 blends of 9 steps make {made} objects");
+        let (_, taken) = steps_within(&symbols, &nested, made / 2);
+        assert_eq!(taken, made / 2, "the measure stops at the limit");
+
+        // Enough for all of it gives the same reach. Without the steps, the reach still holds the
+        // shadows of the keys.
+        let grid = in_grid(spiked_blend());
+        let (whole, made) = steps_within(&symbols, &grid, MAX_MEASURED_ART);
+        assert_eq!(steps_within(&symbols, &grid, made), (whole, made));
+        let (estimate, taken) = steps_within(&symbols, &grid, made - 1);
+        assert_eq!(taken, made - 1, "the blend does not fit");
+        assert!(estimate >= 20.0 - 1e-6, "{estimate}");
+
+        // A measure with none around it ends its count.
+        assert_eq!(blend_steps_reach(&symbols, &grid, TypeArt::Live), whole);
+        assert!(MEASURED_ART_LEFT.get().is_none());
     }
 
     /// An instance draws the art of its symbol when that art itself is hidden, letters past the box of
