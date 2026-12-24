@@ -347,9 +347,11 @@ fn settled_random_effects_do_not_follow_a_new_id() {
     assert_eq!(n.appearance.effects[1].params, plain);
 
     // A turned placement takes it as it takes the random one, and it still holds the raster effects
-    // listed before it back.
+    // listed before it back. The limit of a move that the file's own map makes too long applies once
+    // placed.
     let turned = Affine::rotate(0.5);
-    for params in [&random, &json!({"rotate": 40, "reflectX": true, "random": true})] {
+    let long = json!({"moveH": 1.0e7, "moveMap": [1.0e6, 0, 0, 1], "random": true});
+    for params in [&random, &json!({"rotate": 40, "reflectX": true, "random": true}), &long] {
         let mut settled = fx("distort.transform", params.clone());
         crate::distort::settle_random(&mut settled.params, 502);
         assert!(crate::raster::holds_back(&settled));

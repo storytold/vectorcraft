@@ -417,7 +417,8 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 /// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
 /// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
-/// follows as the file draws it, except a random one, whose limit then applies once placed.
+/// follows as the file draws it, except one that Random took ([`crate::distort::is_random`]), whose
+/// limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
@@ -428,7 +429,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     // Art placed in a file that is itself placed can have a map already.
     if let Some(inner) = crate::distort::move_map(&p) {
         let drawn = crate::distort::mapped_move(inner, offset);
-        if random || drawn.to_point() == inner * offset.to_point() {
+        if crate::distort::is_random(&p) || drawn.to_point() == inner * offset.to_point() {
             map = moves * inner;
         } else {
             // The file draws the move at the largest reach: the placement takes that move.
