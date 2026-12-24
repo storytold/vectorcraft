@@ -1171,20 +1171,26 @@ fn measured_cull_bounds_in(
             Some(b.inflate(a, a))
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } if work.drawn => {
-            plain_shape_bounds(symbols, n, Some(TypeArt::Live))
+            let shown = plain_shape_bounds(symbols, n, Some(TypeArt::Live));
+            craft_geom::union_opt(shown, whole_clip_bounds(symbols, n, &|c| unspiked_bounds(symbols, c)))
         }
         // A spine can rotate a blend's keys and steps past their unrotated visual bounds.
         NodeKind::Blend { .. } => {
-            let b = n.reach_bounds_with(symbols)?;
-            let a = live_content_reach(symbols, n, true, TypeArt::Live);
-            craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
+            let b = n.reach_bounds_with(symbols).map(|b| {
+                let a = live_content_reach(symbols, n, true, TypeArt::Live);
+                b.inflate(a, a)
+            });
+            craft_geom::union_opt(b, placed_live_effect_bounds(symbols, n))
         }
         // Repeat instances are placed, and an envelope's art is bent, before their geometry effects run.
         NodeKind::Repeat(_) | NodeKind::Envelope { .. } => {
-            let b = n.visual_bounds_with(symbols)?;
-            let a = live_content_reach(symbols, n, true, TypeArt::Live);
-            craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
+            let b = n.visual_bounds_with(symbols).map(|b| {
+                let a = live_content_reach(symbols, n, true, TypeArt::Live);
+                b.inflate(a, a)
+            });
+            craft_geom::union_opt(b, placed_live_effect_bounds(symbols, n))
         }
+        NodeKind::Intertwine { .. } => craft_geom::union_opt(plain_cull_bounds_in(symbols, n, false), placed_live_effect_bounds(symbols, n)),
         _ => plain_cull_bounds_in(symbols, n, work.drawn),
     }
 }
@@ -1223,7 +1229,8 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
             return own_box(symbols, n);
         }
         let own = effects::measuring_effects(|| own_drawn_box(symbols, n));
-        craft_geom::union_opt(own, placed_drawn_bounds(symbols, n, TypeArt::Live))
+        let own = craft_geom::union_opt(own, placed_drawn_bounds(symbols, n, TypeArt::Live));
+        craft_geom::union_opt(own, whole_clip_bounds(symbols, n, &|c| unspiked_bounds(symbols, c)))
     })?;
     let a = match &reshaped {
         Some(r) if after_reshape => reshaped_art_effects_reach(symbols, n, r, culls),
@@ -1238,6 +1245,15 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     let a = a.max(letters);
     let a = a.max(live_content_reach(symbols, n, culls, TypeArt::Live));
     let b = b.inflate(a, a);
+    // The reshaped art of a live object keeps the layers in it, and one whose Preview is off draws
+    // the members of its clips whole ([`whole_clip_bounds`]). A clipped Repeater still clips them in
+    // Preview.
+    let shows_past = |r: &Node| vectorcraft_doc::live::is_live(n) && (!r.clips() || draws_in_outline()) && draws_clips_whole(symbols, n);
+    let whole = reshaped.as_ref().filter(|r| shows_past(r)).and_then(|r| {
+        let piece = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
+        r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, piece(c)))
+    });
+    let b = whole.map_or(b, |w| b.union(w));
     Some(with_own_raster_reach(symbols, n, b))
 }
 
@@ -1454,7 +1470,7 @@ pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) ->
 fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let b = match &n.kind {
         NodeKind::Blend { .. } => craft_geom::union_opt(n.reach_bounds_with(symbols), placed_live_effect_bounds(symbols, n)),
-        NodeKind::Repeat(_) | NodeKind::Envelope { .. } => {
+        NodeKind::Repeat(_) | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. } => {
             craft_geom::union_opt(n.visual_bounds_with(symbols), placed_live_effect_bounds(symbols, n))
         }
         _ => n.visual_bounds_with(symbols),
@@ -1522,10 +1538,76 @@ fn letters_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
-/// [`placed_effect_bounds`] with the room culling leaves ([`cull_bounds`]). The pieces are made only
-/// to be measured, as in [`own_drawn_box`].
+/// [`placed_effect_bounds`] with the room culling leaves ([`cull_bounds`]), and the art that the
+/// clips in `n` show whole where they draw in outline ([`whole_clip_bounds`]). The pieces are made
+/// only to be measured, as in [`own_drawn_box`].
 fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    effects::measuring_effects(|| placed_effect_bounds(symbols, n, &|c| Some(with_type_rows(symbols, n, c, cull_bounds(symbols, c)?))))
+    let measure = |c: &Node| Some(with_type_rows(symbols, n, c, cull_bounds(symbols, c)?));
+    whole_clip_bounds(symbols, n, &measure).or_else(|| effects::measuring_effects(|| placed_effect_bounds(symbols, n, &measure)))
+}
+
+/// The box of what live object `n` draws, each piece measured by `measure` where `n` places it,
+/// when a clip in `n` draws in outline ([`draws_clips_whole`]): outline draws the members under a
+/// clipping path past the clip, where the visual bounds of `n` stop. The box holds everything that
+/// [`placed_effect_bounds`] measures. A Grid Repeat is measured by one of its copies: each side of
+/// its box moves out as far as the copy reaches past that side of its own box, and the sides that
+/// Flip Row or Flip Column swaps move out as far as the farther of the two. `None` for any other
+/// object.
+fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    // In Preview a clipped Repeater clips its copies, whatever the layers in them draw past a clip.
+    if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) && !draws_in_outline() || !draws_clips_whole(symbols, n) {
+        return None;
+    }
+    let placed = |n: &Node| {
+        effects::measuring_effects(|| {
+            let pieces = effects::expand_live(Some(symbols.document()), n);
+            pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+        })
+    };
+    let Some(copy) = one_grid_copy(n) else { return placed(n) };
+    let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { flip_rows, flip_cols, .. }, .. }) = &copy.kind
+    else {
+        return None;
+    };
+    let (drawn, own, b) = (placed(&copy)?, copy.visual_bounds_with(symbols)?, n.visual_bounds_with(symbols)?);
+    let sides = |low: f64, high: f64, swapped: bool| {
+        let (low, high) = (low.max(0.0), high.max(0.0));
+        if swapped { (low.max(high), low.max(high)) } else { (low, high) }
+    };
+    let (left, right) = sides(own.x0 - drawn.x0, drawn.x1 - own.x1, *flip_cols);
+    let (top, bottom) = sides(own.y0 - drawn.y0, drawn.y1 - own.y1, *flip_rows);
+    Some(Rect::new(b.x0 - left, b.y0 - top, b.x1 + right, b.y1 + bottom))
+}
+
+/// Does `n`, as the frame being measured on this thread draws it, or the symbol art in it, hold a
+/// clip that can draw in outline: in Outline view, or in a layer whose Preview is off?
+fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let outlined = |n: &Node| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. });
+    crate::placed_document::LayerMode::now().is_some_and(|m| m.outline || m.options && node_holds(symbols, "outlined layer", n, outlined))
+        && node_holds(symbols, "clip", n, clips_art)
+}
+
+/// Is `n` a clip group, a clipping layer or a clipped Repeater, which draws its copies in a clip
+/// group?
+fn clips_art(n: &Node) -> bool {
+    n.clips() || is_clipped_repeater(n)
+}
+
+/// Is `n` a Repeater that clips its copies to its boundary?
+fn is_clipped_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
+}
+
+/// Grid Repeat `n` with one row and one column. `None` for any other object.
+fn one_grid_copy(n: &Node) -> Option<Node> {
+    if !matches!(&n.kind, NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { .. })) {
+        return None;
+    }
+    let mut copy = n.clone();
+    if let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { rows, cols, .. }, .. }) = &mut copy.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    Some(copy)
 }
 
 /// The box of what live object `n` draws where it places its art, each piece with its own effects
@@ -1575,17 +1657,9 @@ fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 
     if !passes || is_blend_on_spine(n) {
         return 0.0;
     }
-    let mut one = None;
-    if let NodeKind::Repeat(r) = &n.kind {
-        if let vectorcraft_doc::RepeatKind::Grid { .. } = r.kind {
-            let mut copy = n.clone();
-            if let NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind: vectorcraft_doc::RepeatKind::Grid { rows, cols, .. }, .. }) = &mut copy.kind {
-                (*rows, *cols) = (1, 1);
-            }
-            one = Some(copy);
-        } else if holds_effects(symbols, n) {
-            return 0.0;
-        }
+    let one = one_grid_copy(n);
+    if one.is_none() && matches!(n.kind, NodeKind::Repeat(_)) && holds_effects(symbols, n) {
+        return 0.0;
     }
     let n = one.as_ref().unwrap_or(n);
     let type_art = type_art.within(n);
@@ -1863,9 +1937,7 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 /// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
 /// the type in it.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
-    if !vectorcraft_doc::live::is_live(n)
-        || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
-    {
+    if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) {
         return 0.0;
     }
     let mut baked = false;
@@ -2400,7 +2472,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
     // [`SymbolBoxes::outline_reach`], which keeps these reaches apart from the ones measured in
     // Preview, the mode an instance in a template layer is drawn in.
     if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) && !baked {
-        if !(art_holds(symbols, "clip", symbol, Node::clips)
+        if !(art_holds(symbols, "clip", symbol, clips_art)
             || symbols.has_effects(symbol) && art_holds(symbols, "template layer", symbol, Node::is_template))
         {
             return 0.0;
@@ -2412,7 +2484,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         };
         return reach * n.art_stroke_scale().max(1.0);
     }
-    if !symbols.has_effects(symbol) {
+    // In Preview too, a layer in the art whose own Preview is off draws the members of its clips whole.
+    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) {
         return 0.0;
     }
     let measure = |linear: [f64; 4]| {
@@ -2472,7 +2545,7 @@ fn paints_past_measure(n: &Node) -> bool {
 /// past its box ([`placed_type_reach`]) is measured too.
 fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
-    if !symbols.has_effects(symbol) && !(culls && placed_type_reach(symbols, n) > 0.0) {
+    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) && !(culls && placed_type_reach(symbols, n) > 0.0) {
         return 0.0;
     }
     let piece = |c: &Node| cull_bounds_in(symbols, c, false, false, false, &OutputWork::measuring(!culls));
@@ -2561,6 +2634,56 @@ mod tests {
             ("blend", Node::new(NodeId(92), blend)),
             ("repeat", Node::new(NodeId(93), NodeKind::Repeat(spec))),
         ]
+    }
+
+    /// A clipping layer whose Preview is off, clipped to x 0 to 50, with a black square at x 500 to 550.
+    fn outlined_layer_with_far_square() -> Node {
+        let shape = |id, x: f64, art| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), art));
+        let mut layer = Node::layer(NodeId(80), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+        let clear = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+        let black = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        *children = vec![shape(81, 0.0, clear), shape(82, 500.0, black)];
+        (*clip, *preview) = (true, false);
+        layer
+    }
+
+    /// The box of what a live object draws takes in the art that a layer in it whose Preview is off
+    /// draws past its clip, with a drop shadow on the object as without one. An export clips it.
+    #[test]
+    fn the_drawn_box_of_a_live_object_with_a_shadow_holds_an_outlined_layers_art_past_its_clip() {
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let holders = live_holders(&outlined_layer_with_far_square());
+        for (holder, live) in holders.into_iter().filter(|(holder, _)| *holder != "repeat") {
+            let mut shadowed = live.clone();
+            shadowed.appearance.effects.push(shadow(20.0));
+            for n in [live, shadowed] {
+                let effects = n.appearance.effects.len();
+                let exported = unspiked_bounds(&symbols, &n).unwrap();
+                assert!(exported.x1 < 100.0, "{holder} with {effects} effects: an export clips the square, {exported:?}");
+                let _preview = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+                let drawn = unspiked_bounds(&symbols, &n).unwrap();
+                assert!(drawn.x1 >= 550.0, "{holder} with {effects} effects: {drawn:?} holds the square");
+            }
+        }
+    }
+
+    /// A clipped Repeater with a Transform effect clips in Preview what a layer in its source draws
+    /// past its own clip, so its box stays at the boundary, which ends at x 100.
+    #[test]
+    fn a_moved_clipped_repeaters_box_stays_at_its_boundary_in_preview() {
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let [_, _, (_, mut repeat)] = live_holders(&outlined_layer_with_far_square());
+        let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a repeat") };
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = true;
+        let params = json!({"moveH": 20});
+        repeat.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+        let _preview = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        let b = cull_bounds(&symbols, &repeat).unwrap();
+        assert!(b.x1 < 400.0, "{b:?} leaves out the square past the boundary");
     }
 
     #[test]

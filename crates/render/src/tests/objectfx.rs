@@ -689,6 +689,166 @@ fn an_outline_view_draws_the_shadow_of_an_intertwine_group_in_an_envelopes_templ
     assert!(lum(part.pixel(5, 5)) < 100, "the shadow is drawn in a view of it alone");
 }
 
+/// `member` after a clipping path that covers x 0 to 50 and y 0 to 100.
+fn after_clipping_path(member: Node) -> Vec<Arc<Node>> {
+    let clip = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    vec![Arc::new(clip), Arc::new(member)]
+}
+
+/// A clip group whose clipping path covers x 0 to 50 and whose black rectangle covers x 500 to 600.
+fn far_clip_group() -> Node {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let far = Node::path(NodeId(701), shapes::rectangle(Rect::new(500.0, 0.0, 600.0, 100.0)), black);
+    Node::new(NodeId(702), NodeKind::Group { children: after_clipping_path(far), clip: true })
+}
+
+/// The members of [`far_clip_group`] in a clipping layer whose Preview is off.
+fn far_outlined_layer() -> Node {
+    let mut layer = Node::layer(NodeId(703), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = far_clip_group().children().unwrap().to_vec();
+    (*clip, *preview) = (true, false);
+    layer
+}
+
+/// `content`, art of [`far_clip_group`], in each kind of live object, with an x where the object
+/// draws a left edge of the rectangle past the clip.
+fn live_with_far_art(content: &Node) -> [(&'static str, Node, f64); 5] {
+    let envelope = |distort| envelope_doc(content.clone(), distort).layers[0].children().unwrap()[0].kind.clone();
+    // The copies are 55 points apart, so the rectangle in the third one starts at x 610.
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(content.clone())], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 3);
+    [
+        ("envelope", envelope(false), 500.0),
+        ("envelope with Distort Appearance", envelope(true), 500.0),
+        ("blend", NodeKind::Blend { children: vec![Arc::new(content.clone())], spec: Default::default() }, 500.0),
+        ("repeat", NodeKind::Repeat(grid), 610.0),
+        ("intertwine", NodeKind::Intertwine { children: vec![Arc::new(content.clone())] }, 500.0),
+    ]
+    .map(|(name, kind, x)| (name, Node::new(NodeId(500), kind), x))
+}
+
+/// Whether `d` draws an upright edge at `x`, around y 50: in a frame of the whole document, and in a
+/// view 20 points wide and high around that point alone.
+fn draws_edge_at(d: &Document, x: f64, outline: bool) -> (bool, bool) {
+    let opts = RenderOptions { background: None, outline, dim_templates: true, ..Default::default() };
+    let whole = Renderer::new().render(d, 800, 100, Affine::IDENTITY, &opts);
+    let part = Renderer::new().render(d, 20, 20, Affine::translate((10.0 - x, -40.0)), &opts);
+    let edge = x as u32;
+    ((edge - 2..=edge + 1).any(|x| whole.pixel(x, 50)[3] > 0), (8..=11).any(|x| part.pixel(x, 10)[3] > 0))
+}
+
+/// Outline view draws the members of a clip group in a live object whole, past the clip that the
+/// object's own box stops at, so a view that holds only a member past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_live_objects_clipped_member_past_the_clip() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        assert_eq!(draws_edge_at(&d, x, true), (true, true), "{name}: the whole frame and the view at x {x} draw the rectangle's edge");
+        assert_eq!(draws_edge_at(&d, x, false), (false, false), "{name}: Preview clips it");
+    }
+}
+
+/// The same in Preview for a clipping layer whose own Preview is off, in a live object with and
+/// without a Transform effect that moves the object 20 points right. An Intertwine group draws none
+/// of its own effects.
+#[test]
+fn a_narrow_view_draws_a_live_objects_outlined_layer_past_its_clip() {
+    for (name, live, x) in live_with_far_art(&far_outlined_layer()) {
+        let d = doc_with(Document::new(800.0, 100.0), live.clone());
+        assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}: the rectangle's edge at x {x}");
+        if name == "intertwine" {
+            continue;
+        }
+        let mut moved = live;
+        moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+        let d = doc_with(Document::new(800.0, 100.0), moved);
+        assert_eq!(draws_edge_at(&d, x + 20.0, false), (true, true), "{name}: the moved rectangle's edge at x {}", x + 20.0);
+    }
+}
+
+/// The same for a symbol instance whose art has no effects and holds the clipping layer.
+#[test]
+fn a_narrow_view_draws_a_symbols_outlined_layer_past_its_clip() {
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+    let mut d = doc_with(Document::new(800.0, 100.0), instance);
+    let art = Node::group(NodeId(704), vec![Arc::new(far_outlined_layer())]);
+    d.symbols.push(Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(art) });
+    assert_eq!(draws_edge_at(&d, 500.0, false), (true, true), "the rectangle's edge at x 500");
+}
+
+/// An envelope with Distort Appearance bakes the effects in the art of the symbol instances in it:
+/// Outline view draws the art of an instance in a clip group where its Transform effect moves it,
+/// past the clip, in a view of it alone too. The instance is 300 points from the clip's left side
+/// and its effect moves the art 200 more, so the effect's reach past the clip ends at x 250.
+#[test]
+fn a_narrow_outline_view_draws_moved_symbol_art_past_the_clip_of_an_envelopes_clip_group() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut art = Node::path(NodeId(710), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), black);
+    art.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::translate((300.0, 0.0)) });
+    let group = Node::new(NodeId(712), NodeKind::Group { children: after_clipping_path(instance), clip: true });
+    let mut d = envelope_doc(group, true);
+    d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(Node::group(NodeId(713), vec![Arc::new(art)])) });
+    assert_eq!(draws_edge_at(&d, 500.0, true), (true, true), "the moved art's edge at x 500");
+}
+
+/// A clipped Repeater draws its copies in a clip group: Outline view draws a copy on the boundary
+/// whole, past the boundary. The boundary ends at x 50, and the copy on its right side at x 77.5.
+#[test]
+fn a_narrow_outline_view_draws_a_clipped_repeaters_copy_past_the_boundary() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, side: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), black.clone()));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(720, 30.0)], square(721, 50.0));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), NodeKind::Repeat(spec)));
+    let drawn = |outline: bool| {
+        let opts = RenderOptions { background: None, outline, ..Default::default() };
+        let part = Renderer::new().render(&d, 20, 20, Affine::translate((-68.0, -15.0)), &opts);
+        (7..=11).any(|x| part.pixel(x, 10)[3] > 0)
+    };
+    assert!(drawn(true), "Outline view draws the copy's right edge");
+    assert!(!drawn(false), "Preview clips the copy to the boundary");
+}
+
+/// In Preview a live object that holds a clip group is measured by its clip box, and in Outline view
+/// by the members past the clip, whichever is measured first.
+#[test]
+fn a_live_objects_box_takes_in_clipped_members_only_where_they_draw() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        let n = &d.layers[0].children().unwrap()[0];
+        let symbols = d.symbol_boxes();
+        for outline in [true, false, true] {
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            let b = crate::fx::cull_bounds(&symbols, n).unwrap();
+            assert_eq!(b.x1 > x, outline, "{name}: Outline view {outline}, {b:?}");
+        }
+    }
+}
+
+/// The outline box of a Grid Repeat grows only on the sides where its copies draw past their clip,
+/// which Flip Column makes both the left and the right: the copies' rectangles then lie to the left
+/// of the second copy as well.
+#[test]
+fn a_grid_repeats_outline_box_grows_on_the_sides_its_copies_draw_past() {
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&far_clip_group());
+    for flipped in [false, true] {
+        let mut n = repeat.clone();
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a repeat") };
+        let vectorcraft_doc::RepeatKind::Grid { flip_cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+        *flip_cols = flipped;
+        let d = Document::new(800.0, 100.0);
+        let symbols = d.symbol_boxes();
+        let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+        let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+        assert!(b.x1 >= 710.0 && b.y0 > -50.0 && b.y1 < 150.0, "flipped {flipped}: {b:?} reaches right, not up or down");
+        assert_eq!(b.x0 < -400.0, flipped, "flipped {flipped}: {b:?} reaches left only with flipped copies");
+    }
+}
+
 /// The effects of an Intertwine group in the art of a symbol with 9-slice guides reach as far as the
 /// guides stretch the group. The instance is twice as high as its symbol, whose middle cell then
 /// stretches three times: the group is 60 points high around y 60, and a Transform effect that
