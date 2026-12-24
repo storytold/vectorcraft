@@ -193,14 +193,17 @@ struct Membership {
     library: String,
     active_document: Option<(u64, u64)>,
     /// The group of each grouped item, by its index in the library's groups.
-    index: HashMap<(ItemKind, String), usize>,
+    index: HashMap<ItemKind, HashMap<String, usize>>,
     /// The groups' names, in the library's order.
     names: Vec<String>,
 }
 
 impl Membership {
     fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>) -> Self {
-        let index = lib.group_index().into_iter().map(|((kind, item), group)| ((kind, item.to_string()), group)).collect();
+        let mut index: HashMap<ItemKind, HashMap<String, usize>> = HashMap::new();
+        for ((kind, item), group) in lib.group_index() {
+            index.entry(kind).or_default().insert(item.to_owned(), group);
+        }
         Membership { library: library.to_string(), active_document, index, names: lib.groups.iter().map(|g| g.name.clone()).collect() }
     }
 
@@ -225,7 +228,7 @@ impl Membership {
     }
 
     fn group_of(&self, kind: ItemKind, key: &str) -> Option<usize> {
-        self.index.get(&(kind, key.to_string())).copied()
+        self.index.get(&kind)?.get(key).copied()
     }
 
     /// `params` with the name of `group` when there is one; without it an item goes out of every group.
@@ -306,8 +309,8 @@ struct View<'a> {
     library: &'a str,
     lib: &'a Library,
     membership: Arc<Membership>,
-    /// The items whose name the search matches, in the library's order.
-    items: Vec<Shown<'a>>,
+    /// The matching items in each group and kind, in the library's order.
+    items: HashMap<(Option<usize>, ItemKind), Vec<Shown<'a>>>,
     /// How many of `items` are ungrouped (first), then in each group.
     counts: Vec<usize>,
     /// The search, trimmed and in lower case; empty while not searching.
@@ -336,16 +339,14 @@ impl<'a> View<'a> {
         let membership = Membership::of(library, lib, active_document);
         let query = query.trim().to_lowercase();
         let searching = !query.is_empty();
-        let items: Vec<Shown<'a>> = lib
-            .items()
-            .filter(|(_, _, name)| !searching || name.to_lowercase().contains(&query))
-            .map(|(kind, key, name)| Shown { kind, key, name, group: membership.group_of(kind, key) })
-            .collect();
+        let mut items: HashMap<(Option<usize>, ItemKind), Vec<Shown<'a>>> = HashMap::new();
         let mut counts = vec![0usize; lib.groups.len() + 1];
-        for item in &items {
-            if let Some(n) = counts.get_mut(item.group.map_or(0, |g| g + 1)) {
+        for (kind, key, name) in lib.items().filter(|(_, _, name)| !searching || name.to_lowercase().contains(&query)) {
+            let group = membership.group_of(kind, key);
+            if let Some(n) = counts.get_mut(group.map_or(0, |g| g + 1)) {
                 *n += 1;
             }
+            items.entry((group, kind)).or_default().push(Shown { kind, key, name, group });
         }
         let empty = lib.items().next().is_none() && lib.groups.is_empty();
         View {
@@ -503,13 +504,10 @@ impl<'a> View<'a> {
     fn kinds(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, group: Option<usize>, acts: &RefCell<Vec<Act>>) -> bool {
         let mut any = false;
         for kind in KINDS {
-            let shown: Vec<&Shown<'a>> = self.items.iter().filter(|item| item.kind == kind && item.group == group).collect();
-            if shown.is_empty() {
-                continue;
-            }
+            let Some(shown) = self.items.get(&(group, kind)) else { continue };
             any = true;
             Text::new(heading(kind)).shade(Shade::Muted).show(ui);
-            self.collection(ui, cx, kind, &shown, group, acts);
+            self.collection(ui, cx, kind, shown, group, acts);
         }
         any
     }
@@ -518,9 +516,9 @@ impl<'a> View<'a> {
     /// styles always), else chips and tiles. An item drags to another place in it, onto the
     /// canvas or into another group; one of its kind dragged from another collection, and art or
     /// a swatch, lands where it is dropped.
-    fn collection(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, kind: ItemKind, shown: &[&Shown<'a>], group: Option<usize>, acts: &RefCell<Vec<Act>>) {
+    fn collection(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, kind: ItemKind, shown: &[Shown<'a>], group: Option<usize>, acts: &RefCell<Vec<Act>>) {
         let keys: Vec<&str> = shown.iter().map(|item| item.key).collect();
-        let source = keyed(shown, |item: &&Shown<'a>| item.key.to_string());
+        let source = keyed(shown, |item: &Shown<'a>| item.key.to_string());
         let takes = DropKind::new::<PanelDrag>(
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
@@ -723,7 +721,7 @@ impl<'a> View<'a> {
     /// The context menu of `item`, hanging from its collection: Place for a graphic; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
     /// applied) for a character style; Move to Group (No Group, the library's groups, New Group…);
-    /// Rename… for a character style; and Delete.
+    /// Rename… for every kind but a color; and Delete.
     fn item_menu(&self, ui: &mut Ui, opener: &Response, item: &Shown<'_>, acts: &RefCell<Vec<Act>>) {
         let (kind, key) = (item.kind, item.key);
         let this = json!({ "kind": kind_param(kind), "item": key });
@@ -755,7 +753,7 @@ impl<'a> View<'a> {
                     act = Some(Act::NewGroup(json!([this.clone()])));
                 }
             });
-            if kind == ItemKind::CharStyle && MenuItem::new(tl!("Rename…")).show(ui).ran {
+            if kind != ItemKind::Color && MenuItem::new(tl!("Rename…")).show(ui).ran {
                 act = Some(Act::RenameItem(kind, key.to_string()));
             }
             if MenuItem::new(tl!("Delete")).show(ui).ran {
@@ -827,6 +825,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // PLAN: assumed `UiState::{libraries_list_view: bool, library_search: String, library_groups_closed: HashSet<(String, String)>}` (ap.AS17, hub-w1).
         let (session, state) = (&app.session, &mut app.ui);
         let Some(lib) = session.libraries.get(&lib_id) else { return };
+        PictureRevisions::refresh(ui.ctx(), session.libraries.changes());
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
         let can_apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
@@ -963,15 +962,58 @@ const MAX_THUMB_PX: u32 = 256;
 /// it is asked at, so a tile and a row of the same item each keep their own picture.
 type GraphicThumb = (String, String, u32);
 
-/// Makes the picture of one item's PNG thumbnail `png` (base64).
+/// The revision of each thumbnail shown since the libraries last changed, by the library and the
+/// item's kind and key. It covers the whole PNG, so that a pattern that takes the name of another
+/// shows its own picture, also when the two PNGs are as long and end alike; a PNG can be some
+/// megabytes, so it is read once and not in every frame.
+#[derive(Clone, Default)]
+struct PictureRevisions {
+    /// [`Libraries::changes`] when the thumbnails were read.
+    changes: u64,
+    of: HashMap<(String, String), Revision>,
+}
+
+impl PictureRevisions {
+    fn id() -> egui::Id {
+        egui::Id::unique("vectorcraft.libraries.picture_revisions")
+    }
+
+    /// Forget the revisions when the libraries, at `changes` now, changed since they were read.
+    fn refresh(ctx: &egui::Context, changes: u64) {
+        ctx.data_mut(|data| {
+            let known = data.get_temp_mut_or_default::<PictureRevisions>(Self::id());
+            if known.changes != changes {
+                *known = PictureRevisions { changes, of: HashMap::new() };
+            }
+        });
+    }
+
+    /// The revision of `png`, the thumbnail of `key`.
+    fn get(ctx: &egui::Context, key: &(String, String), png: &str) -> Revision {
+        ctx.data_mut(|data| {
+            let known = data.get_temp_mut_or_default::<PictureRevisions>(Self::id());
+            if let Some(revision) = known.of.get(key) {
+                return *revision;
+            }
+            #[cfg(test)]
+            counters::READ.with(|c| c.set(c.get() + 1));
+            let revision = Revision::of(&png);
+            known.of.insert(key.clone(), revision);
+            revision
+        })
+    }
+}
+
+/// Makes the picture of one item's PNG thumbnail `png` (base64), at `revision`
+/// ([`PictureRevisions`]).
 struct GraphicPicture<'a> {
     png: &'a str,
+    revision: Revision,
 }
 
 impl ThumbSource<GraphicThumb> for GraphicPicture<'_> {
-    /// A changed item has another thumbnail length.
     fn revision(&self, _: &GraphicThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&self.png.len())
+        self.revision
     }
 
     /// Decoded on the UI thread, which the store limits to a few decodes a pass.
@@ -986,8 +1028,9 @@ fn paint_graphic(cx: &ContentPainterCx<'_>, rect: Rect, key: &(String, String), 
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<GraphicThumb>::in_context(ctx, "library-thumbnails", ThumbnailOptions::new().max_side(MAX_THUMB_PX));
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
+    let picture = GraphicPicture { png, revision: PictureRevisions::get(ctx, key, png) };
     let key = (key.0.clone(), key.1.clone(), request.side.min(MAX_THUMB_PX));
-    let state = thumbs.state(ctx, &GraphicPicture { png }, &key, &request, Priority::VISIBLE);
+    let state = thumbs.state(ctx, &picture, &key, &request, Priority::VISIBLE);
     // The whole cell is white, around a picture of another shape too.
     cx.data_shapes([Shape::rect_filled(rect, 0.0, Color32::WHITE)]);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
@@ -1016,11 +1059,12 @@ fn shrunk_thumbnail(img: image::DynamicImage, px: u32) -> image::RgbaImage {
     img.into_rgba8()
 }
 
-/// Graphic and pattern thumbnails decoded on this test thread.
+/// Graphic and pattern thumbnails decoded, and read whole for their revision, on this test thread.
 #[cfg(test)]
 pub(crate) mod counters {
     thread_local! {
         pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }
 

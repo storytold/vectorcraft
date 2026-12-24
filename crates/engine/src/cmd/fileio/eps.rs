@@ -15,6 +15,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
+    symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -372,19 +373,27 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    out.warnings.extend(crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks).map(str::to_owned));
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
+        if !out.warnings.iter().any(|note| note == w) {
+            out.warnings.push(w.into());
+        }
+    }
     Ok(out)
 }
 
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
@@ -411,30 +420,63 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // a page on the first artboard because no art shows has that artboard's color.
     let fills = pages.iter().filter_map(|(b, ..)| *b).chain(blank.then_some(0));
     let filled = super::export::with_artboard_fills(doc, p, fills).map_err(|e| bad(C, e))?;
-    let doc = &*filled;
+    // The page is drawn without template sublayers; the editing data keeps them.
+    let art = filled.without_template_sublayers();
+    let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
-    let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
+    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
+        || placed_art_shows_transparency(source, &set.flatten)
+        || symbol_art_shows_transparency(source, &set.flatten);
+    let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
+    // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
+    let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
+        regions.iter().map(|r| r.inflate(1.0, 1.0)).collect()
+    } else {
+        regions.clone()
+    };
+    // The flattener prepares the raster effects of all the art; the band warning covers the art
+    // over the pages.
+    let (flat, band) = super::export::with_band_warning_over(
+        source,
+        source,
+        &shown,
+        super::export::HiddenArtwork::Omitted,
+        || flatten_expanded_noting_in(source, &set.flatten, &regions),
+        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
+    );
+    let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
-    let drawn =
-        super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
+    let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
-    if gradients {
+    if flat_notes.gradients {
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
+    }
+    // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
+    if flat_notes.undecoded {
+        enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
         let editable = if set.editable {
-            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
-            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
-            enc.warnings.extend(warnings);
+            let options = vectorcraft_eps::AiEditingOptions {
+                title: doc.info_title().to_owned(),
+                created: doc.metadata.created.or(created),
+                ..Default::default()
+            };
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            for w in warnings {
+                if !enc.warnings.contains(&w) {
+                    enc.warnings.push(w);
+                }
+            }
             Some(editing)
         } else {
             None
@@ -470,7 +512,18 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
+    enc.warnings.extend(band.map(str::to_owned));
+    // The dots are made for the whole document. The editing copy holds all of it; the pages only
+    // the art over them.
+    if !set.editable {
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
+    }
+    enc.areas = Some(regions);
     Ok(enc)
 }
 

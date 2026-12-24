@@ -35,8 +35,17 @@ pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
 }
 
 /// The choices drawn as segments while their labels fit ([`SEGMENT_WIDTH`]).
-const SEGMENTED: &[&str] =
-    &["uiColorScheme", "uiToolIcons", "fontPreviewSize", "guideStyle", "gridStyle", "transparencyGridSize", "pdfTextAs", "pluginInstructionBudget"];
+const SEGMENTED: &[&str] = &[
+    "uiColorScheme",
+    "uiToolIcons",
+    "toolIconSize",
+    "fontPreviewSize",
+    "guideStyle",
+    "gridStyle",
+    "transparencyGridSize",
+    "pdfTextAs",
+    "pluginInstructionBudget",
+];
 
 /// The most character widths the labels of a segmented choice take together, a wide (East Asian) character counting
 /// as two: they then fit beside each other in the window at its least width. A longer choice is a drop-down.
@@ -71,15 +80,22 @@ pub(super) fn accent_colors(dark: bool) -> Vec<(&'static str, Rgba)> {
 /// The label of the row `key` where it names a modifier key, Command on a Mac (`mac`) and Ctrl elsewhere; `None` for
 /// the other rows.
 pub(super) fn modifier_label(key: &str, mac: bool) -> Option<&'static str> {
+    modifier_name(key, mac).map(crate::i18n::t)
+}
+
+/// [`modifier_label`] in English.
+pub(super) fn modifier_name(key: &str, mac: bool) -> Option<&'static str> {
     Some(match (key, mac) {
-        ("ctrlClickSelectsBehind", true) => tl!("Command-Click to Select Objects Behind"),
-        ("ctrlClickSelectsBehind", false) => tl!("Ctrl-Click to Select Objects Behind"),
-        ("keepDrawingToolDuringSelectionHold", true) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Command Hold"),
-        ("keepDrawingToolDuringSelectionHold", false) => tl!("Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold"),
-        ("ctrlWheelScrollsSideways", true) => tl!("Scroll Sideways with Command + Wheel"),
-        ("ctrlWheelScrollsSideways", false) => tl!("Scroll Sideways with Ctrl + Wheel"),
-        ("cmdRulerDragArtboardGuides", true) => tl!("Artboard Guides with Command + Ruler Drag"),
-        ("cmdRulerDragArtboardGuides", false) => tl!("Artboard Guides with Ctrl + Ruler Drag"),
+        ("ctrlClickSelectsBehind", true) => tl_later!("Command-Click to Select Objects Behind"),
+        ("ctrlClickSelectsBehind", false) => tl_later!("Ctrl-Click to Select Objects Behind"),
+        ("keepDrawingToolDuringSelectionHold", true) => tl_later!("Switch Selection Tools Keeps the Drawing Tool During a Command Hold"),
+        ("keepDrawingToolDuringSelectionHold", false) => tl_later!("Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold"),
+        ("ctrlWheelScrollsSideways", true) => tl_later!("Scroll Sideways with Command + Wheel"),
+        ("ctrlWheelScrollsSideways", false) => tl_later!("Scroll Sideways with Ctrl + Wheel"),
+        ("cmdDragScalesHandles", true) => tl_later!("Command-Drag Scales Both Handles in Proportion"),
+        ("cmdDragScalesHandles", false) => tl_later!("Ctrl-Drag Scales Both Handles in Proportion"),
+        ("cmdRulerDragArtboardGuides", true) => tl_later!("Artboard Guides with Command + Ruler Drag"),
+        ("cmdRulerDragArtboardGuides", false) => tl_later!("Artboard Guides with Ctrl + Ruler Drag"),
         _ => return None,
     })
 }

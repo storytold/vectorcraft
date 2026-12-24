@@ -70,6 +70,7 @@ pub mod native;
 pub(crate) mod run;
 pub(crate) use run::TRIM_VIEW_HIDES;
 mod slots;
+pub(crate) mod snapping_presets;
 mod state;
 mod submenus;
 mod tree;
@@ -81,7 +82,7 @@ pub(crate) use context::shown_labels;
 use entries::flatten;
 pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
 pub use invoke::{click_target, invoke};
-pub(crate) use invoke::{graph_dialog, select_in_story, story_start};
+pub(crate) use invoke::{graph_dialog, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
@@ -97,7 +98,7 @@ pub(crate) use state::WHY_OFF_ASKED;
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use state::{
     command_shortcuts, control_enabled, covered_document, hidden_by_home, home_covers_document, reveal_changed, reveal_covered_changes,
-    shown_state_with, toggle_on, why_off,
+    shown_document, shown_state_with, toggle_on, why_off,
 };
 pub(crate) use submenus::PATH_EFFECTS;
 pub use tree::{Listed, menu_tree, menu_tree_named};

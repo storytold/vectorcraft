@@ -102,23 +102,50 @@ fn pump(app: &mut VectorcraftApp) {
     super::super::tests_export::frame(app);
 }
 
-/// Pump frames until the Summary's check ends, waiting for a replacement if a check was canceled.
+/// Pump frames until the Summary's check ends, waiting for a replacement if a check was canceled. When fonts or a color
+/// profile change before a check ends, its result is dropped and no check runs: the next frame starts another for a
+/// pending Save Summary… or a shown Summary, as the repaint that the drop requests does in the app.
 fn settle(app: &mut VectorcraftApp) {
     pump(app);
-    while let Some(open) = app.save_pdf.as_mut() {
-        let Some(checking) = open.checking.take() else { break };
-        let result = checking.result.recv().expect("the worker returns a result");
-        if !checking.cancel.is_cancelled() {
-            open.checked = Some((checking.key, checking.scope.clone(), result));
+    for _ in 0..SETTLE_FRAMES {
+        let showing = dialog_id(app, true).is_some() && fget(app, "section") == json!("summary");
+        let Some(open) = app.save_pdf.as_mut() else { return };
+        if let Some(checking) = open.checking.take() {
+            let result = checking.result.recv().expect("the worker returns a result");
+            if !checking.cancel.is_cancelled() {
+                open.checked = Some((checking.key, checking.scope.clone(), result));
+            }
+        } else if open.save_summary_for.is_some() || (showing && open.checked.is_none() && open.stopped.is_none()) {
+            // A check dropped while it encoded ends before the next one starts.
+            app.pdf_checks_settling.settled(true);
+        } else {
+            return;
         }
         pump(app);
     }
+    panic!("the Summary's check did not end within {SETTLE_FRAMES} frames");
 }
 
-/// Press Save Summary… and let the check it waits for end.
+/// How many frames [`settle`] pumps before it gives up on the check ending.
+const SETTLE_FRAMES: usize = 100;
+
+/// Press Save Summary… once the shown Summary's check has ended, and let the press write. The scan of the installed fonts
+/// starts another check when it ends, so it ends first.
 fn press_save_summary(app: &mut VectorcraftApp) {
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    settle(app);
     press(app, "Save Summary…");
     settle(app);
+}
+
+/// Where the last frame drew the control named `name`.
+fn control_rect(app: &mut VectorcraftApp, name: &str) -> egui::Rect {
+    let ctx = app.ui_ctx.clone().expect("a UI context");
+    let (find, _) = craft::automation::ControlRequest::new("ui.find", json!({"name": name}));
+    let craft::automation::Reply::Done(r) = crate::control::handle(app, &ctx, &find) else { panic!("ui.find {name} answered later") };
+    assert_eq!(r["ok"], true, "ui.find {name}: {r}");
+    let [x, y, width, height]: [f32; 4] = serde_json::from_value(r["result"]["rect"].clone()).expect("a rect");
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
 }
 
 /// Count starts at the encoder boundary on this thread, independent of the job's progress scope.
@@ -628,6 +655,71 @@ fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     assert!(url.ends_with("/tmp/art.pdf"), "{url}");
 }
 
+/// Whether the last file written is a tagged PDF.
+fn last_has_tags(written: &Log) -> bool {
+    String::from_utf8_lossy(&written.borrow().last().expect("a written file").1).contains("/StructTreeRoot")
+}
+
+/// The dialog, which has no control for `tagged`, writes the tags it is opened with, a page of the art's bounds
+/// included. Once a version without tags is chosen, the Summary and OK are refused and the dialog stays open.
+#[test]
+fn a_dialog_opened_with_tagged_writes_a_tagged_pdf() {
+    let (mut app, written) = app();
+    for (given, tags) in [
+        (json!({"path": "/tmp/t.pdf", "tagged": true}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": true, "useArtboards": false}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": false}), false),
+        (json!({"path": "/tmp/t.pdf"}), false),
+    ] {
+        let files = written.borrow().len();
+        app.run("ui.savePdfDialog", given.clone()).unwrap();
+        confirm(&mut app);
+        assert!(!is_open(&app), "{given}: closes after saving");
+        assert_eq!(written.borrow().len(), files + 1, "{given}: writes one file");
+        assert_eq!(last_has_tags(&written), tags, "{given}");
+    }
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/t.pdf", "tagged": true})).unwrap();
+    let files = written.borrow().len();
+    set_field(&app, "compatibility", json!("1.3"));
+    let e = app.run(SAVE_SUMMARY, json!({"path": "/tmp/t.txt"})).unwrap_err();
+    assert!(e.contains("PDF 1.4 or later"), "{e}");
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused");
+    assert_eq!(written.borrow().len(), files, "nothing is written without the tags asked for");
+    set_field(&app, "compatibility", json!("1.4"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), files + 1);
+    assert!(last_has_tags(&written), "PDF 1.4 has them");
+}
+
+/// Save As of a document last saved as a tagged PDF writes the tags again.
+#[test]
+fn save_as_keeps_the_tags_of_the_last_save() {
+    let (mut app, written) = app();
+    app.run("file.saveAs", json!({"path": "/tmp/a.pdf", "options": {"tagged": true}})).unwrap();
+    assert!(last_has_tags(&written), "the first save");
+    io::ask_pdf_options(&mut app, SaveMode::SaveAs, "/tmp/b.pdf").unwrap();
+    confirm(&mut app);
+    assert_eq!(written.borrow().last().unwrap().0, "/tmp/b.pdf");
+    assert!(last_has_tags(&written), "Save As through the dialog");
+}
+
+/// `tagged` that is not true or false, or that the file's version can't have, is refused, as
+/// `document.exportPdf` refuses it, and no dialog opens.
+#[test]
+fn a_dialog_refuses_a_tagged_the_export_refuses() {
+    let (mut app, _) = app();
+    for (given, message) in [
+        (json!({"tagged": null}), "tagged must be true or false"),
+        (json!({"tagged": "true"}), "tagged must be true or false"),
+        (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later"),
+    ] {
+        let e = app.run("ui.savePdfDialog", given.clone()).unwrap_err();
+        assert!(e.contains(message), "{given}: {e}");
+        assert!(!is_open(&app), "{given}: no dialog opens");
+    }
+}
+
 /// `useArtboards` other than true, false or null is refused, as `document.exportPdf` refuses it,
 /// and no dialog opens.
 #[test]
@@ -1072,7 +1164,7 @@ fn save_summary_retries_a_dropped_check() {
     let ctx = app.ui_ctx.clone().unwrap();
     // Drain the repaints already requested while the Summary was showing the check.
     for _ in 0..3 {
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     }
     assert!(!ctx.has_requested_repaint());
     jobs.drop_all();
@@ -1461,6 +1553,97 @@ fn a_pending_save_summary_survives_a_preset_saved_unchanged() {
         pump(&mut app);
         assert_eq!(written.borrow().len(), 1, "{command} with the same settings keeps the press: {}", app.ui.status);
     }
+}
+
+/// Runs each job at once. While `stale` is above 0, each run then loads another color profile, which makes the result
+/// of the check it ran stale.
+#[derive(Default)]
+struct StaleChecks {
+    stale: std::sync::atomic::AtomicUsize,
+    loaded: std::sync::atomic::AtomicUsize,
+}
+
+impl craft::host::Jobs for StaleChecks {
+    fn spawn(&self, _: &str, job: Box<dyn FnOnce() + Send>) {
+        use std::sync::atomic::Ordering;
+        use vectorcraft_color::cms;
+
+        job();
+        if self.stale.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            let n = self.loaded.fetch_add(1, Ordering::SeqCst);
+            cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(format!("Stale Check RGB {n}"))).unwrap();
+        }
+    }
+}
+
+/// When a color profile arrives before each of several checks ends, the shown Summary and a pending Save Summary… wait
+/// for the check that ends with no change: the Summary shows its warnings and the press writes the file.
+#[test]
+fn settling_checks_again_after_a_stale_result() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::settling_checks_again_after_a_stale_result") {
+        return;
+    }
+    const STALE: usize = 5;
+    let (mut app, written) = app();
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    let jobs = std::sync::Arc::new(StaleChecks::default());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    save_panel(&mut app, |_| Some("/tmp/stale-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+
+    jobs.stale.store(STALE, std::sync::atomic::Ordering::SeqCst);
+    set_field(&app, "section", json!("summary"));
+    settle(&mut app);
+    assert!(!summary(&app).contains(CHECKING), "{}", summary(&app));
+    assert_eq!(jobs.loaded.load(std::sync::atomic::Ordering::SeqCst), STALE, "every stale check ran");
+
+    jobs.stale.store(STALE, std::sync::atomic::Ordering::SeqCst);
+    set_field(&app, "thumbnails", json!(true));
+    // The press comes while checks go stale, so it waits for the last one.
+    press(&mut app, "Save Summary…");
+    settle(&mut app);
+    let written = written.borrow();
+    assert_eq!(written.len(), 1, "{}", app.ui.status);
+    assert_eq!(jobs.loaded.load(std::sync::atomic::Ordering::SeqCst), 2 * STALE, "every stale check ran");
+    assert_eq!(written[0].0, "/tmp/stale-summary.txt");
+}
+
+/// Save Summary… keeps its place when the warnings of a check that ends replace the line that shows it running. A pointer
+/// that went down on the button before the check ended comes up on it and writes the file.
+#[test]
+fn save_summary_keeps_its_place_when_the_check_ends_under_a_click() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_keeps_its_place_when_the_check_ends_under_a_click") {
+        return;
+    }
+    let (mut app, written) = app();
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/steady-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    // The first frame starts the check; the second shows it running.
+    pump(&mut app);
+    pump(&mut app);
+    assert!(summary(&app).contains(CHECKING), "{}", summary(&app));
+    let while_checking = control_rect(&mut app, "Save Summary…");
+
+    // The pointer goes down on the button, the check ends and its warnings show, then the pointer comes up.
+    let ctx = app.ui_ctx.clone().unwrap();
+    let at = while_checking.center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(at), button(true)] {
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![event], ..Default::default() });
+    }
+    jobs.run_all();
+    pump(&mut app);
+    pump(&mut app);
+    assert!(!summary(&app).contains(CHECKING), "{}", summary(&app));
+    assert_eq!(control_rect(&mut app, "Save Summary…"), while_checking, "the warnings do not move the button");
+    assert!(written.borrow().is_empty(), "the pointer is still down");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![button(false)], ..Default::default() });
+    settle(&mut app);
+    assert_eq!(written.borrow().len(), 1, "{}", app.ui.status);
 }
 
 /// The Summary checks the artboards in the range, not the others: a page outside it that the file can't hold does not

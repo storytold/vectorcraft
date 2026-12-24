@@ -1,6 +1,6 @@
 //! File → Print: the Print dialog, over `craft::print::ui::HostedPrint`. The print preset and the
 //! printer on top, then the sections General, Marks and Bleed, Output, Graphics, Color Management,
-//! Advanced and Summary, with a preview of the printed page: the arrows step through the pages,
+//! Advanced, Printer Options (the chosen printer's driver options: tray, media type…) and Summary, with a preview of the printed page: the arrows step through the pages,
 //! dragging the art moves its placement on the paper.
 //!
 //! The values are the print settings (`print.setup`'s; automation reads a section as an object such as
@@ -20,18 +20,22 @@ use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::host::PickRequest;
+use craft::i18n::{Measurement, Region};
 use craft::print::ui::{
     Destination, DriverControls, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintMode, PrintSection, PrintSheet, Printer, State,
 };
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Checkbox;
+use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, Politeness, Props as _, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{DialogId, StackDialog as _};
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout::empty_cell;
-use craft::ui::layout_components::Grid;
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::patterns::presets::{NamedPresetEvent, PresetError, PresetRow};
+use craft::ui::pickers::Select;
 use craft::ui::pickers::{Anchor9, ReferencePoint, ReferencePointLook};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
@@ -41,7 +45,8 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
-use vectorcraft_engine::cmd::print::PAPER;
+use vectorcraft_doc::Unit;
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -52,19 +57,25 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use super::form;
 use crate::file_asks::{self, Owner};
 use crate::panels::separations::intent_label;
-use crate::print::{Paper, Papers};
+use crate::print::{Paper, Papers, PrinterOption};
 use crate::{VectorcraftApp, graphics};
 
 mod marked_preview;
 
-pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
+pub(crate) const SECTIONS: [&str; 8] =
+    ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Printer Options", "Summary"];
+
+/// The settings' printer driver options (keyword → choice), one JSON object.
+const PRINTER_OPTIONS: &str = "printerOptions";
+/// The chosen printer's driver options as the Printer Options section lists them (the pump fills it).
+const OFFERED: &str = "__printerOptions";
 
 /// The default print settings as JSON: what a field an agent left out reads as.
 static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default());
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
 static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0), Unit::Points).into_iter().flat_map(|s| s.params).collect()
 });
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
@@ -121,6 +132,8 @@ struct Open {
     document: Option<u64>,
     /// The preset the settings were loaded from last (the Print Preset row's selection).
     preset: String,
+    /// UI language, shown preset and saved names last supplied to the Print Preset row.
+    preset_rows: Option<(crate::i18n::Lang, Option<String>, Vec<String>)>,
     /// The saved preset the editor edits (empty: a new one).
     editing: String,
     /// The picture of the art, with what it was made for.
@@ -129,15 +142,21 @@ struct Open {
     /// The live top-left of the artwork in paper points, independent of the picture cache.
     drag_position: Option<egui::Pos2>,
     marks_warning: bool,
+    image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
-    preview_art: vectorcraft_engine::cmd::print::PreviewArtCache,
+    preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
     preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
+    /// The printer whose driver options the Printer Options section lists (`None`: none yet).
+    listed: Option<String>,
+    options_pending: Option<String>,
+    /// The driver options read so far, by printer: reading them runs the system's tools.
+    offered: std::collections::HashMap<String, Vec<PrinterOption>>,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
     /// of the printer before it).
     papers: (String, Vec<Paper>),
@@ -145,6 +164,11 @@ struct Open {
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
     media: Vec<String>,
+    /// The unit the lengths show in, as the Units row beside Size last chose it ([`paper_unit`] when it opens).
+    unit: Unit,
+    /// The unit the Summary's lengths were last written in (`None`: not written yet). It falls behind `unit` while
+    /// another drawing is active, and the Summary is written again on the return to this one.
+    summary_unit: Option<Unit>,
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
@@ -597,7 +621,8 @@ fn start(
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
+    let unit = paper_unit(app);
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::lengths(app, unit), unit))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -613,6 +638,7 @@ fn start(
     for (key, on) in companions {
         hosted.set_field(key, on.into());
     }
+    hosted.set_field(UNITS, unit.label().to_string().into());
     // The name row is the dialog's own.
     if mode == PrintMode::PresetEditor {
         hosted.set_json_field(&ctx, "name", json!(name))?;
@@ -620,14 +646,18 @@ fn start(
     let id = dialogs.with(|h| h.open(hosted));
     app.print_dialog.open = Some(Open {
         id,
+        unit,
+        summary_unit: None,
         mode,
         document,
         preset,
+        preset_rows: None,
         editing,
         art: None,
         marked: None,
         drag_position: None,
         marks_warning: false,
+        image_warning: false,
         preview: None,
         preview_art: Default::default(),
         links_checked: None,
@@ -638,6 +668,9 @@ fn start(
         papers_pending,
         media,
         discovery,
+        listed: None,
+        options_pending: None,
+        offered: Default::default(),
         ppd_failed: ppd.as_ref().is_some_and(Result::is_err).then(crate::print::PpdInstant::now),
         ppd: (ppd_path, ppd),
         ppd_stamp,
@@ -650,10 +683,13 @@ fn start(
 /// (`output.mode`).
 pub(super) fn fields_of(set: &PrintSettings) -> Result<DialogFields, String> {
     match serde_json::to_value(set).map_err(|e| e.to_string())? {
-        Value::Object(map) => {
+        Value::Object(mut map) => {
+            // The driver options stay one object: their keywords are the printer's, not rows of the dialog.
+            let options = map.remove(PRINTER_OPTIONS).unwrap_or_else(|| json!({}));
             let mut flat = Map::new();
             flatten_into("", map, &mut flat);
             let mut fields = form::fields_of(&KEYS, &flat);
+            fields.set(PRINTER_OPTIONS, FieldValue::Json(options));
             local_ppd(&mut fields, !cfg!(target_arch = "wasm32"));
             Ok(fields)
         }
@@ -799,7 +835,13 @@ pub(super) fn settings(fields: &DialogFields) -> Value {
     if p.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with(PRINTER_PAPER)) {
         p.insert("media".into(), json!(Media::Custom.id()));
     }
-    Value::Object(nested(p))
+    let options = p.remove(PRINTER_OPTIONS);
+    let mut out = nested(p);
+    // None chosen is no object, as the settings write it.
+    if let Some(options) = options.filter(|o| o.as_object().is_some_and(|o| !o.is_empty())) {
+        out.insert(PRINTER_OPTIONS.into(), options);
+    }
+    Value::Object(out)
 }
 
 /// The words that title File › Print "Print" while the Print dialog is open in Print mode, for the window's shell to
@@ -954,11 +996,15 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         d.settings = s;
     }
     let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
-    if papers_changed || ppd_changed || (!media.is_empty() && !open.media.contains(&media)) {
+    // Another unit chosen beside Size: every length shows in it, with its own arrow step.
+    let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
+    let unit_changed = unit != open.unit;
+    open.unit = unit;
+    if papers_changed || ppd_changed || unit_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        let units = crate::canvas::rulers::general_lengths(app);
-        on(dialogs, |p| p.set_sections(sections(&lists, units)));
+        let units = crate::canvas::rulers::lengths(app, unit);
+        on(dialogs, |p| p.set_sections(sections(&lists, units, unit)));
         ctx.request_repaint();
     }
     let level2 = hold_level2(dialogs, open, &mut d.settings);
@@ -983,11 +1029,21 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let same = serde_json::from_value::<PrintSettings>(d.settings.clone())
             .ok()
             .is_some_and(|s| app.session.print_preset_settings(&open.preset) == Some(s));
-        let held = same.then(|| open.preset.clone());
-        let rows: Vec<PresetRow<String>> = std::iter::once(PresetRow::item(DEFAULT_PRESET.to_string(), tl!(DEFAULT_PRESET), 0))
-            .chain(app.session.prefs.print_presets.iter().map(|p| PresetRow::item(p.name.clone(), p.name.clone(), 0)))
-            .collect();
-        on(dialogs, |p| p.set_presets(rows, held, vec![DEFAULT_PRESET.to_string()]));
+        let held = same.then_some(open.preset.as_str());
+        let language = crate::i18n::current();
+        let presets = &app.session.prefs.print_presets;
+        let listed = open.preset_rows.as_ref().is_some_and(|(lang, name, names)| {
+            *lang == language && name.as_deref() == held && names.iter().map(String::as_str).eq(presets.iter().map(|p| p.name.as_str()))
+        });
+        if !listed {
+            let names: Vec<_> = presets.iter().map(|p| p.name.clone()).collect();
+            let held = held.map(str::to_owned);
+            let rows: Vec<PresetRow<String>> = std::iter::once(PresetRow::item(DEFAULT_PRESET.to_string(), tl!(DEFAULT_PRESET), 0))
+                .chain(names.iter().map(|name| PresetRow::item(name.clone(), name.clone(), 0)))
+                .collect();
+            on(dialogs, |p| p.set_presets(rows, held.clone(), vec![DEFAULT_PRESET.to_string()]));
+            open.preset_rows = Some((language, held, names));
+        }
     }
     if d.refresh {
         if open.discovery.is_none() {
@@ -999,6 +1055,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let submitting = open.submission.take().is_some();
         open.drag_position = None;
         open.marks_warning = false;
+        open.image_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
@@ -1040,6 +1097,12 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             });
         }
     }
+    if open.listed.as_ref() != Some(&d.printer) {
+        list_printer_options(app, dialogs, open, &d.printer);
+        if open.options_pending.as_ref() == Some(&d.printer) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
     if let Some(printer) = &d.setup
         && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
     {
@@ -1057,6 +1120,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let Some(current) = open.preview.as_ref().map(|(_, preview)| preview.clone()) else { return true };
     let pv = current.as_ref().as_ref().map(|(layout, _)| layout);
+    announce_image_warning(ctx, open, pv.ok(), submitting);
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
     if let (Ok(v), false) = (pv.as_ref(), tiling)
         && let Some(sheet) = v["sheets"].as_array().and_then(|s| s.get(d.sheet.min(s.len().saturating_sub(1))))
@@ -1074,6 +1138,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         open.drag_position = None;
     }
     announce_marks_warning(ctx, open, sheet.is_some());
+    check_images(app, ctx, open);
     let message = match &pv {
         _ if sheet.is_some() => None,
         _ if !has_doc => Some(tl!("Open a document to preview its pages")),
@@ -1090,23 +1155,44 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         }
         p.set_message(message.map(Into::into));
     });
-    if changed {
-        let inks = pv.as_ref().ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
-        let [pages, options, warnings] = summary_texts(pv, &d.settings, has_doc);
-        on(dialogs, |p| {
-            p.set_field("__summary.pages", pages.into());
-            p.set_field("__summary.options", options.into());
-            p.set_field("__summary.warnings", warnings.into());
-            p.set_field("__inks", FieldValue::Json(inks));
-            for (key, on) in bitmap_companions(&d.settings) {
-                p.set_field(key, on.into());
-            }
-        });
-    }
+    write_summary(ctx, dialogs, open, pv, &d.settings, has_doc, changed);
     let refreshed_ppd = ppd_changed || shown_ppd != open.ppd_stamp;
     let shown = if shown_linked || open.preview_art.watches_links() || refreshed_ppd { shown } else { Some(current.clone()) };
     finish_dialog(app, ctx, dialogs, open, d, (shown, current, links_changed), discovery_pending);
     true
+}
+
+/// Writes the Summary, the inks and the bitmap companions of the preview `pv` of `settings`, when the preview `changed`
+/// or the Summary's lengths are in another unit than the fields.
+fn write_summary(
+    ctx: &egui::Context,
+    dialogs: &WindowDialogs,
+    open: &mut Open,
+    pv: Result<&Value, &String>,
+    settings: &Value,
+    has_doc: bool,
+    changed: bool,
+) {
+    let unit_changed = open.summary_unit != Some(open.unit);
+    if !changed && !unit_changed {
+        return;
+    }
+    if unit_changed {
+        open.summary_unit = Some(open.unit);
+        // The dialog was drawn before this pass, so the next frame shows the new text.
+        ctx.request_repaint();
+    }
+    let inks = pv.ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
+    let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
+    on(dialogs, |p| {
+        p.set_field("__summary.pages", pages.into());
+        p.set_field("__summary.options", options.into());
+        p.set_field("__summary.warnings", warnings.into());
+        p.set_field("__inks", FieldValue::Json(inks));
+        for (key, on) in bitmap_companions(settings) {
+            p.set_field(key, on.into());
+        }
+    });
 }
 
 fn finish_dialog(
@@ -1154,12 +1240,13 @@ fn finish_dialog(
         normalize_ppd(&mut fields, open.ppd.1.as_ref());
         let settings = settings_with_paper(&fields, &open.papers.1);
         if open.mode == PrintMode::PresetEditor {
-            return reply(save_preset(app, open, &d.name, settings));
+            return reply(save_preset(app, open, &d.name, with_dropped_cleared(app, open, settings)));
         }
         if !matches!(answer.finish, PrintFinish::Print) {
-            let result = app
-                .session
-                .execute("print.preview", &json!({ "settings": settings }))
+            let settings = with_dropped_cleared(app, open, settings);
+            // A cache leaves the images that nothing has tried to decode alone. With one of its own, a
+            // refused check keeps the images that the dialog's preview still has to check.
+            let result = preview_with_art(&app.session, &json!({ "settings": settings }), &mut PreviewArtCache::default())
                 .map_err(|e| e.to_string())
                 .and_then(|_| app.run("print.setup", json!({ "settings": settings })).map(|_| ()));
             return reply(result);
@@ -1213,6 +1300,11 @@ fn marks_warning() -> &'static str {
     tl!("Printer marks are temporarily unavailable in the preview.")
 }
 
+/// Announced when the preview starts warning that an image can't be decoded.
+fn image_warning() -> &'static str {
+    tl!("An image can't be decoded and won't print.")
+}
+
 fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: bool) {
     let visible = shows_sheet && marked_preview::failed(open);
     if visible != std::mem::replace(&mut open.marks_warning, visible) {
@@ -1221,6 +1313,21 @@ fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: boo
         if visible {
             announce(ctx, marks_warning(), Politeness::Polite);
         }
+    }
+}
+
+/// Announce the image warning once when it appears. While Print is `submitting`, a new warning waits for the
+/// next pass: Print can be refused, and the dialog then stays open.
+fn announce_image_warning(ctx: &egui::Context, open: &mut Open, preview: Option<&Value>, submitting: bool) {
+    let visible = preview
+        .and_then(|v| v["warnings"].as_array())
+        .is_some_and(|warnings| warnings.iter().any(|w| w.as_str() == Some(vectorcraft_engine::cmd::rasterfx::UNDECODED)));
+    if visible && submitting && !open.image_warning {
+        ctx.request_repaint();
+        return;
+    }
+    if visible != std::mem::replace(&mut open.image_warning, visible) && visible {
+        announce(ctx, image_warning(), Politeness::Polite);
     }
 }
 
@@ -1288,14 +1395,16 @@ fn load_preview(
         trim,
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
-    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
+    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp)
+        || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now))
+        || open.preview_art.found_undecodable();
     if changed {
         app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
-        let params = json!({ "settings": settings, "format": format });
+        // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
+        let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
         let result =
-            with_trim_inner_lobes(trim & 1 != 0, || vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art))
-                .map_err(|e| e.to_string());
+            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
@@ -1304,6 +1413,26 @@ fn load_preview(
         open.preview = Some((stamp, Arc::new(result)));
     }
     changed
+}
+
+/// Decode the images that print and that drawing the sheet left untried on a background job. The
+/// next pass makes the preview again when one of them can't be decoded, so that the Summary says so.
+/// Retry images whose results are still unknown after a delay.
+fn check_images(app: &VectorcraftApp, ctx: &egui::Context, open: &mut Open) {
+    if open.preview_art.found_undecodable() {
+        ctx.request_repaint();
+    } else if let Some(check) = open.preview_art.start_image_check(ctx.input(|i| i.time)) {
+        let repaint = ctx.clone();
+        app.jobs().spawn(
+            "print-image-check",
+            Box::new(move || {
+                check();
+                repaint.request_repaint();
+            }),
+        );
+    } else if open.preview_art.needs_image_check() {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(IMAGE_CHECK_RETRY));
+    }
 }
 
 /// Refresh external PPD metadata and normalize fields even when its path is unchanged.
@@ -1368,6 +1497,118 @@ fn browse_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, id: DialogId) {
     });
 }
 
+/// List the driver options of `printer` ("" for PDF File: none) in the Printer Options section, and
+/// take back the choices it doesn't have from the options it offers. Options it doesn't offer keep
+/// their choices, for the printer they were made for (a preset's).
+fn list_printer_options(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, printer: &str) {
+    let offered = match (printer.is_empty() || printer == PDF_FILE, open.offered.get(printer)) {
+        (true, _) => Vec::new(),
+        (false, Some(known)) => known.clone(),
+        (false, None) => {
+            let fresh = open.options_pending.as_deref() != Some(printer);
+            let read = app.services.print.as_mut().map(|s| s.poll_printer_options(printer, fresh));
+            let read = match read {
+                Some(crate::print::PrinterLookup::Pending) => {
+                    if fresh {
+                        open.listed = None;
+                        open.options_pending = Some(printer.to_string());
+                        on(dialogs, |p| p.set_field(OFFERED, FieldValue::Json(json!({"printer": printer, "pending": true}))));
+                    }
+                    return;
+                }
+                Some(crate::print::PrinterLookup::Ready(options)) => options,
+                None => Vec::new(),
+            };
+            open.offered.insert(printer.to_string(), read.clone());
+            read
+        }
+    };
+    open.options_pending = None;
+    open.listed = Some(printer.to_string());
+    let list: Vec<Value> = offered.iter().map(crate::print::option_json).collect();
+    on(dialogs, |p| {
+        let mut chosen = match p.fields_mut().get(PRINTER_OPTIONS) {
+            Some(FieldValue::Json(Value::Object(m))) => m.clone(),
+            _ => Map::new(),
+        };
+        chosen.retain(|key, value| {
+            offered
+                .iter()
+                .find(|o| o.key == *key)
+                .is_none_or(|o| value.as_str().is_some_and(|v| v.is_empty() || o.choices.iter().any(|(c, _)| c == v)))
+        });
+        p.fields_mut().set(PRINTER_OPTIONS, FieldValue::Json(Value::Object(chosen)));
+        p.set_field(OFFERED, FieldValue::Json(json!({ "printer": printer, "options": list })));
+    });
+}
+
+/// The Printer Options section: a choice per driver option of the chosen printer (the pump lists them in
+/// `__printerOptions`), under the driver's groups, each on the printer's own choice until another is picked.
+fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
+    let listed = match fields.get(OFFERED) {
+        Some(FieldValue::Json(v)) => v.clone(),
+        _ => Value::Null,
+    };
+    let options = listed["options"].as_array().cloned().unwrap_or_default();
+    if options.is_empty() {
+        let text = if listed["pending"].as_bool() == Some(true) {
+            tl!("Reading printer options…")
+        } else if listed["printer"].as_str().is_none_or(str::is_empty) {
+            tl!("Choose a printer to see its own options, such as the paper tray and the media type.")
+        } else {
+            tl!("This printer lists no options of its own here. Printer options are read from the printer's driver on macOS and Linux.")
+        };
+        return Text::new(text).shade(Shade::Muted).show(ui);
+    }
+    let mut chosen = match fields.get(PRINTER_OPTIONS) {
+        Some(FieldValue::Json(Value::Object(m))) => m.clone(),
+        _ => Map::new(),
+    };
+    let before = chosen.clone();
+    // A full-width custom row is drawn in the form's `Row` (left to right): a `Stack` puts the options one under another.
+    let response = Stack::new()
+        .show(ui, |ui, _| {
+            let mut group = "";
+            for option in &options {
+                let (Some(key), Some(label)) = (option["key"].as_str(), option["label"].as_str()) else { continue };
+                let g = option["group"].as_str().unwrap_or_default();
+                if g != group && !g.is_empty() {
+                    Text::new(g.to_string()).shade(Shade::Muted).show(ui);
+                }
+                group = g;
+                let choices = option["choices"].as_array().map(Vec::as_slice).unwrap_or_default();
+                // The first entry, empty, leaves the option to the printer again (not sent with the job). An option
+                // with an empty choice of its own, such as macOS's Auto Select tray, already has it.
+                let own_default = choices.iter().any(|c| c["choice"].as_str() == Some(""));
+                let entries: Vec<Entry<String>> = (!own_default)
+                    .then(|| Entry::new(String::new(), tl!("Printer Default").to_string()))
+                    .into_iter()
+                    .chain(choices.iter().filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))))
+                    .collect();
+                let current = chosen.get(key).and_then(Value::as_str).or(option["default"].as_str()).unwrap_or_default().to_string();
+                let picked = Field::new(label.to_string())
+                    .show(ui, |ui, _| {
+                        Select::new(label.to_string(), Bind::given(current.clone()), &entries)
+                            .id_salt(("printer-option", key))
+                            .show(ui)
+                            .events
+                            .committed()
+                            .cloned()
+                    })
+                    .inner
+                    .flatten();
+                if let Some(choice) = picked {
+                    chosen.insert(key.to_string(), json!(choice));
+                }
+            }
+        })
+        .output;
+    if chosen != before {
+        fields.set(PRINTER_OPTIONS, FieldValue::Json(Value::Object(chosen)));
+    }
+    response
+}
+
 /// A preset the Print Preset row picked or named.
 fn apply_preset_event(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, settings: &mut Value, event: NamedPresetEvent<String>) {
     match event {
@@ -1385,6 +1626,8 @@ fn apply_preset_event(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &
                         *settings = s;
                     }
                     open.preset = key;
+                    // Its printer options are checked against the printer's again, as a changed printer's are.
+                    open.listed = None;
                 }
                 Err(e) => app.status(e),
             }
@@ -1453,6 +1696,10 @@ fn accept(app: &mut VectorcraftApp, open: &Open, submission: Submission) -> Resu
     {
         return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
     }
+    if !to_file && open.options_pending.as_deref() == Some(printer.as_str()) {
+        return Err("The printer's options are still loading; try Print again in a moment.".into());
+    }
+    let settings = with_dropped_cleared(app, open, settings);
     app.run("print.setup", json!({ "settings": settings }))?;
     let mut job = json!({ "settings": settings, "printer": if to_file { "" } else { &printer }, "toFile": to_file, "directPdf": direct_pdf });
     if printer == POSTSCRIPT_FILE {
@@ -1462,6 +1709,38 @@ fn accept(app: &mut VectorcraftApp, open: &Open, submission: Submission) -> Resu
         job["paper"] = json!(paper);
     }
     crate::print::run_with_preview(app, &job, Some(preview)).map(|_| ())
+}
+
+/// `settings` with an empty choice for each driver option the kept settings (the document's, or the preset's being
+/// edited) name and `settings` leaves out. The settings go over the kept ones key by key, so a driver option the dialog
+/// took back would come back from them: the empty choice leaves it to the printer.
+fn with_dropped_cleared(app: &VectorcraftApp, open: &Open, mut settings: Value) -> Value {
+    let saved: Vec<String> = match open.mode {
+        PrintMode::PresetEditor if open.editing.is_empty() => vec![],
+        PrintMode::PresetEditor => {
+            app.session.print_preset_settings(&open.editing).map(|s| s.printer_options.into_keys().collect()).unwrap_or_default()
+        }
+        _ => app
+            .session
+            .active()
+            .and_then(|d| d.doc.print_setup.as_ref())
+            .and_then(|s| s.get(PRINTER_OPTIONS))
+            .and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default(),
+    };
+    clear_dropped(&mut settings, saved);
+    settings
+}
+
+/// Gives each driver option in `saved` that `settings` leaves out an empty choice.
+fn clear_dropped(settings: &mut Value, saved: Vec<String>) {
+    let Some(out) = settings.as_object_mut() else { return };
+    for key in saved {
+        if let Some(chosen) = out.entry(PRINTER_OPTIONS).or_insert_with(|| json!({})).as_object_mut() {
+            chosen.entry(key).or_insert_with(|| json!(""));
+        }
+    }
 }
 
 /// Save Preset (the preset editor's OK): `print.presets.save`, then back to Edit → Print Presets on it.
@@ -1544,7 +1823,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         })
         .map(|marked| marked.sheet_image())
         .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
-    let unit = app.session.general_unit();
+    let unit = open.unit;
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
         [w, h] if (w - h).abs() < 1e-6 => format!("{}%", round2(*w)),
@@ -1653,6 +1932,10 @@ pub(super) fn art_image(
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    // Appearances throughout the document print without their template sublayers.
+    if let std::borrow::Cow::Owned(filtered) = doc.without_template_sublayers() {
+        doc = filtered;
+    }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
@@ -1692,9 +1975,58 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text)
 }
 
-/// A length stored in points and shown in `units` (the document's General unit).
-fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
-    Param::number(key, label, 0.0, 1.0, 2).length(units)
+/// The unit the dialog's lengths show in when it opens: [`paper_unit_of`] the document's General unit in the system's
+/// region. The Units row beside Size chooses another.
+pub(super) fn paper_unit(app: &VectorcraftApp) -> Unit {
+    paper_unit_of(app.session.general_unit(), Region::system().measurement)
+}
+
+/// The document's `general` unit when it is one paper is measured in. Paper isn't sold in points or pixels, so a
+/// document in those shows millimeters, or inches where the region measures in inches.
+pub(super) fn paper_unit_of(general: Unit, measurement: Measurement) -> Unit {
+    match (general, measurement) {
+        (Unit::Points | Unit::Pixels, Measurement::Metric) => Unit::Millimeters,
+        (Unit::Points | Unit::Pixels, Measurement::Us) => Unit::Inches,
+        _ => general,
+    }
+}
+
+/// A length stored in points and shown in `units`, whose arrows step by `step` in the shown unit ([`length_step`]).
+fn length(key: &str, label: &'static str, units: LengthUnits, step: f64) -> Param {
+    debug_assert!(LENGTHS.contains(&key), "{key} is a length the Summary shows in the dialog's unit");
+    Param::number(key, label, 0.0, step, 2).length(units)
+}
+
+/// The settings the dialog shows as lengths: stored in points, shown in its unit, in the fields and in the Summary.
+const LENGTHS: [&str; 14] = [
+    "width",
+    "height",
+    "placement.x",
+    "placement.y",
+    "tileOrigin.x",
+    "tileOrigin.y",
+    "overlap",
+    "gutter",
+    "margin",
+    "marks.offset",
+    "bleed.top",
+    "bleed.bottom",
+    "bleed.left",
+    "bleed.right",
+];
+
+/// The Units row beside Size: the unit the dialog's lengths show in. It is the dialog's own, not a print setting.
+const UNITS: &str = "__units";
+
+/// One arrow press in a length shown in `unit`, in that unit: a millimeter in the metric units, a sixteenth of an
+/// inch in the inch-based ones, and a point in points, picas and pixels, as one press added before.
+pub(super) fn length_step(unit: Unit) -> f64 {
+    let points = match unit {
+        Unit::Inches | Unit::FeetInches | Unit::Feet | Unit::Yards => 72.0 / 16.0,
+        Unit::Millimeters | Unit::Centimeters | Unit::Meters | Unit::Q | Unit::Ha => 72.0 / 25.4,
+        Unit::Points | Unit::Picas | Unit::Pixels => 1.0,
+    };
+    unit.from_pt(points)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -1735,8 +2067,10 @@ fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
 }
 
-/// The sections of the dialog, with the rows of each; its lengths show in `units`.
-fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
+/// The sections of the dialog, with the rows of each; its lengths show in `units`, the lengths of `unit`.
+fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> {
+    let step = length_step(unit);
+    let unit_choices = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect();
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
     let separations = OutputMode::Separations.id();
@@ -1772,8 +2106,10 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         Param::custom("__ppd.note", "", move |ui, _, _| Text::new(ppd_note.clone()).shade(Shade::Muted).show(ui)).shown(lists.ppd.is_some()),
         Param::new("ppd.pageSize", tl!("Size:"), ParamKind::choice(ppd_sizes.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(ppd),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(!ppd),
-        length("width", tl!("Width:"), units).enabled_when("media", "custom").shown(!ppd),
-        length("height", tl!("Height:"), units).enabled_when("media", "custom").shown(!ppd),
+        // Paper is measured in millimeters or inches; someone who works in points can show them here.
+        Param::new(UNITS, tl!("Units:"), ParamKind::choice(unit_choices, None)),
+        length("width", tl!("Width:"), units, step).enabled_when("media", "custom").shown(!ppd),
+        length("height", tl!("Height:"), units, step).enabled_when("media", "custom").shown(!ppd),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -1792,11 +2128,11 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units, step).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units, step).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units, step).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units, step).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -1842,13 +2178,13 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units, step).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
         flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
-        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
+        length("gutter", tl!("Gutter:"), units, step).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed(units);
+    let marks = marks_and_bleed(units, step);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
@@ -1892,7 +2228,7 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:"), units),
+        length("margin", tl!("Unprintable margin:"), units, step),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed."))
             .shown(!ppd),
         note(
@@ -1916,6 +2252,23 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             ),
         ),
     ];
+    let printer = vec![
+        Param::custom(PRINTER_OPTIONS, "", printer_options_rows)
+            .opens_with(FieldValue::Json(json!({})))
+            .full_width()
+            // Set from outside: keyword → choice, as the settings keep them.
+            .on_set(|fields: &mut DialogFields, key: &str, value: Value| match value {
+                Value::Object(o) if o.values().all(Value::is_string) => {
+                    fields.set(key, FieldValue::Json(Value::Object(o)));
+                    Ok(())
+                }
+                _ => Err("Printer options take {keyword: choice}, such as {\"InputSlot\": \"Tray2\"}".to_string()),
+            }),
+        note(
+            "printerOptionsNote",
+            tl!("The printer's driver applies these with the job. Presets keep them; a printer that doesn't offer an option prints without it."),
+        ),
+    ];
     let summary = vec![
         Param::section(tl!("Pages")),
         shown("__summary.pages", tl!("Pages")),
@@ -1924,15 +2277,15 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         Param::section(tl!("Warnings")),
         shown("__summary.warnings", tl!("Warnings")),
     ];
-    [general, marks, output, graphics, color, advanced, summary]
+    [general, marks, output, graphics, color, advanced, printer, summary]
         .into_iter()
         .zip(SECTIONS)
         .map(|(params, title)| PrintSection::new(tl!(title), params))
         .collect()
 }
 
-/// The Marks and Bleed rows, their lengths shown in `units`: no link between the bleed sides.
-fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
+/// The Marks and Bleed rows, their lengths shown in `units` and stepped by `step`: no link between the bleed sides.
+fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -1943,13 +2296,13 @@ fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:"), units),
+        length("marks.offset", tl!("Offset:"), units, step),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units, step).enabled_when("bleed.useDocument", false),
     ]
 }
 
@@ -2090,6 +2443,7 @@ pub(super) fn section_of(option: &str) -> (usize, bool) {
         "color" => (4, true),
         "margin" => (5, false),
         "advanced" => (5, true),
+        "printerOptions" => (6, true),
         _ => (0, false),
     }
 }
@@ -2136,14 +2490,18 @@ pub(super) fn labelled(changed: &mut [Value]) {
     }
 }
 
-/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value".
-pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
+/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value". A length, stored
+/// in points, shows in `unit` as the dialog's fields do.
+pub(super) fn changed_lines(changed: &[Value], unit: Unit) -> Vec<String> {
     changed
         .iter()
         .map(|c| {
+            let length = c["option"].as_str().is_some_and(|o| LENGTHS.contains(&o));
             let value = match &c["value"] {
+                Value::Number(n) if length => n.as_f64().map_or_else(|| n.to_string(), |pt| unit.format(pt)),
                 Value::Bool(b) => if *b { tl!("On") } else { tl!("Off") }.to_string(),
                 Value::String(s) => s.clone(),
+                Value::Object(m) => m.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
                 other => other.to_string(),
             };
             format!("{} {value}", crate::i18n::colon(&option_label(c["option"].as_str().unwrap_or_default())))
@@ -2152,7 +2510,7 @@ pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
 }
 
 /// The Summary's pages, options and warnings texts for the preview `pv` of `settings`.
-fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -> [String; 3] {
+fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool, unit: Unit) -> [String; 3] {
     let lang = crate::i18n::current();
     let warn = |w: &str| format!("⚠ {}", crate::i18n::message(lang, w));
     let pages = match pv {
@@ -2168,7 +2526,7 @@ fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -
     vectorcraft_engine::cmd::fileio::pdf::changed("", settings, &DEFAULTS, &mut changed);
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
-    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed).join("\n") };
+    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed, unit).join("\n") };
     let warnings = match pv {
         Ok(v) => {
             let lines: Vec<String> = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(warn).collect();
@@ -2190,6 +2548,142 @@ mod plate_cache_tests {
         let stamp = (st.uid, st.revision);
         load_preview(app, open, settings, false, stamp, crate::print::PpdInstant::now());
         open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0.clone()
+    }
+
+    /// Place a `width` × `height` PNG in the document. Every test shares the decoded images, so each needs a size of its own.
+    fn place_png(app: &mut VectorcraftApp, width: u32, height: u32) -> (vectorcraft_doc::NodeId, Vec<u8>) {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        (vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap()), png)
+    }
+
+    /// Give the image `id` the start of `png` in place of its data, without a new document revision.
+    fn cut_png(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId, mut png: Vec<u8>) -> vectorcraft_doc::ImageBlob {
+        png.truncate(png.windows(4).position(|w| w == b"IDAT").unwrap() + 8);
+        let cut = vectorcraft_doc::ImageBlob::new("image/png", png);
+        let key = cut.content_key();
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        doc.images.insert(key.clone(), cut.clone());
+        let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("{id:?} is not an image") };
+        im.key = key;
+        cut
+    }
+
+    fn names_undecoded(layout: &Value) -> bool {
+        layout["warnings"].to_string().contains("couldn't be decoded")
+    }
+
+    /// How many times the next three frames announce the image warning in a live region. The frames are a second
+    /// apart, longer than the live region holds an announcement, so each announcement counts once.
+    fn image_warning_announcements(app: &mut VectorcraftApp) -> usize {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        let start = ctx.input(|i| i.time);
+        (0..3)
+            .map(|frame| {
+                let raw = egui::RawInput { time: Some(start + f64::from(frame)), ..Default::default() };
+                let update = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.unwrap();
+                let announces = |node: &egui::accesskit::Node| {
+                    node.role() == Role::Status
+                        && node.live() == Some(Live::Polite)
+                        && node.label().is_some_and(|label| label.contains(image_warning()))
+                };
+                update.nodes.iter().filter(|(_, node)| announces(node)).count()
+            })
+            .sum()
+    }
+
+    /// Done checks the settings without decoding the images that nothing has tried to decode.
+    #[test]
+    fn done_keeps_the_settings_without_decoding_the_images() {
+        use super::super::tests_print::{hold_confirmation, print_with_manual_jobs, pump, set};
+
+        let (mut app, _jobs) = print_with_manual_jobs(Services::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let (id, png) = place_png(&mut app, 29, 13);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        // The sheet shown keeps the picture of the whole image, so only Done reads the cut one.
+        let cut = cut_png(&mut app, id, png);
+        set(&mut app, "choice", json!("done"));
+        hold_confirmation(&mut app);
+        assert!(app.session.active().unwrap().doc.print_setup.is_none());
+        serve_print_at(&mut app, crate::print::PpdInstant::now());
+        assert!(app.session.active().unwrap().doc.print_setup.is_some(), "Done keeps the settings");
+        assert_eq!(vectorcraft_render::image_known_decodable(&cut), None, "Done decodes nothing");
+        let preview = app.session.execute("print.preview", &json!({})).unwrap();
+        assert!(names_undecoded(&preview), "the image prints: {preview}");
+    }
+
+    /// The dialog's preview decodes no images itself. Once the background check finds one that
+    /// can't be decoded, a live region says so and the preview is made again and names it.
+    #[test]
+    fn print_dialog_names_a_damaged_image_after_checking_it_in_the_background() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let (id, png) = place_png(&mut app, 23, 11);
+        cut_png(&mut app, id, png);
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = json!({});
+        let named = |layout: Value| names_undecoded(&layout);
+        assert!(!named(dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the image yet");
+        let check = open.preview_art.start_image_check(0.0).unwrap();
+        assert!(open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(), "one check at a time");
+        check();
+        app.print_dialog.open = Some(open);
+        assert_eq!(image_warning_announcements(&mut app), 1, "the finding enters the live region once");
+        let mut open = app.print_dialog.open.take().unwrap();
+        assert!(named(dialog_preview(&mut app, &mut open, &settings)));
+        assert!(
+            !open.preview_art.found_undecodable() && open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(),
+            "the preview has the answer"
+        );
+    }
+
+    /// An image check that finishes in the frame of a refused Print is announced once the dialog stays open.
+    #[test]
+    fn print_dialog_announces_a_damaged_image_after_print_is_refused() {
+        use super::super::tests_print::{hold_confirmation, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, _jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-refused-damaged-image");
+        // The preview watches a linked file only when the document holds a reduced copy of its image.
+        reopen_linked_print_preview(&mut app, &dir);
+        let (id, png) = place_png(&mut app, 31, 17);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        cut_png(&mut app, id, png);
+        // The preview shown leaves the cut image unchecked, and the check ends just before Print is served.
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = open.preview.take().unwrap().0.settings;
+        open.preview_art.clear();
+        assert!(!names_undecoded(&dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the cut image yet");
+        open.preview_art.start_image_check(0.0).unwrap()();
+        assert!(open.preview_art.found_undecodable() && open.preview_art.watches_links());
+        let now = open.links_checked.unwrap();
+        app.print_dialog.open = Some(open);
+
+        hold_confirmation(&mut app);
+        serve_print_at(&mut app, now);
+        assert_eq!(downloads.get(), 0, "the new preview needs review before it prints");
+        assert!(is_open(&app));
+        let open = app.print_dialog.open.as_ref().unwrap();
+        assert!(names_undecoded(&open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0));
+        assert_eq!(image_warning_announcements(&mut app), 1, "the warning held back by Print is announced once");
     }
 
     #[test]

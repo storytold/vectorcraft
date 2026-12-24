@@ -33,7 +33,7 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Grid::new(&HALVES).show(ui, |ui, _| {
             // PLAN: assumed `crate::place::LinkAction::{shown(linked) -> &'static [LinkAction], label(self), run(self, app, id, &name)}` (files-w14, fl.A18)
             for action in actions {
-                if Button::new(action.label()).sizing(Sizing::FillWidth).show(ui).clicked() {
+                if Button::new(action.label()).enabled(action.enabled(app, id)).sizing(Sizing::FillWidth).show(ui).clicked() {
                     action.run(app, id, &name);
                 }
             }
@@ -102,6 +102,13 @@ pub(super) fn selected_objects_on_path(app: &VectorcraftApp) -> Option<ObjectsOn
         }
     }
     out
+}
+
+/// Whether Detach can take an object off the path, when every selected object is an Objects on Path
+/// group; `None` with any other selection. The Contextual Task Bar offers the Objects on Path tool's
+/// Detach and Expand by it.
+pub(crate) fn objects_on_path_detachable(app: &VectorcraftApp) -> Option<bool> {
+    selected_objects_on_path(app).map(|oop| oop.detachable)
 }
 
 /// What the Rotate field edits, as its edit target: the document, how many times File › Revert

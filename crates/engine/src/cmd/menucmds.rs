@@ -2,21 +2,24 @@
 //! Bounding Box, Rotate Bounding Box, Rasterize, Crop Image, Mask (an image), Create Trim Marks,
 //! Convert to Shape and Artboards → Convert / Rearrange. (Live blends are in `live.rs`.)
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
+use super::newdoc::{side_error, side_in_range};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
-    has_selected_member, has_selection, switch_or,
+    has_selected_member, has_selection, number_or, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -97,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
             has_selection,
             transform_each
         ),
@@ -106,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Bounding Box",
             ["Object", "Transform"],
             None,
-            "{} square the bounding box of the selected objects, and of every object inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks), to the page again after a rotation (their geometry stays; one undo step, none when no box is rotated) → {changed: objects reset, the objects inside included}",
+            "{} square the bounding box of the selected objects, and of every object inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks and of every mask in a graph's marker and column designs), to the page again after a rotation, a key that a blend turns where the canvas draws it (their geometry stays; one undo step, none when no box is rotated) → {changed: objects reset, the objects inside included}",
             has_selection,
             reset_bounding_box
         ),
@@ -115,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rotate Bounding Box…",
             ["Object", "Transform"],
             None,
-            "{angle: degrees (counter-clockwise), absolute?: bool (true: turn the box to angle; default false: turn it by angle from the angle the selected objects share, 0 when theirs differ)} turn the bounding box of the selected objects to one angle without moving their art; the objects inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks) turn with them and keep their angle relative to them; a path of a compound path selected on its own turns only its own box; one undo step, none when every box is already at the angle; object.resetBoundingBox squares the boxes again; a missing or non-numeric angle is an error → {angle: the new angle of the boxes, in (-180, 180], changed: objects whose box turned, the objects inside the selected ones included}",
+            "{angle: degrees (counter-clockwise), absolute?: bool (true: turn the box to angle; default false: turn it by angle from the angle the selected objects share, 0 when theirs differ; angles on the canvas, where a blend can draw a key turned)} turn the bounding box of the selected objects to one angle without moving their art; the objects inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks and of every mask in a graph's marker and column designs) turn with them and keep their angle relative to them; a path of a compound path selected on its own turns only its own box; one undo step, none when every box is already at the angle; object.resetBoundingBox squares the boxes again; a missing or non-numeric angle is an error → {angle: the new angle of the boxes, in (-180, 180], changed: objects whose box turned, the objects inside the selected ones included}",
             has_selection,
             rotate_bounding_box
         ),
@@ -178,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to Artboards",
             ["Object", "Artboards"],
             None,
-            "{} turn each selected object's bounds into a new artboard (the objects are removed) → {artboards}",
+            "{offset?: pt (default: prefs convertToArtboardsOffset, 0; grows each artboard by that much on every side, a negative one shrinks it)} turn each selected object's bounds into a new artboard (the objects are removed; one with no area, or that a negative offset leaves no width or height, makes no artboard and stays) → {artboards: how many were made, warning? (objects too small for the negative offset were kept, and stay selected)}",
             has_selection,
             convert_to_artboards
         ),
@@ -236,16 +239,20 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
 // ---------- Reset Bounding Box ----------
 
 /// Squares each selected object and every object inside it: the children of groups, compound paths,
-/// clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks. A
-/// path of a compound path selected on its own is squared alone, as the transforms move it alone.
+/// clip groups, blends, envelopes, repeats and intertwines, and the art of the opacity masks that
+/// move with them ([`MaskScope`]). A path of a compound path selected on its own is squared alone,
+/// as the transforms move it alone.
+/// An object in a key that a blend turns, the keys of a selected blend included, is squared where
+/// the canvas draws it.
 fn reset_bounding_box(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots_to_transform(s)?;
     let d = &s.doc()?.doc;
+    let turns: HashMap<NodeId, Affine> = drawn_transforms(d, ids.iter().copied()).into_iter().collect();
     let mut changed = 0;
     let squared: Vec<(NodeId, Node)> = ids
         .into_iter()
         .filter_map(|id| {
-            let (n, count) = squared(d.node(id)?);
+            let (n, count) = squared(d, d.node(id)?, turns.get(&id).copied(), MaskScope::default());
             changed += count;
             Some((id, n?))
         })
@@ -268,7 +275,8 @@ fn reset_bounding_box(s: &mut Session, _: &Value) -> Result<Value> {
 /// Turns the bounding box of the selected objects to one angle without moving their art: by `angle`
 /// from the angle they share (0 when it differs), or to `angle` with `absolute`. Each object's box
 /// turns by what takes it there, and so do the boxes of the objects inside it (the children of
-/// groups and the art of linked opacity masks), which keep their angle relative to it.
+/// groups and the art of the opacity masks that move with it, [`MaskScope`]), which keep their angle
+/// relative to it. The angles are those of the canvas, where a blend can draw a key turned.
 fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rotateBoundingBox";
     // A JSON number is always finite.
@@ -278,25 +286,23 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     // its own box. Layers are left out, as they have no box.
     let owners = selected_roots_to_transform(s)?;
     let d = &s.doc()?.doc;
-    let start = if absolute { 0.0 } else { d.bbox_angle(&owners) };
-    // An angle within the tolerance of 0 is stored as 0, as `Node::turn_boxes` stores it.
-    let target = match craft_geom::normalize_deg(start + angle) {
-        a if a.abs() <= BOX_EPS_DEG => 0.0,
-        a => a,
-    };
+    let turns: HashMap<NodeId, Affine> = drawn_transforms(d, owners.iter().copied()).into_iter().collect();
+    let start = if absolute { 0.0 } else { drawn_document(d, owners.iter().copied()).bbox_angle(&owners) };
+    let target = settled_angle(start + angle);
     let mut changed = 0;
     let turned: Vec<(NodeId, Node)> = owners
         .iter()
         .filter_map(|id| {
             let n = d.node(*id)?;
-            let by = craft_geom::normalize_deg(target - n.bbox_angle);
+            let to = stored_angle(target, turns.get(id));
+            let by = craft_geom::normalize_deg(to - n.bbox_angle);
             (by.abs() > BOX_EPS_DEG).then(|| {
                 let mut c = n.clone();
                 c.turn_boxes(by);
                 // The selected object's box is set to the target itself, so repeated turns add no
                 // rounding error to it.
-                c.bbox_angle = target;
-                changed += boxes(&c);
+                c.bbox_angle = to;
+                changed += boxes(&c, MaskScope::default());
                 (*id, c)
             })
         })
@@ -317,28 +323,51 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
 /// Angles closer than this (degrees) are the same, as `vectorcraft_doc::orient` compares them.
 const BOX_EPS_DEG: f64 = 1e-6;
 
+/// `a` in (-180, 180], and 0 within the tolerance of 0, as `Node::turn_boxes` stores it.
+fn settled_angle(a: f64) -> f64 {
+    match craft_geom::normalize_deg(a) {
+        a if a.abs() <= BOX_EPS_DEG => 0.0,
+        a => a,
+    }
+}
+
+/// The stored box angle of an object that a blend draws by `turn` ([`drawn_transforms`]) for the
+/// angle `shown` on the canvas.
+fn stored_angle(shown: f64, turn: Option<&Affine>) -> f64 {
+    turn.map_or(shown, |m| settled_angle(vectorcraft_doc::orient::transformed_angle(shown, m.inverse())))
+}
+
 /// The number of objects in `n`'s subtree whose box [`Node::turn_boxes`] turns: `n`, its children
-/// and the art of a linked opacity mask, layers left out.
-fn boxes(n: &Node) -> usize {
+/// and the art of the opacity masks that move with it ([`MaskScope`]), layers left out. `outer` is
+/// the scope around `n`.
+fn boxes(n: &Node, outer: MaskScope) -> usize {
+    let scope = outer.at(n);
     let own = usize::from(!n.is_layer());
-    let children: usize = n.children().into_iter().flatten().map(|c| boxes(c)).sum();
-    let mask = n.extras().mask.as_ref().filter(|m| m.linked).map_or(0, |m| boxes(&m.art));
+    let children: usize = n.children().into_iter().flatten().map(|c| boxes(c, scope)).sum();
+    let mask = n.extras().mask.as_ref().filter(|m| scope.moves(m)).map_or(0, |m| boxes(&m.art, scope.mask_art()));
     own + children + mask
 }
 
-/// A copy of `n` with the angle of every object in its subtree set to 0, or `None` when no box in
-/// it stands at an angle, and the number of objects squared. The subtree takes in children and the
-/// art of linked opacity masks (an unlinked mask's art turns on its own); layers have no box. Only
-/// the nodes on the way to a turned object are copied.
-fn squared(n: &Node) -> (Option<Node>, usize) {
-    let mut out = (!n.is_layer() && n.bbox_angle != 0.0).then(|| {
+/// A copy of `n` with the box of every object in its subtree square to the page where the canvas
+/// draws it, or `None` when every box in it is square already, and the number of objects changed.
+/// `turn` is what a blend turns `n` by ([`drawn_transforms`]); the keys of a blend in the subtree
+/// take their own turn from it. The subtree takes in children and the art of the opacity masks that
+/// move with their object in the scope `outer` around `n` ([`MaskScope`]; the art of any other
+/// unlinked mask turns on its own); layers have no box. Only the nodes on the way to a changed
+/// object are copied.
+fn squared(d: &vectorcraft_doc::Document, n: &Node, turn: Option<Affine>, outer: MaskScope) -> (Option<Node>, usize) {
+    let scope = outer.at(n);
+    let to = stored_angle(0.0, turn.as_ref());
+    let mut out = (!n.is_layer() && n.bbox_angle != to).then(|| {
         let mut c = n.clone();
-        c.bbox_angle = 0.0;
+        c.bbox_angle = to;
         c
     });
     let mut count = usize::from(out.is_some());
+    let blend = matches!(n.kind, NodeKind::Blend { .. });
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        let (child, k) = squared(c);
+        let child_turn = if blend { Some(drawn_transform(d, c.id)).filter(|m| *m != Affine::IDENTITY) } else { turn };
+        let (child, k) = squared(d, c, child_turn, scope);
         count += k;
         if let Some(child) = child
             && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
@@ -346,8 +375,8 @@ fn squared(n: &Node) -> (Option<Node>, usize) {
             *slot = Arc::new(child);
         }
     }
-    if let Some(m) = n.extras().mask.as_ref().filter(|m| m.linked) {
-        let (art, k) = squared(&m.art);
+    if let Some(m) = n.extras().mask.as_ref().filter(|m| scope.moves(m)) {
+        let (art, k) = squared(d, &m.art, turn, scope.mask_art());
         count += k;
         if let Some(art) = art
             && let Some(m) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
@@ -557,6 +586,11 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
 
 // ---------- Transform Each ----------
 
+/// The maximum Move displacement in points, allowing a move across the full canvas.
+pub fn transform_each_move_limit(coord_limit: f64) -> f64 {
+    (2.0 * coord_limit).max(1.0e7)
+}
+
 /// Small deterministic PRNG (xorshift64*) for Transform Each → Random.
 struct Rng(u64);
 impl Rng {
@@ -623,15 +657,16 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     } else {
         (given("scaleH"), given("scaleV"))
     };
-    let mh = f64_or(p, "moveH", 0.0).clamp(-1.0e7, 1.0e7);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-1.0e7, 1.0e7);
+    let reach = transform_each_move_limit(crate::coord_limit());
+    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
+    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
     let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    check_switches(p, &["strokes", "corners", "objects", "patterns"], "object.transformEach")?;
+    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent"], "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
@@ -639,28 +674,49 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let mut rng = Rng(whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, "object.transformEach")?.max(1));
     let mut sc = if !relative || sh != Some(100.0) || sv != Some(100.0) { super::object::scaling(s, p) } else { Default::default() };
     sc.patterns = super::object::transform_patterns(s, p, &roots)?;
+    sc.repeater_extent = super::object::repeater_extent(s, p);
+    if sc.repeater_extent {
+        s.note_journal("repeaterExtent", json!(true));
+    }
+    // The objects that can change: with Transform Objects off, those with pattern tiles to move.
+    let changing = match (objects, sc.patterns) {
+        (true, _) => roots.clone(),
+        (false, true) => super::object::with_pattern_tiles(&s.doc()?.doc, &roots),
+        (false, false) => vec![],
+    };
     // With no object to transform, or without a copy when nothing would change (both scales 100%
-    // or, with Absolute, the size each object already has, and no move, rotation or reflection,
-    // with or without Random), the document and its undo history stay as they are.
+    // or, with Absolute, the size each of `changing` already has, and no move, rotation or
+    // reflection, with or without Random, or Transform Objects off with no pattern tiles to move),
+    // the document, its undo history and what Transform Again repeats stay as they are.
     let scales_change = if relative {
         sh != Some(100.0) || sv != Some(100.0)
     } else {
         let doc = &s.doc()?.doc;
         let symbols = doc.symbol_boxes();
-        roots.iter().any(|id| {
+        changing.iter().any(|id| {
             own_box(doc, *id, &symbols)
                 .is_some_and(|b| sh.is_some_and(|v| !keeps_size(v, b.width())) || sv.is_some_and(|v| !keeps_size(v, b.height())))
         })
     };
-    if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
+    let still = !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry;
+    if roots.is_empty() || (!copy && (still || changing.is_empty())) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
+    let extent_check = super::object::RepeaterExtentCheck::default();
+    let edit = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
+        // The document before the transform, copies included, for the Repeater layout check below.
+        let before_extent = (objects && sc.repeater_extent && scales_change).then(|| vectorcraft_doc::Document::clone(d));
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
         let boxes: Vec<Option<Rect>> = targets.iter().map(|id| d.node(*id).and_then(|n| n.geometric_bounds_with(&symbols))).collect();
         let own: Vec<Option<Rect>> = targets.iter().map(|id| own_box(d, *id, &symbols)).collect();
+        let mut extent_targets = Vec::new();
+        // Where blends draw the objects whose pattern tiles alone move, found before any paint changes.
+        let tiles_only = !objects && sc.patterns;
+        let drawn: HashMap<NodeId, Affine> =
+            if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        let mut moves = vec![];
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
             let own = own.unwrap_or(b);
@@ -695,9 +751,22 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             // Reflect X flips left-right (negate x), Reflect Y flips top-bottom (negate y).
             let refl = Affine::scale_non_uniform(if rx { -1.0 } else { 1.0 }, if ry { -1.0 } else { 1.0 });
             let scale = Affine::rotate(-k_rot.to_radians()) * refl * Affine::scale_non_uniform(k_sh.unwrap_or(1.0), k_sv.unwrap_or(1.0));
-            let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
+            let (shift, turn) = (Affine::translate((k_mh, k_mv)), about(o, frame.conjugate(scale)));
+            let mut m = shift * turn;
+            if tiles_only {
+                // On the canvas the pattern tiles turn and scale about the reference point
+                // where a blend draws the object.
+                if let Some(&drawn) = drawn.get(id) {
+                    m = shift * drawn * turn * drawn.inverse();
+                }
+                moves.push((*id, m));
+            }
+            let sc = Scaling { repeater_extent: sc.repeater_extent && super::object::can_resize_repeater_extent(m), ..sc };
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if before_extent.is_some() && sc.repeater_extent {
+                    extent_targets.push(*id);
+                }
                 if objects && !copy {
                     record(*id, m, sc);
                 }
@@ -706,12 +775,21 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 super::object::keep_compound_aligned(d, *id, sc);
             }
         }
+        if let Some(before) = before_extent {
+            extent_check.record(before, extent_targets);
+        }
+        super::object::transform_character_tiles(d, &moves);
         Ok(targets)
-    })?;
+    };
+    let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        st.last_transform = Some(crate::LastTransform::Each(p.clone()));
-        st.last_perspective = None;
+        let mut params = p.clone();
+        if sc.strokes {
+            params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+        }
+        params["repeaterExtent"] = json!(sc.repeater_extent);
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -765,8 +843,12 @@ fn render_pixels(
 }
 
 /// The warnings from drawing a raster image.
-fn raster_warnings(failed: u64, band_fallbacks: u64) -> Vec<&'static str> {
-    super::rasterfx::undecoded_warning(failed).into_iter().chain(super::rasterfx::rasterize_band_warning(band_fallbacks)).collect()
+fn raster_warnings(failed: u64, band_fallbacks: u64, uncut_before: u64) -> Vec<&'static str> {
+    super::rasterfx::undecoded_warning(failed)
+        .into_iter()
+        .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
+        .collect()
 }
 
 /// [`render_pixels`] as a PNG, with its width, height, and drawing warnings.
@@ -779,8 +861,9 @@ fn render_png(
 ) -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let img = render_pixels(doc, region, scale, opts, color)?;
-    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks)))
+    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks, uncut_before)))
 }
 
 /// `doc` over `region` as a CMYK image of its ink amounts (as CMYK exports draw them), with the
@@ -866,7 +949,15 @@ impl Rasterized {
 /// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
-pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str, inks: bool) -> Result<Rasterized> {
+/// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
+pub(crate) fn rasterize_art(
+    doc: &vectorcraft_doc::Document,
+    nodes: Vec<Node>,
+    p: &Value,
+    cmd: &str,
+    inks: bool,
+    fine_images: bool,
+) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
     if !(1.0..=2400.0).contains(&ppi) {
@@ -968,9 +1059,10 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             children.push(Arc::new(art));
         }
     }
-    let opts = raster.render_options(RasterFormat::Png);
+    let opts = vectorcraft_render::RenderOptions { fine_images, ..raster.render_options(RasterFormat::Png) };
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let img = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
     let png =
         |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::new("image/png", b)).map_err(EngineError::Other);
@@ -984,7 +1076,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let warnings = raster_warnings(failed, band_fallbacks);
+    let warnings = raster_warnings(failed, band_fallbacks, uncut_before);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
 }
@@ -1078,7 +1170,7 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
-    let mut image = rasterize_art(&st.doc, nodes, p, C, true)?;
+    let mut image = rasterize_art(&st.doc, nodes, p, C, true, false)?;
     let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
@@ -1243,7 +1335,10 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let (mut raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+    profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Default::default());
+    let space = super::colormgmt::ImageSampleSpace::from_working(profile.uses_working_rgb());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());
@@ -1272,9 +1367,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
-                    Color::rgb(l, l, l)
+                    space.color([l, l, l])
                 } else {
-                    Color::rgb(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
+                    space.color([cr, cg, cb].map(|v| f32::from(v) / 255.0))
                 };
                 let mut tile = Node::path(d.alloc_id(), polygon_path(&quad), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
                 if ca < 255 {
@@ -1733,9 +1828,11 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         let pid = clip.id;
         let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         let gid = d.alloc_id();
-        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-        d.insert(Some(gid), 0, clip)?;
-        d.move_node(id, Some(gid), usize::MAX)?;
+        d.keep_template_sources(&[id], |d| {
+            d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+            d.insert(Some(gid), 0, clip)?;
+            d.move_node(id, Some(gid), usize::MAX)
+        })?;
         sel.set([pid]);
         Ok((gid, pid))
     })?;
@@ -1845,7 +1942,7 @@ pub(crate) fn detect_shape(path: &PathData) -> Option<LiveShape> {
             }
         }
     }
-    Some(LiveShape::Ellipse { w: b.width(), h: b.height(), pie: (0.0, 360.0), xf: Affine::translate(b.origin().to_vec2()) })
+    Some(LiveShape::Ellipse { w: b.width(), h: b.height(), pie: (0.0, 360.0), xf: Affine::translate(b.origin().to_vec2()), anchors: 4 })
 }
 
 fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1895,19 +1992,51 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
 
 // ---------- Artboards ----------
 
-fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
+/// Turns each selected object that has an area into an artboard of its bounds, each side moved out by
+/// `offset` points (in when it is negative; default: prefs convertToArtboardsOffset). An object that a
+/// negative offset leaves no width or height stays in the document, selected, and the reply's `warning` counts them.
+fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "artboard.convertToArtboards";
+    // Steps saved before the offset existed name none: they play back at the objects' bounds.
+    let default = if s.replaying() { 0.0 } else { s.prefs.convert_to_artboards_offset };
+    let offset = number_or(p, "offset", default, CMD)?;
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Artboards", |d, sel| {
+    s.note_journal("offset", json!(offset));
+    let (n, kept) = s.edit("Convert to Artboards", |d, sel| {
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
+        let has_area = |r: &Rect| r.width() > 0.0 && r.height() > 0.0;
         let symbols = d.symbol_boxes();
-        let boxes: Vec<(NodeId, Rect)> = roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).collect();
+        let mut boxes: Vec<(NodeId, Rect)> =
+            roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).filter(|(_, b)| has_area(b)).collect();
+        if boxes.is_empty() {
+            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
+        }
+        let mut kept = vec![];
+        if offset != 0.0 {
+            for (_, b) in &mut boxes {
+                *b = b.inflate(offset, offset);
+            }
+            if offset < 0.0 {
+                // A side the offset takes up whole can come out a rounding error wide.
+                boxes.retain(|(id, b)| {
+                    let left = b.width() > 1e-6 && b.height() > 1e-6;
+                    if !left {
+                        kept.push(*id);
+                    }
+                    left
+                });
+            }
+            if boxes.is_empty() {
+                return Err(EngineError::Other("Convert to Artboards: the negative offset is too large for the selected objects".into()));
+            }
+            if offset > 0.0 && boxes.iter().any(|(_, b)| !side_in_range(b.width()) || !side_in_range(b.height())) {
+                return Err(side_error(CMD, d.units));
+            }
+        }
         let mut converted = vec![];
         // The highest artboard id the document has, kept up to date as artboards are added.
         let mut top = d.artboards.iter().map(|a| a.id).max();
         for (id, b) in boxes {
-            if b.width() <= 0.0 || b.height() <= 0.0 {
-                continue;
-            }
             // Named one past the highest artboard id the document has, whatever id it is given.
             let number = top.map_or(1, |m| m.saturating_add(1));
             let aid = d.next_artboard_id_above(top);
@@ -1926,14 +2055,15 @@ fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
             });
             converted.push(id);
         }
-        if converted.is_empty() {
-            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
-        }
         d.remove_many(&converted)?;
-        sel.clear();
-        Ok(converted.len())
+        sel.set(kept.iter().copied());
+        Ok((converted.len(), kept.len()))
     })?;
-    Ok(json!({ "artboards": n }))
+    let mut reply = json!({ "artboards": n });
+    if kept > 0 {
+        reply["warning"] = json!(format!("Convert to Artboards: {kept} selected object(s) too small for the negative offset were kept"));
+    }
+    Ok(reply)
 }
 
 fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {

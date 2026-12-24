@@ -301,8 +301,20 @@ fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings
     Ok(())
 }
 
-/// On exit: submit the final sample, then save accepted changes even if that sample was rejected.
-pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
+/// On exit: save the preferences ([`flush`]) and the window placement. The frames of `ctx` write a
+/// changed placement at most once a second, on a thread the end of the process cuts off, so the last
+/// move or resize may not be in the file yet. Not when the window has not `started_up`: its size and
+/// state may not have settled, and the app may start again on another graphics adapter, which reads
+/// the file.
+pub(crate) fn save_at_exit(ctx: &egui::Context, started_up: bool, app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
+    flush(app, store, unsaved);
+    if started_up {
+        craft::ui::runtime::windows::finish_placement_writes(ctx);
+    }
+}
+
+/// Submit the final sample, then save accepted changes even if that sample was rejected.
+fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
     let mut store = store.lock();
     if !store.is_persistent() {
         return;
@@ -1041,6 +1053,57 @@ mod tests {
         serde_json::from_value(saved(dir).ui.engine_prefs).unwrap()
     }
 
+    /// The folder preferences that keep a record of who chose the folder, with the record's key.
+    const RECORDED: [(&str, &str); 2] = [("fontsFolder", "fontsFolderConfined"), ("pluginsFolder", "pluginsFolderConfined")];
+
+    /// Sets the folders in [`RECORDED`] to `folder` as a client confined to `root` does.
+    fn set_confined(app: &mut VectorcraftApp, root: &Path, folder: &Path) {
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root], &[]).unwrap();
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || set_folders(app, folder));
+    }
+
+    fn set_folders(app: &mut VectorcraftApp, folder: &Path) {
+        for (key, _) in RECORDED {
+            app.run("prefs.set", serde_json::json!({"key": key, "value": folder})).unwrap();
+        }
+    }
+
+    /// A window that clears and sets its own folder again, between two samples, does not free the
+    /// folder a confined client set in another window meanwhile.
+    #[test]
+    fn a_window_does_not_lift_the_record_of_another_windows_folder() {
+        let (dir, work) = (temp(), temp());
+        let (first, second) = (work.path().join("first"), work.path().join("second"));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut start = Window::open(dir.path());
+        set_confined(&mut start.app, work.path(), &first);
+        start.save();
+        let open = || {
+            let mut window = Window::open(dir.path());
+            vectorcraft_ui_egui::prefs_dialog::restore(&mut window.app);
+            window
+        };
+        let (mut older, mut newer) = (open(), open());
+        let mut local = None;
+        submit(&mut older.store, &mut local, &from_app(&older.app)).unwrap();
+        set_confined(&mut newer.app, work.path(), &second);
+        newer.save();
+        set_folders(&mut older.app, Path::new(""));
+        set_folders(&mut older.app, &first);
+        submit(&mut older.store, &mut local, &from_app(&older.app)).unwrap();
+        older.store.flush().unwrap();
+
+        let mut back = open();
+        let prefs = back.app.session.prefs.to_json();
+        for (key, record) in RECORDED {
+            assert_eq!(prefs[key], serde_json::json!(second), "the newer window's {key}");
+            assert_eq!(prefs[record], serde_json::json!({"folder": second, "real": ""}), "{record} is not lifted, and its place is not known");
+        }
+        set_folders(&mut back.app, Path::new(""));
+    }
+
     /// Save for Web's settings, whose unset sizes and artboard are nulls in JSON, are saved and
     /// read back, and the preferences save after them (#11310).
     #[test]
@@ -1116,6 +1179,50 @@ mod tests {
         assert_eq!(store.path(), None);
         store.set(craft::window::restore::MAIN, &placed());
         assert!(!store.save().unwrap(), "nothing is written");
+    }
+
+    /// Quitting right after a resize saves the window's last size: one the frames still held back,
+    /// and one made while the write of an earlier size may still run. A window that ends while it is
+    /// starting up saves none.
+    #[test]
+    fn quitting_right_after_a_resize_saves_the_windows_size() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = temp();
+        let placement = Arc::new(Mutex::new(placement_store_in(Some(dir.path().to_path_buf()), None)));
+        let ctx = egui::Context::default();
+        let system = Arc::new(craft::window::system::NoWindows);
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system).placement(placement.clone());
+        craft::ui::install(&ctx, spec).unwrap();
+        let resized = |time: f64, width: f32| {
+            let rect = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), egui::vec2(width, 700.0));
+            let info =
+                egui::ViewportInfo { inner_rect: Some(rect), outer_rect: Some(rect), native_pixels_per_point: Some(1.0), ..Default::default() };
+            let raw = egui::RawInput { time: Some(time), viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(), ..Default::default() };
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        };
+        let (settings, _) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let settings = SharedSettings::new(settings);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.actions.new_set("Kept").unwrap();
+        let mut unsaved = Unsaved::default();
+        let saved_width = || Store::at(&dir.path().join(PLACEMENT_FILE)).get(craft::window::restore::MAIN).map(|saved| saved.normal.size[0]);
+
+        // Within the first second no write has started.
+        resized(0.5, 900.0);
+        assert_eq!(saved_width(), None, "the frames hold the change back");
+        save_at_exit(&ctx, false, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), None, "a window still starting up leaves the saved placement alone");
+        assert!(set_names(&saved(dir.path())).contains(&"Kept".to_string()), "its preferences are saved");
+        save_at_exit(&ctx, true, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), Some(900.0));
+
+        // The frame at 5 s starts a write; the next resize comes too soon for another.
+        resized(5.0, 1000.0);
+        resized(5.1, 1100.0);
+        save_at_exit(&ctx, true, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), Some(1100.0));
+        assert!(!placement.lock().unwrap().is_dirty(), "nothing is left to write");
     }
 
     /// Only the platform's own settings folder looks for an earlier build's placement, beside it in

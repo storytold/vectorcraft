@@ -22,6 +22,7 @@ mod alternates;
 mod build;
 mod cache;
 mod composite;
+mod css_face;
 mod db;
 mod dirs;
 mod face;
@@ -29,11 +30,14 @@ mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
+mod kern_order;
 mod lookup;
 mod names;
+mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
+mod unavailable;
 mod wanted;
 
 #[cfg(test)]
@@ -41,12 +45,13 @@ pub(crate) use added::recently_added_of;
 pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
 pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
-pub use build::style_weight;
+pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
-pub use composite::{CompositeCoverage, LentCompositeFonts};
+pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
+pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
@@ -69,6 +74,7 @@ use names::SysFallback;
 pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{native_family_name, norm, pick_native_label};
+pub use opened::OpenedFont;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
 #[cfg(test)]
@@ -80,6 +86,10 @@ use traits::{Alias, FaceKeys, face_names};
 pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, is_generic_family};
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
+pub use unavailable::{
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts,
+    for_each_text,
+};
 pub use wanted::{WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
@@ -113,8 +123,11 @@ pub struct FontDb {
     /// Keeps [`FontDb::canonical`]'s answers for names other than the loaded and installed
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
+    /// Non-empty axis ranges of cataloged font faces.
+    file_axes: Mutex<css_face::FileAxes>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
-    /// faces (see [`FontDb::versions`]); a rescan forgets them.
+    /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
+    /// it; a rescan forgets them.
     #[cfg(not(target_arch = "wasm32"))]
     version_scanned: RwLock<std::collections::HashSet<String>>,
     /// [`FontDb::family_list`] with the catalog's family list it was built from, built on demand

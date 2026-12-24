@@ -1359,6 +1359,7 @@ fn insert_puts_the_results_outside_the_other_generated_groups() {
                 source: None,
                 orientation: Default::default(),
                 moved: None,
+                inks: Default::default(),
             }));
         }),
         ("flare", |g| g.extras_mut().flare = Some(Box::new(vectorcraft_doc::flare::FlareSpec::new(json!({}))))),

@@ -26,13 +26,13 @@ fn is_open(app: &VectorcraftApp) -> bool {
     with_dialog(app, |_| ()).is_some()
 }
 
-/// OK as the user gives it: the held OK is filed, [`pump`] runs the command and answers it, and an accepted
+/// OK as the user gives it: the held OK is filed, the host runs the command and answers it, and an accepted
 /// answer closes the dialog. The command's refusal comes back as the error and keeps the dialog open.
 fn ok(app: &mut VectorcraftApp) -> Result<(), String> {
     let (ctx, id) = (ctx(app), dialog_id(KIND));
     let dialogs = app.dialogs().expect("a dialog host");
     dialogs.with(|host| host.confirm_by_id(&ctx, id));
-    pump(app, &ctx);
+    crate::dialogs::host::pump(app, &ctx);
     match dialogs.with(|host| host.held_state(id)) {
         Some(HeldOk::Refused(reason)) => Err(reason.as_str().to_owned()),
         _ => {
@@ -45,12 +45,135 @@ fn ok(app: &mut VectorcraftApp) -> Result<(), String> {
 fn cancel(app: &mut VectorcraftApp) {
     let (ctx, id) = (ctx(app), dialog_id(KIND));
     app.dialogs().expect("a dialog host").with(|host| host.cancel_by_id(&ctx, id));
+    crate::dialogs::host::pump(app, &ctx);
+}
+
+/// Font preferences are independent of accepting the document's composite-font draft.
+#[test]
+fn cell_picker_preferences_survive_cancel_without_changing_the_document() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    let before = (names(&app), steps(&app));
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    // These are the normalized writes from the shared picker's star and filter controls.
+    let mut settings = store.settings();
+    settings.set_favorite("Inter", true);
+    store.set_settings(settings);
+    let mut filters = store.filters();
+    filters.favorites = true;
+    store.set_filters(filters);
+    cancel(&mut app);
+    assert!(!is_open(&app));
+    assert!(app.ui.favorite_fonts.iter().any(|name| name == "Inter"));
+    assert!(app.ui.font_filters.favorites);
+    assert_eq!((names(&app), steps(&app)), before, "preferences do not apply or undo the composite-font draft");
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter"));
+        assert!(d.hold.filters().favorites, "the reopened dialog reads the shared filter");
+    });
+    cancel(&mut app);
+}
+
+/// Reopening in the same command batch must not discard the unpumped Cancel hook's preferences.
+#[test]
+fn cell_preferences_survive_cancel_and_reopen_before_the_pump() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    let before = (names(&app), steps(&app));
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    let mut settings = store.settings();
+    settings.set_favorite("Inter", true);
+    store.set_settings(settings);
+    let context = ctx(&app);
+    app.dialogs().unwrap().with(|host| host.cancel_by_id(&context, dialog_id(KIND)));
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter"), "the reopened dialog reads the favorite before the host pump");
+    });
+    crate::dialogs::host::pump(&mut app, &context);
+    dialog(&mut app, |d| assert!(d.hold.settings().favorites.iter().any(|name| name == "Inter")));
+    assert_eq!((names(&app), steps(&app)), before, "reopening still does not apply the document draft");
+    cancel(&mut app);
+}
+
+/// Picks `family` for the part of `class` as the cell's picker does: the store's recents first, then the part.
+fn pick(app: &mut VectorcraftApp, class: CharClass, family: &str) {
+    dialog(app, |d| {
+        let mut settings = d.hold.settings();
+        settings.note_recent(family);
+        d.hold.set_settings(settings);
+        d.edit_part(row(class), PartEdit::Font(family.into(), None));
+    });
+}
+
+/// A picked family stays in the cells' Recent list after the pump, and becomes a recent font of the app only with OK.
+#[test]
+fn cell_picks_stay_recent_and_ok_records_the_used_ones() {
+    let mut app = app();
+    app.ui.recent_fonts = vec!["Inter".into()];
+    let context = ctx(&app);
+    open(&mut app).unwrap();
+    new_font(&mut app);
+    pick(&mut app, CharClass::Roman, "JetBrains Mono");
+    crate::dialogs::host::pump(&mut app, &context);
+    assert_eq!(dialog(&mut app, |d| d.hold.settings().recent), ["JetBrains Mono", "Inter"], "the pick stays recent in the dialog");
+    assert_eq!(app.ui.recent_fonts, ["Inter"], "no font is applied before OK");
+    cancel(&mut app);
+    assert_eq!(app.ui.recent_fonts, ["Inter"], "Cancel applies no font");
+
+    open(&mut app).unwrap();
+    assert_eq!(dialog(&mut app, |d| d.hold.settings().recent), ["Inter"], "a reopened dialog does not list the canceled pick");
+    new_font(&mut app);
+    new_set(&mut app);
+    // The Kana pick is replaced before OK, so no part uses it. The custom set's row follows the classes.
+    pick(&mut app, CharClass::Kana, "Discarded Family");
+    pick(&mut app, CharClass::Kana, "Source Serif 4");
+    crate::dialogs::host::pump(&mut app, &context);
+    dialog(&mut app, |d| d.edit_part(CharClass::ALL.len(), PartEdit::Font("JetBrains Mono".into(), None)));
+    ok(&mut app).unwrap();
+    assert_eq!(app.ui.recent_fonts, ["JetBrains Mono", "Source Serif 4", "Inter"], "OK records the picks its fonts use, newest first");
+}
+
+/// An idle draft cannot overwrite preferences changed elsewhere, and enabling Document loads its family set.
+#[test]
+fn picker_store_refreshes_external_preferences_and_document_families() {
+    let mut app = app();
+    app.ui.favorite_fonts.clear();
+    app.ui.font_filters = FontFilters::default();
+    app.run("text.create", json!({"x": 20, "y": 40, "text": "Fonts", "font": "Inter"})).unwrap();
+    open(&mut app).unwrap();
+    let store = dialog(&mut app, |d| d.hold.clone());
+    app.ui.favorite_fonts = vec!["Inter".into()];
+    app.ui.font_filters.variable = true;
+    let context = ctx(&app);
+    crate::dialogs::host::pump(&mut app, &context);
+    assert!(store.settings().favorites.iter().any(|name| name == "Inter"), "an idle draft keeps the new shared stars");
+    assert!(store.filters().variable, "an idle draft keeps the new shared filter");
+    // An edit from another picker and this dialog arrive before the same pump.
+    app.ui.font_filters.variable = false;
+    let mut filters = store.filters();
+    filters.favorites = true;
+    filters.sets.push("document".into());
+    store.set_filters(filters);
+    crate::dialogs::host::pump(&mut app, &context);
+    assert!(app.ui.font_filters.favorites, "this dialog's changed filter is stored");
+    assert!(!app.ui.font_filters.variable, "the unrelated newer filter is preserved");
+    assert!(store.sets().0.is_some_and(|families| families.iter().any(|name| name == "inter")), "the Document filter loads its live set");
+    cancel(&mut app);
 }
 
 /// The file dialog the Composite Font row's `command` asks for, for the font named `key`, taken by [`pump`].
 fn request(app: &mut VectorcraftApp, command: PresetCommands, key: Option<&str>) {
-    let key = key.map(str::to_owned);
-    let asked = dialog(app, |d| files(&d.fonts).request(command, key.as_ref()));
+    let asked = dialog(app, |d| {
+        d.list_fonts();
+        let key = key.and_then(|name| d.font_keys.key(name));
+        files(&d.fonts, &d.font_keys).request(command, key.as_ref())
+    });
     assert!(asked.is_some(), "the entry asks for a file dialog");
     dialog(app, |d| d.file = asked);
     let ctx = ctx(app);
@@ -207,7 +330,7 @@ fn composite_fonts_change_on_ok_as_one_undo_step() {
         d.edit_part(row(CharClass::Roman), PartEdit::Font("JetBrains Mono".into(), None));
         d.edit_part(row(CharClass::Roman), PartEdit::Size(80.0));
         d.edit_part(row(CharClass::Kana), PartEdit::ScaleAtCenter(true));
-        d.rename_font("Composite Font 1", "UI Composite A".into());
+        d.name_font(0, "UI Composite A".into()).unwrap();
     });
     assert!(names(&app).is_empty());
     let before = steps(&app);
@@ -257,7 +380,7 @@ fn a_held_composite_fonts_ok_keeps_the_draft_with_its_opening_document() {
     });
 
     app.run("document.activate", json!({"index": 1})).unwrap();
-    pump(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
     assert_eq!((names(&app), steps(&app)), destination, "the other document keeps its fonts and undo history");
     assert!(matches!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(_))));
     assert!(is_open(&app));
@@ -397,10 +520,10 @@ fn custom_character_sets_are_edited_in_the_dialog() {
     let list = sets(&mut app);
     assert_eq!(list.iter().map(|s| (s.name.as_str(), s.characters.as_str())).collect::<Vec<_>>(), [("Letters", "Aあ"), ("Character Set 1", "Aあ")]);
     assert_eq!(dialog(&mut app, |d| d.set), 1);
-    edit(&mut app, SetAction::Delete).unwrap();
+    dialog(&mut app, CompositeFontsDialog::delete_set);
     assert_eq!(sets(&mut app).len(), 1);
     assert_eq!(dialog(&mut app, |d| d.json_fields()).unwrap()["setName"], "Letters");
-    dialog(&mut app, |d| d.rename_font("Composite Font 1", "UI Composite Sets".into()));
+    dialog(&mut app, |d| d.name_font(0, "UI Composite Sets".into())).unwrap();
     let before = steps(&app);
     ok(&mut app).unwrap();
     assert_eq!(steps(&app), before + 1);
@@ -597,6 +720,270 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     assert!(tall.ascender.unwrap() > plain.ascender.unwrap() * 1.5, "{plain:?} {tall:?}");
 }
 
+/// The menu of a font in the open Composite Font list renames and deletes that font. The font picked stays picked, a
+/// name another font has is refused with its reason, and OK sets the fonts left as one undo step.
+#[test]
+fn the_open_font_list_renames_and_deletes_fonts() {
+    const LIST: &str = "Composite Font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        dialog(&mut p.app(), |d| d.new_font(name.into()));
+    }
+    let undo = steps(&p.app());
+    let fonts = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "), d.font().unwrap().name.clone()))
+    };
+    p.rename_preset_row(LIST, "Alpha", "Proofs");
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()));
+    p.rename_preset_row(LIST, "Proofs", "beta");
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()), "Beta has the name");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    assert!(p.shows_assertive_alert(PresetWords::default().name_taken.as_str()), "screen readers hear why the name stays");
+    // Another case of a font's own name is no clash, and a name the document would refuse is refused here.
+    p.rename_preset_row(LIST, "Proofs", &"n".repeat(300));
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()), "the name is too long");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_invalid.as_str()));
+    p.rename_preset_row(LIST, "Beta", "BETA");
+    assert_eq!(fonts(&p), ("Proofs, BETA, Gamma".into(), "Gamma".into()));
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()), None);
+    p.delete_preset_row(LIST, "Proofs");
+    assert_eq!(fonts(&p), ("BETA, Gamma".into(), "Gamma".into()));
+    p.delete_preset_row(LIST, "Gamma");
+    assert_eq!(fonts(&p), ("BETA".into(), "BETA".into()), "the font picked gives way to the one left");
+    assert!(names(&p.app()).is_empty(), "the document waits for OK");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["BETA"]);
+    assert_eq!(steps(&p.app()), undo + 1);
+}
+
+/// An installed font's name, in any case, is refused where it is typed: New… keeps its prompt open and Rename… in the
+/// open list keeps the font's name, both with a notice that names the installed font.
+#[test]
+fn an_installed_fonts_name_is_refused_for_a_new_and_a_renamed_font() {
+    const CLASH: &str = "`iNTER` is the name of an installed font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    let fonts =
+        |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "));
+    p.click("New…");
+    p.type_into("Name", "iNTER");
+    assert_eq!(fonts(&p), "", "New makes no font of the name");
+    assert!(p.shows_assertive_alert(CLASH), "the notice names the installed font");
+    p.type_into("Name", "Alpha");
+    p.frame();
+    assert_eq!(fonts(&p), "Alpha", "the prompt stayed open for another name");
+    assert!(!p.shows(CLASH), "the notice goes with the name");
+    p.rename_preset_row("Composite Font", "Alpha", "iNTER");
+    assert_eq!(fonts(&p), "Alpha", "Rename keeps the name");
+    assert!(p.shows_assertive_alert(CLASH), "the notice names the installed font");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["Alpha"], "OK takes the fonts left");
+}
+
+/// A name the document's own composite font has stays allowed when an installed font has it too: the font can be renamed
+/// and take the name back, in another case, and OK sets it.
+#[test]
+fn a_documents_own_font_can_take_back_an_installed_fonts_name() {
+    const LIST: &str = "Composite Font";
+    const OWN: &str = "CF Dialog Own Name";
+    let mut app = app();
+    app.run(COMMAND, json!({"fonts": [{"name": OWN, "parts": {"kanji": {"font": "JetBrains Mono"}}}]})).unwrap();
+    // Installed after the document has the composite font, as in a file from a computer without the installed font.
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, (OWN, "Regular", "1.0", "CFDialogOwnName")).unwrap());
+    assert!(FontDb::global().has_installed_family(OWN));
+    let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    let shown = |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| (d.font().unwrap().name.clone(), d.refusal.clone()));
+    p.rename_preset_row(LIST, OWN, "Proofs");
+    assert_eq!(shown(&p), ("Proofs".into(), None));
+    p.rename_preset_row(LIST, "Proofs", "cf dialog own name");
+    assert_eq!(shown(&p), ("cf dialog own name".into(), None), "the document has the name");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["cf dialog own name"]);
+}
+
+/// A rename of a font or set that is gone is refused with a reason, and OK takes that reason away, so the notice shows
+/// why OK itself was refused.
+#[test]
+fn a_rename_of_a_missing_font_or_set_is_refused_and_ok_clears_the_reason() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        // 0 is the key of no font or set.
+        assert_eq!(d.rename_set(0, "Marks".into()), Err("no such character set".into()));
+        d.rename_font(0, "Proofs".into());
+        assert_eq!(d.refusal.as_deref(), Some("no such composite font"));
+        d.fonts[0].parts.kanji.font = "Beta".into();
+    });
+    let refused = ok(&mut app).unwrap_err();
+    assert!(refused.contains("is set in `Beta`, a composite font"), "{refused}");
+    assert_eq!(dialog(&mut app, |d| d.refusal.clone()), None, "the notice shows why OK was refused");
+}
+
+/// While New… holds an installed font's name, a notice of its own shows why OK was refused.
+#[test]
+fn a_refused_ok_shows_its_reason_beside_the_name_in_the_prompt() {
+    const CLASH: &str = "`iNTER` is the name of an installed font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    dialog(&mut p.app(), |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        d.fonts[0].parts.kanji.font = "Beta".into();
+    });
+    p.click("New…");
+    p.type_into("Name", "iNTER");
+    assert!(p.shows_assertive_alert(CLASH));
+    let refused = ok(&mut p.app()).unwrap_err();
+    p.frame();
+    assert!(p.shows_assertive_alert(&refused), "the notice shows `{refused}`");
+    assert!(p.shows_assertive_alert(CLASH), "the prompt still holds the name");
+}
+
+/// The menu of a set in the open Character Set list renames and deletes that custom set. The set picked stays picked,
+/// and a name another set of the font has is refused with its reason.
+#[test]
+fn the_open_character_set_list_renames_and_deletes_sets() {
+    const LIST: &str = "Character Set";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| d.custom = true);
+    for name in ["Alpha", "Beta", "Gamma"] {
+        edit(&mut p.app(), SetAction::New(name.into())).unwrap();
+    }
+    let shown = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| {
+            let sets = &d.font().unwrap().custom;
+            (sets.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "), sets[d.set_index()].name.clone())
+        })
+    };
+    p.rename_preset_row(LIST, "Alpha", "Kana Marks");
+    assert_eq!(shown(&p), ("Kana Marks, Beta, Gamma".into(), "Gamma".into()));
+    p.rename_preset_row(LIST, "Kana Marks", "beta");
+    assert_eq!(shown(&p), ("Kana Marks, Beta, Gamma".into(), "Gamma".into()), "Beta has the name");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    p.delete_preset_row(LIST, "Kana Marks");
+    assert_eq!(shown(&p), ("Beta, Gamma".into(), "Gamma".into()));
+    p.delete_preset_row(LIST, "Gamma");
+    assert_eq!(shown(&p), ("Beta".into(), "Beta".into()), "the set picked gives way to the one left");
+}
+
+/// The name prompt renames the font it was opened for after the open list renames that font and gives its old name to
+/// another one, and no font once the list deletes it.
+#[test]
+fn the_font_name_prompt_keeps_its_font_while_the_open_list_renames() {
+    const LIST: &str = "Composite Font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    dialog(&mut p.app(), |d| {
+        d.new_font("Alpha".into());
+        d.new_font("Beta".into());
+        d.select(0);
+    });
+    let fonts = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "), d.refusal.clone()))
+    };
+    p.prompt_preset_name(LIST);
+    p.rename_preset_row(LIST, "Alpha", "Proofs");
+    p.rename_preset_row(LIST, "Beta", "Alpha");
+    p.close_preset_list("Alpha");
+    p.type_into("Name", "Kept");
+    assert_eq!(fonts(&p), ("Kept, Alpha".into(), None), "the font first named Alpha");
+
+    p.prompt_preset_name(LIST);
+    p.delete_preset_row(LIST, "Kept");
+    p.rename_preset_row(LIST, "Alpha", "Kept");
+    p.close_preset_list("Kept");
+    p.type_into("Name", "Lost");
+    assert_eq!(fonts(&p), ("Kept".into(), Some("no such composite font".into())), "the font of the prompt is gone");
+}
+
+/// The name prompt renames the character set it was opened for after the open list gives that set's old name to another
+/// one, and none once the list deletes it or while another font, with a set of the same name, is picked.
+#[test]
+fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
+    const LIST: &str = "Character Set";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    for name in ["Alpha", "Beta"] {
+        edit(&mut p.app(), SetAction::New(name.into())).unwrap();
+    }
+    dialog(&mut p.app(), |d| {
+        d.custom = true;
+        d.select_set(0);
+    });
+    let sets = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.font().unwrap().custom.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "), d.refusal.clone()))
+    };
+    let gone = Some("no such character set".to_owned());
+    p.prompt_preset_name(LIST);
+    p.rename_preset_row(LIST, "Alpha", "Marks");
+    p.rename_preset_row(LIST, "Beta", "Alpha");
+    p.close_preset_list("Alpha");
+    p.type_into("Name", "Kept");
+    assert_eq!(sets(&p), ("Kept, Alpha".into(), None), "the set first named Alpha");
+
+    // A new font starts with copies of the sets of the font picked.
+    p.prompt_preset_name(LIST);
+    dialog(&mut p.app(), |d| d.new_font("Copy".into()));
+    p.type_into("Name", "Lost");
+    assert_eq!(sets(&p), ("Kept, Alpha".into(), gone.clone()), "the prompt names a set of the other font");
+
+    p.prompt_preset_name(LIST);
+    p.delete_preset_row(LIST, "Kept");
+    p.rename_preset_row(LIST, "Alpha", "Kept");
+    p.close_preset_list("Kept");
+    p.type_into("Name", "Lost");
+    assert_eq!(sets(&p), ("Kept".into(), gone), "the set of the prompt is gone");
+}
+
+/// Of two fonts or sets with one name, which the `name` and `setName` fields take and OK refuses, the one left after the
+/// first is deleted keeps its own key, whichever is picked: a prompt opened for it renames it, and a prompt opened for
+/// the deleted one is refused.
+#[test]
+fn a_font_and_a_set_keep_their_keys_when_another_of_the_same_name_is_deleted() {
+    for picked in [0, 1] {
+        let mut app = app();
+        open(&mut app).unwrap();
+        dialog(&mut app, |d| {
+            d.new_font("Alpha".into());
+            for name in ["Marks", "Kana"] {
+                d.edit_sets(SetAction::New(name.into())).unwrap();
+            }
+            d.name_set(1, "Marks".into()).unwrap();
+            let [first, second] = d.list_sets().unwrap().keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+            d.select_set(picked);
+            d.set_event(NamedPresetEvent::Delete(first));
+            assert_eq!(d.rename_set(first, "Lost".into()), Err("no such character set".into()), "set {picked} picked");
+            assert_eq!(d.rename_set(second, "Kept".into()), Ok(()), "set {picked} picked");
+            assert_eq!(d.font().unwrap().custom.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+
+            d.new_font("Beta".into());
+            d.name_font(1, "Alpha".into()).unwrap();
+            let [first, second] = d.font_keys.keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+            d.select(picked);
+            d.font_event(NamedPresetEvent::Delete(first));
+            d.rename_font(second, "Kept".into());
+            assert_eq!(d.refusal, None, "font {picked} picked");
+            assert_eq!(d.fonts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+            d.rename_font(first, "Lost".into());
+            assert_eq!(d.refusal.as_deref(), Some("no such composite font"), "font {picked} picked");
+        });
+    }
+}
+
 /// With Custom on, the dialog draws the set's characters and its buttons.
 #[test]
 fn custom_character_sets_draw_their_characters_and_the_buttons() {
@@ -679,6 +1066,51 @@ fn a_canceled_part_percentage_restores_the_part() {
         assert!(is_open(&p.app()), "leaving {name} keeps the dialog open");
         assert_eq!(parts(&p), before, "leaving {name} on text that is not a number restores the part");
     }
+}
+
+/// Changing units is display-only; editing in Q converts back into the canonical percentage.
+#[test]
+fn composite_part_units_convert_edits_and_keep_full_percent_values() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open(&mut panel.app()).unwrap();
+    new_font(&mut panel.app());
+    let undo = steps(&panel.app());
+    dialog(&mut panel.app(), |d| d.edit_part(row(CharClass::Kanji), PartEdit::Size(87.65)));
+    panel.frame();
+    panel.frame();
+    let shown = |p: &Panel| p.numeric_role("Size", Role::SPIN_BUTTON).and_then(|n| n.value).expect("a numeric size");
+    let draft = |p: &Panel| dialog(&mut p.app(), |d| d.font().unwrap().parts.clone());
+    let before = draft(&panel);
+    assert_eq!(dialog(&mut panel.app(), |d| d.units), CompositeUnits::Percent);
+    assert!((shown(&panel) - 87.65).abs() < 1e-6);
+
+    panel.click_role("Units", Role::COMBO_BOX);
+    panel.click("Q");
+    panel.frame();
+    assert_eq!(dialog(&mut panel.app(), |d| d.units), CompositeUnits::Q);
+    assert_eq!(draft(&panel), before, "switching units changes no canonical part values");
+    assert!((shown(&panel) - 11.3945).abs() < 1e-6);
+
+    panel.click_role("Size", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("10");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+    let edited = draft(&panel);
+    assert!((edited.kanji.size - 10.0 / 13.0 * 100.0).abs() < 1e-9);
+    assert!((shown(&panel) - 10.0).abs() < 1e-6);
+
+    panel.click_role("Units", Role::COMBO_BOX);
+    panel.click("%");
+    panel.frame();
+    assert_eq!(draft(&panel), edited, "returning to percent retains the full converted value");
+    assert!((shown(&panel) - edited.kanji.size).abs() < 1e-6);
+    assert_eq!(steps(&panel.app()), undo, "the draft has not edited the document");
 }
 
 #[test]

@@ -36,6 +36,15 @@ fn geom_key(a: &Node) -> usize {
     }
 }
 
+/// The bits of the raster effects resolution ([`Document::raster_ppi`]) that bounds are measured at
+/// with `symbols`, that of their document. The reach of Rasterize, Outer Glow and some other effects
+/// depends on it, in an object or in the symbol or brush art it draws, so bounds kept in
+/// [`Renderer::geom`] and [`Renderer::wide_layers`] are used only at the resolution they were
+/// measured at. Those of another document stay beside them.
+fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
+    symbols.document().raster_ppi().to_bits()
+}
+
 /// The current [`LayerMode`] in three bits, `0` outside one.
 fn mode_bits() -> usize {
     LayerMode::now().map_or(0, |m| usize::from(m.options) | usize::from(m.outline) << 1 | usize::from(m.images) << 2)
@@ -51,6 +60,33 @@ const WIDE_LAYER_VERSIONS: usize = 2;
 /// How many member boxes all wide layers keep together, about 5 MiB; those used longest ago are
 /// let go first ([`Renderer::keep_wide_layer_boxes`]).
 const WIDE_LAYER_BOXES: usize = 131_072;
+
+#[cfg(test)]
+thread_local! {
+    /// The budget [`wide_layer_budget`] gives on this thread ([`with_wide_layer_budget`]).
+    static TEST_WIDE_LAYER_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(WIDE_LAYER_BOXES) };
+}
+
+/// How many member boxes all wide layers keep together: [`WIDE_LAYER_BOXES`].
+#[cfg(not(test))]
+fn wide_layer_budget() -> usize {
+    WIDE_LAYER_BOXES
+}
+
+/// [`WIDE_LAYER_BOXES`], or the budget that [`with_wide_layer_budget`] sets.
+#[cfg(test)]
+fn wide_layer_budget() -> usize {
+    TEST_WIDE_LAYER_BOXES.get()
+}
+
+/// What `run` returns with room for `boxes` member boxes in each renderer on this thread.
+#[cfg(test)]
+pub(crate) fn with_wide_layer_budget<T>(boxes: usize, run: impl FnOnce() -> T) -> T {
+    let was = TEST_WIDE_LAYER_BOXES.replace(boxes);
+    let out = run();
+    TEST_WIDE_LAYER_BOXES.set(was);
+    out
+}
 
 /// Whether `a` keeps its members' cull bounds ([`WideLayerBoxes`]): a layer with
 /// [`WIDE_LAYER_CHILDREN`] members, with no Image Trace source, effects of its own or Pathfinder
@@ -178,10 +214,11 @@ impl Renderer {
             && LayerMode::now().is_none_or(|mode| !mode.outline)
             && !fx::has_object_fx(a)
             && !effects::has_pathfinder(a);
-        let key = geom_key(a);
+        let (key, raster_ppi) = (geom_key(a), raster_ppi_bits(symbols));
         if !collect_flat
             && let Some(e) = self.geom.get_mut(&key)
             && Arc::ptr_eq(&e.node, a)
+            && e.raster_ppi == raster_ppi
         {
             e.stamp = self.stamp;
             return e.bounds;
@@ -200,7 +237,7 @@ impl Renderer {
                 // A wide layer measures only the members an edit replaced. Sublayers, and guides
                 // and templates that a view can hide, are measured each time and culled as any
                 // member is.
-                let mut wide = self.wide_layer_boxes(a);
+                let mut wide = self.wide_layer_boxes(a, raster_ppi);
                 let dropped = self.wide_layers_dropped;
                 for (i, c) in children.iter().enumerate() {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
@@ -253,7 +290,7 @@ impl Renderer {
                 if let Some((boxes, from)) = wide
                     && self.wide_layers_dropped == dropped
                 {
-                    self.keep_wide_layer_boxes(a, boxes, from);
+                    self.keep_wide_layer_boxes(a, boxes, from, raster_ppi);
                 }
                 if collect_flat {
                     self.flat_layer_bounds =
@@ -315,12 +352,15 @@ impl Renderer {
             {
                 return None;
             }
-            _ => self.kept_bounds(symbols, a).unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
+            _ => self
+                .kept_bounds(symbols, a)
+                .or_else(|| self.measured_fill_effect_bounds(symbols, a))
+                .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, widened: None, stamp: self.stamp });
         b
     }
 
@@ -422,19 +462,10 @@ impl Renderer {
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed. Drop
-    /// all cached bounds when `doc`'s raster effects resolution is not the one they were measured
-    /// at: the reach of Rasterize, Outer Glow and some other effects depends on it, in an object or
-    /// in the symbol or brush art it draws.
+    /// effect's art, and of the objects that hold them, when the brush library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
-        let raster_ppi = doc.raster_ppi().to_bits();
-        if raster_ppi != self.raster_ppi {
-            self.raster_ppi = raster_ppi;
-            self.geom.clear();
-            self.forget_wide_layers(|_| true);
-        }
         if self
             .flat_layer_bounds
             .as_ref()
@@ -487,6 +518,7 @@ impl Renderer {
         self.strokes.clear();
         self.moved_strokes.clear();
         self.char_strokes.clear();
+        self.effect_strokes.clear();
         self.type_edges.clear();
         self.stroke_slices.clear();
         self.moved_slices.clear();
@@ -596,7 +628,8 @@ impl Renderer {
             None => Arc::new(a.stroke_path()?),
         };
         let bounds = self.bounds_of(symbols, a);
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), stamp: self.stamp });
+        let (path, raster_ppi) = (Some(p.clone()), raster_ppi_bits(symbols));
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path, raster_ppi, widened: None, stamp: self.stamp });
         Some(p)
     }
 
@@ -648,7 +681,7 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        if !f.opts.outline && !self.knockout && self.opacity_of(a) <= 0.0 && effects::requires_complete_outlines() {
+        if !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0 && effects::requires_complete_outlines() {
             return;
         }
         if f.patch_rejected() || self.skipped(f, a) {
@@ -683,14 +716,14 @@ impl Renderer {
         let Some(m) = a.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline && !self.is_shape(a)) else { return false };
         // A masked object is a non-isolated group of its own, drawn over its own pixels: the
         // mask is rendered over those only.
-        let bounds = self.frame_bounds_of(f, a);
+        let bounds = self.offscreen_bounds_of(f, a);
         if f.patch_rejected() {
             return true;
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
-        let Some(mask) = self.mask_values(&sub, m, r.w, r.h) else { return true };
-        let blends = a.blend != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
-        self.group(ctx, f, Composite { mask: Some(mask), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+        let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
+        let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
+        self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
                 r.draw_node(c, fr, a, true);
             } else {
@@ -712,13 +745,15 @@ impl Renderer {
 
     /// The coverage of opacity mask `m` per output pixel (row-major): its art rendered offscreen,
     /// as luminance ([`mask_value`]).
-    pub(super) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
+    pub(crate) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
         if f.reject_patch() {
             return None;
         }
+        self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // and its luminance is that of its screen colours.
+        // shares no masks with it, and its luminance is that of its screen colours.
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -735,12 +770,14 @@ impl Renderer {
         let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
         // Separation settings describe the object's inks, never the mask's luminance. This
         // applies to colorized images, ordinary images and generated art inside the mask.
-        let symbols = f.unseparated;
+        let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
-        let opts = if original.is_some() {
-            RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() }
-        } else {
-            RenderOptions { proof: f.opts.proof.clone().filter(|p| p.separations.is_none()), ..f.opts.clone() }
+        let opts = RenderOptions {
+            proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
+            overprint_preview: original.is_none() && f.opts.overprint_preview,
+            coverage_opacity: false,
+            coverage_bands: false,
+            ..f.opts.clone()
         };
         let frame = Frame {
             mt: false,
@@ -751,6 +788,8 @@ impl Renderer {
             symbols: symbols.unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
             brush_plate: None,
             unseparated_art: None,
             neutral_editor_marks: false,
@@ -759,13 +798,16 @@ impl Renderer {
             editor_probe: None,
             ..*f
         };
+        self.mask_art_depth += 1;
         self.draw_kept_node(&mut mctx, &frame, &m.art);
+        self.mask_art_depth -= 1;
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        self.shared_masks = shared_masks;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -788,19 +830,20 @@ impl Renderer {
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
         // a blend layer would composite the whole viewport.
-        let blended = a.blend != vectorcraft_color::BlendMode::Normal;
+        let (opacity, blend) = self.object_composite(f, a);
+        let blended = blend != vectorcraft_color::BlendMode::Normal;
         if let NodeKind::Path { rule, guide: false, .. } = &a.kind
             && !f.opts.outline
             && (!blended || single_plain_fill(a))
             && !a.isolate
             && !fx::has_fx(a)
-            && (self.opacity_of(a) >= 1.0 || painted_items(a) == 1)
+            && (opacity >= 1.0 || painted_items(a) == 1)
             && let Some(bp) = self.path_of(f.symbols, a)
         {
-            self.alpha = self.opacity_of(a).clamp(0.0, 1.0);
+            self.alpha = opacity.clamp(0.0, 1.0);
             self.cur = Some(a.clone());
             if blended {
-                ctx.set_blend_mode(blend_mode(a.blend));
+                ctx.set_blend_mode(blend_mode(blend));
             }
             self.draw_shape(ctx, f, a, &bp, *rule);
             if blended {
@@ -815,8 +858,8 @@ impl Renderer {
             return self.draw_object_fx(ctx, f, a, true);
         }
         if let NodeKind::Text(t) = &a.kind
-            && self.opacity_of(a) >= 1.0
-            && a.blend == vectorcraft_color::BlendMode::Normal
+            && opacity >= 1.0
+            && blend == vectorcraft_color::BlendMode::Normal
             && !a.isolate
             && !fx::has_fx(a)
         {
@@ -899,6 +942,14 @@ impl Renderer {
             self.outline_type = false;
             return;
         }
+        // The inline graphics among them draw hollow, as they do in live type, with the type in
+        // their art filled.
+        if self.outline_type && n.extras().inline_art {
+            self.outline_type = false;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = true;
+            return;
+        }
         self.draw_layer_node(ctx, f, n);
     }
 
@@ -951,22 +1002,15 @@ impl Renderer {
             return self.draw_object_fx(ctx, f, &Arc::new(n.clone()), false);
         }
         let outline = f.opts.outline;
-        let opacity = self.opacity_of(n);
+        let (opacity, blend) = self.object_composite(f, n);
         // Whether this container's children knock each other out.
         let knockout = !outline && n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        if !outline && (opacity < 1.0 || n.blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
+        if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
-            let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite {
-                blend: n.blend,
-                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
-                opacity,
-                isolated: n.isolate,
-                blends,
-                bounds,
-                ..Default::default()
-            };
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
+            let bounds = if blends || editor_marks { self.offscreen_node_bounds(f, n) } else { None };
+            let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);
@@ -1038,11 +1082,10 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                if let Some(clip) = children.first() {
-                    let (background, _, _) = self.clip_paint_of(clip);
-                    if let Some(background) = &background {
-                        self.draw_arc(ctx, f, background);
-                    }
+                let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
+                if let Some(background) = &background {
+                    self.draw_clip_part(ctx, f, background, &mut shared);
                 }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
@@ -1050,8 +1093,6 @@ impl Renderer {
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (_, fill, stroke) = self.clip_paint_of(clip);
-
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
@@ -1071,12 +1112,12 @@ impl Renderer {
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
-                            r.draw_arc(c, fr, fill);
+                            r.draw_clip_part(c, fr, fill, &mut shared);
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
                     if let Some(stroke) = &stroke {
-                        self.draw_arc(ctx, f, stroke);
+                        self.draw_clip_part(ctx, f, stroke, &mut shared);
                     }
                 }
             }
@@ -1129,7 +1170,12 @@ impl Renderer {
                         Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
                         None => {
                             let count = sym.art.count() as u64;
-                            vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count))
+                            let placed =
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                            if placed.is_some() {
+                                self.note_symbols_admitted(count);
+                            }
+                            placed
                         }
                     };
                     self.symbol_nodes = used;
@@ -1141,7 +1187,7 @@ impl Renderer {
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     } else {
-                        self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+                        self.note_symbol_left_out();
                     }
                 }
             }
@@ -1189,19 +1235,20 @@ impl Renderer {
             || f.doc.mask_edit.is_some())
     }
 
-    /// The member boxes kept for layer `n` itself in the current layer mode ([`WideLayerBoxes`]).
-    fn wide_layer_kept(&mut self, n: &Node) -> Option<&mut WideLayerBoxes> {
+    /// The member boxes kept for layer `n` itself in the current layer mode at resolution
+    /// `raster_ppi` ([`WideLayerBoxes`]).
+    fn wide_layer_kept(&mut self, n: &Node, raster_ppi: u64) -> Option<&mut WideLayerBoxes> {
         let versions = self.wide_layers.get_mut(&(n.id, mode_bits()))?;
-        versions.iter_mut().find(|e| std::ptr::eq(Arc::as_ptr(&e.layer), n))
+        versions.iter_mut().find(|e| std::ptr::eq(Arc::as_ptr(&e.layer), n) && e.raster_ppi == raster_ppi)
     }
 
-    /// The member boxes for wide layer `layer` ([`WideLayerBoxes`]) in the current layer mode, to
-    /// be measured into, and the address of the version of the layer they come from: the boxes
-    /// kept for the version that shares the most members with `layer` for those members, `None`
-    /// for the others. A version with as many members shares those at the same place; another
-    /// shares those at its start and end. `None` for a layer that does not keep them
+    /// The member boxes for wide layer `layer` ([`WideLayerBoxes`]) in the current layer mode at
+    /// resolution `raster_ppi`, to be measured into, and the address of the version of the layer they
+    /// come from: the boxes kept for the version that shares the most members with `layer` for those
+    /// members, `None` for the others. A version with as many members shares those at the same
+    /// place; another shares those at its start and end. `None` for a layer that does not keep them
     /// ([`keeps_member_boxes`]).
-    fn wide_layer_boxes(&self, layer: &Arc<Node>) -> Option<(MemberBoxes, Option<usize>)> {
+    fn wide_layer_boxes(&self, layer: &Arc<Node>, raster_ppi: u64) -> Option<(MemberBoxes, Option<usize>)> {
         let NodeKind::Layer { children, .. } = &layer.kind else { return None };
         if !keeps_member_boxes(layer) {
             return None;
@@ -1211,7 +1258,7 @@ impl Renderer {
         // The members of `kept` whose boxes carry over, as ranges of `kept`'s and `layer`'s members.
         let shared = |kept: &WideLayerBoxes| -> Option<SharedRuns> {
             let old = kept.layer.children().map_or(&[][..], Vec::as_slice);
-            if kept.boxes.len() != old.len() {
+            if kept.boxes.len() != old.len() || kept.raster_ppi != raster_ppi {
                 return None;
             }
             if old.len() == children.len() {
@@ -1249,38 +1296,55 @@ impl Renderer {
         Some((boxes, Some(Arc::as_ptr(&kept.layer) as usize)))
     }
 
-    /// Keep `boxes`, measured for wide layer `layer` in the current layer mode, in place of those
-    /// of the version of the layer at address `from` they were made from. Each layer id keeps the
-    /// boxes of up to [`WIDE_LAYER_VERSIONS`] versions, letting go of those used longest ago: a
-    /// renderer that draws two documents in turn keeps the boxes of each. All layers together keep
-    /// up to [`WIDE_LAYER_BOXES`] boxes.
-    fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>) {
+    /// Whether the member boxes of wide layer `n` in the current layer mode fit beside those used in
+    /// this frame: in [`WIDE_LAYER_BOXES`], and in the [`WIDE_LAYER_VERSIONS`] of its id.
+    fn wide_layer_fits(&self, n: &Node) -> bool {
+        let in_use = |e: &&WideLayerBoxes| e.stamp == self.stamp;
+        let boxes: usize = self.wide_layers.values().flatten().filter(in_use).map(|e| e.boxes.len()).sum();
+        let versions = self.wide_layers.get(&(n.id, mode_bits())).map_or(0, |versions| versions.iter().filter(in_use).count());
+        boxes + n.children().map_or(0, Vec::len) <= wide_layer_budget() && versions < WIDE_LAYER_VERSIONS
+    }
+
+    /// Keep `boxes`, measured for wide layer `layer` in the current layer mode at resolution
+    /// `raster_ppi` from those of the version of the layer at address `from`. Each layer id keeps the
+    /// boxes of up to [`WIDE_LAYER_VERSIONS`] versions, letting go of those of `from` first and then
+    /// of those used longest ago: a renderer that draws two documents, or two versions of one, in
+    /// turn keeps the boxes of each. One layer at two resolutions counts as two versions. All layers
+    /// together keep up to [`WIDE_LAYER_BOXES`] boxes, letting go of those used longest ago, and of
+    /// `from`'s before others used as long ago. Boxes used in this frame stay; when `boxes` do not
+    /// fit beside them, `boxes` are not kept.
+    fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>, raster_ppi: u64) {
         let kept = (layer.id, mode_bits());
-        let versions = self.wide_layers.entry(kept).or_default();
-        versions.retain(|e| Some(Arc::as_ptr(&e.layer) as usize) != from && !Arc::ptr_eq(&e.layer, layer));
-        while versions.len() >= WIDE_LAYER_VERSIONS
-            && let Some(oldest) = versions.iter().enumerate().min_by_key(|(_, e)| e.stamp).map(|(i, _)| i)
-        {
-            versions.swap_remove(oldest);
+        let stamp = self.stamp;
+        // Boxes are measured from others at the same resolution only ([`Self::wide_layer_boxes`]).
+        let is_source = |e: &WideLayerBoxes| Some(Arc::as_ptr(&e.layer) as usize) == from && e.raster_ppi == raster_ppi;
+        if let Some(versions) = self.wide_layers.get_mut(&kept) {
+            versions.retain(|e| !Arc::ptr_eq(&e.layer, layer) || e.raster_ppi != raster_ppi);
         }
-        versions.push(WideLayerBoxes { layer: layer.clone(), boxes: boxes.into(), stamp: self.stamp });
-        // All wide layers together keep at most WIDE_LAYER_BOXES boxes, this layer's in other modes
-        // included.
-        while self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() > WIDE_LAYER_BOXES
+        if !self.wide_layer_fits(layer) {
+            return;
+        }
+        let versions = self.wide_layers.entry(kept).or_default();
+        while versions.len() >= WIDE_LAYER_VERSIONS
+            && let Some((at, _)) = versions.iter().enumerate().filter(|(_, e)| e.stamp != stamp).min_by_key(|(_, e)| (!is_source(e), e.stamp))
+        {
+            versions.swap_remove(at);
+        }
+        while self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() + boxes.len() > wide_layer_budget()
             && let Some((key, at)) = self
                 .wide_layers
                 .iter()
                 .flat_map(|(key, versions)| versions.iter().enumerate().map(move |(at, e)| (*key, at, e)))
-                .filter(|(key, _, e)| *key != kept || !Arc::ptr_eq(&e.layer, layer))
-                .min_by_key(|(_, _, e)| e.stamp)
+                .filter(|(_, _, e)| e.stamp != stamp)
+                .min_by_key(|(_, _, e)| (e.stamp, !is_source(e)))
                 .map(|(key, at, _)| (key, at))
             && let Some(versions) = self.wide_layers.get_mut(&key)
         {
             versions.swap_remove(at);
-            if versions.is_empty() {
-                self.wide_layers.remove(&key);
-            }
         }
+        let entry = WideLayerBoxes { layer: layer.clone(), boxes: boxes.into(), raster_ppi, stamp };
+        self.wide_layers.entry(kept).or_default().push(entry);
+        self.wide_layers.retain(|_, versions| !versions.is_empty());
     }
 
     /// The member boxes kept for layer `n` ([`Self::wide_layer_boxes`]) when frame `f` can cull
@@ -1293,26 +1357,23 @@ impl Renderer {
             return None;
         }
         let stamp = self.stamp;
-        let kept = self.wide_layer_kept(n)?;
+        let kept = self.wide_layer_kept(n, raster_ppi_bits(f.symbols))?;
         kept.stamp = stamp;
         Some(kept.boxes.clone())
     }
 
     /// The member boxes of wide layer `n`, drawn in frame `f`, made again from its members when they
     /// were let go while its bounds were kept, for example after undo brings back an earlier
-    /// version of the layer. `None` when they would not fit beside the boxes kept for other layers
-    /// ([`WIDE_LAYER_BOXES`]), and in a patch frame, where measuring a member the draw would skip
-    /// could reject the patch: the members are then drawn as in any layer.
+    /// version of the layer, or to make room for others. `None` when they would not fit beside the
+    /// boxes used in this frame ([`Self::wide_layer_fits`]), and in a patch frame, where
+    /// measuring a member the draw would skip could reject the patch: the members are then drawn as
+    /// in any layer.
     fn wide_layer_remeasured(&mut self, f: &Frame, n: &Node) -> Option<Arc<[Option<Option<Rect>>]>> {
-        if f.patch.is_some()
-            || !Self::culls_by_kept_boxes(f)
-            || !keeps_member_boxes(n)
-            || self.wide_layers.values().flatten().map(|e| e.boxes.len()).sum::<usize>() + n.children().map_or(0, Vec::len) > WIDE_LAYER_BOXES
-        {
+        if f.patch.is_some() || !Self::culls_by_kept_boxes(f) || !keeps_member_boxes(n) || !self.wide_layer_fits(n) {
             return None;
         }
-        let key = geom_key(n);
-        let layer = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n))?.node.clone();
+        let (key, raster_ppi) = (geom_key(n), raster_ppi_bits(f.symbols));
+        let layer = self.geom.get(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n) && e.raster_ppi == raster_ppi)?.node.clone();
         self.geom.remove(&key);
         self.frame_bounds_of(f, &layer);
         self.wide_layer_drawn(f, n)
@@ -1512,9 +1573,44 @@ impl Renderer {
     fn node_bounds(&mut self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match self.geom.get(&geom_key(n)) {
             // The entry keeps its node alive, so the address is that node's.
-            Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) => e.bounds,
+            Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) && e.raster_ppi == raster_ppi_bits(symbols) => e.bounds,
             _ => fx::cull_bounds(symbols, n),
         }
+    }
+
+    /// The box `a` is drawn offscreen in: its cull bounds ([`Self::frame_bounds_of`]) grown as
+    /// [`Self::with_widened_strokes`] grows them.
+    pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
+        let bounds = self.frame_bounds_of(f, a);
+        self.with_widened_strokes(f, a, bounds)
+    }
+
+    /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
+    fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
+        let bounds = self.node_bounds(f.symbols, n);
+        self.with_widened_strokes(f, n, bounds)
+    }
+
+    /// `bounds`, the cull bounds of `n`, grown by how far the strokes that frame `f` draws wider
+    /// than their weight can paint past them, less the two output pixels that an offscreen region
+    /// leaves around its box ([`group::area`]). The reach is kept with the cached bounds, unless it
+    /// depends on the document's brushes, inline graphics or 9-slice scaling of character strokes.
+    fn with_widened_strokes(&mut self, f: &Frame, n: &Node, bounds: Option<Rect>) -> Option<Rect> {
+        let b = bounds?;
+        let (key, px) = (geom_key(n), f.px.to_bits());
+        let entry = self.geom.get_mut(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n));
+        let reach = match entry.as_ref().and_then(|e| e.widened).filter(|(at, _)| *at == px) {
+            Some((_, reach)) => reach,
+            None => {
+                let (reach, outside) = crate::changed::widened_past_bounds(f.symbols, n, f.px);
+                if let Some(e) = entry.filter(|_| !outside) {
+                    e.widened = Some((px, reach));
+                }
+                reach
+            }
+        };
+        let past = (reach - f.px * 2.0).max(0.0);
+        Some(b.inflate(past, past))
     }
 
     /// The children of a knockout group ([`Node::knockout_elements`]). Each element first erases
@@ -1522,40 +1618,50 @@ impl Renderer {
     /// object opacity without its opacity mask, or as drawn when its opacity and mask define the
     /// knockout shape), then adds itself: it composites against the group's backdrop instead of
     /// over the elements below it (the art below the group when the group is non-isolated and
-    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]).
+    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]). An element that may
+    /// draw nested knockout groups is drawn once after [`group::MAX_KNOCKOUT_PASSES`] enclosing
+    /// elements drawn in passes ([`Self::knockout_once`]).
     pub(crate) fn draw_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
         if f.reject_patch() {
             return;
         }
         let backdrop = self.backdrop.take();
-        // Apply frame exclusions before neutral containers disappear during flattening.
-        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+        // Apply frame exclusions before neutral containers disappear during flattening. Visit the
+        // elements directly in paint order, without collecting a second list for each draw.
+        fn elements(f: &Frame, children: &[Arc<Node>], draw: &mut impl FnMut(&Arc<Node>)) {
             for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
                 match c.children() {
-                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
-                    _ => out.push(c),
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, draw),
+                    _ => draw(c),
                 }
             }
         }
-        let mut visible = Vec::with_capacity(children.len());
-        elements(f, children, &mut visible);
-        for c in visible {
+        elements(f, children, &mut |c| {
             if self.skipped(f, c) {
-                continue;
+                return;
             }
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
             if f.opts.anti_alias == crate::AntiAlias::None && crate::node_checks::opaque_knockout_fill(c) {
                 self.draw_arc(ctx, f, c);
-                continue;
+                return;
             }
+            // Each pass draws the element, and so every knockout group in it, again. Elements
+            // drawing only plain leaves, type and effects included, cannot multiply the work of
+            // nested groups, and a piece of a mesh-warped image is erased by its outline.
+            let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
+            if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
+                return self.knockout_once(ctx, f, c, backdrop.as_ref());
+            }
+            self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             match &backdrop {
                 Some(b) => self.knockout_over(ctx, f, c, b),
                 None => self.knockout_pass(ctx, f, c, Compose::Plus),
             }
-        }
+            self.knockout_passes -= u32::from(nests);
+        });
         self.backdrop = backdrop;
     }
 

@@ -7,6 +7,18 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
+/// The outer language is back after a nested call and after one that panics.
+#[test]
+fn in_language_puts_the_outer_language_back() {
+    in_language(lang("fr"), || {
+        assert_eq!(in_language(lang("de"), current), lang("de"));
+        assert_eq!(current(), lang("fr"));
+        let unwound = std::panic::catch_unwind(|| in_language(lang("de"), || panic!("the rows failed")));
+        assert!(unwound.is_err());
+        assert_eq!(current(), lang("fr"));
+    });
+}
+
 #[test]
 fn compensation_warning_translates_alone_and_in_an_open_summary() {
     let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
@@ -18,6 +30,39 @@ fn compensation_warning_translates_alone_and_in_an_open_summary() {
     assert_eq!(message_in(&catalog, de, warning), translated);
     assert_eq!(message_in(&catalog, de, &format!("Opened with 1 note: {warning}")), format!("Opened: {translated}"));
     assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
+}
+
+/// A paste's message shows the feature it dropped by the label's exact message row, else its plain
+/// row, or by the unknown feature's message row, and keeps an unknown feature's own name. The same
+/// word in another message's `{first}` is not a label.
+#[test]
+fn a_paste_message_translates_the_feature_it_dropped() {
+    let pasted = crate::sysclip::PASTED_WITH_LOSSES.join("|");
+    let rows = format!(
+        "\tOpacity\tDeckkraft\n\tType\tText\n@msg\tType\tSchrift\n@msgplural\t{pasted}\tOhne {{n}} Merkmal: {{first}}|Ohne {{n}} Merkmale: {{first}}\n\
+         @msg\t{}\tUnbekannt: {{name}}\n@msg\tOpened with 1 note: {{first}}\tOffen: {{first}}",
+        crate::sysclip::UNKNOWN_FEATURE
+    );
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows)], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(catalog.check_all().is_empty());
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    let shown = |n: usize, label: &str| message_in(&catalog, de, &crate::sysclip::pasted_with_losses(n, label));
+    assert_eq!(shown(1, "Opacity"), "Ohne 1 Merkmal: Deckkraft");
+    assert_eq!(shown(2, "Opacity"), "Ohne 2 Merkmale: Deckkraft");
+    assert_eq!(shown(1, "Type"), "Ohne 1 Merkmal: Schrift", "a message row comes before the plain row");
+    assert_eq!(shown(1, "Unknown feature: Type"), "Ohne 1 Merkmal: Unbekannt: Type");
+    assert_eq!(shown(1, "Tables"), "Ohne 1 Merkmal: Tables", "a label with no row stays in English");
+    assert_eq!(message_in(&catalog, de, "Opened with 1 note: Opacity"), "Offen: Opacity");
+}
+
+/// The report lists a label translated only where it is drawn, and the paste message around it.
+#[test]
+fn untranslated_report_checks_the_features_a_paste_drops() {
+    assert!(tl_literals().contains("Merged cells"));
+    let reported = reported_messages();
+    assert!(reported.contains("Pasted without {n} feature: {first}|Pasted without {n} features: {first}"));
+    assert!(reported.contains("Unknown feature: {name}"));
 }
 
 #[test]
@@ -668,7 +713,8 @@ fn language_command_sets_the_preference() {
     }
 }
 
-/// Every `tl!("…")` literal in this crate's sources (test modules aside).
+/// Every `tl!("…")` and `tl_later!("…")` literal in this crate's sources, each file read up to its
+/// first inline test module.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut literals = std::collections::BTreeSet::new();
@@ -683,26 +729,20 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
                 }
             } else if name.ends_with(".rs") && name != "lib.rs" && !name.starts_with("tests") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                // Code up to the first test item; test-only imports (`#[cfg(test)] use …;`) don't end it.
-                let code = text
-                    .match_indices("#[cfg(test)]")
-                    .find(|&(at, m)| {
-                        let item = text[at + m.len()..].trim_start();
-                        let item = ["pub(crate) ", "pub(super) ", "pub "].iter().find_map(|p| item.strip_prefix(p)).unwrap_or(item);
-                        !item.starts_with("use ")
-                    })
-                    .map_or(text.as_str(), |(at, _)| &text[..at]);
-                let mut rest = code;
-                while let Some(at) = rest.find("tl!(\"") {
-                    rest = &rest[at + 5..];
-                    let mut end = 0;
-                    let bytes = rest.as_bytes();
-                    while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
-                        end += 1;
-                    }
-                    let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
-                    if rest.get(end + 1..end + 2) == Some(")") {
-                        literals.insert(lit);
+                let code = without_test_module(&text);
+                for marker in ["tl!(\"", "tl_later!(\""] {
+                    let mut rest = code;
+                    while let Some(at) = rest.find(marker) {
+                        rest = &rest[at + marker.len()..];
+                        let mut end = 0;
+                        let bytes = rest.as_bytes();
+                        while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
+                            end += 1;
+                        }
+                        let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
+                        if rest.get(end + 1..end + 2) == Some(")") {
+                            literals.insert(lit);
+                        }
                     }
                 }
             }
@@ -1164,6 +1204,9 @@ fn dump_source_strings() {
         all.extend(tl_literals());
         all.extend(undo_labels());
         all.extend(undo_scan().templates);
+        all.extend(crate::panels::history::SUBJECT_TEMPLATES.map(String::from));
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        all.extend([one.to_string(), other.to_string()]);
         all.extend(runtime_choice_names().into_iter().map(str::to_string));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
         assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
@@ -1411,8 +1454,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 }
 
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
-/// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
-/// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
+/// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals (both under
+/// "tl! strings"), undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
 /// status and error messages, PostScript error meanings, default swatch names, run-time choice names
 /// and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
@@ -1435,7 +1478,7 @@ fn untranslated_report() {
     let strings = crate::menus::menu_strings();
     assert!(strings.len() > 500, "menu scan found only {} strings", strings.len());
     let literals = tl_literals();
-    assert!(literals.len() > 300, "scan found only {} tl! literals", literals.len());
+    assert!(literals.len() > 300, "scan found only {} tl! and tl_later! literals", literals.len());
     // Undo step names: the recorded names and the Liquify tools' step names (`{} Tool`). A name's
     // row is its plain row or the row of the same name with an ellipsis
     // (`panels::history::step_name`); a template made with `Session::edit_named` needs a plain
@@ -1475,6 +1518,12 @@ fn untranslated_report() {
             effect_ids.iter().filter(|id| !crate::i18n::has_effect_name(lang, id)).map(|id| id.to_string()).collect::<BTreeSet<_>>(),
         );
         add(code, "undo label templates", scan.templates.iter().filter(|t| !has(lang, t)).cloned().collect::<BTreeSet<_>>());
+        // History's step names that name the objects a step acted on (`panels::history::entry_name`).
+        let (one, other) = crate::panels::history::SUBJECT_PLURAL;
+        let plural = format!("{one}|{other}");
+        let subjects = crate::panels::history::SUBJECT_TEMPLATES.into_iter().filter(|t| !has(lang, t)).map(String::from);
+        let subjects = subjects.chain(catalog.get(lang, "@plural", &plural).is_none().then(|| format!("@plural: {plural}")));
+        add(code, "undo step subject templates", subjects.collect::<BTreeSet<_>>());
         let render_site =
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
@@ -1556,13 +1605,16 @@ fn untranslated_report() {
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), and the compensation
-/// warning that arrives in command replies.
+/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
+/// that arrives in command replies, and the templates of a paste that dropped features: its message
+/// and the line for an unknown feature.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages.extend(path_op_messages());
     messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
+    messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
+    messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
     messages
 }
 
@@ -1601,6 +1653,20 @@ fn untranslated_report_checks_the_profile_question_words() {
     let cs = lang("cs");
     assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
     assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
+    let gaps = framework_word_gaps(&catalog, cs);
+    for word in [
+        "The document \u{201c}{name}\u{201d} has an embedded color profile that does not match the current {mode} working space.",
+        "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile.",
+        "Working: {working}",
+        "Use the embedded profile ({profile})",
+        "Convert to the working space ({profile})",
+        "Discard the embedded profile (don't color manage)",
+        "Leave as is (don't color manage)",
+        "Assign working space",
+        "Assign profile:",
+    ] {
+        assert!(!gaps.contains(word), "Czech opening profile prompt leaves {word:?} untranslated");
+    }
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
@@ -2480,7 +2546,7 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d",
+    "three-d", "freehand",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

@@ -346,6 +346,7 @@ fn click(app: &mut VectorcraftApp, label: &str, draw: impl Fn(&mut VectorcraftAp
 
 /// The open dialogs, drawn as the shell draws them, then the app's pump over their answers.
 pub(crate) fn dialogs(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    crate::dialogs::color_picker::follow_owners(app);
     if let Some(host) = app.dialogs() {
         host.with(|h| h.run(ui));
     }
@@ -706,6 +707,32 @@ fn save_as_saves_the_document_that_asked() {
     let paths: Vec<Option<String>> = app.session.documents().iter().map(|d| d.path.clone()).collect();
     assert_eq!(paths, [Some("/art/a.svg".to_string()), None]);
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
+}
+
+/// An engine `document.save` of the document while its Save As panel is open leaves the panel's save
+/// to its answer.
+#[test]
+fn an_engine_save_leaves_an_open_save_as_panel_waiting() {
+    let dir = std::env::temp_dir().join(format!("vc-ui-picks-engine-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let own = dir.join("own.vectorcraft").to_string_lossy().to_string();
+    app.run("document.save", json!({"path": own})).unwrap();
+    asks(&mut app, "file.saveAs");
+    let saved = app.run("document.save", json!({}));
+    picker.answer_saved("/art/a.svg", None);
+    settle(&mut app);
+    let options = find(&app, "svgOptions");
+    if let Some(options) = options {
+        answer_dialog(&mut app, options, &[], true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(saved.as_ref().is_ok_and(|r| r["bytes"].is_u64()), "the engine's save writes the file: {saved:?}");
+    assert!(options.is_some(), "the panel's answer goes on to SVG Options: {}", app.ui.status);
+    assert_eq!(picker.written(), ["/art/a.svg"]);
 }
 
 /// An answer for a document closed meanwhile (here through the engine, as an agent can) is dropped:

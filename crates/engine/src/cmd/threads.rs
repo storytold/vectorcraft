@@ -82,11 +82,16 @@ fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
-fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
+pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
     match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
     }
+}
+
+/// Whether the object `id` can be a frame of a thread.
+pub(crate) fn is_frame(d: &Document, id: NodeId) -> bool {
+    text_of(d, id).is_some()
 }
 
 #[cfg(test)]
@@ -138,6 +143,16 @@ fn continued_marks(frames: &[&TextObject]) -> Vec<bool> {
     vectorcraft_text::thread::continued(frames)
 }
 
+/// Is a node of `thread` in `doc` not the same node as in `before` (changed, added or removed)?
+/// [`reflow`] flows such a thread again.
+pub(crate) fn frames_changed(before: &Document, doc: &Document, thread: &[NodeId]) -> bool {
+    thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
+        (Some(a), Some(b)) => !std::ptr::eq(a, b),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
 /// frame that is now point type leaves its thread with the text it holds.
@@ -159,12 +174,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         .collect();
     let mut kept = vec![];
     for (thread, lost) in threads {
-        let changed = lost
-            || thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
-                (Some(a), Some(b)) => !std::ptr::eq(a, b),
-                (None, None) => false,
-                _ => true,
-            });
+        let changed = lost || frames_changed(before, doc, &thread);
         // When no frame changed, the thread keeps its area-type frames and their text is not copied.
         if !changed {
             let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();
@@ -1075,6 +1085,38 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.xf = xf;
     refresh_bounds(&mut t);
     t
+}
+
+/// Makes each of `threads` exactly one thread, in its order, as `document.patch` does: the threads
+/// its frames were in lose them, and one left with fewer than two frames is no thread; a list of
+/// one frame takes it out of its thread. Every frame must be area type or type on a path, in one list at most. The
+/// stories of the threads this changes flow again ([`reflow`]).
+pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
+    let mut listed = std::collections::HashSet::new();
+    for id in threads.iter().flatten() {
+        if text_of(d, *id).is_none() {
+            return Err(format!("{} can't be threaded: only area type and type on a path can", id.0));
+        }
+        if !listed.insert(*id) {
+            return Err(format!("{} is in more than one thread", id.0));
+        }
+    }
+    let changed: Vec<NodeId> = d.text_threads.iter().filter(|t| t.iter().any(|id| listed.contains(id))).flatten().copied().collect();
+    for thread in &mut d.text_threads {
+        thread.retain(|id| !listed.contains(id));
+    }
+    d.text_threads.extend(threads.iter().filter(|t| t.len() >= 2).cloned());
+    d.text_threads.retain(|t| t.len() >= 2);
+    for id in changed.iter().chain(threads.iter().flatten()) {
+        // A frame no longer in a thread starts its own story, as a released one does:
+        if !d.text_threads.iter().any(|t| t.contains(id))
+            && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.first_para_continues = false;
+        }
+        touch(d, *id);
+    }
+    Ok(())
 }
 
 /// Give a node a fresh allocation so [`reflow`] sees its thread as changed.

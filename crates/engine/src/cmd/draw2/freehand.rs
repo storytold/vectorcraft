@@ -1,6 +1,6 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    stroke_paint, subpath_len, target_paths, within_input_bound,
+    smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
 };
 use super::{
     Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
@@ -527,7 +527,7 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
     }
@@ -548,7 +548,7 @@ fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
             st.start_arrow = None;
             st.end_arrow = None;
             st.brush = None;
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
     }
 }
@@ -922,6 +922,9 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
 pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.blob";
     let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
     let size = ranged(p, "size", 10.0, SIZES, C)?;
     let angle = number_or(p, "angle", 0.0, C)?;
     if !(-180.0..=180.0).contains(&angle) {
@@ -957,7 +960,14 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         samples.clone()
     };
-    let pressure = size_profile(p, &mapped_samples, C)?;
+    let mut pressure = size_profile(p, &mapped_samples, C)?;
+    if p.get("sizeMode").and_then(Value::as_str) == Some("pressure")
+        && let Some(fidelity) = fidelity
+        && let Some((profile, _)) = &mut pressure
+        && let Some(smoothed) = smooth_blob_pressure(&samples, &mapped_samples, fidelity)
+    {
+        *profile = smoothed;
+    }
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
     // The widest the brush gets: the area merges look in.

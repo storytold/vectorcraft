@@ -5,10 +5,11 @@ use std::borrow::Cow;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::drawn::BrushArt;
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
 use crate::util::{flag, num, text};
@@ -304,6 +305,24 @@ impl Rasterize {
     /// Rasterize with anti-aliasing off and image pixels at least a raster pixel wide.
     /// `source_anti_alias` says whether the source was drawn with smooth edges.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, self.color_model);
+    }
+
+    /// Resample coverage on the Bitmap grid while retaining the input alpha for the live cutoff.
+    pub fn apply_bitmap_coverage(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, RasterColorModel::Document);
+    }
+
+    /// Sample the image on this Rasterize grid and convert the result to the requested color model.
+    fn apply_in_model(
+        &self,
+        data: &mut [u8],
+        (w, h): (usize, usize),
+        space: &PixelSpace,
+        bounds: Rect,
+        source_anti_alias: bool,
+        color_model: RasterColorModel,
+    ) {
         let cell = self.cell(space.line);
         let (px, rest) = data.as_chunks_mut::<4>();
         if w == 0 || h == 0 || !rest.is_empty() || w.checked_mul(h) != Some(px.len()) || !(cell.is_finite() && cell > 0.0 && space.px > 0.0) {
@@ -402,14 +421,14 @@ impl Rasterize {
             let shared = |v: [u8; 4]| if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };
             if !self.white {
                 *p = match made {
-                    Some(v) => shared(self.color_model.convert_pixel(v, false, false)),
+                    Some(v) => shared(color_model.convert_pixel(v, false, false)),
                     // Only anti-aliased art includes image-edge coverage before the Bitmap cutoff.
                     None if wide == 1.0 && share < 1.0 && self.color_model == RasterColorModel::Bitmap => {
                         let v = if source_anti_alias { p.map(|c| (f64::from(c) / share).round().min(255.0) as u8) } else { *p };
-                        shared(self.color_model.convert_pixel(v, false, false))
+                        shared(color_model.convert_pixel(v, false, false))
                     }
                     // A raster pixel wider than the image's shows the share of it that is black.
-                    None => self.color_model.convert_pixel(*p, false, wide < 1.0),
+                    None => color_model.convert_pixel(*p, false, wide < 1.0),
                 };
                 continue;
             }
@@ -419,7 +438,7 @@ impl Rasterize {
             // White goes under the art first, over the image's share of the pixel, then the color
             // model applies, as in Object › Rasterize.
             let under = ((255.0 * share).round() as u8).saturating_sub(p[3]);
-            *p = self.color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
+            *p = color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
         }
     }
 }
@@ -493,6 +512,36 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
             })
         })
         .collect()
+}
+
+/// Has `n`, or a fill or stroke of it, a visible raster effect?
+pub fn has_raster_effects(n: &Node) -> bool {
+    let raster = |effects: &[Effect]| effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
+    raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
+}
+
+/// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
+/// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
+/// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
+/// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
+/// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
+/// effects. What is looked at comes off `left`, as in [`crate::art_draws`].
+pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
+    let draw = |effects: &[Effect], drawn: bool| {
+        if drawn {
+            return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
+        }
+        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+    };
+    let mut item_draws = |i: &AppearanceItem| {
+        // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
+        // whatever their paint.
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return i.opacity() > 0.0 && draw(i.effects(), drawn);
+        }
+        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
+    };
+    draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }
 
 /// `effects` with each raster effect following the visible Transform effects listed after it

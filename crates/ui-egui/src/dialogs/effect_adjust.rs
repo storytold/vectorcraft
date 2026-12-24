@@ -4,6 +4,7 @@
 
 use craft::imaging::ui::adjust::{AdjustField, AdjustSliders, AdjustTrack};
 use craft::imaging::ui::{Curve, CurveEditor};
+use craft::theme::Srgba;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
@@ -13,13 +14,12 @@ use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
 use egui::{Color32, Response, Ui};
 use serde_json::Value;
-use vectorcraft_color::Color;
+use vectorcraft_color::hsb_to_rgb;
 use vectorcraft_effects::addons::duotone::tone_curve_points;
 use vectorcraft_effects::{curve_at, curve_points, default_params};
 
 // PLAN: assumed `EffectCx` is declared in `effect_params.rs` (ef.C3, effects-w4).
 use super::effect_params::{EffectCx, own_choices};
-use crate::panels::c32;
 
 /// A slider of a colour adjustment dialog: (effect, field, label, range, rail colour at 0..1).
 type Slider = (&'static str, &'static str, &'static str, (f64, f64), fn(f32) -> Color32);
@@ -28,7 +28,8 @@ type Slider = (&'static str, &'static str, &'static str, (f64, f64), fn(f32) -> 
 const RAIL_STOPS: usize = 13;
 
 fn rgb(r: f32, g: f32, b: f32) -> Color32 {
-    c32(&Color::rgb(r, g, b))
+    // Adjustment rails describe display RGB, independent of the document's working profile.
+    Color32::from(Srgba::rgb(r, g, b))
 }
 
 fn grey_rail(x: f32) -> Color32 {
@@ -36,11 +37,13 @@ fn grey_rail(x: f32) -> Color32 {
 }
 
 fn hue_rail(x: f32) -> Color32 {
-    c32(&Color::from_hsb(((x - 0.5) * 360.0).rem_euclid(360.0), 0.8, 0.9))
+    let [r, g, b] = hsb_to_rgb([((x - 0.5) * 360.0).rem_euclid(360.0), 0.8, 0.9]);
+    rgb(r, g, b)
 }
 
 fn saturation_rail(x: f32) -> Color32 {
-    c32(&Color::from_hsb(0.0, x, 0.9))
+    let [r, g, b] = hsb_to_rgb([0.0, x, 0.9]);
+    rgb(r, g, b)
 }
 
 fn temperature_rail(x: f32) -> Color32 {
@@ -66,6 +69,27 @@ const SLIDERS: [Slider; 12] = [
     ("adjust.temperatureTint", "tint", "Tint", (-100.0, 100.0), tint_rail),
 ];
 
+/// The parameter key of the custom row that draws the adjustment slider table.
+pub(super) const SLIDERS_ROW: &str = "sliders";
+
+/// The parameter key of the curve row of Curves.
+pub(super) const CURVE_ROW: &str = "points";
+
+/// The labels of the settings [`curve_body`] draws, in the current language.
+pub(super) fn curve_labels() -> [&'static str; 2] {
+    [tl!("Curve"), tl!("Points")]
+}
+
+/// The slider definitions drawn for `effect`.
+fn sliders(effect: &str) -> impl Iterator<Item = &'static Slider> {
+    SLIDERS.iter().filter(move |s| s.0 == effect)
+}
+
+/// The labels drawn inside the adjustment slider row, in the current language.
+pub(super) fn slider_labels(effect: &str) -> impl Iterator<Item = &'static str> {
+    sliders(effect).map(|&(_, _, label, _, _)| tl!(label))
+}
+
 /// The value under `key` as JSON, in whatever form the dialog stored it: the one reader of the rows
 /// that keep structured values (tones, corners, curve points).
 pub(super) fn json_value(fields: &DialogFields, key: &str) -> Option<Value> {
@@ -77,9 +101,7 @@ pub(super) fn json_value(fields: &DialogFields, key: &str) -> Option<Value> {
 pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let effect = cx.id.as_str();
     let defaults = default_params(effect).unwrap_or_default();
-    let table: Vec<AdjustField> = SLIDERS
-        .iter()
-        .filter(|s| s.0 == effect)
+    let table: Vec<AdjustField> = sliders(effect)
         .map(|&(_, key, label, (min, max), rail)| {
             let stops = (0..RAIL_STOPS).map(|k| DataColor::new(rail(k as f32 / (RAIL_STOPS - 1) as f32))).collect();
             AdjustField::new(key, tl!(label), min..=max, defaults.get(key).and_then(Value::as_f64).unwrap_or(min)).track(AdjustTrack::Colors(stops))
@@ -98,8 +120,8 @@ pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
             .collect();
         rows.push(Param::new("channel", tl!("Channel"), ParamKind::choice(options, None)));
     }
-    if fields.contains("points") {
-        rows.push(curve_row(255, "points"));
+    if fields.contains(CURVE_ROW) {
+        rows.push(curve_row(255, CURVE_ROW));
     }
     if fields.contains("color") {
         rows.push(Param::new("color", tl!("Color"), ParamKind::color(None)));
@@ -117,7 +139,7 @@ pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 
 /// The slider table as one row over the `table`'s keys, which it reads and writes as numbers.
 fn sliders_row(table: Vec<AdjustField>) -> Param {
-    Param::custom("sliders", tl!("Adjustments"), move |ui, fields, _| {
+    Param::custom(SLIDERS_ROW, tl!("Adjustments"), move |ui, fields, _| {
         let values: Vec<f64> = table.iter().map(|f| fields.number(f.key).unwrap_or(f.default)).collect();
         let edit = AdjustSliders::new(tl!("Adjustments"), &table, Bind::given(values)).show(ui);
         if let Some(now) = edit.events.landed() {
@@ -195,6 +217,23 @@ mod tests {
     use craft::ui::testing::Fixture;
     use egui::{Key, Modifiers};
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn display_rails_keep_their_srgb_colors_in_wide_working_spaces() {
+        use vectorcraft_color::cms;
+
+        let samples = || {
+            SLIDERS.iter().map(|slider| (0..RAIL_STOPS).map(|k| slider.4(k as f32 / (RAIL_STOPS - 1) as f32)).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let in_space = |profile: &str| {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), samples)
+        };
+        let srgb = in_space(cms::SRGB);
+        assert_eq!(srgb[2][6], Color32::from_rgb(230, 46, 46), "the hue rail shows the adjustment's red midpoint");
+        assert_eq!(in_space(cms::PROPHOTO_RGB), srgb);
+        assert_eq!(in_space(cms::DISPLAY_P3), srgb);
+    }
 
     #[test]
     fn graph_escape_restores_the_curve_during_a_held_drag() {

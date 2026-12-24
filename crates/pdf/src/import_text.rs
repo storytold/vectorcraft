@@ -16,8 +16,12 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{CharStyle, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun,
+};
 use vectorcraft_text::TextLayout;
+
+use crate::import_syllables;
 
 /// One glyph's placement: its baseline origin, advance direction, size and horizontal scale.
 #[derive(Clone, Copy, Debug)]
@@ -84,8 +88,8 @@ pub(crate) struct Upright {
     pub top: Point,
 }
 
-/// A stroke on type: its paint and width, and the cap, join and miter limit the file strokes the
-/// glyphs with (#7741).
+/// A stroke on type: its paint and width, and the cap, join, miter limit and dashes the file
+/// strokes the glyphs with (#7741).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TypeStroke {
     pub paint: Paint,
@@ -93,6 +97,8 @@ pub(crate) struct TypeStroke {
     pub cap: LineCap,
     pub join: LineJoin,
     pub miter_limit: f64,
+    /// `None`: a solid stroke.
+    pub dash: Option<Dash>,
 }
 
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
@@ -133,9 +139,9 @@ impl Look {
 
     fn style(&self) -> CharStyle {
         let default = CharStyle::default();
-        let (stroke, stroke_width, stroke_cap, stroke_join, stroke_miter_limit) = match self.stroke.clone() {
-            Some(s) => (s.paint, s.width, s.cap, s.join, s.miter_limit),
-            None => (Paint::None, 0.0, default.stroke_cap, default.stroke_join, default.stroke_miter_limit),
+        let (stroke, stroke_width, stroke_cap, stroke_join, stroke_miter_limit, stroke_dash) = match self.stroke.clone() {
+            Some(s) => (s.paint, s.width, s.cap, s.join, s.miter_limit, s.dash),
+            None => (Paint::None, 0.0, default.stroke_cap, default.stroke_join, default.stroke_miter_limit, None),
         };
         CharStyle {
             font_family: self.family.clone(),
@@ -149,6 +155,7 @@ impl Look {
             stroke_cap,
             stroke_join,
             stroke_miter_limit,
+            stroke_dash,
             overprint_fill: self.overprint_fill,
             overprint_stroke: self.overprint_stroke,
             ..default
@@ -234,6 +241,13 @@ pub(crate) struct TextLine {
     /// glyph has its glyph's [`Slot`]; a space read from a gap and the other characters of a
     /// glyph of several have none.
     slots: Vec<Option<Slot>>,
+    /// Original ToUnicode text of a retained horizontal ligature, keyed by its glyph index.
+    file_glyph_text: HashMap<usize, String>,
+    /// Where the last ActualText replacement added to the line starts in [`slots`](Self::slots)
+    /// ([`place_actual`](Self::place_actual)).
+    actual_slot: Option<usize>,
+    /// First painted matches whose provisional slots came from blank or invisible glyphs.
+    actual_starts: Vec<(usize, usize)>,
     /// Per character: authored logical order must survive visual-to-logical reconstruction.
     authored: Vec<bool>,
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
@@ -278,14 +292,17 @@ pub(crate) struct TextLine {
     pub has_type3: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
+    /// At least one glyph has both a paint operation and an outline.
+    pub has_painted_ink: bool,
 }
 
-/// Where the file put a glyph: the glyph's index in the line, and its advance in the file's font
-/// (points) when it shows one character (`None` for a ligature's several).
+/// Where the file put a glyph and how many characters it shows. `advance` is the advance in
+/// points for a single mapped horizontal character.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     glyph: usize,
     advance: Option<f64>,
+    characters: usize,
 }
 
 /// A glyph filled without a stroke: its font and placement, and where its text is in the line's
@@ -379,6 +396,9 @@ pub(crate) struct LineFacts {
     /// Set in a font the file carries for a family that isn't available: what its spacing is
     /// measured from, to measure it again once that font is kept ([`keep_file_fonts`]).
     pub respace: Option<Box<Spacing>>,
+    /// Horizontal point type in an available font with a character that may be drawn out of reading
+    /// order: what its spacing is measured from, for [`in_reading_order`].
+    pub as_drawn: Option<Box<Spacing>>,
 }
 
 /// The most a glyph on a curve turns from the one before it (about 20°).
@@ -399,6 +419,9 @@ impl TextLine {
             last_start: 0,
             text_bytes: 0,
             slots: vec![],
+            file_glyph_text: HashMap::new(),
+            actual_slot: None,
+            actual_starts: vec![],
             authored: vec![],
             filled: vec![],
             stroked: 0,
@@ -415,13 +438,59 @@ impl TextLine {
             file_font: false,
             has_type3: false,
             file_conflict: false,
+            has_painted_ink: false,
         }
+    }
+
+    /// The glyph just added draws the character at `index` (counted in characters) of the last
+    /// ActualText replacement added to the line: that character is placed where the file put the
+    /// glyph, as a mapped glyph's is, so spacing within the span (a `TJ` adjustment) is kept. Only
+    /// horizontal type places its characters one by one: on a vertical line, which records no
+    /// replacement start, this does nothing. The first match replaces the provisional slot if a
+    /// blank or invisible glyph took the replacement before the first painted character.
+    pub fn place_actual(&mut self, index: usize) {
+        let (Some(start), Some(glyph)) = (self.actual_slot, self.baseline.len().checked_sub(1)) else { return };
+        let Some(i) = start.checked_add(index) else { return };
+        match self.slots.get_mut(i) {
+            Some(slot @ None) => *slot = Some(Slot { glyph, advance: None, characters: 1 }),
+            Some(Some(slot)) if slot.glyph != glyph => self.actual_starts.push((i, glyph)),
+            _ => {}
+        }
+    }
+
+    /// Use the first painted glyph's position on a straight line and return the advance before it.
+    fn apply_actual_starts(&mut self) -> f64 {
+        let mut advance = 0.0;
+        for (index, glyph) in std::mem::take(&mut self.actual_starts) {
+            if let Some(Some(slot)) = self.slots.get_mut(index) {
+                if index == 0
+                    && let (Some(before), Some(after)) = (self.baseline.get(slot.glyph), self.baseline.get(glyph))
+                {
+                    advance = (*after - *before).dot(self.at.dir);
+                }
+                slot.glyph = glyph;
+            }
+        }
+        advance
     }
 
     /// Horizontal type whose characters are all read glyph by glyph from the font's mappings (none
     /// from the file's own ActualText).
     pub fn mapped(&self) -> bool {
-        self.upright.is_none() && !self.column && !self.authored.contains(&true)
+        self.upright.is_none() && !self.column && !self.has_actual_text()
+    }
+
+    pub fn remember_file_glyph_text(&mut self, text: String) {
+        if text.chars().nth(1).is_some()
+            && let Some(glyph) = self.baseline.len().checked_sub(1)
+        {
+            self.file_glyph_text.insert(glyph, text);
+        }
+    }
+
+    /// Whether the line holds replacement characters from an ActualText span.
+    pub fn has_actual_text(&self) -> bool {
+        self.authored.contains(&true)
     }
 
     /// The paint the last glyph is filled with.
@@ -444,6 +513,8 @@ impl TextLine {
             self.at = at;
             self.opacity = opacity;
             self.runs.clear();
+            self.baseline.clear();
+            self.slots.clear();
             self.filled.clear();
             self.stroked = 0;
             self.column = false;
@@ -453,8 +524,7 @@ impl TextLine {
         let Some((last, _, run)) = self.runs.last_mut() else {
             self.runs.push((look.clone(), 0.0, text.to_string()));
             self.last_start = 0;
-            self.record_filled(look, at, content);
-            self.authored.extend(text.chars().map(|_| content.authored()));
+            self.record_upright_glyph(look, at, content);
             (self.upright, self.next, self.last, self.last_at) = (Some(upright), at.origin + down * at.size, at.origin, at);
             self.last_closed = false;
             return true;
@@ -479,6 +549,7 @@ impl TextLine {
         // out (the tracking set in `finish` keeps narrower gaps).
         if !matches!(content, TextContent::Pen) && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
+            self.slots.push(None);
             self.authored.push(false);
         }
         if last.takes(look)
@@ -491,13 +562,26 @@ impl TextLine {
             self.runs.push((look.clone(), 0.0, text.to_string()));
             self.last_start = 0;
         }
-        self.record_filled(look, at, content);
-        self.authored.extend(text.chars().map(|_| content.authored()));
+        self.record_upright_glyph(look, at, content);
         self.next = at.origin + down * at.size;
         self.last = at.origin;
         self.last_at = at;
         self.last_closed = false;
         true
+    }
+
+    /// Records an upright glyph and the characters it represents in the column.
+    fn record_upright_glyph(&mut self, look: &Look, at: Placement, content: TextContent<'_>) {
+        self.record_filled(look, at, content);
+        let glyph = self.baseline.len();
+        self.baseline.push(at.origin);
+        let characters = content.text().chars().count();
+        if characters != 0 {
+            let slot = (!content.authored()).then_some(Slot { glyph, advance: None, characters });
+            self.slots.push(slot);
+            self.slots.extend(std::iter::repeat_n(None, characters - 1));
+            self.authored.extend(std::iter::repeat_n(content.authored(), characters));
+        }
     }
 
     /// Add glyph `text` drawn with `look` at `at` (advancing `advance` points) at `opacity` if
@@ -596,9 +680,13 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
-            let one = text.chars().count() == 1 && !content.authored();
-            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance) }));
-            self.slots.extend(text.chars().skip(1).map(|_| None));
+            if matches!(content, TextContent::Actual(_)) {
+                self.actual_slot = Some(self.slots.len());
+            }
+            let characters = text.chars().count();
+            let one = characters == 1 && !content.authored();
+            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance), characters: if content.authored() { 1 } else { characters } }));
+            self.slots.extend(std::iter::repeat_n(None, characters.saturating_sub(1)));
             self.authored.extend(text.chars().map(|_| content.authored()));
         }
         // Pen-only glyphs retain a baseline but no character slot: later text still points
@@ -672,9 +760,10 @@ impl TextLine {
         Some(bp)
     }
 
-    /// A stroke (`stroke`: paint, width, cap, join and miter limit) over glyph `text` drawn at
-    /// `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled (fill
-    /// and stroke rendering): that glyph is stroked. `false`: no glyph on the line was filled so.
+    /// A stroke (`stroke`: paint, width, cap, join, miter limit and dashes) over glyph `text`
+    /// drawn at `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled
+    /// (fill and stroke rendering): that glyph is stroked. `false`: no glyph on the line was
+    /// filled so.
     ///
     /// The reader fills all the glyphs a text-showing operator (`Tj`, `TJ`, `'`, `"`) draws
     /// before it strokes them (#8015), or fills and strokes glyph by glyph: either way each
@@ -923,6 +1012,7 @@ impl TextLine {
         let mut facts = LineFacts { ink: std::mem::take(&mut self.ink), ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
+        let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
         facts.wraps = path.is_none() && self.upright.is_none() && self.runs.last().is_some_and(|(.., t)| t.ends_with(' '));
         if !self.authored.last().copied().unwrap_or(false)
             && let Some((.., last)) = self.runs.last_mut()
@@ -1022,11 +1112,12 @@ impl TextLine {
         gaps.extend(self.drawn_spaces.iter().map(|&(b, width)| (b + spaces.iter().filter(|s| s.0 < b).count(), width)));
         gaps.sort_by_key(|&(b, _)| b);
         if self.upright.is_none() {
-            to_logical(&mut t, &self.authored);
+            to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots), &self.file_glyph_text);
         }
         let angle = self.at.dir.atan2();
+        let origin = self.at.origin + self.at.dir * actual_advance;
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
-        t.xf = Affine::translate(self.at.origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
+        t.xf = Affine::translate(origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
         // How far along the line the file put each glyph: along the path through them (one curve
         // each), or along the baseline from the line's origin.
         let along: Vec<f64> = match &path {
@@ -1037,7 +1128,10 @@ impl TextLine {
                 }))
                 .take(self.baseline.len())
                 .collect(),
-            None => self.baseline.iter().map(|p| (*p - self.at.origin).dot(self.at.dir)).collect(),
+            None => {
+                let direction = if self.upright.is_some() { -self.at.up() } else { self.at.dir };
+                self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect()
+            }
         };
         // Evenly spaced type on a path keeps its length along the path: the path runs through the
         // glyphs' origins, one curve each, to the end of the last glyph.
@@ -1055,7 +1149,7 @@ impl TextLine {
         };
         // A horizontal line is measured to its last glyph that isn't a space (the spaces after it
         // were dropped), a column to the end of its last glyph.
-        let length = (if t.vertical { self.next } else { self.visible } - self.at.origin).dot(start);
+        let length = (if t.vertical { self.next } else { self.visible } - origin).dot(start);
         if path.is_none() && !t.vertical {
             facts.length = length;
         }
@@ -1071,21 +1165,84 @@ impl TextLine {
         let s = Spacing {
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
-            // Glyph by glyph only in horizontal type in the file's order.
-            along: (self.upright.is_none() && t.para.direction.is_none()).then_some(along),
+            along: t.para.direction.is_none().then_some(along),
             slant: if path.is_some() { 0.0 } else { self.at.slant },
             size: self.at.size,
             length: path_length.unwrap_or(length),
             gaps,
+            syllables: false,
         };
         space_line(&mut t, &s);
         // Set in a font the file carries for a family that isn't available: spaced again once that
         // font is kept with the document ([`keep_file_fonts`]).
         if self.file_font {
             facts.respace = Some(Box::new(s));
+        } else if path.is_none() && !t.vertical && s.along.is_some() && import_syllables::may_move(&t.plain_text()) {
+            facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
     }
+}
+
+/// Type `t`, spaced from `s` with its characters in the order the file draws them, with the
+/// characters of each syllable in reading order ([`import_syllables::reading_order`]) and each
+/// syllable where the file put it. `None` when there is no certain other order, or when a syllable
+/// to reorder is drawn in more than one look.
+pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObject> {
+    let (chars, runs): (Vec<char>, Vec<usize>) =
+        s.runs.iter().enumerate().flat_map(|(run, r)| r.text.chars().map(move |c| (c, run)).collect::<Vec<_>>()).unzip();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let glyphs: Vec<usize> = s.slots.iter().map(|slot| slot.map_or(0, |slot| slot.characters)).collect();
+    let read = import_syllables::reading_order(&chars, &glyphs)?;
+    for moved in read.moved {
+        if !runs.get(moved.clone())?.windows(2).all(|w| w[0] == w[1]) {
+            return None;
+        }
+        // The syllable stands where its leftmost glyph does.
+        let slots = s.slots.get_mut(moved)?;
+        let leftmost = slots.first().copied().flatten().map(|slot| Slot { advance: None, characters: slots.len(), ..slot });
+        slots.fill(None);
+        if let Some(first) = slots.first_mut() {
+            *first = leftmost;
+        }
+    }
+    for run in &mut s.runs {
+        run.text.clear();
+    }
+    let mut slots = Vec::with_capacity(s.slots.len());
+    // The bytes read so far, and how many fewer the text takes than it did as drawn.
+    let (mut bytes, mut fewer) = (0, 0);
+    let mut gaps = s.gaps.iter_mut().map(|(at, _)| at).peekable();
+    for (i, slot) in read.order.into_iter().zip(&s.slots) {
+        while let Some(at) = gaps.next_if(|at| **at < bytes) {
+            *at = at.saturating_sub(fewer);
+        }
+        let c = *chars.get(i)?;
+        bytes += c.len_utf8();
+        let text = &mut s.runs.get_mut(*runs.get(i)?)?.text;
+        // The two parts of a vowel sign are written as the one character for it.
+        if slot.is_none()
+            && let Some(left) = text.chars().next_back()
+            && let Some(whole) = import_syllables::whole_vowel(left, c)
+        {
+            text.pop();
+            text.push(whole);
+            fewer += left.len_utf8() + c.len_utf8() - whole.len_utf8();
+            continue;
+        }
+        text.push(c);
+        slots.push(*slot);
+    }
+    for at in gaps {
+        *at = at.saturating_sub(fewer);
+    }
+    s.slots = slots;
+    s.syllables = true;
+    let mut t = t.clone();
+    space_line(&mut t, &s);
+    Some(t)
 }
 
 /// What a line's spacing is measured from: where the file put its glyphs. Kept with a line set in
@@ -1097,8 +1254,8 @@ pub(crate) struct Spacing {
     runs: Vec<TextRun>,
     /// Where the file put each character ([`TextLine::slots`]).
     slots: Vec<Option<Slot>>,
-    /// How far along the line (or its path) the file put each glyph (points); `None` when the
-    /// glyphs aren't placed one by one (vertical type, type in visual order).
+    /// How far along the line, column, or path the file put each glyph. Reordered text has no
+    /// per-glyph positions.
     along: Option<Vec<f64>>,
     /// The type's slant ([`Placement::slant`]; 0 on a path).
     slant: f64,
@@ -1108,37 +1265,149 @@ pub(crate) struct Spacing {
     length: f64,
     /// The spaces read from gaps or drawn between glyphs: byte offset, width (points).
     gaps: Vec<(usize, f64)>,
+    /// The characters of some syllables are not in the order the file draws them, and each of those
+    /// syllables has one slot, at its first character ([`in_reading_order`]).
+    syllables: bool,
 }
 
 /// Space `t` (whose runs are `s`'s, unspaced) as the file did ([`Spacing`]): each glyph where the
 /// file put it (#722) with the kerning (the font's, or none) and tracking (one value for the line,
-/// or each character its own) that place them there ([`place_each`]); else tracking that makes
-/// the line as long as in the file (the PDF placed each glyph, the layout sets them by their
-/// advances), spread over the gaps between characters (tracking follows each character, the last
-/// one's past the end of the line). Its bounds are laid out too.
+/// or each character its own) that place them there ([`place_each`], or [`place_syllables`] for a
+/// line whose syllables are put in reading order); else tracking that makes the line as long as in
+/// the file (the PDF placed each glyph, the layout sets them by their advances), spread over the
+/// gaps between characters or shaped vertical clusters. Its bounds are laid out too.
 fn space_line(t: &mut TextObject, s: &Spacing) {
     let db = vectorcraft_text::FontDb::global();
     t.runs = s.runs.clone();
     let on_path = !matches!(t.kind, TextKind::Point);
     // Measured as point type: type on a path stops at the path's end, which tracking moves.
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
-    let placed = s.along.as_ref().and_then(|along| place_each(&point(t), &s.slots, along, s.slant, s.size));
-    if let Some((runs, laid)) = placed {
+    // The slots also follow reordered text, even when its spacing is measured for the whole line.
+    if t.file_fonts.is_some()
+        && let Some(runs) = drawn_ligatures(&point(t), &s.slots)
+    {
+        t.runs = runs;
+    }
+    let place = |along: &Vec<f64>| {
+        if s.syllables { place_syllables(&point(t), s, along) } else { place_each(&point(t), &s.slots, along, s.slant, s.size) }
+    };
+    if !t.vertical
+        && let Some((runs, laid)) = s.along.as_ref().and_then(place)
+    {
         t.runs = runs;
         t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { laid.bounds });
         return;
     }
     let laid = vectorcraft_text::layout(db, &point(t));
+    if t.vertical
+        && t.file_fonts.is_some()
+        && let Some((runs, placed)) = place_vertical_file_glyphs(t, s, &laid)
+    {
+        t.runs = runs;
+        t.cached_bounds = Some(placed.bounds);
+        return;
+    }
     let natural: f64 = laid.glyphs.iter().map(|g| g.advance).sum();
-    let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
+    // A retained vertical ligature takes one tracking step for its entire cluster.
+    let positions = if t.vertical && t.file_fonts.is_some() {
+        laid.glyphs.chunk_by(|a, b| a.byte == b.byte).count()
+    } else {
+        t.runs.iter().map(|r| r.text.chars().count()).sum()
+    };
     let mut bounds = (!on_path).then_some(laid.bounds);
-    if chars > 1 && s.length.is_finite() && (s.length - natural).abs() > s.size * 0.01 {
-        let (tracking, spaces) = spacing(&laid, &s.gaps, s.length - natural, chars, s.size, spacing_em(t, s.size));
+    if positions > 1 && s.length.is_finite() && (s.length - natural).abs() > s.size * 0.01 {
+        let (tracking, spaces) = spacing(&laid, &s.gaps, s.length - natural, positions, s.size, spacing_em(t, s.size));
         t.runs = tracked(std::mem::take(&mut t.runs), tracking, &spaces);
         // Tracked: laid out again for its bounds.
         bounds = None;
     }
     t.cached_bounds = Some(bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds));
+}
+
+/// The runs of horizontal type `t` that put each shaped cluster with a slot at its first character
+/// where the file did, `along` the line, and their layout. The characters of a cluster share one
+/// tracking, so the cluster stays whole. `None` when the clusters can't be placed so.
+fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<TextRun>, TextLayout)> {
+    let db = vectorcraft_text::FontDb::global();
+    let chars: Vec<usize> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let shifts: Vec<f64> = t.runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.baseline_shift)).collect();
+    // Each cluster's characters, advance, and place along the line if it has one.
+    let mut clusters: Vec<(std::ops::Range<usize>, f64, Option<f64>)> = vec![];
+    for glyphs in vectorcraft_text::layout(db, t).glyphs.chunk_by(|a, b| a.byte == b.byte) {
+        let first = glyphs.first()?;
+        let start = chars.binary_search(&first.byte).ok()?;
+        let end = chars.partition_point(|&byte| byte < first.byte + first.len);
+        let want = match s.slots.get(start)? {
+            Some(slot) => Some(*along.get(slot.glyph)? - s.slant * shifts.get(start)?),
+            None => None,
+        };
+        clusters.push((start..end, glyphs.iter().map(|g| g.advance).sum(), want));
+    }
+    // The spacing most clusters take after them; a file's rounded widths add none.
+    let steps = clusters.windows(2).filter_map(|w| Some(w[1].2? - w[0].2? - w[0].1)).collect();
+    let line = median(steps).filter(|step| step.abs() > s.size * 0.002).unwrap_or(0.0);
+    let mut own = vec![line; chars.len()];
+    let mut pen = 0.0;
+    let mut before = None;
+    for (cluster, advance, want) in &clusters {
+        if let (Some(want), Some(before)) = (want, before.replace(cluster.clone())) {
+            let off = want - pen;
+            if !off.is_finite() {
+                return None;
+            }
+            if off.abs() > s.size * 0.01 {
+                own.get_mut(before)?.fill(line + off);
+                pen = *want;
+            }
+        }
+        pen += advance + line;
+    }
+    let probe = TextObject { runs: restyled(t, None, &own), ..t.clone() };
+    let placed = vectorcraft_text::layout(db, &probe);
+    let got = pens(&placed, &chars);
+    let ok = clusters.iter().all(|(cluster, _, want)| {
+        want.is_none_or(|want| got.get(cluster.start).copied().flatten().is_some_and(|(pen, _)| (pen - want).abs() <= s.size * 0.02))
+    });
+    ok.then_some((probe.runs, placed))
+}
+
+/// Restores the recorded origins of a retained vertical line whose glyph clusters match its slots.
+fn place_vertical_file_glyphs(t: &TextObject, s: &Spacing, laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
+    let along = s.along.as_ref()?;
+    let chars: Vec<_> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
+        let start = chars.binary_search(&glyphs[0].byte).ok()?;
+        let slot = s.slots[start]?;
+        let target = *along.get(slot.glyph)?;
+        let advance = glyphs.iter().map(|g| g.advance).sum::<f64>();
+        targets.push((start, target, advance));
+    }
+    if targets.len() != s.slots.iter().flatten().count() {
+        return None;
+    }
+    let mut tracking = vec![0.0; chars.len()];
+    let end = (chars.len(), s.length, 0.0);
+    for (&(start, target, advance), &(next, stop, _)) in targets.iter().zip(targets.iter().skip(1).chain(std::iter::once(&end))) {
+        let gap = stop - target - advance;
+        if !gap.is_finite() {
+            return None;
+        }
+        tracking.get_mut(start..next)?.fill(gap);
+    }
+    let probe = TextObject { runs: restyled(t, None, &tracking), ..t.clone() };
+    let placed = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
+    let tolerance = s.size * 0.02;
+    let actual = pens(&placed, &chars);
+    let matches = targets.iter().all(|&(start, want, _)| actual[start].is_some_and(|(got, _)| (got - want).abs() <= tolerance));
+    let length = placed.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    (matches && (length - s.length).abs() <= tolerance).then_some((probe.runs, placed))
 }
 
 /// The type among `nodes` (and in their groups) set in fonts the file carries for families that
@@ -1385,6 +1654,81 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
     ok.then_some((probe.runs, check))
 }
 
+/// The runs of `t` (characters in the file's order, one of `slots` each) with the ligatures set as
+/// the file drew them. The characters of each glyph the file drew for several characters list
+/// standard ligatures (`liga`), so letterspacing does not turn them off. Standalone glyphs and
+/// inserted spaces turn ligatures off. Adjacent file ligatures alternate between standard and discretionary
+/// ligatures. Each lookup can match only the characters of its own file glyph.
+/// `None` when nothing changes, or `t` has inline graphics.
+fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun>> {
+    if t.runs.iter().any(|r| r.inline.is_some()) {
+        return None;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let file_fonts = t.file_fonts.as_ref()?;
+    let retained: Vec<_> = file_fonts
+        .fonts
+        .iter()
+        .filter(|font| {
+            file_fonts.face(&font.key).and_then(|face| db.face_by_id(face.id())).is_some_and(|face| face.has_substitution_feature(*b"liga"))
+        })
+        .collect();
+    if retained.is_empty() {
+        return None;
+    }
+    let file_chars = t.runs.iter().flat_map(|r| {
+        let file_font = retained.iter().any(|font| font.family == r.style.font_family && font.style == r.style.font_style);
+        r.text.chars().map(move |_| file_font)
+    });
+    let characters: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
+    if characters != slots.len() {
+        return None;
+    }
+    use vectorcraft_text::{FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE};
+    let mut features = vec![None; characters];
+    let mut ligature_end = 0;
+    let mut discretionary = false;
+    for (i, (slot, file_font)) in slots.iter().zip(file_chars).enumerate() {
+        if !file_font {
+            ligature_end = 0;
+            discretionary = false;
+            continue;
+        }
+        if let Some(slot) = slot {
+            let ligature = slot.characters > 1;
+            discretionary = ligature && ligature_end != 0 && i == ligature_end && !discretionary;
+            ligature_end = if ligature { i + slot.characters } else { 0 };
+        }
+        let feature = if i >= ligature_end {
+            FILE_NO_LIGATURE
+        } else if discretionary {
+            FILE_DISCRETIONARY_LIGATURE
+        } else {
+            FILE_LIGATURE
+        };
+        features[i] = Some(feature);
+    }
+    if features.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut runs: Vec<TextRun> = vec![];
+    let mut k = 0;
+    for r in &t.runs {
+        for c in r.text.chars() {
+            let mut style = r.style.clone();
+            if let Some(tag) = features[k] {
+                style.features.push(tag.to_owned());
+            }
+            k += 1;
+            match runs.last_mut() {
+                Some(last) if last.style == style => last.text.push(c),
+                _ => runs.push(TextRun { text: c.to_string(), style, inline: None }),
+            }
+        }
+    }
+    Some(runs)
+}
+
 /// `own` (each character's spacing, points, measured from the file's widths) kept on course: laid
 /// out from `pens` (where each character goes untracked), the glyphs land within a hundredth of an
 /// em of `target` (where the file put them). The font's advances may each be a little off the
@@ -1456,8 +1800,8 @@ pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
 /// that would put the glyphs after them more than a tenth of an em off (a barcode's digits, set in
 /// groups apart). Those take their own tracking, given with their byte offsets. `em`: the em the
 /// tracking is thousandths of, in points ([`spacing_em`]).
-fn spacing(laid: &TextLayout, gaps: &[(usize, f64)], extra: f64, chars: usize, size: f64, em: f64) -> (f64, Vec<(usize, f64)>) {
-    let pairs = chars.saturating_sub(1).max(1) as f64;
+fn spacing(laid: &TextLayout, gaps: &[(usize, f64)], extra: f64, positions: usize, size: f64, em: f64) -> (f64, Vec<(usize, f64)>) {
+    let pairs = positions.saturating_sub(1).max(1) as f64;
     // The advance of the first glyph laid out at each byte offset.
     let space: HashMap<usize, f64> = laid.glyphs.iter().rev().map(|g| (g.byte, g.advance)).collect();
     // The space and the character before it take `need` (the gap less the space) between them;
@@ -1571,6 +1915,14 @@ impl Families {
     /// and slant `italic` when the name has no style; whether the family is available.
     pub fn resolve(&self, name: &str, weight: Option<u32>, italic: bool) -> (String, String, bool) {
         let name = crate::import_scan::without_subset_tag(name);
+        // LibHaru can repeat the style (DejaVuSans-Bold,Bold). Look up the face without
+        // the repetition, but keep the comma style if the face itself names a family.
+        let (name, family_style) = match name.rsplit_once(',') {
+            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(style)) && is_style(style) => {
+                (face, style)
+            }
+            _ => (name, ""),
+        };
         // An installed face of that exact PostScript name: its own family and style.
         if let Some((family, style)) = vectorcraft_text::FontDb::global().by_postscript_name(name) {
             return (family, style, true);
@@ -1581,7 +1933,7 @@ impl Families {
         // enough for any family, and each costs a pass over the name.
         let cuts = std::iter::once(name.len()).chain(name.rmatch_indices(['-', ',']).map(|(i, _)| i).take(16));
         for cut in cuts {
-            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(""));
+            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(family_style));
             if let Some(f) = [fam, strip_ps(fam)].iter().find_map(|f| self.0.get(&norm(f)).cloned()) {
                 return (f, style_of(style, weight, italic), true);
             }
@@ -1589,10 +1941,9 @@ impl Families {
         // Not available: split at a comma, or before the first part that is a style
         // (`Helvetica-BoldOblique`, `Noto-Sans-Bold`, `AGaramondPro-Bold-SC700`); otherwise the
         // whole name is the family (`Noto-Sans`, `MS-PGothic`).
-        let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
         let (fam, style) = match name.split_once(',') {
             Some(split) => split,
-            None => match name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i)) {
+            None => match style_split(name) {
                 Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
                 None => (name, ""),
             },
@@ -1614,6 +1965,15 @@ fn style_of(style: &str, weight: Option<u32>, italic: bool) -> String {
         },
         s => s.to_string(),
     }
+}
+
+/// Where a PostScript font name splits into family and style: the offset of the hyphen before its
+/// first part that names a style ([`is_style`]; a trailing `PSMT`, `MT` or `PS` ignored), as a
+/// family can hold hyphens. `28-Days-Later-Regular` splits at 13, before `Regular`;
+/// `Black-Ops-One` has no such hyphen.
+pub fn style_split(name: &str) -> Option<usize> {
+    let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
+    name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i))
 }
 
 /// Whether `s` is made of style words and their usual abbreviations (`BoldOblique`, `SemiboldIt`,
@@ -1647,9 +2007,9 @@ fn is_style(s: &str) -> bool {
 
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn.
-fn to_logical(t: &mut TextObject, authored: &[bool]) {
+fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>, file_glyph_text: &HashMap<usize, String>) {
     let Some((mut order, rtl)) = vectorcraft_text::logical_order(&t.plain_text()) else { return };
-    let chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
+    let mut chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
     if authored.contains(&true) {
         // Explicit spans are logical-order islands. Reconstruct each ordinary stretch on
         // either side independently; never reverse authored Arabic or its joiners again.
@@ -1667,6 +2027,12 @@ fn to_logical(t: &mut TextObject, authored: &[bool]) {
             start = end;
         }
     }
+    if let Some(slots) = slots
+        && slots.len() == chars.len()
+        && order.len() == chars.len()
+    {
+        order = reorder_file_glyphs(slots, order, &mut chars, file_glyph_text);
+    }
     let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
     for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
         match runs.last_mut() {
@@ -1677,4 +2043,115 @@ fn to_logical(t: &mut TextObject, authored: &[bool]) {
     let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
     t.runs = runs;
     t.para.direction = Some(if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight });
+}
+
+/// Keep each file glyph together while applying the logical order to its characters.
+fn reorder_file_glyphs(
+    slots: &mut Vec<Option<Slot>>,
+    order: Vec<usize>,
+    chars: &mut [(char, usize)],
+    file_glyph_text: &HashMap<usize, String>,
+) -> Vec<usize> {
+    let mut glyph_start = vec![None; slots.len()];
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(slot) = slot
+            && let Some(members) = glyph_start.get_mut(i..i.saturating_add(slot.characters))
+        {
+            members.fill(Some(i));
+        }
+    }
+    let mut logical_position = vec![0; slots.len()];
+    for (position, &i) in order.iter().enumerate() {
+        logical_position[i] = position;
+    }
+    let mut emitted = vec![false; slots.len()];
+    let mut reordered = Vec::with_capacity(slots.len());
+    let mut indices = Vec::with_capacity(slots.len());
+    for i in order {
+        let Some(start) = glyph_start[i] else {
+            reordered.push(None);
+            indices.push(i);
+            continue;
+        };
+        if !std::mem::replace(&mut emitted[start], true)
+            && let Some(slot) = slots[start]
+        {
+            let offset = indices.len();
+            reordered.push(Some(slot));
+            reordered.extend(std::iter::repeat_n(None, slot.characters.saturating_sub(1)));
+            indices.extend(start..start + slot.characters);
+            if let Some(text) = file_glyph_text.get(&slot.glyph) {
+                for (index, character) in (start..start + slot.characters).zip(text.chars()) {
+                    chars[index].0 = character;
+                }
+            } else {
+                indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
+            }
+        }
+    }
+    *slots = reordered;
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_mixed_direction_ligature_keeps_its_cmap_order() {
+        let mut text = TextObject::point(Point::ORIGIN, "A1א", CharStyle::default());
+        let mut slots = vec![Some(Slot { glyph: 0, advance: None, characters: 1 }), Some(Slot { glyph: 1, advance: None, characters: 2 }), None];
+        let cmap = HashMap::from([(1, "א1".into())]);
+        to_logical(&mut text, &[false; 3], Some(&mut slots), &cmap);
+        assert_eq!(text.plain_text(), "Aא1");
+        assert_eq!(slots[1].map(|slot| (slot.glyph, slot.characters)), Some((1, 2)));
+        assert!(slots[2].is_none());
+    }
+
+    /// The spacing of `t`, drawn with a glyph for each character, on a line of no known length.
+    fn drawn(t: &TextObject) -> Spacing {
+        Spacing {
+            runs: t.runs.clone(),
+            slots: (0..t.plain_text().chars().count()).map(|glyph| Some(Slot { glyph, advance: None, characters: 1 })).collect(),
+            along: None,
+            slant: 0.0,
+            size: 12.0,
+            length: f64::NAN,
+            gaps: vec![],
+            syllables: false,
+        }
+    }
+
+    /// The left and right parts of the Bengali vowel sign O, drawn on both sides of Ka, are read as
+    /// the one character for it (U+09CB), before the second Ka.
+    #[test]
+    fn a_vowel_drawn_in_two_parts_is_read_as_one_character() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE}\u{0995}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the signs belong to the first Ka");
+        assert_eq!(read.plain_text(), "\u{0995}\u{09CB}\u{0995}");
+    }
+
+    /// The spaces after vowels drawn in two parts keep the spacing of their own: each is a run apart,
+    /// at its place in the shorter text.
+    #[test]
+    fn spaces_after_vowels_drawn_in_two_parts_keep_their_spacing() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE} \u{09C7}\u{0995}\u{09BE} \u{0995}", CharStyle::default());
+        let spacing = Spacing { length: 1000.0, gaps: vec![(9, 30.0), (19, 30.0)], ..drawn(&t) };
+        let read = in_reading_order(&t, spacing).expect("the signs belong to the Ka between them");
+        let runs: Vec<&str> = read.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(runs, ["\u{0995}\u{09CB}", " ", "\u{0995}\u{09CB}", " ", "\u{0995}"]);
+    }
+
+    /// A vowel sign in one color and its consonant in another make no syllable of one look, so the
+    /// line has no reading order that keeps both. In one color they have.
+    #[test]
+    fn a_syllable_drawn_in_two_colors_has_no_reading_order() {
+        let mut t = TextObject::point(Point::ORIGIN, "\u{093F}\u{0915}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the sign belongs to the Ka");
+        assert_eq!(read.plain_text(), "\u{0915}\u{093F}");
+        let run = |text: &str, fill| TextRun { text: text.into(), style: CharStyle { fill, ..CharStyle::default() }, inline: None };
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        t.runs = vec![run("\u{093F}", CharStyle::default().fill), run("\u{0915}", red)];
+        assert_eq!(in_reading_order(&t, drawn(&t)), None);
+    }
 }

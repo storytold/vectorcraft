@@ -139,6 +139,12 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
+/// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
+pub(crate) fn cuts_members(n: &Node) -> bool {
+    n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and
 /// compound paths in that art, at every depth of its groups, take part in the Pathfinder operation
 /// with the object's opacity and blend mode.
@@ -564,13 +570,19 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect) it returns the children as they are. The swatches and patterns that live-effect
+/// each effect) it returns the children as they are, and a Trap effect with too many shapes near each
+/// other ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
+/// effects ([`crate::try_whole_effects`]). The swatches and patterns that live-effect
 /// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
+    let past_budget = || {
+        crate::note_incomplete_effect();
+        Some(source.to_vec())
+    };
     // A layer's ruler guides take no part in the operation: they stay above its result.
     let art = Node::guide_run_start(source);
     if art < source.len() {
@@ -605,7 +617,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return Some(source.to_vec()),
+            None => return past_budget(),
         }
     } else {
         source.to_vec()
@@ -617,7 +629,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 leaves(doc, c, hook, &nodes, &mut lv);
             }
             if nodes.spent() || !within_budget(&lv) {
-                return Some(source.to_vec());
+                return past_budget();
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -627,7 +639,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                     Some((l.id, crate::trap::TrapSource { path, rule, fill }))
                 })
                 .unzip();
-            let made = crate::trap::traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params));
+            let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
+                crate::note_incomplete_effect();
+                continue;
+            };
             stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(ids.get(p.from).copied().unwrap_or(NodeId(0)), p))));
             continue;
         }
@@ -645,7 +660,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
             })
             .collect();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return Some(source.to_vec());
+            return past_budget();
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
@@ -877,7 +892,8 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             out.extend(clip.and_then(|c| crate::clip::clip_outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
-        for c in n.children().into_iter().flatten() {
+        let stored = n.clip_paint_bounds();
+        for c in n.children().into_iter().flatten().filter(|c| stored.is_none_or(|bounds| !bounds.excludes_node(c))) {
             push(doc, c, out);
         }
     }
@@ -1177,7 +1193,7 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
         return Some(out);
     }
     let PreparedContainer { m, carry, .. } = prepare_container(Some(doc), n)?;
-    let bounds = m.geometric_bounds()?;
+    let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {
@@ -1204,9 +1220,14 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// effect with everything in it. Calls nested in one another, through the
 /// groups and layers it walks and the art it evaluates (symbol art and Pathfinder members
 /// included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
-/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are.
+/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. One
+/// left with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
+/// incomplete ([`crate::reshape::note_inline_art_left`]).
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
-    let Some(_frame) = DrawnFrame::enter() else { return };
+    let Some(_frame) = DrawnFrame::enter() else {
+        crate::reshape::note_inline_art_left(|| holds_undrawn(n));
+        return;
+    };
     let clip = usize::from(n.clips());
     let Some(ch) = n.children_mut() else { return };
     // The clipping path's own geometry effects shape it before the effects around it do.
@@ -1216,8 +1237,10 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     {
         *first = Arc::new(applied);
     }
-    for c in ch.iter_mut().skip(clip).filter(|c| c.visible) {
+    let mut members = ch.iter_mut().skip(clip).filter(|c| c.visible);
+    while let Some(c) = members.next() {
         if !DrawnFrame::take_member() {
+            crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
@@ -1238,6 +1261,23 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             None => {}
         }
     }
+}
+
+/// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
+fn is_undrawn(n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if !is_container(n) {
+        return crate::reshape::has_own_effects_art(n);
+    }
+    !crate::has_solid(n) && !crate::has_revolve(n) && (has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() || holds_undrawn(n))
+}
+
+/// Does `n` have a member that [`members_as_drawn`] replaces, at any depth of its groups and layers?
+fn holds_undrawn(n: &Node) -> bool {
+    let mut members = n.children().into_iter().flatten();
+    members.by_ref().take(usize::from(n.clips())).any(|c| crate::clip::clip_takes_geometry(c, true)) || members.any(|c| is_undrawn(c))
 }
 
 thread_local! {
@@ -1279,6 +1319,15 @@ impl Drop for DrawnFrame {
             d.set((frames.saturating_sub(1), members));
         });
     }
+}
+
+/// Run `f` as if the [`members_as_drawn`] call running had visited all the members it may.
+#[cfg(test)]
+pub(crate) fn with_members_spent<T>(f: impl FnOnce() -> T) -> T {
+    let before = DRAWN.replace((1, crate::SYMBOL_ART_MAX_NODES));
+    let out = f();
+    DRAWN.set(before);
+    out
 }
 
 #[cfg(test)]

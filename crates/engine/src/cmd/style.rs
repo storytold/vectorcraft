@@ -22,7 +22,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, object_param, ok, str_param, unique_name};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked) → {name}",
+            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked; the name the style has changes nothing) → {name}",
             has_doc,
             style_rename
         ),
@@ -354,7 +354,7 @@ pub fn styled_node(n: &Node, g: &GraphicStyle, override_char_color: bool) -> Nod
 fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").ok_or_else(|| bad("graphicStyle.apply", "missing name"))?;
     let i = style_index(&s.doc()?.doc, name)?;
-    let add = bool_or(p, "add", false);
+    let add = switch_or(p, "add", false, "graphicStyle.apply")?;
     let chars = s.prefs.override_char_color;
     let own = super::appearance::edit_targets(s, p, "graphicStyle.apply")?;
     let ids = super::appearance::rowless_series_marks(&s.doc()?.doc, &own);
@@ -609,10 +609,16 @@ fn style_break_link(s: &mut Session, p: &Value) -> Result<Value> {
 fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.rename";
     let name = str_param(p, "name").ok_or_else(|| bad(cmd, "missing name"))?.to_string();
-    let to = str_param(p, "to").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "missing `to`"))?.to_string();
+    let given = str_param(p, "to").filter(|t| !t.trim().is_empty()).ok_or_else(|| bad(cmd, "missing `to`"))?;
+    let to = given.trim().to_string();
+    // A style from a library can have spaces around its name; its own name given back keeps them.
+    if given == name || to == name {
+        style_index(&s.doc()?.doc, &name)?;
+        return Ok(json!({ "name": name }));
+    }
     s.edit("Graphic Style Options", |d, _| {
         let i = style_index(d, &name)?;
-        if to != name && d.graphic_style(&to).is_some() {
+        if d.graphic_style(&to).is_some() {
             return Err(EngineError::Other(format!("a graphic style named `{to}` already exists")));
         }
         d.graphic_styles[i].name = to.clone();

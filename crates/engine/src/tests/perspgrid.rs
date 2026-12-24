@@ -614,9 +614,10 @@ fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_
     assert!(s.doc().unwrap().doc.as_ref() == &kept.0, "one undo takes the drawing back");
 }
 
-/// A failed projection rolls back the shape and keeps deferred typing as its own edit.
+/// A failed projection rolls back the shape and keeps the typing in progress as its own edit, with Real-time Drawing
+/// and Editing off too.
 #[test]
-fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
+fn a_refused_drawing_in_perspective_keeps_the_typing() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
     let g = grid(&s);
@@ -632,8 +633,8 @@ fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
     s.select_tool("type", view).unwrap();
     s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
     s.tool_text("Pending", view).unwrap();
-    assert!(s.unapplied_interaction_preview().is_some());
-    assert_eq!(text(&s), "Original");
+    assert!(crate::cmd::typing_in_progress(&s));
+    assert_eq!(text(&s), "Pending");
     let steps = undo_len(&s);
 
     let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
@@ -686,9 +687,9 @@ fn a_refused_edit_preflight_preserves_the_outer_journal_notes() {
     assert_eq!(s.journal_note, serde_json::from_value(json!({"outer": true})).unwrap());
 }
 
-/// A malformed drawing request is refused before it commits deferred typing.
+/// A malformed drawing request is refused before it commits the typing in progress.
 #[test]
-fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
+fn a_malformed_drawing_request_leaves_typing_in_progress() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
     let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
@@ -711,7 +712,7 @@ fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
     ] {
         let params = json!({"command": command, "params": shape, "plane": "left"});
         assert!(s.execute("perspective.draw", &params).is_err(), "{params}");
-        assert!(s.unapplied_interaction_preview().is_some(), "{params}: the typing is still pending");
+        assert!(crate::cmd::typing_in_progress(&s), "{params}: the typing is still in progress");
     }
 
     assert_eq!(undo_len(&s), steps);
@@ -880,6 +881,71 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     assert_eq!(grid(&s).plane, Plane::Left, "a hidden widget takes no clicks");
     assert!(s.execute("perspective.widget.options", &json!({"position": "middle"})).is_err());
     assert!(s.execute("perspective.widget.options", &json!({"show": "yes"})).is_err());
+}
+
+/// A press on the widget, which the tool does not see, ends a drag whose release never came, and
+/// keeps it as one undo step. The press picks its plane, and a tool Cmd lent the drag from is back.
+#[test]
+fn a_press_on_the_plane_widget_ends_a_drag_whose_release_never_came() {
+    for (tool, cmd) in [("selection", false), ("pen", true), ("ellipse", false)] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 60, "height": 60}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        let view = windowed();
+        s.select_tool(tool, view).unwrap();
+        let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
+        for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 340.0), (PointerKind::Drag, 360.0)] {
+            s.pointer(&PointerEvent::new(kind, x, x - 100.0).with_mods(Mods { cmd, ..Mods::default() }), view).unwrap();
+        }
+        assert!(s.in_interaction(), "{tool}: the drag is open");
+        let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+        click(&mut s, p, view);
+        assert_eq!(grid(&s).plane, Plane::Right, "{tool}");
+        assert!(!s.in_interaction() && !s.tool_busy(), "{tool}: the drag is over");
+        assert_eq!((undo_len(&s), s.tool_id()), (steps + 1, tool), "{tool}");
+        assert_ne!(s.doc().unwrap().doc.layers, before, "{tool}: the drag is kept");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{tool}: one Undo takes it back");
+    }
+}
+
+/// A press on the widget whose release never came does not take the drag and the release of the
+/// next press.
+#[test]
+fn a_drag_after_a_widget_press_without_its_release_draws() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    s.select_tool("pen", view).unwrap();
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    s.pointer(&PointerEvent::new(PointerKind::Down, p.x, p.y), view).unwrap();
+    s.select_tool("ellipse", view).unwrap();
+    let steps = undo_len(&s);
+    for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 340.0), (PointerKind::Drag, 360.0), (PointerKind::Up, 360.0)] {
+        s.pointer(&PointerEvent::new(kind, x, x - 100.0), view).unwrap();
+    }
+    assert_eq!(undo_len(&s), steps + 1, "the ellipse is drawn");
+}
+
+/// Typing begun after a press whose release never came is no drag: a click on the widget leaves it
+/// open, with its text.
+#[test]
+fn a_press_on_the_plane_widget_keeps_typing_after_a_lost_release() {
+    let mut s = session();
+    s.prefs.placeholder_text = false;
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "text.create", json!({"x": 300, "y": 220, "text": "XYZ", "size": 20}));
+    let view = windowed();
+    s.select_tool("type", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 301.0, 215.0), view).unwrap();
+    s.tool_text("abc", view).unwrap();
+    let (typed, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    click(&mut s, p, view);
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(grid(&s).plane, Plane::Right);
+    assert_eq!((s.doc().unwrap().doc.layers.clone(), undo_len(&s)), (typed, steps + 1));
 }
 
 #[test]

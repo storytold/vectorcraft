@@ -48,7 +48,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
-    replace_roots(d, roots, vec![g])?;
+    d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
     sel.set([gid]);
     Ok((gid, nf, ne))
 }
@@ -258,14 +258,16 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
             }
         }
     }
-    let mut merged = Beside::replacing(d, roots);
-    for r in roots.iter().filter(|r| **r != target) {
-        if d.node(*r).is_some() {
-            merged.put(d, *r, vec![])?;
+    d.keep_template_sources(roots, |d| {
+        let mut merged = Beside::replacing(d, roots);
+        for r in roots.iter().filter(|r| **r != target) {
+            if d.node(*r).is_some() {
+                merged.put(d, *r, vec![])?;
+            }
         }
-    }
-    merged.put(d, target, vec![g])?;
-    merged.finish(d)?;
+        merged.put(d, target, vec![g])?;
+        merged.finish(d)
+    })?;
     sel.set([target]);
     Ok((target, nf, ne))
 }
@@ -619,10 +621,9 @@ fn open_gaps(group: &Node, options: GapOptions) -> Result<Vec<[Point; 2]>> {
 /// when the search from loose ends passes its limit, and none when both pass theirs.
 fn listed_gaps(group: &Node, options: GapOptions) -> (Vec<[Point; 2]>, bool) {
     let shapes = source_shapes(&source_nodes(group)).0;
-    match po::try_find_gaps(&shapes, options.size.points()) {
-        Ok(gaps) => (gaps, false),
-        Err(_) => (po::find_gaps(&shapes, options.size.points()), true),
-    }
+    let report = po::find_gaps_with_report(&shapes, options.size.points());
+    let limited = report.is_limited();
+    (report.gaps, limited)
 }
 
 /// The gaps View › Show Live Paint Gaps shows on `group`: those up to its Gap Options' size wide,

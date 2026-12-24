@@ -44,13 +44,15 @@ use std::collections::HashSet;
 
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
+use crate::direct::{shared_to_stored, to_stored};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -446,8 +448,9 @@ pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Co
     let selected = objects.contains(&owner.id)
         || (vectorcraft_doc::owns_members_appearance(owner)
             && objects.iter().any(|id| editable_paint_owner(cx.doc, cx.selection, *id).is_some_and(|o| o.id == owner.id)))
-        || target
-            .is_some_and(|&id| vectorcraft_doc::owns_members_appearance(owner) && vectorcraft_doc::hit::compound_part_at(owner, p, tol) == Some(id))
+        || target.is_some_and(|&id| {
+            vectorcraft_doc::owns_members_appearance(owner) && vectorcraft_doc::hit::compound_part_hit(cx.doc, owner.id, p, tol) == Some(id)
+        })
         || (target.is_some() && cx.doc.ancestry(hit.leaf)?.iter().any(|id| objects.contains(id)));
     if !selected {
         return None;
@@ -525,7 +528,9 @@ fn first_paint<'a>(
         let mut seen = HashSet::new();
         return objects.iter().find_map(|&id| {
             let n = editable_paint_owner(doc, sel, id)?;
-            let stands_for_contents = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
+            // A gradient edit of a blend, like one of a group, goes to the objects in it.
+            let stands_for_contents =
+                matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.is_compound_shape();
             if stands_for_contents || crate::builder::is_live_paint(n) || !seen.insert(n.id) {
                 return None;
             }
@@ -674,7 +679,9 @@ impl GradientTool {
             Grab::Art => {
                 let end = place(g.start, p);
                 g.vector = Some((g.start, end));
-                ("paint.setGradientGeom", Self::geom_params(cx, g.start, end))
+                // One vector goes to every selected object, in their stored coordinates.
+                let stored = shared_to_stored(cx, cx.selection.objects.iter().copied());
+                ("paint.setGradientGeom", Self::geom_params(cx, stored * g.start, stored * end))
             }
             Grab::Move { geom, .. } => {
                 // The start handle snaps; Shift constrains the move.
@@ -765,7 +772,15 @@ impl GradientTool {
             // A click on the bar adds a stop there.
             Grab::Move { bar: Some(t), .. } => {
                 let Some(a) = Annotator::of(cx) else { return vec![] };
-                let (stops, i) = insert_stop(&a.gradient, t);
+                let sample_shown = || {
+                    let shown = vectorcraft_doc::inks::shown_gradient(cx.doc, &a.gradient)?;
+                    Some(insert_stop(&a.gradient, t, Some(&shown), cx.doc.color_mode == ColorMode::Cmyk))
+                };
+                let mixed = match super::eyedropper::doc_inks(cx.doc) {
+                    Some(cms) => cms::with_active(cms, sample_shown),
+                    None => sample_shown(),
+                };
+                let (stops, i) = mixed.unwrap_or_else(|| insert_stop(&a.gradient, t, None, false));
                 vec![Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &stops)), Self::select_stop(i)]
             }
             // A click inside selected art applies the gradient from that point, snapped.
@@ -773,7 +788,9 @@ impl GradientTool {
                 let Some(n) = selected_paint_at(cx, p) else { return vec![] };
                 let row = click_row(cx, &n);
                 let Some(v) = click_vector(cx, &n, row) else { return vec![] };
-                let mut params = Self::geom_params(cx, g.start, g.start + v);
+                // The gradient is stored with the object, which a blend may draw moved and turned.
+                let start = to_stored(cx, n.id) * g.start;
+                let mut params = Self::geom_params(cx, start, start + v);
                 // Without `ids`, the engine refuses the gradient while an object of a dynamic symbol
                 // instance's art is selected.
                 if cx.selection.symbol_part.is_some() {
@@ -803,6 +820,13 @@ impl Tool for GradientTool {
 
     fn busy(&self) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.began) || self.free.as_ref().is_some_and(freeform::Gesture::began)
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.gesture.is_none() && self.free.is_none() {
+            self.snap.clear();
+            self.lines.hover_ended();
+        }
     }
 
     /// The vector a drag on the art has drawn so far.

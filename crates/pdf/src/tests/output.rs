@@ -321,6 +321,19 @@ fn gold_stop(offset: f32, tint: f32) -> GradientStop {
     s
 }
 
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it, in a shading of
+/// one ink and in one of two.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds[0.01]"), (1.0, "/Bounds[0.99]")] {
+        let gold = GradientStop { midpoint, ..gold_stop(0.0, 0.8) };
+        let one = gold_gradient_pdf(vec![gold.clone(), gold_stop(1.0, 0.4)], false);
+        assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
+        let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
+        assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
+}
+
 #[test]
 fn perceptual_spot_gradient_stops_keep_their_own_tints() {
     let paper = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
@@ -751,6 +764,41 @@ fn colours_are_in_the_profiles_assigned_to_the_document() {
 }
 
 /// A 4 × 4 greyscale PNG of one level.
+/// The stops of the first gradient fill of the PDF, read with sRGB as the working space.
+fn gradient_stops(bytes: &[u8]) -> Vec<[f32; 3]> {
+    let mut stops = vec![];
+    import(bytes).unwrap().walk(|n| {
+        if let (true, Some(Paint::Gradient(g))) = (stops.is_empty(), n.appearance.fill().map(|f| &f.paint)) {
+            stops = g.gradient.stops.iter().map(|s| s.color.to_rgb()).collect();
+        }
+    });
+    stops
+}
+
+/// A gray stop among RGB ones is written in the RGB space assigned to the document, exported and
+/// printed, while another RGB space is the working one.
+#[test]
+fn mixed_gradient_stops_are_in_the_rgb_profile_assigned_to_the_document() {
+    let (rose, gray) = (Color::rgb(0.5, 0.3, 0.4), Color::gray(0.4));
+    let mut d = doc(ColorMode::Rgb, &[rose]);
+    d.color_profiles.rgb = Some(SRGB.into());
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, rose), GradientStop::new(1.0, gray)]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance =
+        vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.0));
+    let want = [rose.to_rgb(), gray.to_rgb()];
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let (exported, printed) =
+        cms::with_active(wide, || (export(&d, &PdfOptions::default()).unwrap(), print(&d, &PrintOptions::default()).unwrap().bytes));
+    for (how, bytes) in [("exported", exported), ("printed", printed)] {
+        let stops = gradient_stops(&bytes);
+        assert_eq!(stops.len(), 2, "{how}");
+        for (got, want) in stops.iter().flatten().zip(want.iter().flatten()) {
+            assert!((got - want).abs() < 1.0 / 255.0, "{how}: {stops:?}, not {want}");
+        }
+    }
+}
+
 fn grey_png(level: u8) -> Vec<u8> {
     let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![level; 16])
         .unwrap();
