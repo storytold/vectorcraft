@@ -780,6 +780,27 @@ fn a_colorimetric_table_with_bent_midtones_has_its_own_black() {
     }
 }
 
+/// Inks converted between two spaces with one profile stay as they are, though the profile's
+/// colorimetric table starts at another black than the one its inks are read with. The two contexts
+/// hold the profile as documents do that name it differently.
+#[test]
+fn inks_stay_as_they_are_between_spaces_with_one_profile() {
+    for gamma in [0.8, 1.3] {
+        let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+        profile.description = "Bent".into();
+        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
+        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        let bytes = IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap().bytes().unwrap();
+        let loaded = || Cms::new(&ColorSettings { bpc: true, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
+        let (source, dest) = (loaded(), loaded());
+        for color in [Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.6, 0.5, 0.5, 0.9), Color::cmyk(0.2, 0.4, 0.6, 0.1)] {
+            for intent in [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation, Intent::AbsoluteColorimetric] {
+                assert_eq!(source.convert_into_with_status(&dest, &color, intent), (color, false), "{gamma}, {intent:?}");
+            }
+        }
+    }
+}
+
 /// A colorimetric table with hardly any grays between black and white has no shadows to fit a curve
 /// to, and one that gives some gray no number has no ramp. Both keep the black of the perceptual table.
 #[test]
