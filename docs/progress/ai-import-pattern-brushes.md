@@ -1,0 +1,3 @@
+# Pattern brushes from `.ai` and EPS files
+
+A `.ai` or EPS whose editing data has Pattern brushes opens with them in the Brushes panel (part of #637). A [Pattern brush](https://helpx.adobe.com/illustrator/using/brushes.html) keeps its side, corner, start and end tiles, each repeating at its frame, its scale and, in the newer form of the object, a Tints colorization. A note counts the Pattern brushes with other settings, which aren't read. A brush whose two corner slots differ is left out with the existing note, as is one with the name of a brush of another kind. Paths with a Pattern brush still open as their drawn look. Tests: `crates/eps/src/import/ai/tests.rs`, `crates/eps/src/import/ai/read/directives.rs`.

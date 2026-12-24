@@ -658,6 +658,29 @@ fn the_reach_of_the_slices_follows_a_drag() {
     assert!((reach.x0 - wanted.x0).abs() < 1e-6 && (reach.x1 - wanted.x1).abs() < 1e-6, "{reach:?}, not {wanted:?}");
 }
 
+/// Targeting a sliced layer shows the layer's slice as selected, not the slice of an object in it.
+#[test]
+fn a_targeted_layers_slice_shows_as_the_selected_one() {
+    let mut app = app();
+    let mut rect = |x: i64| {
+        let made = app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 20, "height": 20})).unwrap();
+        made["id"].as_u64().unwrap()
+    };
+    let object = rect(100);
+    rect(200);
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.session.execute("object.slice.make", &json!({"ids": [object]})).unwrap();
+    app.session.execute("object.slice.make", &json!({"ids": [layer.0]})).unwrap();
+    let number = |app: &VectorcraftApp, id: u64| {
+        let layout = app.session.active().unwrap().doc.slice_layout();
+        layout.iter().find(|a| a.id == Some(NodeId(id))).unwrap().number
+    };
+    app.session.execute("select.set", &json!({"ids": [object]})).unwrap();
+    assert_eq!(marks_of(&mut app, &view()).slice_selected, [number(&app, object)]);
+    app.session.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    assert_eq!(marks_of(&mut app, &view()).slice_selected, [number(&app, layer.0)]);
+}
+
 #[test]
 fn ppd_tiling_failures_retry_at_bounded_intervals() {
     let mut app = app();
