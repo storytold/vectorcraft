@@ -62,11 +62,11 @@
 //! takes its `.vcplugin` manifest and reads the `.js` file the manifest names beside it, and the
 //! plug-in store keeps the two as one module.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, Selection};
+use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
@@ -243,10 +243,9 @@ pub struct FilterRun {
     /// The type, images and symbol instances among them (a filter that asks for them): its output
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
-    /// The anchors and segments picked on `inputs` then.
-    picks: Picks,
     parent: Option<NodeId>,
-    /// The document it was made from, and that document's revision then.
+    /// The document it was made from, and that document's revision then, which a change of its
+    /// selection moves on too.
     document: (u64, u64),
     scope: InputScope,
     active_layer: Option<NodeId>,
@@ -255,42 +254,6 @@ pub struct FilterRun {
     limits: vectorcraft_plugins::Limits,
     /// The files a person picked for it ([`Session::hand_plugin_files`]).
     files: Option<Arc<PickedFiles>>,
-}
-
-/// The anchors and segments picked with Direct Selection on the objects of a [`FilterRun`].
-struct Picks {
-    /// The objects, and the members of the compound paths among them, which hold their picks.
-    on: HashSet<NodeId>,
-    anchors: PickedOn,
-    segments: PickedOn,
-}
-
-/// The numbers picked on each path, as [`Selection::anchors`] and [`Selection::segments`] hold them.
-type PickedOn = BTreeMap<NodeId, BTreeSet<(usize, usize)>>;
-
-impl Picks {
-    fn of(doc: &Document, inputs: &[NodeId], selection: &Selection) -> Picks {
-        let mut on: HashSet<NodeId> = inputs.iter().copied().collect();
-        for id in inputs {
-            if let Some(NodeKind::Compound { children, .. }) = doc.node(*id).map(|n| &n.kind) {
-                on.extend(children.iter().map(|c| c.id));
-            }
-        }
-        let copy = |now: &PickedOn| Self::among(&on, now).map(|(id, picks)| (*id, picks.clone())).collect();
-        let (anchors, segments) = (copy(&selection.anchors), copy(&selection.segments));
-        Picks { on, anchors, segments }
-    }
-
-    /// The picks of `now` on the objects `on`.
-    fn among<'a>(on: &'a HashSet<NodeId>, now: &'a PickedOn) -> impl Iterator<Item = (&'a NodeId, &'a BTreeSet<(usize, usize)>)> {
-        now.iter().filter(|(id, picks)| on.contains(id) && !picks.is_empty())
-    }
-
-    /// Does `selection` hold the same picks on the objects? The web build asks at every frame.
-    fn kept(&self, selection: &Selection) -> bool {
-        let same = |was: &PickedOn, now: &PickedOn| was.iter().eq(Self::among(&self.on, now));
-        same(&self.anchors, &selection.anchors) && same(&self.segments, &selection.segments)
-    }
 }
 
 /// What running a [`FilterRun`] away from the session takes ([`FilterRun::job`]). A run in a worker
@@ -512,7 +475,6 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
-        let picks = Picks::of(&st.doc, &inputs, &st.selection);
         Ok(FilterRun {
             plugin,
             command,
@@ -521,7 +483,6 @@ impl FilterRun {
             inputs,
             locked_new_art,
             read_only,
-            picks,
             parent,
             document,
             scope,
@@ -552,9 +513,10 @@ impl FilterRun {
         self.document.0
     }
 
-    /// Does it still apply: is the active document the one it was made from, unchanged since, with
-    /// the same anchors and segments picked on its objects, and the plug-in still installed as it
-    /// was?
+    /// Does it still apply: is the active document the one it was made from, it and its selection
+    /// (the picked anchors and segments included) unchanged since, and the plug-in still installed
+    /// as it was? An edit the active tool computes on another thread is not in the document yet:
+    /// apply it first ([`Session::finish_tool_edit`]).
     pub fn current(&self, s: &Session) -> bool {
         let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
         installed
@@ -563,7 +525,6 @@ impl FilterRun {
                     && (!self.has_scoped_input() || (st.isolation == self.isolation && st.insertion_parent() == self.parent))
                     && (self.scope != InputScope::ActiveLayer || st.current_layer() == self.active_layer)
                     && self.locked_new_art.iter().all(|id| st.selection.new_art.contains(id))
-                    && self.picks.kept(&st.selection)
             })
     }
 

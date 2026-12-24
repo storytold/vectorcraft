@@ -7837,35 +7837,35 @@ fn a_filter_is_given_the_picked_anchors_and_segments() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
-/// A run made in the background applies while the same anchors and segments are picked on its
-/// objects, whatever else is selected with them. With others picked it was made for other input.
+/// A run made in the background no longer applies once the anchors or segments picked on its object
+/// change: it was made for other input.
 #[test]
 fn a_run_made_elsewhere_applies_only_with_the_picks_it_was_given() {
     let mut s = session();
-    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    let a = rect(&mut s, 10.0, "#ff0000");
     let id = "test.engine.picks.background";
     install_wat(&mut s, &tpl::module(&tpl::manifest(id, "filter", "{}"), tpl::ECHO, "", 1));
     let on = json!({"id": id, "ids": [a.0]});
-    let pick = |s: &mut Session, anchor: usize| run(s, "select.anchors", json!({"id": a.0, "anchors": [[0, anchor]]}));
-    pick(&mut s, 1);
-    let made = cmd::plugin::FilterRun::prepare(&s, &on).unwrap();
-    assert!(made.current(&s));
-    run(&mut s, "select.anchors", json!({"id": b.0, "anchors": [[0, 0]], "mode": "add"}));
-    assert!(made.current(&s), "picked on an object it was not given");
-    pick(&mut s, 2);
-    assert!(!made.current(&s), "another anchor");
-    run(&mut s, "select.segments", json!({"id": a.0, "segments": [[0, 0]]}));
-    assert!(!made.current(&s), "a segment");
-    run(&mut s, "select.none", json!({}));
-    assert!(!made.current(&s), "nothing");
-    pick(&mut s, 1);
-    assert!(made.current(&s), "the same anchor again");
+    let picked = json!({"id": a.0, "anchors": [[0, 1]]});
+    let changes = [
+        ("another anchor", "select.anchors", json!({"id": a.0, "anchors": [[0, 2]]})),
+        ("one more anchor", "select.anchors", json!({"id": a.0, "anchors": [[0, 2]], "mode": "add"})),
+        ("a segment", "select.segments", json!({"id": a.0, "segments": [[0, 0]]})),
+        ("the whole object", "select.set", json!({"ids": [a.0]})),
+        ("nothing", "select.none", json!({})),
+    ];
+    for (what, command, params) in changes {
+        run(&mut s, "select.anchors", picked.clone());
+        let made = cmd::plugin::FilterRun::prepare(&s, &on).unwrap();
+        assert!(made.current(&s), "{what}: nothing changed yet");
+        run(&mut s, command, params);
+        assert!(!made.current(&s), "{what}");
+    }
     // One given an object selected whole.
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     let made = cmd::plugin::FilterRun::prepare(&s, &on).unwrap();
-    run(&mut s, "select.none", json!({}));
-    assert!(made.current(&s), "it was given no picks");
-    pick(&mut s, 1);
+    assert!(made.current(&s));
+    run(&mut s, "select.anchors", picked);
     assert!(!made.current(&s), "picked since");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
@@ -7905,10 +7905,10 @@ fn a_filter_given_a_compound_path_is_given_the_picks_on_its_members() {
     assert_eq!(picks_given(&s, &run_on), [json!({"anchors": [[1, 2]], "segments": []})]);
     // A run made before another anchor of the member was picked does not apply with it.
     let made = cmd::plugin::FilterRun::prepare(&s, &run_on).unwrap();
+    assert!(made.current(&s));
     run(&mut s, "select.anchors", json!({"id": second.0, "anchors": [[0, 1]]}));
     assert!(!made.current(&s));
     run(&mut s, "select.anchors", json!({"id": second.0, "anchors": [[0, 2]]}));
-    assert!(made.current(&s));
     let before = s.doc().unwrap().selection.clone();
     run(&mut s, "plugin.run", run_on.clone());
     assert_eq!(s.doc().unwrap().selection, before);

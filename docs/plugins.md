@@ -647,9 +647,10 @@ how much there is only once the run has ended.
 - **It runs in the background.** Its dialog has no Preview. OK (or the menu item, without parameters) runs it on a
   thread of its own while editing goes on, shown in the status bar and, after a moment, in a progress window with
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
-  applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, the anchors
-  and segments picked on those objects, or the plug-in changed meanwhile: then nothing changes, and the status bar says to run it again. On the web it runs in a worker of
-  its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
+  applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
+  selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
+  status bar says to run it again. On the web it runs in a worker of its own, under the same instruction budget and
+  300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
   the script can't be stopped in it until the filter ends.
