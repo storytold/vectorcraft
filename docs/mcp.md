@@ -15999,7 +15999,8 @@ black tints and images show the same either way, and exports are unchanged. `bla
 Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
 `document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
-draw as a PNG export does, and for Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
+draw as a PNG export does, for Print as Bitmap, and for the art's colors (not its images or art the job draws as pixels) in a print job of a CMYK
+document written with `documentColors: "srgb"`: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
 exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
@@ -20497,6 +20498,19 @@ the reply adds the `copies` and `collate` the queue is to make, while `pages` st
 with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
 queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
 the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+`documentColors` says how a composite PDF of a CMYK document writes its colors when `color.profile` is empty. `profile`
+(the default) keeps the ink numbers and tags them with the document's CMYK profile; a gray is written as black ink, and a CMYK image that
+carries its own ICC profile keeps it. When the printed art overprints
+and `advanced.overprints` is `preserve`, the numbers stay device CMYK, which overprints ink by ink, and the profile is
+the file's output intent. `device` keeps the numbers as device CMYK without a profile. `srgb` converts every color to
+sRGB as the canvas shows it, with the rendering intent of the color settings: spot and Registration colors and
+printer's marks are converted too, and overprints knock out, or with `advanced.overprints: "simulate"` darken the art
+below them. Opacity and blend modes then mix the converted colors,
+so see-through art can differ from the canvas, which mixes inks. RGB images keep their RGB colors, which the canvas
+shows as the document's inks print them. An image whose colors can't be converted prints in
+its own colors, with a warning. Another value is an error, and so is `documentColors` with PostScript; an RGB document, separations and a job
+with a `color.profile` print the same with each value. In the desktop app, a `directPdf` job uses `device`, and a job
+that Windows draws uses `srgb`, because Windows draws the pages in RGB; a `documentColors` in the params is used instead.
 On Windows, `print.printerSetup {printer?}` shows the printer driver's own dialog, modal to the window, and waits until
 it closes; the jobs printed through the driver on that printer for the rest of the session carry the settings chosen
 there (print quality, media type and the driver's other options), and a `directPdf` job does not. The job's own copies, collation, paper, orientation and
@@ -20681,7 +20695,8 @@ do not print as a bitmap leave it unused. Given in `file.print`'s `settings`, it
 job's bitmap resolution with a minimum of 0 and does not say what 0 does.)
 `color.profile` names an RGB or CMYK profile: composite PDF colours are converted to it with `color.intent` (CMYK
 colours keep their numbers with `preserveNumbers`), so a CMYK profile writes device CMYK; separations separate with a
-CMYK one. Settings saved before these options load with their defaults.
+CMYK one. Left empty in a composite PDF job of a CMYK document, `file.print`'s `documentColors` says how the colors are
+written. Settings saved before these options load with their defaults.
 
 ```json
 {"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/proof.pdf","settings":{"advanced":{"overprints":"simulate","flattenerPreset":"High Resolution"},"color":{"profile":"VectorCraft Generic CMYK (SWOP-like)","intent":"perceptual"}}}}}

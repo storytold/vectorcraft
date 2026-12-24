@@ -116,6 +116,14 @@ fn grown(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
+/// The points of patch (`r`, `c`) of valid mesh `m` in the order a Type 6 shading lists them: down
+/// the left edge (v), along the bottom (u), back up the right edge and back along the top.
+fn patch_points(m: &vectorcraft_doc::live::GradientMesh, r: usize, c: usize) -> [(f32, f32); 12] {
+    let (left, bottom, right, top) = (m.edge_v(r, c), m.edge_u(r + 1, c), m.edge_v(r, c + 1), m.edge_u(r, c));
+    [left.p0, left.p1, left.p2, left.p3, bottom.p1, bottom.p2, bottom.p3, right.p2, right.p1, right.p0, top.p2, top.p1]
+        .map(|p| (p.x as f32, p.y as f32))
+}
+
 /// Can the patch shade its own outline without folding across it? The differences of adjacent
 /// tensor control points bound each directional derivative in a convex cone. If every pair of
 /// derivatives has the same strict orientation, averaging them along any segment keeps them
@@ -184,7 +192,10 @@ impl Exporter<'_> {
         }
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // and has no inks to overprint (its characters do not darken either). A reader doesn't read
-        // its characters.
+        // its characters. The canvas masks with the brightness of its colors on screen, so a black
+        // stays black instead of the color its black ink prints.
+        let ink_colors = std::mem::take(&mut self.ink_colors);
+        let rich_black = std::mem::take(&mut self.rich_black);
         let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
@@ -193,6 +204,7 @@ impl Exporter<'_> {
         let brush_plate = self.brush_plate.take();
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
+        (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;
@@ -1024,22 +1036,33 @@ impl Exporter<'_> {
         if !writable(s, Affine::IDENTITY, bounds) {
             return false;
         }
+        // An unfolded single patch shades its own outline. Filling that exact outline makes some
+        // readers antialias it twice and leave seams where patches touch. Keep the outline for
+        // folded geometry and for meshes with more than one patch, which can overlap themselves.
+        let fills_bounds = m.rows == 1 && m.cols == 1 && unfolded_patch(patch_points(m, 0, 0));
+        let ink_mixed = if self.plain_rgb {
+            let mut inks = m.clone();
+            for p in &mut inks.points {
+                p.color = self.ink_color(&p.color);
+                // Points linked to different swatches would mix as display colors.
+                (p.swatch, p.tint) = (None, 1.0);
+            }
+            Some(ink_mixed_mesh(&inks).unwrap_or(inks))
+        } else {
+            None
+        };
+        let m = ink_mixed.as_ref().unwrap_or(m);
         let colors: Vec<krilla::color::Color> = self.mesh_spots(m).unwrap_or_else(|| {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
             page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
-        let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
             for c in 0..m.cols as usize {
-                // The corners in the order a Type 6 shading lists them: down the left edge (v),
-                // along the bottom (u), back up the right edge and back along the top.
                 let corners = [m.idx(r, c), m.idx(r + 1, c), m.idx(r + 1, c + 1), m.idx(r, c + 1)];
-                let (left, bottom, right, top) = (m.edge_v(r, c), m.edge_u(r + 1, c), m.edge_v(r, c + 1), m.edge_u(r, c));
-                let points =
-                    [left.p0, left.p1, left.p2, left.p3, bottom.p1, bottom.p2, bottom.p3, right.p2, right.p1, right.p0, top.p2, top.p1].map(pt);
+                let points = patch_points(m, r, c);
                 let Some(colors) =
                     corners.iter().map(|&i| colors.get(i).cloned()).collect::<Option<Vec<_>>>().and_then(|v| <[_; 4]>::try_from(v).ok())
                 else {
@@ -1048,13 +1071,7 @@ impl Exporter<'_> {
                 patches.push(krilla::paint::MeshPatch { points, colors, opacities: [NormalizedF32::ONE; 4] });
             }
         }
-        // An unfolded single patch shades its own outline. Filling that exact outline makes some
-        // readers antialias it twice and leave seams where patches touch. Keep the outline for
-        // folded geometry and for meshes with more than one patch, which can overlap themselves.
-        let bounds_path = match patches.as_slice() {
-            [patch] if unfolded_patch(patch.points) => to_path(s, &bounds.inflate(1.0, 1.0).to_path(0.1)),
-            _ => None,
-        };
+        let bounds_path = if fills_bounds { to_path(s, &bounds.inflate(1.0, 1.0).to_path(0.1)) } else { None };
         let Some(path) = bounds_path.or_else(|| to_path(s, &m.outline().to_bezpath())) else { return false };
         let mesh = krilla::paint::MeshGradient { patches, transform: xf(Affine::IDENTITY), anti_alias: false };
         s.set_stroke(None);
@@ -1066,6 +1083,9 @@ impl Exporter<'_> {
 
     /// Report an expanded mesh's lost ink only when its piece is written.
     fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if self.plain_rgb {
+            return;
+        }
         if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
             sources.iter().any(|(_, name)| {
                 name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
@@ -1582,6 +1602,37 @@ impl Exporter<'_> {
     }
 }
 
+/// How often [`ink_mixed_mesh`] halves the patches of a mesh.
+const INK_HALVINGS: usize = 3;
+/// The most patches [`ink_mixed_mesh`] makes.
+const MAX_INK_PATCHES: u64 = 4096;
+
+/// `m` with its patches cut into smaller ones whose corners hold the mixed inks, for a file that
+/// mixes the corner colors in RGB where the canvas mixes CMYK ones in their inks. `None` for a
+/// mesh of other colors or of one color, and for one of too many patches to cut.
+fn ink_mixed_mesh(m: &vectorcraft_doc::live::GradientMesh) -> Option<vectorcraft_doc::live::GradientMesh> {
+    let cmyk = m.points.iter().all(|p| matches!(p.color, vectorcraft_color::Color::Cmyk { .. }));
+    if !cmyk || m.points.windows(2).all(|w| w[0].color == w[1].color) {
+        return None;
+    }
+    let mut fine = None;
+    for _ in 0..INK_HALVINGS {
+        let from = fine.as_ref().unwrap_or(m);
+        if u64::from(from.rows) * u64::from(from.cols) * 4 > MAX_INK_PATCHES {
+            break;
+        }
+        let mut cut = from.clone();
+        for r in (0..from.rows as usize).rev() {
+            cut.insert_row(r, 0.5);
+        }
+        for c in (0..from.cols as usize).rev() {
+            cut.insert_col(c, 0.5);
+        }
+        fine = Some(cut);
+    }
+    fine
+}
+
 /// Opens the blend mode and the transparency group `n` is drawn with (`container` when it is a
 /// group or layer whose children `knockout` each other). Returns how many were opened, and
 /// whether the children are to be drawn in an isolated group of their own: the knockout group of
@@ -2033,6 +2084,34 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    #[test]
+    fn a_cmyk_mesh_is_cut_into_patches_that_hold_its_mixed_inks() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let mesh = |size: u32, right: Color| {
+            let mut m = GradientMesh::for_path(&square, size, size, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+            let last = m.idx(0, size as usize);
+            m.points[last].color = right;
+            let last = m.idx(size as usize, size as usize);
+            m.points[last].color = right;
+            m
+        };
+        let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+        let cut = ink_mixed_mesh(&mesh(1, yellow)).unwrap();
+        assert_eq!((cut.rows, cut.cols, cut.is_valid()), (8, 8, true));
+        let middle = &cut.points[cut.idx(4, 4)];
+        assert!((middle.p - craft_geom::Point::new(40.0, 40.0)).hypot() < 1e-6, "{:?}", middle.p);
+        let Color::Cmyk { c, m, y, k } = middle.color else { panic!("{:?}", middle.color) };
+        assert!((c - 0.5).abs() < 1e-3 && (y - 0.5).abs() < 1e-3 && m == 0.0 && k == 0.0, "{:?}", middle.color);
+        // One color, RGB colors and a mesh of many patches are written as they are.
+        assert!(ink_mixed_mesh(&mesh(1, Color::cmyk(1.0, 0.0, 0.0, 0.0))).is_none());
+        assert!(ink_mixed_mesh(&mesh(1, Color::rgb(1.0, 0.0, 0.0))).is_none());
+        assert!(ink_mixed_mesh(&mesh(40, yellow)).is_none());
+        // A mesh halfway to the limit is cut fewer times.
+        assert_eq!(ink_mixed_mesh(&mesh(20, yellow)).unwrap().rows, 40);
+    }
 
     #[test]
     fn overprinting_brush_stamps_share_the_pdf_symbol_limit() {

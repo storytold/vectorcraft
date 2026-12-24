@@ -7,6 +7,7 @@ use std::rc::Rc;
 use craft::print::ui::Printer;
 use egui::accesskit::Role;
 use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_engine::Session;
 
 use crate::print::{Papers, PrintJob, PrintService};
@@ -1668,6 +1669,66 @@ fn a_scripts_job_reaches_a_queue_that_makes_the_copies_with_their_number() {
     };
     crate::print::send_script_prints(&mut app, vec![job]).unwrap();
     assert_eq!(*sent.lock().unwrap(), [(7, false, 1)]);
+}
+
+/// How each job sent to [`ColorQueue`] writes its CMYK colors: "tagged", "device" or "srgb".
+type JobColors = Rc<RefCell<Vec<&'static str>>>;
+
+/// A print queue that draws the pages in RGB when `rgb` is set.
+struct ColorQueue {
+    sent: JobColors,
+    rgb: bool,
+}
+
+impl PrintService for ColorQueue {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true)]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        let mut fills = vec![];
+        vectorcraft_pdf::import(job.pdf).unwrap().walk(|n| {
+            if let Some(Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                fills.push(*color);
+            }
+        });
+        assert!(!fills.is_empty(), "the job prints the art");
+        let tagged = String::from_utf8_lossy(job.pdf).contains("/ICCBased");
+        self.sent.borrow_mut().push(if fills.iter().all(|c| matches!(c, Color::Cmyk { .. })) {
+            if tagged { "tagged" } else { "device" }
+        } else {
+            assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
+            "srgb"
+        });
+        Ok("Sent".into())
+    }
+
+    fn draws_in_srgb(&self) -> bool {
+        self.rgb
+    }
+
+    fn scripts_may_print(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn each_print_route_gets_a_cmyk_documents_colors_in_the_form_it_draws() {
+    for (rgb, drawn) in [(false, "tagged"), (true, "srgb")] {
+        let sent = JobColors::default();
+        let services = Services { print: Some(Box::new(ColorQueue { sent: sent.clone(), rgb })), ..Default::default() };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        app.run("file.new", json!({"width": 120, "height": 90, "colorMode": "cmyk"})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [id], "color": {"c": 29, "m": 100, "y": 98, "k": 40}})).unwrap();
+        assert_eq!(crate::print::script_printers(&mut app).unwrap().draws_in_srgb, rgb);
+        // The printer's own PDF interpreter gets the ink numbers, and colors that are asked for win.
+        for p in [json!({}), json!({"directPdf": true}), json!({"documentColors": "device"})] {
+            app.run("file.print", p).unwrap();
+            crate::background::wait_all(&mut app);
+        }
+        assert_eq!(*sent.borrow(), [drawn, "device", "device"], "draws in RGB: {rgb}");
+    }
 }
 
 /// The printers whose settings the setup service was asked to open.

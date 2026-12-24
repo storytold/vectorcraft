@@ -1566,6 +1566,12 @@ impl Document {
         self.placed_reads.files.get(&p.key)?.as_ref()
     }
 
+    /// The art of the file this prepared document read under `key`, and what the names that art
+    /// uses start with in this document.
+    pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
+        Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+    }
+
     /// Whether placement preparation visited this key, even if the file could not be read.
     pub fn prepared_placement(&self, key: &str) -> bool {
         self.placed_reads.files.contains_key(key)
@@ -1735,6 +1741,32 @@ mod tests {
             height: 40.0,
             xf: Affine::translate((10.0, 10.0)),
             placement: Default::default(),
+        }
+    }
+
+    /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the
+    /// file is read; one in a symbol of the file that its art doesn't use never does.
+    #[test]
+    fn overprints_of_a_placed_document_count_once_it_is_read() {
+        let square = |overprint: bool| {
+            let mut look = crate::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = overprint);
+            Arc::new(Node::path(NodeId(9), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        for (key, own, symbol) in [("overprint-none", false, false), ("overprint-art", true, false), ("overprint-symbol", false, true)] {
+            let mut file = Document::new(40.0, 20.0);
+            file.symbols.push(Symbol { name: "Badge".into(), art: square(symbol), dynamic: false });
+            file.symbols.push(Symbol { name: "Unused".into(), art: square(true), dynamic: false });
+            let frame = file.artboards[0].rect;
+            let badge = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let art = Node::group(NodeId(0), vec![square(own), Arc::new(badge)]);
+            let p = placed(key);
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            prime(&p, blob.bytes.clone(), (file, art, frame));
+            let mut host = Document::new(200.0, 200.0);
+            host.images.insert(p.key.clone(), blob);
+            host.insert(Some(host.layers[0].id), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+            assert_eq!(host.with_placed_art().has_overprint(), own || symbol, "{key}");
         }
     }
 
