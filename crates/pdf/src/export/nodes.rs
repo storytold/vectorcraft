@@ -1436,6 +1436,10 @@ impl Exporter<'_> {
             }
             _ => {}
         }
+        // The PDF writer leaves out a path without a width and a height.
+        let b = bp.control_box();
+        let all_dots = b.x0 as f32 == b.x1 as f32 && b.y0 as f32 == b.y1 as f32;
+        let w = w.with_dots(bp, st, all_dots);
         match &w.shape {
             WrittenShape::Stroke { width } => {
                 let dash = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| {

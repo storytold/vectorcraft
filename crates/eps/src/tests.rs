@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, Vec2, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
@@ -677,6 +677,28 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     let page = page_of(&d, &opts(&d));
     assert!(page.contains("4 w 1 J 2 j 10 M [6 2 ] 1 d\n"), "{page}");
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
+}
+
+/// PostScript's `stroke` paints a subpath that never leaves its first point only with round caps: a
+/// stroke that would lose the square dot of a projecting cap is written as its filled outline.
+#[test]
+fn a_stroke_that_would_lose_a_dot_is_written_as_its_outline() {
+    let at = Point::new(50.0, 50.0);
+    let still = [at, at];
+    for (cap, outlined) in [(LineCap::Square, true), (LineCap::Round, false), (LineCap::Butt, false)] {
+        let d = doc_with(|d| {
+            let mut n = path(d, PathData::single(SubPath::polyline(&still, false)), Paint::None, Paint::solid(Color::BLACK), 12.0);
+            for i in &mut n.appearance.items {
+                if let AppearanceItem::Stroke(s) = i {
+                    s.cap = cap;
+                }
+            }
+            vec![n]
+        });
+        let page = page_of(&d, &opts(&d));
+        let has = |op: &str| page.lines().any(|l| l == op);
+        assert_eq!((has("f"), has("S")), (outlined, !outlined), "{cap:?}: {page}");
+    }
 }
 
 /// The page for a square stroked 4 pt with `paint`, aligned `align`.
