@@ -488,7 +488,7 @@ fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> Resu
     }
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_alloc = MAX_RASTER_ALLOC;
-    let img = craft_image_codecs::decode_with(&blob.bytes, &opts).map_err(|e| match e {
+    let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| match e {
         // Within the allowance from its header: a file that can't hold the pixels it declares.
         craft_image_codecs::CodecError::LimitExceeded(_) if header.is_none() => bad(cmd, "the image is too large to change"),
         _ => bad(cmd, format!("the image's pixels can't be read: {e}")),
