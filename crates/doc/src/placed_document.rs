@@ -455,6 +455,24 @@ impl Document {
                 update(root, &doc);
             }
             self.drop_unshown_unsliced_copies();
+            self.store_mounted_symbol_placement();
+        }
+    }
+
+    /// Stores the 9-slice guides and natural sizes that the symbols of placed files are mounted with
+    /// as those of the document's own symbols, which a save writes.
+    fn store_mounted_symbol_placement(&mut self) {
+        let held: HashSet<String> = self.symbols.iter().filter(|s| s.name.starts_with(RESOURCE_PREFIX)).map(|s| s.name.clone()).collect();
+        let guides = self.placed_reads.symbol_guides.clone();
+        for (name, guides) in guides.iter().filter(|(name, _)| held.contains(*name)) {
+            self.set_symbol_nine_slice(name, Some(*guides));
+        }
+        let sizes = self.placed_reads.symbol_sizes.clone();
+        for (name, size) in sizes.iter().filter(|(name, _)| held.contains(*name)) {
+            let stored = self.unknown.entry(crate::SYMBOL_SIZES.to_string()).or_insert_with(|| serde_json::json!({}));
+            if let Some(stored) = stored.as_object_mut() {
+                stored.insert(name.clone(), size.clone());
+            }
         }
     }
 
@@ -1891,6 +1909,9 @@ mod tests {
         let mut reopened = older(&turned);
         assert!(kept(&reopened).is_empty());
         reopened.placed_reads = PlacedReads::default();
+        // The file holds the guides that cut the symbols it keeps, and their natural size.
+        assert_eq!(names.each_ref().map(|name| reopened.symbol_nine_slice(name)), [Some(guides), None, None, Some(guides)]);
+        assert_eq!(reopened.symbol_natural_xf(&names[0]), Affine::scale_non_uniform(4.0, 1.0));
         reopened.mount_placed_resources([turned]);
         assert_eq!(kept(&reopened), copies);
         let named = |name: &str| reopened.symbols.iter().filter(|s| s.name == name).count();
