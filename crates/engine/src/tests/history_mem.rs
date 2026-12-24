@@ -369,7 +369,10 @@ fn undo_and_redo_reuse_the_estimates() {
     let st = s.doc().unwrap();
     let redo = st.history.redo.last().unwrap();
     assert_eq!(redo.bytes, fresh(redo, &st.doc));
-    assert!(redo.bytes < 4096, "the document without the objects keeps little of its own: {}", redo.bytes);
+    // An unchanged copy keeps `alone`. The rest is the emptied layer, whose list can still have room for the 200 objects.
+    let alone = redo.doc.retained_bytes(&Document::clone(&redo.doc));
+    let layer = 2 * size_of::<Node>() + 200 * size_of::<Arc<Node>>();
+    assert!(redo.bytes < alone + layer, "the document without the objects keeps little of its own: {} over {alone}", redo.bytes);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     let st = s.doc().unwrap();

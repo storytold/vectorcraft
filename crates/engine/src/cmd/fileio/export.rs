@@ -121,7 +121,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let files = enc.named(doc, path);
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
     }
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
+    let lossy = lossy.as_ref().map(|source| (source, "document.export"));
+    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -798,13 +799,16 @@ pub(crate) struct ObjectCrops<'a> {
 }
 
 impl<'a> ObjectCrops<'a> {
-    /// `drawn` is `doc` without its template sublayers ([`Document::without_template_sublayers`]).
+    /// `doc` is the document with the symbols that appearances read apart
+    /// ([`Document::with_read_symbols_apart`]), and `drawn` is `doc` without its template sublayers
+    /// ([`Document::without_template_sublayers`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
 
-    /// The [`export_crop`] of object `id` alone.
-    pub(crate) fn get(&self, id: NodeId) -> Option<craft_geom::Rect> {
+    /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
+    /// else the crop again.
+    pub(crate) fn get(&self, id: NodeId, art: bool) -> Option<(craft_geom::Rect, craft_geom::Rect)> {
         let doc = self.doc;
         let mut part = Arc::new(doc.node(id)?.clone());
         let mut holders = self.holders.borrow_mut();
@@ -817,12 +821,16 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
+        let plain = if art { vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, &part) } else { None };
+        Some((crop, plain.unwrap_or(crop)))
     }
 }
 
 /// The layers of [`isolated`] and their crop according to `measure`. A template layer that holds one
-/// of `ids` shows it, so the crop empties template sublayers once the objects are in their layers.
+/// of `ids` shows it, so the crop empties template sublayers once the objects are in their layers. An
+/// instance whose art an appearance reads is measured by the copy of its symbol that the file draws
+/// ([`Document::with_read_symbols_apart`]).
 fn isolated_art(
     doc: &Document,
     ids: &[NodeId],
@@ -830,9 +838,10 @@ fn isolated_art(
 ) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let mut drawn = layers.clone();
+    let apart = doc.with_read_symbols_apart();
+    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
     Document::empty_template_sublayers(&mut drawn);
-    let filtered = doc.without_template_sublayers();
+    let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)

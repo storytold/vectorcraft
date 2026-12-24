@@ -211,9 +211,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let (name, artboards, slices) = {
         let st = app.session.active().ok_or("no document")?;
-        let slices: Vec<WebSlice> = st
-            .doc
-            .slice_layout()
+        let slices: Vec<WebSlice> = vectorcraft_render::encode::slice_layout(&st.doc)
             .iter()
             .map(|a| {
                 let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
@@ -322,7 +320,7 @@ pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> 
 /// except the file confirmed by the save panel ([`io::ReplaceAsk`]).
 fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Result<Value, String> {
     let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
-    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
     let snapshot = crate::panels::actions::WriteSnapshot::capture(app);
     let prepared = app.session.prepare_web_export(&p);
