@@ -80,7 +80,8 @@ pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, 
         return Ok(Cow::Borrowed(n));
     }
     let mut r = Resolver { doc, label, every_fill, leaves: 0, work: 0, cuts: 0, shown: None };
-    let children = r.content(n, 0);
+    // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
+    let children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();

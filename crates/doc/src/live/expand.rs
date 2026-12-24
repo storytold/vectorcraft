@@ -1232,6 +1232,19 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
+/// Run `attempt`, whose result is dropped when it is `Err`: the placement work and the generated objects
+/// it used, and the refusals it met, are then taken back, so another evaluation has what it had.
+pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get());
+    let out = attempt();
+    if out.is_err() {
+        PLACEMENT_BUDGET.set(before.0);
+        GENERATED_LEFT.set(before.1);
+        GENERATION_REFUSALS.set(before.2);
+    }
+    out
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
@@ -1434,6 +1447,21 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// An attempt that ends in `Err` gives back the objects it charged and its refusals; one that ends in
+    /// `Ok` does not.
+    #[test]
+    fn failed_work_gives_back_what_it_charged() {
+        let refusals = generation_refusals();
+        with_generation_budget(10, || {
+            let failed = undoing_failed_work(|| if charge_generated(8) && !charge_generated(8) { Err(()) } else { Ok(()) });
+            assert_eq!(failed, Err(()));
+            assert_eq!(generation_refusals(), refusals);
+            assert_eq!(undoing_failed_work(|| if charge_generated(8) { Ok(()) } else { Err(()) }), Ok(()), "all ten were given back");
+            assert!(!charge_generated(8), "two are left");
+        });
+        assert_eq!(generation_refusals(), refusals.wrapping_add(1));
     }
 
     #[test]

@@ -115,7 +115,8 @@ pages describe it.
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows solid colors only: a solid painted with a gradient or a pattern, one with
   graphics, and a group member whose opacity mask or blending mode applies to its solid draw the shaded faces, as does
-  a later geometry effect that reshapes paths but leaves images unchanged. A solid painted below 100% opacity or in a
+  a later geometry effect that reshapes paths but leaves images unchanged, on the object or on a group or layer
+  whose effects reshape its 3D art ([Groups](#groups)). A solid painted below 100% opacity or in a
   blending mode other than Normal, a group member's own opacity and that of a nested group holding it included, draws
   its image in that opacity and blending mode, as the shaded faces draw its surface. An object or group whose solids
   are all opaque in Normal blending draws one image with its shadows. When any solid is see-through or blended, each
@@ -413,6 +414,11 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   on its own, the backmost member's first.
 - Hidden members and guides are left out. A group holding a live object other than a blend (an envelope, a mesh, a
   repeat) is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- An object with a 3D effect in a group or layer with geometry effects of its own draws its 3D art first, with its
+  other effects in their listed order, and the effects of the group then reshape that art, its depth included. The
+  order is VectorCraft's own rule. The effects of the group run before the 3D effect when the group has a fill or
+  stroke of its own that paints, a Pathfinder effect, crop marks or a Vector Halftone, when it is a compound shape,
+  when the 3D art of its members would pass 262,144 objects, and when an effect cannot be applied in full to that art.
 
 ## Clipping groups, blends and symbol instances
 

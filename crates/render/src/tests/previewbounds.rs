@@ -769,6 +769,24 @@ fn a_rasterize_with_a_3d_effect_is_measured_as_one_image() {
     assert_measured_as_painted(d, n, 1.0, "masked");
 }
 
+/// A group's Transform scales the 3D art of a member, its depth included: the group is measured as it is
+/// painted, at half the size of the member's art outside it.
+#[test]
+fn a_transformed_groups_3d_member_is_measured_as_it_is_painted() {
+    let extrude = || effect("threeD.extrude", json!({"depth": 60, "position": "isometricTop"}));
+    let mut d = doc();
+    let alone = with(square(&mut d, 150.0, 150.0, 60.0), &[extrude()]);
+    insert(&mut d, alone);
+    let alone = painted(&d).unwrap();
+    let mut d = doc();
+    let member = with(square(&mut d, 150.0, 150.0, 60.0), &[extrude()]);
+    let g = with(group(&mut d, vec![member]), &[effect("distort.transform", json!({"scaleH": 50, "scaleV": 50}))]);
+    assert_measured_as_painted(d.clone(), g.clone(), 1.0, "in a transformed group");
+    insert(&mut d, g);
+    let pixels = painted(&d).unwrap();
+    assert!((pixels.width() - alone.width() / 2.0).abs() < 2.0 && (pixels.height() - alone.height() / 2.0).abs() < 2.0, "{pixels:?} from {alone:?}");
+}
+
 #[test]
 fn a_groups_radial_blur_reaches_around_its_unpainted_members_too() {
     // The blur zooms from the middle of the group's whole box, so the painted square moves away

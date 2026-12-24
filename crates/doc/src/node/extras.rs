@@ -65,7 +65,7 @@ pub struct NodeExtras {
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
     /// While an effect runs on the art of a group: this group is what one path, image or symbol
-    /// instance draws with its own geometry effects. A Transform effect treats it as that object: it
+    /// instance draws with its own geometry and 3D effects. A Transform effect treats it as that object: it
     /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
     /// opacity mask, whole, mask included, and without copies it scales its raster
     /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
@@ -73,6 +73,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While a group's effects run on the art for clicks: this group holds an object that keeps its 3D
+    /// effect and, last, the art that effect draws. The effects around it take only that art into their
+    /// reference box. Copies keep it. Documents do not save it.
+    pub measured_by_last: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -265,6 +269,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    measured_by_last: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

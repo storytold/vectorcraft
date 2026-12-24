@@ -44,8 +44,30 @@ pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
 /// Why a visible 3D effect in rendered mode on `n` draws shaded faces instead of an image.
 /// Messages are English, to be translated when displayed. `None` when no rendered effect falls back.
 pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    own_rendered_warning(doc, n).or_else(|| (renders(n) && crate::group::has_paths_only_effects_around(doc, n)).then(|| PATHS_ONLY.into()))
+}
+
+/// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
+/// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
+/// none does.
+pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return None;
+    }
+    let mut faces = false;
+    n.walk(&mut |c| faces = faces || c.id != n.id && c.visible && renders(c) && crate::group::has_paths_only_effects_around(doc, c));
+    faces.then(|| PATHS_ONLY.into())
+}
+
+/// Does `n` or a fill or stroke of it have a visible 3D effect in rendered mode?
+fn renders(n: &Node) -> bool {
     let rendered = |fx: &vectorcraft_doc::Effect| fx.visible && crate::renders_image(fx);
-    if !n.appearance.effects.iter().any(rendered) && !n.appearance.items.iter().any(|i| i.effects().iter().any(rendered)) {
+    n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.effects().iter().any(rendered))
+}
+
+/// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.
+pub fn own_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    if !renders(n) {
         return None;
     }
     let mut warning = None;
@@ -61,8 +83,13 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 /// rectangles without pixels. Shaded fallback art and later effects keep their normal bounds.
 /// This art is for measurement only; selection and snapping use the vector art instead.
 pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) -> Option<Node> {
-    crate::revolve::art_reporting(doc, n, false, super::Build::Bounds, &mut None)
-        .or_else(|| super::solid_art_reporting(doc, n, super::Build::Bounds, &mut None))
+    three_d_art(doc, n, super::Build::Bounds)
+}
+
+/// The art of `n`'s 3D effect built for `build`, as the canvas picks it: Revolve's, else that of its
+/// Extrude & Bevel, Inflate or Rotate.
+pub(crate) fn three_d_art(doc: Option<&vectorcraft_doc::Document>, n: &Node, build: super::Build) -> Option<Node> {
+    crate::revolve::art_reporting(doc, n, false, build, &mut None).or_else(|| super::solid_art_reporting(doc, n, build, &mut None))
 }
 
 /// The image rectangle for painted measurements, with the same eligibility and scene limits as

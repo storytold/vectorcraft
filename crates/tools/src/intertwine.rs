@@ -56,7 +56,7 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
             }
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. } => {
-            return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
+            return members_area(symbols, effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n));
         }
         // `reshape` gives none for type without geometry effects outside perspective.
         NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),

@@ -27,6 +27,13 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKi
 
 use crate::reshape::SymbolNodes;
 
+mod three_d;
+pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, measuring_three_d_members};
+pub(crate) use three_d::{
+    has_paths_only_effects_around, keeping_three_d_members, measured_bounds, measuring_beside_members, take_measured_art,
+    with_three_d_members_drawn,
+};
+
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
 pub const PATHFINDER_EFFECTS: [(&str, &str, PathfinderOp); 12] = [
     ("pathfinder.add", "Add", PathfinderOp::Unite),
@@ -340,7 +347,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 let outline = |m: &Node| if own.contains(&m.id) { None } else { outline(m) };
                 let mut m = crate::reshape::outlined_members_with(None, doc, n, &outline, nodes);
                 // The members' own effects run first, as on the canvas.
-                counted_in(nodes, || members_as_drawn(doc, &mut m));
+                three_d::keeping_three_d_members(|| counted_in(nodes, || members_as_drawn(doc, &mut m)));
                 let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
                 // The group's own fills and strokes follow the effects as its members do.
                 if carry.moves(&m.appearance) {
@@ -358,7 +365,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             let art = h(n).filter(|art| nodes.charge(art))?;
             let mut art = instance_art(doc, &art, h, nodes, symbol, &instances_with_effects(doc, &art));
             crate::reshape::outline_nested_text(doc, &mut art, false);
-            counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
+            three_d::keeping_three_d_members(|| counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art)));
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
             let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
             // The art's own fills and strokes follow the effects as its members do.
@@ -1106,11 +1113,17 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
 /// objects among the members are evaluated with the symbols of `doc` (see [`member_shapes`]), and
 /// a Pathfinder operation or compound shape takes the symbol instances among its members as their
 /// symbols' art from `doc`. A Transform effect that makes copies with raster effects listed before
-/// it gives each copy those raster effects ([`copied_container`]).
+/// it gives each copy those raster effects ([`copied_container`]). With `doc`, the members' 3D effects
+/// are drawn before the geometry effects of `n` ([`with_three_d_members_drawn`]).
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !is_container(n) {
         return None;
     }
+    with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n))
+}
+
+/// [`evaluate_container`] of `n` with the 3D effects that its members still have left on them.
+fn evaluated_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t));
     }
@@ -1189,7 +1202,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     piece.extras_mut().mask = None;
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not.
-    let bounds = piece.geometric_bounds();
+    let bounds = measured_bounds(&piece);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
@@ -1216,6 +1229,12 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
     if !n.appearance.has_unplaced_gradient() {
         return None;
     }
+    three_d::keeping_three_d_members(|| pinned_own_appearance(doc, n))
+}
+
+/// [`pinned_container_appearance`] of `n`, with a gradient to pin. The members keep their 3D effects past
+/// those of `n`, as its own fills and strokes take their geometry.
+fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         let (_, _, source) = copied_container_source(Some(doc), n, t);
         let pinned = pinned_container_appearance(doc, &source)?;
@@ -1249,8 +1268,9 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// compound path count toward the limit below. A group or layer in a clipping path that has
 /// geometry effects of its own is walked twice, once for its members' effects and once for its
 /// own, and its members count each time. Symbol instances without geometry effects of their own and
-/// the other objects that `own_effects_art` leaves alone stay as they are, and so does a group or
-/// layer with a 3D effect with everything in it. Without `doc`, which evaluates only the region that
+/// the other objects that `own_effects_art` leaves alone stay as they are, and so do an object, and a group
+/// or layer with everything in it, that still have a 3D effect: [`with_three_d_members_drawn`] made the
+/// art of the others before. Without `doc`, which evaluates only the region that
 /// clipping art covers, images and all symbol instances stay too. Calls nested in one another,
 /// through the groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and
 /// mask art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
@@ -1264,6 +1284,7 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     let Some(_frame) = DrawnFrame::enter() else {
         crate::reshape::note_inline_art_left(|| holds_undrawn(n));
+        three_d::note_members_left();
         return;
     };
     let clip = usize::from(n.clips());
@@ -1279,6 +1300,7 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     while let Some(c) = members.next() {
         if !DrawnFrame::take_member() {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
+            three_d::note_members_left();
             return;
         }
         let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
@@ -1301,8 +1323,8 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         if has_undrawn_mask(c) {
             draw_mask(doc, Arc::make_mut(c));
         }
-        // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
-        // effect reshape its 3D art.
+        // A group or layer that still has its 3D effect stays whole: the geometry effects listed after
+        // that effect reshape its 3D art.
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
             continue;
         }
@@ -1315,6 +1337,9 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         };
         match art {
             Some(a) => *c = Arc::new(a),
+            None if is_container(c) && !three_d::reshapes_three_d_members(c) => {
+                three_d::keeping_three_d_members(|| members_as_drawn(doc, Arc::make_mut(c)));
+            }
             None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
             None => {}
         }
@@ -1434,7 +1459,7 @@ pub(crate) fn in_symbol_of<T>(n: &Node, f: impl FnOnce() -> T) -> T {
 pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
     let (made, outer) = DrawnPlaced::state();
     DRAWN_PLACED.set((made, outer || crate::reshape::instance_shapes_images(n)));
-    in_symbol_of(n, || members_as_drawn(doc, art));
+    three_d::under_effects(&n.appearance.effects, || in_symbol_of(n, || members_as_drawn(doc, art)));
     DRAWN_PLACED.set((DrawnPlaced::state().0, outer));
 }
 
@@ -1459,9 +1484,9 @@ pub(crate) fn has_placed_mask(n: &Node) -> bool {
 
 /// Does the art of the linked opacity mask of `n`, or of a mask inside it, hold a live object or an
 /// object with geometry or Pathfinder effects of its own? `false` when `n` itself keeps its own
-/// geometry effects past the effects around it (3D art), so that its mask keeps its effects as `n`
-/// does. The callers ask only about the images and symbol instances with effects of their own that
-/// take them first ([`DrawnPlaced::stays`]).
+/// geometry effects past the effects around it (an object that still has a 3D effect), so that its
+/// mask keeps its effects as `n` does. The callers ask only about the images and symbol instances
+/// with effects of their own that take them first ([`DrawnPlaced::stays`]).
 fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
@@ -1593,6 +1618,7 @@ impl DrawnFrame {
         }
         if frames == 0 {
             DRAWN_PLACED.set((PLACED_START.get().0, DrawnPlaced::state().1));
+            three_d::start_count();
         }
         DRAWN.with(|d| d.set((frames + 1, if frames == 0 { 0 } else { members })));
         Some(DrawnFrame)

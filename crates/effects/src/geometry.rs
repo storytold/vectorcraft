@@ -641,6 +641,17 @@ pub fn live_outlines_failed() -> bool {
     LIVE_OUTLINE_FAILED.get() == Some(true)
 }
 
+/// Run `attempt`, whose result is dropped when it is `Err`: the stroke outlines that failed in it are then
+/// not reported to the enclosing evaluation that requires complete outlines ([`try_live_outlines`]).
+pub(crate) fn dropping_failed_outlines<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = LIVE_OUTLINE_FAILED.get();
+    let out = attempt();
+    if out.is_err() {
+        LIVE_OUTLINE_FAILED.set(before);
+    }
+    out
+}
+
 /// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
 /// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
 /// is reported as a failure of the enclosing evaluation.

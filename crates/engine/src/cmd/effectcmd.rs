@@ -294,7 +294,8 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(|n| effects::rendered_warning(d, n)) {
+    let warning = |n: &Node| effects::rendered_warning(d, n).or_else(|| effects::members_rendered_warning(d, n));
+    if let Some(message) = ids.iter().filter_map(|id| d.node(*id)).find_map(warning) {
         out["warning"] = json!(message);
     }
     Ok(out)
@@ -1750,8 +1751,10 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         Some((image, true)) => Some(image),
         None => None,
     };
-    let mut a = effects::expand_outlined(Some(&*d), &v, Some(&art))
-        .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })?;
+    let mut a = effects::drawing_three_d_members(false, || {
+        effects::expand_outlined(Some(&*d), &v, Some(&art))
+            .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })
+    })?;
     expand_nested_instances(d, &mut a, depth + 1, budget, raster);
     if let Some(image) = below {
         rasterfx::put_below(d, &mut a, image);
@@ -1949,7 +1952,7 @@ fn copies_carrying_raster(
     if !carries_copies(n) {
         return Ok(false);
     }
-    let Some(mut m) = effects::evaluate_container(Some(&*d), n) else { return Ok(false) };
+    let Some(mut m) = effects::drawing_three_d_members(false, || effects::evaluate_container(Some(&*d), n)) else { return Ok(false) };
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
         let c = Arc::make_mut(c);
@@ -2314,7 +2317,7 @@ fn expanded_art(
                     Ok::<_, OverBudget>(effects::expand_leaf(d, &v, &mut stroke_art))
                 } else if container {
                     // A group's or layer's own fills and strokes become art among its members.
-                    effects::evaluate_container(Some(&*d), &v)
+                    effects::drawing_three_d_members(false, || effects::evaluate_container(Some(&*d), &v))
                         .map(|mut m| {
                             members.extend(expand_pieces(d, &mut m, (false, splits), brushes, skip, &mut stroke_art, raster)?);
                             Ok(m)
@@ -2338,8 +2341,10 @@ fn expanded_art(
                     // A symbol instance whose active fill or stroke has only effects that paint below it
                     // (now in the image) becomes its art as well.
                     let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
-                    let outlined = effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
-                        .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None });
+                    let outlined = effects::drawing_three_d_members(false, || {
+                        effects::expand_outlined(Some(&*d), &v, symbol.as_ref())
+                            .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
+                    });
                     outlined
                         .map(|mut m| {
                             let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;

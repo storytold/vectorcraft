@@ -1077,6 +1077,11 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        effects::drawing_three_d_members(self.three_d_draft, || self.built_fx_art(symbols, a))
+    }
+
+    /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;

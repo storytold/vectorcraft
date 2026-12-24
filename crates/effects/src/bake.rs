@@ -1386,20 +1386,22 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
-    let mut m = crate::reshape::evaluated(Some(d), n);
-    let mut kept = false;
-    keep(d, &mut m, &moves, false, &mut kept);
-    if !kept {
-        return None;
-    }
-    // The members' own effects run first, as on the canvas.
-    crate::group::members_as_drawn(Some(d), &mut m);
-    reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    m.appearance.items.clear();
-    m.appearance.contents_index = None;
-    Some(m)
+    crate::group::with_three_d_members_drawn(Some(d), n, |n| {
+        let mut m = crate::reshape::evaluated(Some(d), n);
+        let mut kept = false;
+        keep(d, &mut m, &moves, false, &mut kept);
+        if !kept {
+            return None;
+        }
+        // The members' own effects run first, as on the canvas.
+        crate::group::members_as_drawn(Some(d), &mut m);
+        reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
+        m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+        m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+        m.appearance.items.clear();
+        m.appearance.contents_index = None;
+        Some(m)
+    })
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
@@ -1558,7 +1560,7 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
         return;
     }
     if crate::has_container_appearance(n)
-        && let Some(m) = crate::evaluate_container(Some(&*d), n)
+        && let Some(m) = crate::drawing_three_d_members(false, || evaluate_container(Some(&*d), n))
     {
         *n = m;
     }
@@ -1781,7 +1783,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    bake_node(doc, n)
+    crate::drawing_three_d_members(false, || bake_node(doc, n))
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -1842,6 +1844,17 @@ pub(crate) fn nested_reaches(total: u64, made: bool) -> bool {
     fits
 }
 
+/// The counts of [`NESTED_NODES`] and [`NESTED_DROPPED`], for [`set_nested_counts`].
+pub(crate) fn nested_counts() -> (u64, u64) {
+    (NESTED_NODES.get(), NESTED_DROPPED.get())
+}
+
+/// Put back `counts` ([`nested_counts`]) from before an evaluation that was dropped.
+pub(crate) fn set_nested_counts(counts: (u64, u64)) {
+    NESTED_NODES.set(counts.0);
+    NESTED_DROPPED.set(counts.1);
+}
+
 /// Run `f` without counting the art it makes in [`NESTED_NODES`], for art that a limit of its own counts.
 pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
     let counting = COUNTING.replace(false);
@@ -1886,7 +1899,8 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
-    d.layers = layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect();
+    d.layers =
+        crate::drawing_three_d_members(false, || layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect());
     Some(d)
 }
 

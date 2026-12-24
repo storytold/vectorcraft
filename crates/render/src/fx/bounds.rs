@@ -496,7 +496,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     };
     match &n.kind {
         _ if effects::has_container_appearance(n) => {
-            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
             if let Some(art) = art.as_mut() {
                 crate::bounds::retain_painted_results(symbols.document(), n, art);
             }
@@ -563,7 +563,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
                 NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
                 _ => None,
             };
-            let reshaped = effects::reshape(Some(symbols.document()), n, symbol.as_ref());
+            let reshaped = effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
             let b = match &reshaped {
                 Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r),
                 Some(r) if matches!(n.kind, NodeKind::Text(_)) || (matches!(n.kind, NodeKind::Image(_)) && !r.clips()) => {
@@ -621,7 +621,8 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
     match &art.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
             // A group's or layer's own fills and strokes as the art among its members that they paint.
-            let evaluated = effects::has_container_appearance(art).then(|| effects::evaluate_container(Some(symbols.document()), art)).flatten();
+            let evaluate = || effects::evaluate_container(Some(symbols.document()), art);
+            let evaluated = effects::has_container_appearance(art).then(|| effects::measuring_three_d_members(evaluate)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
                 return g.visual_bounds_with(symbols);
@@ -637,7 +638,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
                     return None;
                 }
                 *budget -= count;
-                effects::reshape(Some(doc), art, Some(&dynamic_art(&s.art, art)))
+                effects::measuring_three_d_members(|| effects::reshape(Some(doc), art, Some(&dynamic_art(&s.art, art))))
             });
             match reshaped {
                 Some(r) => pieces_within(symbols, &r, depth + 1, budget),
@@ -911,7 +912,7 @@ fn measured_cull_bounds_in(
         _ if effects::has_container_appearance(n) => {
             // Source IDs identify nested operations after geometry has removed their effects.
             // Viewport measurements keep their unpainted result geometry.
-            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
             if painted_results && let Some(art) = art.as_mut() {
                 crate::bounds::retain_painted_results(symbols.document(), n, art);
             }
@@ -991,7 +992,7 @@ fn measured_cull_bounds_in(
             work.remaining.set(left);
             symbols
                 .measure_art(symbol, |source| {
-                    effects::instance_as_art(Some(symbols.document()), n, Some(&dynamic_art(source, n)))
+                    effects::measuring_three_d_members(|| effects::instance_as_art(Some(symbols.document()), n, Some(&dynamic_art(source, n))))
                         .map(|mut art| {
                             crate::bounds::retain_painted_results(symbols.document(), source, &mut art);
                             inner(&art)
@@ -1008,7 +1009,7 @@ fn measured_cull_bounds_in(
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {
-                match effects::reshape(Some(symbols.document()), n, None) {
+                match effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, None)) {
                     Some(mut art) => {
                         let source = Node::group(n.id, source.into_iter().map(Arc::new).collect());
                         crate::bounds::retain_painted_results(symbols.document(), &source, &mut art);
@@ -1066,7 +1067,7 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
         NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
         _ => None,
     };
-    let reshaped = effects::reshape(Some(symbols.document()), n, symbol.as_ref());
+    let reshaped = effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
     // Copies that each carry the raster effects listed before their Transform effect reach
     // as far as each copy's raster effects paint, and the raster effects after it spread
     // them all: the art and each copy in it are groups with those raster effects, measured
