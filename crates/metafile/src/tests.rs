@@ -1205,6 +1205,84 @@ fn pattern_art_past_its_tile_keeps_each_tile_apart() {
     assert!(warnings.iter().any(|w| w.contains("one shape each")), "{warnings:?}");
 }
 
+/// The operations of an 80 × 80 page filled with a pattern of `art` in a 10 pt tile, painted
+/// through `xf`.
+fn tiled_ops(art: Node, xf: Affine) -> Vec<crate::scene::Op> {
+    let paint = Paint::Pattern { pattern: "lines".into(), xf };
+    let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0)]);
+    let mut def = PatternDef::new("lines", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(def);
+    crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0
+}
+
+/// A line 2 pt wide down the middle of a 10 pt tile.
+fn tile_line() -> Node {
+    path(shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0)), Paint::None, red(), 2.0)
+}
+
+/// The canvas draws a tile's art under the pattern's placement, its strokes included: a pen in a
+/// tile drawn four times as large is four times as wide, its dashes four times as long.
+#[test]
+fn the_strokes_of_a_scaled_pattern_take_its_scale() {
+    use craft_geom::kurbo::Shape;
+    let mut line = tile_line();
+    line.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+    let ops = tiled_ops(line, Affine::scale(4.0));
+    // Not the ones of the tiles around the page, which reach it only by their boxes.
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let strokes: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            crate::scene::Op::Stroke { path, pen } => Some((path.bounding_box(), pen)),
+            _ => None,
+        })
+        .filter(|(b, _)| page.contains(b.center()))
+        .collect();
+    assert_eq!(strokes.len(), 4);
+    for (b, pen) in &strokes {
+        assert!((pen.width - 8.0).abs() < 1e-9 && (b.height() - 40.0).abs() < 1e-9, "{b:?}, {pen:?}");
+        assert_eq!(pen.dash, Some(Dash { pattern: vec![12.0, 8.0], offset: 4.0, align_corners: false }));
+    }
+    assert!(strokes.iter().any(|(b, _)| (b.x0 - 20.0).abs() < 1e-9) && strokes.iter().any(|(b, _)| (b.x0 - 60.0).abs() < 1e-9));
+}
+
+/// No pen draws a stroke that is wider in one direction than in another, so one in a tile that is
+/// stretched is its outline, filled.
+#[test]
+fn the_strokes_of_a_stretched_pattern_are_its_stretched_outlines() {
+    use craft_geom::kurbo::Shape;
+    let ops = tiled_ops(tile_line(), Affine::scale_non_uniform(4.0, 1.0));
+    assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. })), "{ops:?}");
+    let drawn = |x: f64| ops.iter().any(|op| matches!(op, crate::scene::Op::Fill { path, .. } if path.contains(Point::new(x, 25.0))));
+    for x in [0.0, 40.0] {
+        assert_eq!([14.0, 17.0, 23.0, 26.0].map(|at| drawn(x + at)), [false, true, true, false], "the tile at x = {x}");
+    }
+}
+
+/// A gradient in a tile has the pixels its size on the page asks for, across and down.
+#[test]
+fn the_gradients_of_a_scaled_pattern_keep_the_resolution_of_the_page() {
+    // An 8 pt square, placed 32 × 32 pt and 32 × 2 pt large at 72 ppi.
+    for (xf, size, tiles) in [(Affine::scale(4.0), (32, 32), 4), (Affine::scale_non_uniform(4.0, 0.25), (32, 2), 64)] {
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let ops = tiled_ops(path(shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), grad, Paint::None, 0.0), xf);
+        let images: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Image { image, xf, .. } => Some((image, xf)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), tiles);
+        for (image, xf) in images {
+            let placed = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)));
+            assert_eq!((image.width, image.height), size);
+            assert!((placed.width() - 32.0).abs() < 1e-9 && (placed.x0 % 40.0 - 4.0).abs() < 1e-9, "{placed:?}");
+        }
+    }
+}
+
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
 /// discarded pass go back to the budget, and every tile keeps its image.
 #[test]

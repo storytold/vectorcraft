@@ -71,6 +71,10 @@ pub(crate) struct Pen {
     pub dash: Option<Dash>,
 }
 
+/// One object of a pattern's tile and the placement that maps it from the tile's own space into the
+/// space of what the pattern fills.
+type Tile<'t> = (Affine, &'t Node);
+
 /// One drawing operation, in document space.
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
@@ -99,6 +103,25 @@ pub(crate) enum Op {
         rule: FillRule,
     },
     Unclip,
+}
+
+impl Op {
+    /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
+    fn place(&mut self, m: Affine) {
+        match self {
+            Op::Fill { path, .. } | Op::Clip { path, .. } => path.apply_affine(m),
+            Op::Stroke { path, pen } => {
+                path.apply_affine(m);
+                let k = m.determinant().abs().sqrt();
+                pen.width *= k;
+                if let Some(dash) = &mut pen.dash {
+                    dash.scale(k);
+                }
+            }
+            Op::Image { xf, .. } => *xf = m * *xf,
+            Op::Unclip => {}
+        }
+    }
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -138,7 +161,12 @@ pub(crate) struct Scene<'a> {
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
     /// leaves out objects outside the region ([`SymbolBoxes::quick`]).
     symbols: SymbolBoxes<'a>,
+    /// The region objects off it are left out by, in the space being drawn in: the document's, or
+    /// a pattern tile's own ([`Self::tile`]).
     region: Rect,
+    /// Maps the space being drawn in into the document: the placements of the pattern tiles around
+    /// the current object.
+    placed: Affine,
     /// The format clips (EMF).
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
@@ -159,9 +187,6 @@ pub(crate) struct Scene<'a> {
     /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
     /// so each tile draws the same parts (the fill's clip still trims them).
     whole_tiles: bool,
-    /// The transform that placed the tile of the innermost pattern fill being written (the
-    /// identity outside one). Symbol, brush and live art takes its patterns through it.
-    frame: Affine,
     /// While the pieces of a distorted image are written: the box of the clips around the current
     /// object (`Some(None)` before the first), to which each piece's image is cropped.
     crop: Option<Option<Rect>>,
@@ -182,6 +207,7 @@ impl<'a> Scene<'a> {
             doc,
             symbols: doc.symbol_boxes().quick(),
             region,
+            placed: Affine::IDENTITY,
             clips,
             outline_pen: false,
             ops: vec![],
@@ -193,7 +219,6 @@ impl<'a> Scene<'a> {
             tiles_left: MAX_TILES,
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
-            frame: Affine::IDENTITY,
             crop: None,
             painted: 0,
             cropped: 0,
@@ -329,7 +354,7 @@ impl<'a> Scene<'a> {
                 // doesn't, at the affine placement nearest its corners.
                 // Each piece stores only the pixels inside its clips.
                 Some(_) if self.clips => {
-                    let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                    let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
                     let outer = self.crop.replace(None);
                     for c in g.children().into_iter().flatten() {
                         self.node(c, false);
@@ -346,10 +371,9 @@ impl<'a> Scene<'a> {
                 if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
                     && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
-                    && let Some(mut art) =
+                    && let Some(art) =
                         if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
                 {
-                    vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame);
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -364,7 +388,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep_framed(self.doc, n, self.frame);
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.placed);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -498,18 +522,28 @@ impl<'a> Scene<'a> {
                 }
             }
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
+                let doc = self.doc;
                 let area = bp.bounding_box().intersect(self.region);
-                let tiles = self.doc.pattern(pattern).map(|def| def.framed_instances_in(*xf, area)).unwrap_or_default();
-                if tiles.len() > self.tiles_left {
+                let def = doc.pattern(pattern).filter(|_| xf.determinant().is_finite() && xf.determinant().abs() > 1e-12);
+                let offsets = def.map(|def| def.offsets_covering(xf.inverse().transform_rect_bbox(area))).unwrap_or_default();
+                let count = offsets.len().saturating_mul(def.map_or(0, |def| def.art.len()));
+                if count > self.tiles_left {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);
                     self.flat_fill(bp, rule, paint, opacity);
                     return;
                 }
-                self.tiles_left -= tiles.len();
+                self.tiles_left -= count;
+                let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
+                if let Some(def) = def {
+                    for o in offsets {
+                        let m = *xf * def.instance_xf(o);
+                        tiles.extend(def.art.iter().map(|art| (m, &**art)));
+                    }
+                }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = self.doc.pattern(pattern).filter(|def| tiles_apart(def)).map(|def| def.art.len());
+                let per_tile = def.filter(|def| tiles_apart(def)).map(|def| def.art.len());
                 let (outer, painted) = (self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
@@ -518,7 +552,7 @@ impl<'a> Scene<'a> {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
                     let whole = std::mem::replace(&mut self.whole_tiles, false);
-                    tiles.iter().for_each(|t| self.tile(t));
+                    tiles.iter().for_each(|t| self.tile(*t));
                     self.whole_tiles = whole;
                     false
                 };
@@ -533,16 +567,9 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Write one object of a pattern's tile, placed by `frame`.
-    fn tile(&mut self, (frame, n): &(Affine, Node)) {
-        let outer = std::mem::replace(&mut self.frame, *frame);
-        self.node(n, true);
-        self.frame = outer;
-    }
-
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
     /// original budgets and diagnostics.
-    fn try_merge_tiles(&mut self, tiles: &[(Affine, Node)], per_tile: usize) -> bool {
+    fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
         let (first, whole, left, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
         self.whole_tiles = true;
@@ -553,7 +580,7 @@ impl<'a> Scene<'a> {
                     if i.is_multiple_of(per_tile) {
                         chunks.push(self.ops.len());
                     }
-                    self.tile(tile);
+                    self.tile(*tile);
                 }
             })
         });
@@ -569,8 +596,23 @@ impl<'a> Scene<'a> {
         self.gradient_px_left = gradient_px;
         self.warnings.truncate(warned);
         self.painted = painted;
-        tiles.iter().for_each(|t| self.tile(t));
+        tiles.iter().for_each(|t| self.tile(*t));
         false
+    }
+
+    /// Write one object of a pattern's tile. It is drawn in the space the tile's art is stored in
+    /// and what it wrote is then placed, as the canvas draws it: its strokes, dashes, brush art and
+    /// symbols take the pattern's scale with it.
+    fn tile(&mut self, (m, art): Tile<'_>) {
+        let (region, crop, placed) = (self.region, self.crop, self.placed);
+        let back = m.inverse();
+        self.region = back.transform_rect_bbox(region);
+        self.crop = crop.map(|c| c.map(|c| back.transform_rect_bbox(c)));
+        self.placed = placed * m;
+        let start = self.ops.len();
+        self.node(art, true);
+        self.ops.iter_mut().skip(start).for_each(|op| op.place(m));
+        (self.region, self.crop, self.placed) = (region, crop, placed);
     }
 
     /// Fill `bp` with one colour for `paint` at `opacity`.
@@ -612,9 +654,12 @@ impl<'a> Scene<'a> {
         if !(long > 1e-9 && long.is_finite()) {
             return true;
         }
-        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / long);
+        // As fine across and down as the size a tile's placement draws the image at asks for.
+        let [a, b, c, d, ..] = self.placed.as_coeffs();
+        let (width, height) = (area.width() * a.hypot(b), area.height() * c.hypot(d));
+        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
-        let (cols, rows) = (along(area.width()), along(area.height()));
+        let (cols, rows) = (along(width), along(height));
         let px = usize::from(cols) * usize::from(rows);
         if px > self.gradient_px_left {
             self.gradient_px_left = 0;
@@ -664,11 +709,12 @@ impl<'a> Scene<'a> {
             return;
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
-        // filled.
+        // filled. So is one in a tile that is stretched or slanted, which no round pen draws.
         let flat_paint = matches!(st.paint, Paint::Solid { .. }) || !self.clips;
-        let plain = if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along(bp, st) };
+        let round = stroke::placed_width_scale(self.placed).is_some();
+        let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
+            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, self.placed).to_bezpath();
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
                 return;
@@ -696,11 +742,8 @@ impl<'a> Scene<'a> {
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
-        let (doc, frame) = (self.doc, self.frame);
-        let brush = self.brush(st)?;
-        let mut pieces = vectorcraft_brush::stroke_pieces(doc, brush, bp, st);
-        vectorcraft_brush::place_pieces(brush, &mut pieces, frame);
-        Some(pieces)
+        let doc = self.doc;
+        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
     }
 
     /// A placed image, decoded once per image.

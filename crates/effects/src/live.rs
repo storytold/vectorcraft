@@ -9,8 +9,9 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
+use vectorcraft_doc::image_quad::{Density, max_stretch};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
-use vectorcraft_doc::placed_document::place_materialized_art;
+use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
@@ -67,19 +68,13 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
-fn with_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
-    with_framed_hooks(doc, Affine::IDENTITY, f)
-}
-
-/// [`with_hooks`] for an object that `frame` has already placed: the patterns and unlinked masks of
-/// its symbol instances' art move by `frame` too ([`place_materialized_art`]).
-fn with_framed_hooks<R>(doc: Option<&Document>, frame: Affine, f: impl FnOnce(Hooks) -> R) -> R {
+fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     let outline = |n: &Node| {
         let mut placed = outline_object(doc, n)?;
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            place_materialized_art(&mut placed, frame);
+            rebase_materialized_art(&mut placed, origin);
         }
         Some(placed)
     };
@@ -98,12 +93,12 @@ fn with_framed_hooks<R>(doc: Option<&Document>, frame: Affine, f: impl FnOnce(Ho
 }
 
 fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
-    with_hooks(doc, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
+    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    with_hooks(doc, |h| live::expand_live_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
 }
 
 /// One level of live evaluation for drawing, checking only drawn appearance when outlines must be complete.
@@ -113,17 +108,17 @@ pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
 
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, |h| live::expanded_group_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
 }
 
 /// Expand for placement, charging generated copies and image pieces before allocating them.
 pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
-    with_hooks(doc, |h| live::expanded_group_bounded(n, h, limit))
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_bounded(n, h, limit))
 }
 
 /// Expand for placement and debit generation work even if the expansion is refused.
 pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<(Node, usize)> {
-    with_hooks(doc, |h| live::expanded_group_charged(n, h, left))
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
 /// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
@@ -134,7 +129,7 @@ pub fn expanded_live_group_charged_with(
     appearance: &dyn Fn(&Node) -> Option<Node>,
     left: &mut usize,
 ) -> Option<(Node, usize)> {
-    with_hooks(doc, |h| {
+    with_hooks(doc, Vec2::ZERO, |h| {
         let hooks = Hooks { appearance: Some(appearance), visible_appearance_only: true, ..h };
         live::expanded_group_charged(n, hooks, left)
     })
@@ -148,13 +143,26 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
 /// what the exporters write for live objects.
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, |h| live::expand_deep_hooks(n, h))
+    with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
 }
 
-/// [`expand_live_deep_framed`], with the groups that hold the copies of distorted Repeaters marked
+/// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
+/// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
+/// ones placed directly.
+pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
+    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density: Some(page_density(placed)), ..h }))
+}
+
+/// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
-pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, frame: Affine) -> Node {
-    with_framed_hooks(Some(doc), frame, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, ..h }))
+pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
+    let density = Some(page_density(placed));
+    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
+}
+
+/// How finely an image is cut in art that is drawn on the page under `placed`.
+fn page_density(placed: Affine) -> Density {
+    Density::page_at(max_stretch(placed))
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -164,13 +172,7 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
-    with_framed_hooks(Some(doc), Affine::translate(-origin), |h| live::expand_deep_mounted_hooks(n, h))
-}
-
-/// [`expand_live_deep`] for an object that `frame` has already placed with its pattern paints, as
-/// the art of a pattern's tile is ([`vectorcraft_doc::PatternDef::framed_instances_in`]).
-pub fn expand_live_deep_framed(doc: &Document, n: &Node, frame: Affine) -> Node {
-    with_framed_hooks(Some(doc), frame, |h| live::expand_deep_hooks(n, h))
+    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
 }
 
 #[cfg(test)]
@@ -179,6 +181,41 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
     use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+
+    /// In art drawn ten times its size, the pieces of a distorted image overlap by as much on the
+    /// page as those of an image placed directly, so by a tenth of it in the art, and an image in
+    /// a group does too.
+    #[test]
+    fn a_distorted_image_in_enlarged_art_is_cut_for_the_page() {
+        let image = ImageObject {
+            key: "photo".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let corners = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        image.set_image_corners(corners).unwrap();
+        let group = Node::group(NodeId(2), vec![Arc::new(image.clone())]);
+        let doc = Document::new(100.0, 100.0);
+        // How far the clips of the pieces reach past the image's top edge, at y = 0.
+        let past = |n: &Node, placed: Affine| {
+            let mut top = 0.0_f64;
+            expand_live_deep_placed(&doc, n, placed).walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { clipping: true, .. }) {
+                    top = top.min(c.geometric_bounds().unwrap().y0);
+                }
+            });
+            -top
+        };
+        for n in [&image, &group] {
+            let (page, enlarged) = (past(n, Affine::IDENTITY), past(n, Affine::scale(10.0)));
+            assert!(page > 0.3 && enlarged > 0.0 && enlarged < page / 5.0, "{page} pt, and {enlarged} pt in the art");
+        }
+    }
 
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
     /// root, as the canvas draws the instance, and a hidden object inside the art stays out.

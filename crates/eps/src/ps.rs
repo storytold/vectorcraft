@@ -1,7 +1,7 @@
 //! PostScript writing primitives: numbers, strings, paths, the prolog's short operator names, and
 //! the data encodings images and embedded data use (ASCII85, run-length, Flate).
 
-use craft_geom::{BezPath, FillRule};
+use craft_geom::{Affine, BezPath, FillRule};
 
 pub(crate) use craft_ps::write::{
     LineCap, LineJoin, ShadingKind, bytes, deflate, inflate, matrix, num, push_image_array_ref, push_inline_image, push_line_style, push_num,
@@ -25,6 +25,19 @@ end
 /// Append path `bp` using the short operators defined by our `VCdict` prolog.
 pub(crate) fn push_path(s: &mut String, bp: &BezPath) {
     craft_ps::write::push_path(s, bp, craft_ps::write::PathOps::SHORT);
+}
+
+/// Append the matrix operand of the placement `m` of a pattern's tile, to nine decimals: a tile
+/// drawn at a small scale keeps its size and place.
+pub(crate) fn push_placement(s: &mut String, m: Affine) {
+    s.push('[');
+    for (i, v) in m.as_coeffs().into_iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        push_num_places(s, v, 9);
+    }
+    s.push(']');
 }
 
 /// The fill operator for `rule`.

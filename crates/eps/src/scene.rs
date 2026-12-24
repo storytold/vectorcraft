@@ -10,8 +10,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
@@ -267,8 +268,12 @@ pub(crate) struct Scene<'a> {
     symbols: SymbolBoxes<'a>,
     o: &'a EpsOptions,
     /// The region objects off it are left out by, in the space being drawn in: [`EpsOptions::region`],
-    /// or its box in text space while a type object's characters are drawn ([`Self::text`]).
+    /// or its box in text space while a type object's characters are drawn ([`Self::text`]) and in
+    /// pattern space while a pattern's tiles are ([`Self::tiles`]).
     region: Rect,
+    /// The placements of the pattern tiles being drawn (the identity outside one): outlines, and
+    /// the images and steps of a gradient, are as fine as their size on the page asks for.
+    placed: Affine,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -308,10 +313,6 @@ pub(crate) struct Scene<'a> {
     max_body: usize,
     /// Symbols and brush art being written inside one another.
     nest: u32,
-    /// The transform that placed the tile of the innermost pattern fill being written, in the space
-    /// being drawn in (the identity outside one). Symbol, brush and live art takes its patterns
-    /// through it.
-    frame: Affine,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
     /// path's region not counted.
     painted: usize,
@@ -343,6 +344,7 @@ impl<'a> Scene<'a> {
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
             region: o.region,
+            placed: Affine::IDENTITY,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -364,7 +366,6 @@ impl<'a> Scene<'a> {
             pending: 0,
             max_body: MAX_BODY,
             nest: 0,
-            frame: Affine::IDENTITY,
             painted: 0,
             undistorted_groups: false,
             plate: false,
@@ -693,9 +694,8 @@ impl<'a> Scene<'a> {
             NodeKind::SymbolInstance { symbol, xf } => {
                 if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
-                    && let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
+                    && let Some(art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
                 {
-                    vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame);
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -711,7 +711,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, self.frame);
+                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, self.placed);
                 let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
@@ -941,14 +941,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => self.field_image(g, bounds, area),
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
-                Some(def) => {
-                    let outer = self.frame;
-                    for (frame, inst) in def.framed_instances_in(*xf, area) {
-                        self.frame = frame;
-                        self.node(&inst, true);
-                    }
-                    self.frame = outer;
-                }
+                Some(def) => self.tiles(def, *xf, area),
                 None => {
                     self.warn(MISSING_PATTERN);
                     self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));
@@ -962,6 +955,39 @@ impl<'a> Scene<'a> {
             }
             Paint::None => {}
         }
+    }
+
+    /// Draw the tiles of `def`, placed by `paint_xf`, that reach `area` (inside the current clip).
+    /// Each is drawn in the space its art is stored in, under the tile's placement, as the canvas
+    /// draws it: its strokes, dashes, brush art and symbols take the pattern's scale with it.
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, area: Rect) {
+        if !invertible(paint_xf) {
+            return;
+        }
+        let (region, placed) = (self.region, self.placed);
+        for o in def.offsets_covering(paint_xf.inverse().transform_rect_bbox(area)) {
+            if self.size() >= self.max_body {
+                self.warn(TOO_LARGE);
+                break;
+            }
+            let m = paint_xf * def.instance_xf(o);
+            let was = self.body.len();
+            self.line("q");
+            ps::push_placement(&mut self.body, m);
+            self.line(" cm");
+            self.region = m.inverse().transform_rect_bbox(region);
+            self.placed = placed * m;
+            let empty = self.size();
+            for n in &def.art {
+                self.node(n, true);
+            }
+            if self.size() == empty {
+                self.body.truncate(was);
+            } else {
+                self.line("Q");
+            }
+        }
+        (self.region, self.placed) = (region, placed);
     }
 
     /// Fill rectangle `r` (a little larger, so its edges fall outside any clip it fills).
@@ -992,7 +1018,7 @@ impl<'a> Scene<'a> {
             // tiles or the gradient's image.
             let path = PathData::from_bezpath(bp);
             let region = if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some()) {
-                match stroke::contour_region(&path, rule, st, 0.0) {
+                match stroke::contour_region_placed(&path, rule, st, self.placed) {
                     Ok(region) => region,
                     Err(_) => {
                         self.warn("a contour stroke outline could not be written and was left out");
@@ -1000,12 +1026,12 @@ impl<'a> Scene<'a> {
                     }
                 }
             } else {
-                stroke::outline_region(&path, rule, st)
+                stroke::outline_region_placed(&path, rule, st, self.placed)
             };
             self.fill(&region.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
             return;
         }
-        let w = stroke::for_writer(bp, rule, st);
+        let w = stroke::for_writer_placed(bp, rule, st, self.placed);
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1049,7 +1075,7 @@ impl<'a> Scene<'a> {
             }
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines.
-                if let Some(ws) = stroke::written_slices(bp, rule, st, outlines) {
+                if let Some(ws) = stroke::written_slices_placed(bp, rule, st, outlines, self.placed) {
                     self.line("q");
                     push_path(&mut self.body, &ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
@@ -1107,8 +1133,7 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
-        let (mut art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
-        vectorcraft_brush::place_pieces(&b, &mut art, self.frame);
+        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
         if budget.left_out {
             self.warn(BRUSH_ART_LEFT_OUT);
         }
@@ -1851,7 +1876,7 @@ impl<'a> Scene<'a> {
         let segments: Vec<_> = stops.windows(2).filter(|w| w[1].0 > w[0].0).collect();
         for w in &segments {
             let ((oa, ca), (ob, cb)) = (&w[0], &w[1]);
-            let n = Self::bands(ca, cb, (ob - oa) * len, segments.len());
+            let n = Self::bands(ca, cb, (ob - oa) * len * max_stretch(self.placed), segments.len());
             for k in 0..n {
                 let at = oa + (ob - oa) * k as f64 / n as f64;
                 self.set_comps(space, &mix(ca, cb, (k as f32 + 0.5) / n as f32));
@@ -1875,7 +1900,7 @@ impl<'a> Scene<'a> {
         let segments: Vec<_> = stops.windows(2).filter(|w| w[1].0 > w[0].0).collect();
         for w in segments.iter().rev() {
             let ((oa, ca), (ob, cb)) = (&w[0], &w[1]);
-            let n = Self::bands(ca, cb, (ob - oa) * r, segments.len());
+            let n = Self::bands(ca, cb, (ob - oa) * r * max_stretch(self.placed), segments.len());
             for k in (0..n).rev() {
                 let t = oa + (ob - oa) * (k + 1) as f64 / n as f64;
                 self.set_comps(space, &mix(ca, cb, (k as f32 + 0.5) / n as f32));
@@ -1892,7 +1917,7 @@ impl<'a> Scene<'a> {
         if g.has_only_transparent_stops() {
             return Some(());
         }
-        let scale = self.doc.raster_effects_ppi / 72.0;
+        let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let Some(mut raster) =
             vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
@@ -1969,9 +1994,12 @@ impl<'a> Scene<'a> {
             self.warn(TOO_LARGE);
             return;
         }
-        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / long);
+        // As fine across and down as the size a tile's placement draws the image at asks for.
+        let [xx, xy, yx, yy, ..] = self.placed.as_coeffs();
+        let (width, height) = (area.width() * xx.hypot(xy), area.height() * yx.hypot(yy));
+        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
-        let (cols, rows) = (along(area.width()), along(area.height()));
+        let (cols, rows) = (along(width), along(height));
         let field = g.freeform_on(b).model_field(spread_scale(b));
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));

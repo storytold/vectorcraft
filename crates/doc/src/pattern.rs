@@ -401,7 +401,8 @@ impl PatternDef {
     }
     /// Instances covering `region` (document space) as plain nodes for a pattern painted with
     /// `paint_xf` (pattern space → document), fresh-id-less (id 0). The pattern paints of the art
-    /// move with it, as the canvas draws them. Used by exporters; Expand uses
+    /// move with it, as the canvas draws them, and its strokes keep their weight: a writer draws the
+    /// art of a scaled pattern under [`Self::instance_xf`] instead, and Expand uses
     /// [`Self::instances_in_with`].
     pub fn instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<Node> {
         self.instances_in_with(paint_xf, region, Scaling { patterns: true, ..Default::default() })
@@ -409,13 +410,7 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default().into_iter().map(|(_, n)| n).collect()
-    }
-    /// [`Self::instances_in`], each node with the transform that placed it (the tile's art space →
-    /// document). Symbol, brush and live art that a writer makes for the node takes its pattern
-    /// paints through that transform ([`crate::placed_document::place_materialized_art`]).
-    pub fn framed_instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<(Affine, Node)> {
-        self.place_tiles(paint_xf, region, Scaling { patterns: true, ..Default::default() }, false).unwrap_or_default()
+        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -431,10 +426,10 @@ impl PatternDef {
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        Some(self.place_tiles(paint_xf, region, false.into(), true)?.into_iter().map(|(_, n)| n).collect())
+        self.place_tiles(paint_xf, region, false.into(), true)
     }
 
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, bounded: bool) -> Option<Vec<(Affine, Node)>> {
+    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, bounded: bool) -> Option<Vec<Node>> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
         if bounded
             && !crate::live::reserve_placement_work(|| {
@@ -451,7 +446,7 @@ impl PatternDef {
                 let mut n = (**a).clone();
                 place_art(&mut n, m, scaling);
                 zero_ids(&mut n);
-                out.push((m, n));
+                out.push(n);
             }
         }
         Some(out)
@@ -5275,17 +5270,18 @@ mod tests {
         let def = PatternDef::new("p", vec![Arc::new(art)]);
         let paint_xf = Affine::translate((100.0, 50.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
         let region = paint_xf.transform_rect_bbox(Rect::new(0.0, 0.0, 20.0, 20.0));
-        let placed = def.framed_instances_in(paint_xf, region);
+        let placed = def.instances_in(paint_xf, region);
         assert!(placed.len() > 1, "{}", placed.len());
         let close = |a: Affine, b: Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9);
-        for (frame, n) in &placed {
+        // The square's corner is at the start of the tile.
+        for n in &placed {
             let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("a pattern fill") };
-            assert!(close(xf, *frame), "{xf:?} is not {frame:?}");
+            let corner = n.path_data().unwrap().subpaths[0].anchors[0].p;
+            assert!((xf * Point::new(33.0, 0.0)).distance(corner) < 1e-9, "{xf:?} does not place the corner at {corner:?}");
         }
         let first = paint_xf * Affine::translate((-33.0, 0.0));
-        assert!(placed.iter().any(|(frame, _)| close(*frame, first)), "the instance at the pattern's origin");
-        let nodes: Vec<Node> = placed.into_iter().map(|(_, n)| n).collect();
-        assert_eq!(def.instances_in(paint_xf, region), nodes);
+        let at_origin = |n: &Node| matches!(n.appearance.fill_paint(), Paint::Pattern { xf, .. } if close(xf, first));
+        assert!(placed.iter().any(at_origin), "the instance at the pattern's origin");
     }
 
     #[test]

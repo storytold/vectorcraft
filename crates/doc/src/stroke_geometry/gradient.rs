@@ -21,7 +21,7 @@ use crate::color::{Gradient, GradientGeom, GradientPaint, Paint};
 use crate::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
 use crate::{GradientMesh, LineCap, LineJoin, MeshPoint, StepClusters, StrokeAlign, StrokeGradientMode, StrokeLayer};
 use craft_geom::FillRule;
-use kurbo::{BezPath, Point, Shape, Vec2};
+use kurbo::{Affine, BezPath, Point, Shape, Vec2};
 
 use super::width::{VertexMark, flatten, left, length, split_at_marked};
 use super::{aligned_width, arrow, cap_extent, is_closed, segments, subpaths, unit};
@@ -725,6 +725,23 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
         })
         .collect();
     Some(WrittenSlices { clip, slices })
+}
+
+/// [`written_slices`] for a stroke the writer draws under `placed`: the slices follow the stroke,
+/// and reach into their neighbors, by the same lengths there as others do, however much `placed`
+/// enlarges them.
+pub fn written_slices_placed(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[BezPath], placed: Affine) -> Option<WrittenSlices> {
+    let Some((path, large, back)) = super::outline::enlarged(bp, st, placed) else { return written_slices(bp, rule, st, outlines) };
+    let outlines: Vec<_> = outlines.iter().map(|outline| back.inverse() * outline).collect();
+    let mut written = written_slices(&path, rule, &large, &outlines)?;
+    written.clip.apply_affine(back);
+    for (shape, paint) in &mut written.slices {
+        shape.apply_affine(back);
+        if let Paint::Gradient(g) = paint {
+            g.transform(back);
+        }
+    }
+    Some(written)
 }
 
 /// How far before and after a sharp step between two colors (two stops at one offset, as a
