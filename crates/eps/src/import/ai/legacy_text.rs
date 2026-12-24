@@ -75,7 +75,8 @@ const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound 
 /// opens as Tate-chu-yoko ([`settle_direction`]): the layout squeezes a block into one em of the
 /// column, which suits numbers, dates and short words. VectorCraft's own limit.
 const MAX_HORIZONTAL_BLOCK: usize = 8;
-/// Most horizontal blocks opened as Tate-chu-yoko in one file: each one is a run of its own.
+/// Most horizontal blocks opened as Tate-chu-yoko in one file, with the tabs that lose their Kumi
+/// mark beside them ([`joined_tabs`]): each one is a run of its own.
 const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 /// Most bytes of character styles ([`style_bytes`]) copied into those runs in one file.
 const MAX_BLOCK_STYLES: usize = 16 << 20;
@@ -196,9 +197,10 @@ impl LegacyText {
     }
 }
 
-/// A horizontal block of a text object ([`settle_direction`]).
+/// A horizontal block of a text object ([`settle_direction`]), or tabs that lose their Kumi mark
+/// ([`joined_tabs`]).
 struct HorizontalBlock {
-    /// Its characters, by their place in the text object: it starts and ends with one that shows.
+    /// Its characters, by their place in the text object: a block starts and ends with one that shows.
     chars: std::ops::Range<usize>,
     /// Its length in half-width characters.
     width: usize,
@@ -301,7 +303,8 @@ fn half_widths(c: char) -> usize {
 /// column. So a space set vertically parts two blocks, while one set horizontally between their
 /// characters is part of a single block and counts toward its length. Another control character draws nothing and ends no block, whatever its direction. A Kumi
 /// block that a horizontal block touches is part of it, since the layout sets the two as one block,
-/// and one across a space or a control character is not.
+/// and one across a space or a control character is not. A tab with the Kumi mark loses it
+/// when a newly marked block would join the characters across it ([`joined_tabs`]).
 ///
 /// Horizontal type, in a Kumi block or not, whose only vertical characters are in Kumi blocks has no
 /// column, and stays horizontal.
@@ -329,12 +332,17 @@ fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], total
     let mut left_out = !blocks.iter().all(HorizontalBlock::fits);
     // The blocks whose mark changes.
     blocks.retain(|b| b.fits() != b.kumi);
+    let tabs = joined_tabs(runs, &blocks);
+    if !tabs.is_empty() {
+        blocks.extend(tabs);
+        blocks.sort_by_key(|b| b.chars.start);
+    }
     let mut marked = totals.with(runs, &blocks);
     if marked.is_none() {
         left_out = true;
         // The lines of horizontal type marked as Kumi blocks lose their marks all the same, within
-        // the limits.
-        blocks.retain(|b| b.kumi);
+        // the limits. The tabs keep theirs, as no block is marked beside them.
+        blocks.retain(|b| b.kumi && b.width > 0);
         marked = totals.with(runs, &blocks);
     }
     if left_out && !first_shown {
@@ -424,6 +432,41 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
         }
     }
     out
+}
+
+/// The tabs that lose their Kumi mark when the marks of `blocks`, which are in order, change in
+/// `runs`: those in a stretch of marked characters that a newly marked block is in, which the layout
+/// would set as one block across the tab. The marked spaces beside such a tab lose their marks too,
+/// so that they stay in the column. Each range of them has a width of 0.
+fn joined_tabs(runs: &[TextRun], blocks: &[HorizontalBlock]) -> Vec<HorizontalBlock> {
+    let mut blocks = blocks.iter().peekable();
+    let mut tabs: Vec<HorizontalBlock> = vec![];
+    // How many ranges come before the marked stretch, and whether a newly marked block is in it.
+    let (mut before, mut joined) = (0, false);
+    // Where the marked characters that don't show start, and whether a tab is one of them.
+    let mut gap: Option<(usize, bool)> = None;
+    let chars = runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.tate_chu_yoko)));
+    // A break after the last character ends its stretch.
+    for (i, (c, kumi)) in chars.chain(std::iter::once(('\n', false))).enumerate() {
+        while blocks.next_if(|b| b.chars.end <= i).is_some() {}
+        let block = blocks.peek().filter(|b| b.chars.start <= i);
+        let marked = block.map_or(kumi, |b| !b.kumi) && !matches!(c, '\n' | '\u{2028}');
+        // A character that selects a form belongs to the one before it.
+        if marked && block.is_none() && !shows(c) && (gap.is_some() || !selects_a_form(c)) {
+            gap.get_or_insert((i, false)).1 |= c == '\t';
+        } else if let Some((start, true)) = gap.take() {
+            tabs.push(HorizontalBlock { chars: start..i, width: 0, kumi: true, in_column: false });
+        }
+        if marked {
+            joined |= block.is_some();
+        } else {
+            if !joined {
+                tabs.truncate(before);
+            }
+            (before, joined) = (tabs.len(), false);
+        }
+    }
+    tabs
 }
 
 /// Mark the characters of `blocks`, which are in order, Tate-chu-yoko in `runs`, and unmark those
@@ -1564,6 +1607,15 @@ mod tests {
         let first = settled(&[("1", false), ("A", true)], &style, &mut totals);
         assert_eq!(first, (vec![("1A".to_string(), false)], (false, true)));
         assert_eq!(totals, full);
+        // A tab that loses its Kumi mark beside a block counts as one more, and keeps the mark when
+        // there is no room for both.
+        for (room, marks) in [(2, [("A", false), ("1", true), ("\tB", false)]), (1, [("A1", false), ("\t", true), ("B", false)])] {
+            totals.blocks = MAX_HORIZONTAL_BLOCKS - room;
+            let kumi = CharStyle { tate_chu_yoko: true, ..style.clone() };
+            let mut runs = vec![TextRun::new("A1", style.clone()), TextRun::new("\t", kumi), TextRun::new("B", style.clone())];
+            assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1), (true, 2)], &mut totals), (true, room == 1));
+            assert_eq!(runs.iter().map(|r| (r.text.as_str(), r.style.tate_chu_yoko)).collect::<Vec<_>>(), marks);
+        }
     }
 
     /// The styles copied into the runs of horizontal blocks stop at the file's total, however few
