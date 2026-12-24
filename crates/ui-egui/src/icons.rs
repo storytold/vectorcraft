@@ -87,10 +87,7 @@ pub(crate) struct ToolbarIcons {
 
 impl ToolbarIcons {
     pub(crate) fn of(prefs: &vectorcraft_engine::Prefs) -> Self {
-        Self {
-            shared: ToolIcons::of(prefs),
-            quiet: crate::theme::Scheme::parse(&prefs.ui_color_scheme) == Some(crate::theme::Scheme::Quiet),
-        }
+        Self { shared: ToolIcons::of(prefs), quiet: crate::theme::Scheme::parse(&prefs.ui_color_scheme) == Some(crate::theme::Scheme::Quiet) }
     }
 
     /// An override only where Quiet has a drawing; a rail keeps its command's shared icon otherwise.
@@ -570,11 +567,7 @@ mod tests {
         craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         for scheme in crate::theme::Scheme::ALL {
             for shared in ["current", "classic"] {
-                let prefs = vectorcraft_engine::Prefs {
-                    ui_color_scheme: scheme.id().into(),
-                    ui_tool_icons: shared.into(),
-                    ..Default::default()
-                };
+                let prefs = vectorcraft_engine::Prefs { ui_color_scheme: scheme.id().into(), ui_tool_icons: shared.into(), ..Default::default() };
                 let set = ToolbarIcons::of(&prefs);
                 let mut users: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
                 for tool in vectorcraft_tools::catalog::all_tools() {
@@ -615,7 +608,8 @@ mod tests {
             assert!(!APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).any(|(other, _)| other == name));
         }
         let earlier = || {
-            APP_ICONS.icons
+            APP_ICONS
+                .icons
                 .iter()
                 .chain(LUCIDE_APP_ICONS.icons)
                 .chain(CLASSIC_ICONS.icons)
