@@ -10387,7 +10387,12 @@ fn type_keeps_dashes_aligned_to_corners() {
     crate::import::DASH_CHECKS_MADE.set(0);
     let (back, notes) = crate::ai_alone(&out.program).unwrap();
     assert_eq!(crate::import::DASH_CHECKS_MADE.get(), count as u64, "{notes:?}");
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    // The scaled type has its scale in its size and a matrix that only turns it.
+    let mut held = doc.clone();
+    let last = held.layers[0].children().unwrap().last().unwrap().id;
+    let NodeKind::Text(t) = &mut held.node_mut(last).unwrap().kind else { panic!("type") };
+    (t.xf, t.runs[0].style.size) = (Affine::translate((220.0, 260.0)) * Affine::rotate(0.5), 24.0);
+    same_lines(&type_lines(&back), &type_lines(&held));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len(), "no drawn look is left beside its type");
     for (got, want) in got.iter().zip(want) {
