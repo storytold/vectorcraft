@@ -461,8 +461,9 @@ fn a_linked_picture_is_left_out() {
     assert_eq!(picture_symbols(&s), 0);
 }
 
-/// A picture that is cropped away shows nothing in the document, so it is left out without a warning
-/// whether its file is in the package or linked. A linked one that shows any part has the warning.
+/// A picture whose crop leaves less than a thousandth of its image is left out without a warning,
+/// whether its file is in the package or linked, or it names none. With a larger part left, a linked
+/// one and one that names no file have their warnings.
 #[test]
 fn a_picture_cropped_away_is_left_out_without_a_warning() {
     let mut s = session();
@@ -484,15 +485,25 @@ fn a_picture_cropped_away_is_left_out_without_a_warning() {
         let shapes = [r#"r:id="rId2""#, r#"r:href="rId2""#, r#"src="https://example.com/seal.png""#].map(|image| vml(image, vml_crop)).concat();
         drawings + &shapes
     };
-    let (text, warnings) = placed(all(r#"l="60000" r="40000""#, r#"croptop="0.5" cropbottom="32768f""#));
-    assert_eq!(warnings, Vec::<String>::new());
-    assert_eq!(text, "Text");
+    // Pictures that name no image.
+    let unnamed =
+        |crop: &str, vml_crop: &str| [drawing("", crop), drawing(r#"r:embed="""#, crop), vml("", vml_crop), vml(r#"r:id="""#, vml_crop)].concat();
+    // Crops of the whole image, and of all but 0.05% of it.
+    for (crop, vml_crop) in [(r#"l="60000" r="40000""#, r#"croptop="0.5" cropbottom="32768f""#), (r#"l="99950""#, r#"cropleft="0.9995""#)] {
+        let (text, warnings) = placed(all(crop, vml_crop) + &unnamed(crop, vml_crop));
+        assert_eq!((text.as_str(), warnings), ("Text", vec![]), "{crop}");
+    }
     let (text, warnings) = placed(all(r#"l="60000" r="30000""#, r#"croptop="0.5""#));
     assert_eq!(warnings, ["5 pictures in the Word document were left out: linked to a file outside the document"]);
     assert_eq!(text, format!("Text{ART}"));
+    let (text, warnings) = placed(unnamed(r#"l="60000" r="30000""#, r#"croptop="0.5""#));
+    assert_eq!(warnings, ["4 pictures in the Word document were left out: missing from the document or damaged"]);
+    assert_eq!(text, "Text");
     // The other form of a picture that is cropped away isn't placed in its stead.
-    let (text, warnings) = placed(alternate(&drawing(r#"r:link="rId2""#, r#"t="100%""#), &vml(r#"r:id="rId1""#, "")));
-    assert_eq!((text.as_str(), warnings), ("Text", vec![]));
+    for blip in [r#"r:link="rId2""#, ""] {
+        let (text, warnings) = placed(alternate(&drawing(blip, r#"t="100%""#), &vml(r#"r:id="rId1""#, "")));
+        assert_eq!((text.as_str(), warnings), ("Text", vec![]), "{blip}");
+    }
 }
 
 /// A picture that can't be read is left out with a warning that says why, and the text is placed.
@@ -795,6 +806,11 @@ fn text_boxes_count_towards_the_limits() {
     let blank = [half(""), paragraph("").repeat(49_999)].map(|text| run(&boxed(&text))).concat();
     let e = refused(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat()));
     assert!(e.contains("too much text or formatting"), "{e}");
+    // As many as are placed: the blank paragraph of the text, 99,998 in the blank text boxes, and
+    // the last text box's.
+    let blank = [half(""), paragraph("").repeat(49_997)].map(|text| run(&boxed(&text))).concat();
+    let (t, _) = place(&mut s, &with_picture(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat())));
+    assert_eq!(t.plain_text(), "Box");
 }
 
 /// Pictures of one file share its image, and the same picture shown again shares its symbol.
