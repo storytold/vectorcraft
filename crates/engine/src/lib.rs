@@ -560,6 +560,12 @@ pub struct Session {
     /// The jobs the last run that printed to a printer prepared, until the frontend takes them
     /// ([`Session::take_script_prints`]).
     pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
+    /// The copy of the frontend's workspaces the next run takes: `app.saveWorkspace` and the other
+    /// workspace methods change it. `None`: there are no workspaces here.
+    pub script_workspaces: Option<Box<dyn script::workspaces::ScriptWorkspaces>>,
+    /// The changes the kept runs made to the workspaces, until the frontend takes them
+    /// ([`Session::take_script_workspace_changes`]).
+    pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).

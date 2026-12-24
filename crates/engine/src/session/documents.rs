@@ -282,6 +282,8 @@ impl Session {
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),
+            script_workspaces: None,
+            script_workspace_changes: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }

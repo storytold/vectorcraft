@@ -125,6 +125,7 @@ mod text;
 mod tracing;
 mod transform;
 mod variables;
+mod workspaces;
 
 pub(super) use colors::of_color as color_data;
 #[cfg(test)]
@@ -239,8 +240,8 @@ thread_local! {
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
-/// layers its layers and groups gave, the active artboard of each document, and the tool
-/// `app.selectTool` chose last.
+/// layers its layers and groups gave, the active artboard of each document, the tool
+/// `app.selectTool` chose last, and its copy of the workspaces.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
@@ -305,6 +306,8 @@ pub(super) struct State {
     /// What the tracings keep ([`tracing::State`]).
     tracing: tracing::State,
     tool: Cell<Option<&'static str>>,
+    /// The run's copy of the frontend's workspaces and its changes to it ([`workspaces::State`]).
+    pub(super) workspaces: workspaces::State,
 }
 
 impl State {
@@ -3621,6 +3624,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
     application.extend(perspective::application_members(l));
+    application.extend(workspaces::application_members(l));
     application.extend(preferences::app_members());
     application.extend(matrix::app_members(l));
     application.extend(clipboard::app_members(l));

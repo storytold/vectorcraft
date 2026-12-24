@@ -61,6 +61,7 @@ mod script_palettes;
 mod script_print;
 mod script_run;
 mod script_window;
+mod script_workspaces;
 mod scripts_menu;
 mod scrub;
 mod selectall;

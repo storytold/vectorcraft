@@ -559,13 +559,21 @@ pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
 /// `launch`, started here lists the printers its first run may print to ([`script_printers`]), and
 /// only that run lists them; the runs `script.startup.run` queues list the same printers as they
 /// start ([`crate::script_runs::poll`]). The startup scripts run at launch list no printers, so the
-/// first window does not wait on the print service.
+/// first window does not wait on the print service. The first run started here also gets the
+/// workspaces it may change ([`crate::workspaces::for_script`]), at launch too.
 pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
     let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
     let listed = if lists { script_printers(app) } else { None };
     app.session.script_printers = listed.clone();
+    if matches!(id, "script.run" | "script.startup.run") {
+        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+    }
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
+    app.session.script_workspaces = None;
+    // A run that went to its end here, not frame by frame, left its changes. Nothing else could
+    // change the workspaces meanwhile.
+    crate::workspaces::apply_script_changes(app);
     if id == "script.startup.run" && r.is_ok() {
         app.queued_script_printers = listed.filter(|_| app.session.script_running());
     }

@@ -597,6 +597,11 @@ pub struct UiState {
     /// including New Workspace; held dialogs detect leaving and returning between frames.
     #[serde(skip)]
     pub(crate) workspace_transition: std::sync::Arc<()>,
+    /// The last save, rename or change of units of each workspace in this window. A script's
+    /// change to a workspace the person changed so while it ran is left out
+    /// ([`crate::workspaces::apply_script_changes`]).
+    #[serde(skip)]
+    pub(crate) workspace_saves: crate::workspaces::Saves,
     /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
     /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
     #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
@@ -1780,6 +1785,7 @@ impl Default for UiState {
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
             workspace_transition: Default::default(),
+            workspace_saves: Default::default(),
             workspace_units: Default::default(),
             legacy: LegacyDock::default(),
             open_panel: None,
