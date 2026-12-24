@@ -933,8 +933,10 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
 }
 
 /// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
-/// a Live Paint group are made again from their original paths, which fails when only hidden or
-/// sizeless ones stay, so a visible one at least a point wide or high has to stay. Others always do.
+/// a Live Paint group are made again from their original paths, which works when a visible one at
+/// least a point wide or high stays. Without one it can fail: for either when shown ones with no size
+/// stay, and for a Shaper Group also when only hidden ones do, where a Live Paint group is left with
+/// no faces or edges. Others always stay drawable.
 fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
     fn sized(n: &Node, moved: &HashSet<NodeId>) -> bool {
         if !n.visible || n.is_guide() || moved.contains(&n.id) {

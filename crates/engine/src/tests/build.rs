@@ -7737,6 +7737,34 @@ fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
     }
 }
 
+/// Collect in New Layer takes a Live Paint group's last shown path while a hidden one stays. The group
+/// keeps the hidden path and has no faces or edges, as after a row drag, and Undo brings them back.
+#[test]
+fn collecting_live_paints_last_shown_path_leaves_no_faces() {
+    use vectorcraft_tools::builder::{edges, faces, is_live_paint, sources};
+    for (command, params) in [("layer.collectInNew", json!({})), ("layer.move", json!({"place": "above"}))] {
+        let mut s = session();
+        let g = live(&mut s);
+        let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        s.execute("layer.setProps", &json!({"ids": [paths[0].0], "visible": false})).unwrap();
+        let before = faces(&node(&s, g)).len();
+        assert!(before > 0);
+        assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        let mut params = params;
+        params["ids"] = json!([paths[1].0]);
+        if command == "layer.move" {
+            params["target"] = json!(g.0);
+        }
+        s.execute(command, &params).unwrap();
+        let n = node(&s, g);
+        assert!(is_live_paint(&n), "{command}");
+        assert_eq!(sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [paths[0]], "{command}");
+        assert!(faces(&n).is_empty() && edges(&n).is_empty(), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(faces(&node(&s, g)).len(), before, "{command}");
+    }
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]
