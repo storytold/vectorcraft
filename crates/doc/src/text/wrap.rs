@@ -199,11 +199,14 @@ struct OverlapBudget {
     exceeded: bool,
     /// The count is past [`MAX_WRAP_WORK`]: [`Self::size`] measures no more overlaps.
     stopped: bool,
+    /// Overlaps are charged and not measured: [`Self::area`] gives the box that the members' boxes
+    /// share.
+    charge_only: bool,
 }
 
 impl OverlapBudget {
     fn new() -> Self {
-        Self { left: MAX_OVERLAP_WORK, spent: 0, exceeded: false, stopped: false }
+        Self { left: MAX_OVERLAP_WORK, spent: 0, exceeded: false, stopped: false, charge_only: false }
     }
 
     /// Charge no more than `most` in all, with what is charged already.
@@ -229,6 +232,9 @@ impl OverlapBudget {
         };
         self.left = left;
         self.spent += work;
+        if self.charge_only {
+            return Rc::new(shapes::rectangle(members.shared));
+        }
         let inputs = crate::live::type_ink_inputs();
         if let Some(area) = OVERLAPS.with_borrow(|kept| kept.get(clip, inputs)) {
             return area;
@@ -711,28 +717,66 @@ fn same_wrap_frame(old: &Node, current: &Node) -> bool {
         || (old.id == current.id && matches!((&old.kind, &current.kind), (NodeKind::Text(a), NodeKind::Text(b)) if a.xf == b.xf && a.wrap == b.wrap))
 }
 
+/// `items` from the lowest area text object up. The wrap objects below it wrap no text.
+fn from_first_text<'a, 'b>(items: &'b [Item<'a>]) -> &'b [Item<'a>] {
+    items.iter().position(|item| matches!(item, Item::Text(_))).map_or(&[], |first| &items[first..])
+}
+
+/// Whether `current` is `old` with only wrap objects removed, and `remaining` has room for the work
+/// of the overlaps of `old`. No overlap is measured.
+/// Also false when the old layer had more overlaps than its [`OverlapBudget`]: with a wrap object
+/// gone, the budget can have room for the overlap of one that stays.
+fn only_releases(old: &[Item<'_>], current: &[Item<'_>], remaining: usize) -> bool {
+    let mut current = current.iter().rev().peekable();
+    let mut budget = OverlapBudget { charge_only: true, ..OverlapBudget::new() };
+    for item in old.iter().rev() {
+        match item {
+            Item::Wrap(source) => {
+                current.next_if(|item| matches!(item, Item::Wrap(now) if same_wrap_source(*source, *now)));
+                source.size(&mut budget);
+                if budget.exceeded || budget.spent > remaining {
+                    return false;
+                }
+            }
+            Item::Text(frame) => {
+                if !matches!(current.next(), Some(Item::Text(node)) if same_wrap_frame(frame, node)) {
+                    return false;
+                }
+            }
+        }
+    }
+    current.next().is_none()
+}
+
 /// The cached shapes to remove when a full rebuild is too expensive.
-/// `current` holds the changed layer's items, as [`items_of`] gives them.
-/// None when this takes more work than `remaining`, and when the old layer had more overlaps than its
-/// [`OverlapBudget`]: with a wrap object gone, the budget can have room for the overlap of one that
-/// stays.
-fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: usize) -> Option<ReleasedWrap> {
+/// `current` holds the changed layer's items, as [`items_of`] gives them. `measured` is set to the
+/// work of measuring the overlaps of the removed wrap objects, also when this gives None. Those of
+/// the wrap objects that stay are part of the work of `current`.
+/// None when this takes more work than `remaining`, and when the layer has more changes than
+/// [`only_releases`] allows.
+fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: usize, measured: &mut usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
     let old = items_of([old_layer]);
-    let mut current = current.iter().copied().rev().peekable();
+    let (old, current) = (from_first_text(&old), from_first_text(current));
+    if !only_releases(old, current, remaining) {
+        return None;
+    }
+    let mut current = current.iter().rev().peekable();
     let mut slots = 0;
     let mut removed = Vec::new();
     let mut budget = OverlapBudget::new();
-    for item in old.into_iter().rev() {
+    for item in old.iter().rev() {
         match item {
             Item::Wrap(source) => {
-                let kept = matches!(current.peek(), Some(Item::Wrap(now)) if same_wrap_source(source, *now));
-                if kept {
-                    current.next();
-                }
-                // An overlap that costs more than what remains ends the attempt, so it is not measured.
+                let kept = current.next_if(|item| matches!(item, Item::Wrap(now) if same_wrap_source(*source, *now))).is_some();
+                // An overlap that costs more than what the copies above left ends the attempt, so it is
+                // not measured.
                 budget.limit(remaining);
+                let spent = budget.spent;
                 let anchors = source.size(&mut budget).0;
+                if !kept {
+                    *measured += budget.spent - spent;
+                }
                 if budget.exceeded {
                     return None;
                 }
@@ -744,10 +788,7 @@ fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: u
                 }
             }
             Item::Text(frame) => {
-                let Some(Item::Text(current)) = current.next() else { return None };
-                if !same_wrap_frame(frame, current) {
-                    return None;
-                }
+                current.next();
                 let NodeKind::Text(text) = &frame.kind else { return None };
                 if text.wrap.len() != slots {
                     return None;
@@ -767,9 +808,6 @@ fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: u
                 }
             }
         }
-    }
-    if current.next().is_some() {
-        return None;
     }
     Some(ReleasedWrap { remaining: remaining.checked_sub(budget.spent)?, frames: updates })
 }
@@ -798,17 +836,20 @@ pub fn resolve_wrap_bounded(before: &Document, doc: &mut Document, work: &mut us
             collect_item_updates(&items, &mut updates);
             continue;
         }
+        let mut measured = 0;
         let saved = units.checked_sub(1).and_then(|cheaper| {
             let old = before.layers.iter().find(|old| old.id == layer.id)?;
             let allowance = remaining.min(cheaper);
-            let release = released_wrap_frames(old, &items, allowance)?;
+            let release = released_wrap_frames(old, &items, allowance, &mut measured)?;
             Some((allowance - release.remaining, release.frames))
         });
         if let Some((cost, frames)) = saved {
             remaining -= cost;
             releases.extend(frames);
         } else {
-            remaining = remaining.checked_sub(units)?;
+            // The overlaps measured for a release that failed never refuse this layer. They leave less
+            // for the next ones, as the limit is for the whole edit's work.
+            remaining = remaining.checked_sub(units)?.saturating_sub(measured);
             rebuild.push(index);
         }
     }
