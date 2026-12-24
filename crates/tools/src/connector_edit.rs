@@ -12,6 +12,7 @@ use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::connector::{CORNER_RADIUS, MAX_WAYPOINTS, Port, Route, waypoints_reattached};
+use vectorcraft_doc::hit::{Hit, HitKind};
 use vectorcraft_doc::{Document, NodeId, Selection};
 
 use crate::connector::{End, Snap, connector_ends, end_marks, route_ends};
@@ -39,6 +40,55 @@ pub fn only_connectors(doc: &Document, selection: &Selection) -> bool {
     !selection.objects.is_empty()
         && selection.anchors.is_empty()
         && selection.objects.iter().all(|&id| doc.node(id).is_some_and(|node| node.extras().connector.is_some()))
+}
+
+/// What a double-click at `p` on connector `id` does with the Selection and Direct Selection tools: it gives the
+/// connector its label where it was clicked, and the Type tool, which takes the click again, edits the label there.
+/// A connector that has its label has it selected.
+pub(crate) fn label_at(cx: &ToolContext, id: NodeId, p: Point) -> Vec<Action> {
+    let mut labelled = false;
+    cx.doc.walk(|n| labelled |= n.extras().connector_label.is_some_and(|label| label.connector == id));
+    let label = Action::Exec("connector.label".into(), json!({ "id": id.0, "at": [p.x, p.y] }));
+    if labelled { vec![label] } else { vec![label, Action::SwitchTool("type".into())] }
+}
+
+/// The connector that a press or a marquee on its label `id` selects with the Selection, Direct Selection and Group
+/// Selection tools. A label belongs to its connector as a member belongs to its group: a double-click on the
+/// connector or on the label selects the label ([`label_at`]), and while it is selected it is an object like any
+/// other, to move, scale or edit, until something else is selected. None for anything that is not a label, for a
+/// label that is selected, and for one whose connector cannot be selected in its place (locked, hidden or under
+/// another parent).
+pub(crate) fn label_owner(cx: &ToolContext, id: NodeId) -> Option<NodeId> {
+    let connector = cx.doc.node(id)?.extras().connector_label?.connector;
+    let usable = !cx.selection.contains(id)
+        && cx.doc.node(connector).is_some_and(|node| node.extras().connector.is_some())
+        && cx.doc.is_editable(connector)
+        && cx.doc.parent_of(connector) == cx.doc.parent_of(id);
+    usable.then_some(connector)
+}
+
+/// `hit` on the connector in place of its label ([`label_owner`]).
+pub(crate) fn hit_for_label(cx: &ToolContext, mut hit: Hit) -> Hit {
+    if let Some(connector) = label_owner(cx, hit.leaf) {
+        if let Some(last) = hit.ancestry.last_mut().filter(|last| **last == hit.leaf) {
+            *last = connector;
+        }
+        hit.leaf = connector;
+        hit.kind = HitKind::Stroke;
+    }
+    hit
+}
+
+/// `ids` with each label a marquee reached replaced by its connector ([`label_owner`]), each object once.
+pub(crate) fn owners_for_labels(cx: &ToolContext, ids: Vec<NodeId>) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = label_owner(cx, id).unwrap_or(id);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// A part of a connector that takes a press.

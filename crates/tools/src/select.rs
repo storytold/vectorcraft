@@ -2729,7 +2729,8 @@ impl Tool for SelectionTool {
                 if r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx) {
                     return if toggle { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
                 }
-                let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides);
+                // A connector's label is reached through its connector.
+                let touched = crate::connector_edit::owners_for_labels(cx, marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides));
                 let enclosed = marquee_enclosed(cx, enclosed, marquee_direction(cx, start, p, directional_inside));
                 let ids = if enclosed { inside(cx, r, touched) } else { touched };
                 let art = Action::Exec(if toggle { "select.toggle" } else { "select.set" }.into(), json!({ "ids": json_ids(&ids) }));
@@ -2924,7 +2925,8 @@ impl SelectionTool {
         }
         let (hit, scope) = match selected_source_hit(cx, p) {
             Some((h, sources)) => (Some(h), Some(sources)),
-            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+            // A press on a connector's label is a press on its connector, until a double-click selects the label.
+            None => (hit_test(cx.doc, p, cx.selection_hit_options()).map(|h| crate::connector_edit::hit_for_label(cx, h)), cx.isolation),
         };
         match hit {
             Some(h) => {
@@ -3375,6 +3377,11 @@ impl SelectionTool {
         // A double-click edits what is drawn: not a clipping path's outline.
         if let Some(h) = hit_test(cx.doc, p, cx.double_click_hit_options()) {
             let top = h.top_object(cx.isolation);
+            // A connector's label that is not selected: the double-click selects it, to move, scale or edit. One
+            // more on the selected label edits its text, as on any type.
+            if let Some(connector) = crate::connector_edit::label_owner(cx, top) {
+                return vec![Action::Exec("connector.label".into(), json!({ "id": connector.0 }))];
+            }
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
             }
@@ -3382,10 +3389,7 @@ impl SelectionTool {
             // double-click gives it its label where it was clicked, and the Type tool, which takes the click
             // again, edits the label there. A connector that has its label has it selected.
             if cx.doc.node(top).is_some_and(|n| n.extras().connector.is_some()) {
-                let mut labelled = false;
-                cx.doc.walk(|n| labelled |= n.extras().connector_label.is_some_and(|label| label.connector == top));
-                let label = Action::Exec("connector.label".into(), json!({ "id": top.0, "at": [p.x, p.y] }));
-                return if labelled { vec![label] } else { vec![label, Action::SwitchTool("type".into())] };
+                return crate::connector_edit::label_at(cx, top, p);
             }
             if cx.doc.node(top).is_some_and(
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
