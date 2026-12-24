@@ -271,7 +271,8 @@ opens a question, which `ui.inspect` lists with key null and the field `choice` 
 New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
 confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed,
 `ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add New or
-`ui.dialog.cancel`. After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
+`ui.dialog.cancel`. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
+After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
 answer fails with that reason and the question stays open. Pressing Edit or Add New then closes the question and shows
 the reason in the status bar.
 With several objects selected, the list is

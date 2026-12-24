@@ -705,8 +705,16 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
     use craft::ui::dialog::StackDialog as _;
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
     let Some(open) = app.effect_dialogs.effect.as_ref().filter(|open| open.asking && open.id == id) else { return Ok(()) };
-    let fields = host.get_by_id::<StandardPrompt>(id).and_then(|prompt| prompt.json_fields());
-    let Some(choice) = fields.and_then(|fields| serde_json::from_value::<PromptChoice>(fields["choice"].clone()).ok()) else { return Ok(()) };
+    // The confirm's own `choice` is set on the question before OK, so it is the answer given, not the one stored.
+    let choice = match params.get("choice") {
+        Some(choice) => choice.clone(),
+        None => match host.get_by_id::<StandardPrompt>(id).and_then(|prompt| prompt.json_fields()) {
+            Some(fields) => fields["choice"].clone(),
+            None => return Ok(()),
+        },
+    };
+    // A choice the question does not have is the framework's to refuse.
+    let Ok(choice) = serde_json::from_value::<PromptChoice>(choice) else { return Ok(()) };
     open.answered(app, choice).map(|_| ())
 }
 
@@ -2053,6 +2061,31 @@ mod tests {
             assert_eq!(add["ok"], true, "{method}: {add}");
             effect_frame(&mut app);
             assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| !open.asking && !open.cx.editing), "{method}: Add New opened no dialog");
+        }
+    }
+
+    /// A confirm that names its `choice` is checked on that answer, not on the one the question holds: Add New over a
+    /// held Edit opens a fresh dialog on a changed effect, and Edit over a held Add New fails and keeps the question.
+    #[test]
+    fn a_control_confirm_is_checked_on_the_choice_it_names_and_not_the_one_the_question_holds() {
+        for (held, named, opens) in [("proceed", "alternate", true), ("alternate", "proceed", false)] {
+            let at = format!("{named} over a held {held}");
+            let mut app = app();
+            let node = roughened(&mut app);
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
+            let set = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": held}));
+            assert_eq!(set["ok"], true, "{at}: {set}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": named}));
+            effect_frame(&mut app);
+            let open = app.effect_dialogs.effect.as_ref();
+            if opens {
+                assert_eq!(r["ok"], true, "{at}: {r}");
+                assert!(open.is_some_and(|open| !open.asking && !open.cx.editing), "{at}: Add New opened no dialog");
+            } else {
+                assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("Reopen this dialog")), "{at}: {r}");
+                assert!(open.is_some_and(|open| open.asking), "{at}: the question closed");
+            }
         }
     }
 
