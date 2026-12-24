@@ -181,7 +181,10 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
             // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
             // current form keeps it, and the reader takes no stroke from a see-through group or line.
             let kept = (paint.clone(), width);
-            let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(n, r, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
+            // Stroked type may be written as its outlines, which the reader reads as paths.
+            let outlined = stroked_type_outlined(n);
+            let art = outlined.as_ref().unwrap_or(n);
+            let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, r, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
             (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (!editing || drawn(&as_drawn))).then_some(())?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
@@ -341,6 +344,28 @@ pub(crate) fn axis_stroke(art: &Node, plot: Rect, series: &dyn Fn(&Node) -> bool
         (left, bottom) = (left | l, bottom | b);
     }
     stroke.filter(|_| left && bottom)
+}
+
+/// `n` with the outlines of the type in it that has a stroke, of the object or of characters, in place of
+/// the type, outside series' groups. `None` when it has no such type.
+fn stroked_type_outlined(n: &Node) -> Option<Node> {
+    if let NodeKind::Text(t) = &n.kind {
+        let own = n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && !it.paint().is_none());
+        return (own || t.runs.iter().any(|r| !r.style.stroke.is_none())).then(|| vectorcraft_effects::outline_text(n)).flatten();
+    }
+    let outlined = |c: &Node| if c.extras().series_index.is_none() { stroked_type_outlined(c) } else { None };
+    let changed: Vec<(usize, Node)> = n.children()?.iter().enumerate().filter_map(|(i, c)| Some((i, outlined(c)?))).collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let mut n = n.clone();
+    let children = n.children_mut()?;
+    for (i, c) in changed {
+        if let Some(slot) = children.get_mut(i) {
+            *slot = std::sync::Arc::new(c);
+        }
+    }
+    Some(n)
 }
 
 /// The `Gc` records of a table, its cells in rows: at most [`CELLS_PER_RECORD`] values each, one
