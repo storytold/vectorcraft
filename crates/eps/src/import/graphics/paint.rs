@@ -54,18 +54,34 @@ impl Interp<'_> {
                 _ => Space::Rgb,
             },
             "Separation" | "DeviceN" => {
-                let mut names: Vec<Rc<str>> = match arg(1)? {
-                    Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::text).collect(),
-                    o => o.text().into_iter().collect(),
+                let inks: Vec<Obj> = match arg(1)? {
+                    Obj::Array { items, .. } => {
+                        self.spend_bytes(items.borrow().len())?;
+                        let is_text = |o: &&Obj| matches!(o, Obj::Name(_) | Obj::Exec(_) | Obj::Str(_) | Obj::ExecStr(_));
+                        items.borrow().iter().filter(is_text).take(MAX_INKS + 1).cloned().collect()
+                    }
+                    o => vec![o],
                 };
-                if names.len() > MAX_INKS {
+                if inks.len() > MAX_INKS {
                     return ps_err("limitcheck", "DeviceN");
                 }
-                // As the editing data's swatches are named, which take the place of the page's.
-                for name in &mut names {
-                    if let Some(short) = short_swatch_name(name) {
-                        *name = short.into();
-                        self.out.warn(SWATCH_NAMES_SHORTENED);
+                let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
+                for ink in &inks {
+                    // A string's text is copied and a long name is read whole, each time the space is
+                    // selected.
+                    self.spend_bytes(match ink {
+                        Obj::Name(n) | Obj::Exec(n) => n.len(),
+                        Obj::Str(s) | Obj::ExecStr(s) => s.borrow().len(),
+                        _ => 0,
+                    })?;
+                    let Some(name) = ink.text() else { continue };
+                    // As the editing data's swatches are named, which take the place of the page's.
+                    match short_swatch_name(&name) {
+                        Some(short) => {
+                            names.push(short.into());
+                            self.out.warn(SWATCH_NAMES_SHORTENED);
+                        }
+                        None => names.push(name),
                     }
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;

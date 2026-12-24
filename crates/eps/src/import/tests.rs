@@ -329,6 +329,24 @@ fn long_ink_names_are_shortened_with_a_warning() {
     assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
 }
 
+/// Shortening a long ink name counts its bytes toward the operation budget each time its color space
+/// is selected, whatever number of inks the space has and whether a name or a string gives it. A
+/// space with too many inks is refused before their names are read.
+#[test]
+fn selecting_a_space_with_a_long_ink_name_runs_out_of_the_budget() {
+    // A name of 4 MiB counts for 16,384 operations: 100 of them go past the limit, one does not.
+    let select = |inks: &str, times: u32| {
+        let space = format!("/s 4194304 string def /n s cvn def /cs [{inks} /DeviceGray {{0}}] def");
+        with_ops_limit(200_000, || read(&format!("0 0 10 10 rectfill {space} {times} {{ cs setcolorspace }} repeat"))).warnings
+    };
+    for inks in ["/DeviceN [n /Other]", "/DeviceN [/Other n]", "/DeviceN [s /Other]", "/Separation n", "/Separation s"] {
+        let too_long = |times: u32| select(inks, times).iter().any(|w| w.contains("the program runs too long"));
+        assert_eq!([too_long(1), too_long(100)], [false, true], "{inks}");
+    }
+    let too_many = select(&format!("/DeviceN [{}]", "s ".repeat(33)), 1);
+    assert!(too_many.iter().any(|w| w.contains("limitcheck") && w.contains("DeviceN")), "{too_many:?}");
+}
+
 #[test]
 fn colours_in_every_model() {
     let r = read(

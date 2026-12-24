@@ -150,15 +150,16 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             }
             "Pc" => {
                 // The name before `Pc`, or the one the paint gives; `[Registration]` and the other
-                // built-in swatches every document has are left out.
-                let name = last_text(&vals, names);
+                // built-in swatches every document has are left out. A color's name is shortened as the
+                // paints linked to it have it.
+                let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.text(v) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
                 {
                     if let Some(name) = name {
-                        // A color's name is shortened as the paints linked to it have it.
-                        e.name = if matches!(e.cell, Cell::Color { .. }) { names.swatch(name) } else { name };
+                        e.name = name;
                     }
                     count += 1;
                     match out.groups.last_mut() {
@@ -188,7 +189,11 @@ fn first_text(vals: &[V], names: &mut Names) -> Option<String> {
 }
 
 fn last_text(vals: &[V], names: &mut Names) -> Option<String> {
-    vals.iter().rev().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))
+    last_string(vals).and_then(|v| names.text(v))
+}
+
+fn last_string(vals: &[V]) -> Option<&V> {
+    vals.iter().rev().find(|v| matches!(v, V::Str(_)))
 }
 
 #[cfg(test)]

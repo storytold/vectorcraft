@@ -229,16 +229,16 @@ pub(super) struct TypeTotals {
 }
 
 impl TypeTotals {
-    /// These totals with `blocks` of the text object `runs` added; None past
-    /// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_STYLES`].
+    /// These totals with `blocks` of the text object `runs`, whose styles they count, added; None
+    /// past [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_STYLES`].
     fn with(self, runs: &[TextRun], blocks: &[HorizontalBlock]) -> Option<Self> {
         let count = self.blocks.saturating_add(blocks.len());
         if count > MAX_HORIZONTAL_BLOCKS {
             return None;
         }
-        let copied = copied_styles(runs, blocks);
-        let styles = self.styles.saturating_add(copied);
-        (copied == 0 || styles <= MAX_STYLES).then_some(Self { blocks: count, styles })
+        let (added, removed) = marked_styles(runs, blocks);
+        let styles = self.styles.saturating_add(added).saturating_sub(removed);
+        (added <= removed || styles <= MAX_STYLES).then_some(Self { blocks: count, styles })
     }
 
     /// Count one more run in `style`. False, with nothing counted, when it would take the file past
@@ -291,23 +291,53 @@ fn plain_paint(paint: &Paint) -> Paint {
     Paint::solid(color.unwrap_or(Color::BLACK))
 }
 
-/// The [`style_bytes`] that cutting `runs` where `blocks`, which are in order, start and end copies:
-/// each cut inside a run makes one more run in its style.
-fn copied_styles(runs: &[TextRun], blocks: &[HorizontalBlock]) -> usize {
-    let mut edges = blocks.iter().flat_map(|b| [b.chars.start, b.chars.end]).peekable();
-    let mut end = 0;
-    let mut bytes: usize = 0;
+/// The [`style_bytes`] that [`mark_kumi`] adds to `runs` for `blocks`, and those it removes: each cut
+/// inside a run makes one more run in its style, and a piece that joins the run before it makes none.
+fn marked_styles(runs: &[TextRun], blocks: &[HorizontalBlock]) -> (usize, usize) {
+    let mut blocks = blocks.iter().peekable();
+    let (mut added, mut removed): (usize, usize) = (0, 0);
+    // The style of the last piece, and whether it is marked.
+    let mut last: Option<(&CharStyle, bool)> = None;
+    let mut at = 0;
     for run in runs {
-        let start = end;
-        end += run.text.chars().count();
-        while edges.next_if(|&e| e <= start).is_some() {}
-        let mut cuts: usize = 0;
-        while edges.next_if(|&e| e < end).is_some() {
-            cuts += 1;
+        let end = at + run.text.chars().count();
+        let mut pieces: usize = 0;
+        while at < end {
+            let (to, mark) = next_piece(&mut blocks, at);
+            let kumi = mark.unwrap_or(run.style.tate_chu_yoko);
+            if !last.is_some_and(|(style, marked)| marked == kumi && same_but_kumi(style, &run.style)) {
+                pieces += 1;
+            }
+            last = Some((&run.style, kumi));
+            at = to.map_or(end, |to| to.min(end));
         }
-        bytes = bytes.saturating_add(cuts.saturating_mul(style_bytes(&run.style)));
+        let bytes = style_bytes(&run.style);
+        match pieces.checked_sub(1) {
+            Some(cuts) => added = added.saturating_add(cuts.saturating_mul(bytes)),
+            None => removed = removed.saturating_add(bytes),
+        }
     }
-    bytes
+    (added, removed)
+}
+
+/// The piece that starts at the character `at` of a text object whose `blocks`, which are in order,
+/// change their marks: the character where the next block starts or ends (None: the piece goes on to
+/// the end), and the mark the piece gets (None: it keeps its own).
+fn next_piece(blocks: &mut std::iter::Peekable<std::slice::Iter<'_, HorizontalBlock>>, at: usize) -> (Option<usize>, Option<bool>) {
+    while blocks.next_if(|b| b.chars.end <= at).is_some() {}
+    match blocks.peek() {
+        Some(b) if b.chars.start <= at => (Some(b.chars.end), Some(!b.kumi)),
+        next => (next.map(|b| b.chars.start), None),
+    }
+}
+
+/// Are `a` and `b` the same, leaving their Kumi marks out?
+fn same_but_kumi(a: &CharStyle, b: &CharStyle) -> bool {
+    if a.tate_chu_yoko == b.tate_chu_yoko {
+        return a == b;
+    }
+    // The size and the bytes tell most other styles apart without a copy.
+    a.size == b.size && style_bytes(a) == style_bytes(b) && *a == CharStyle { tate_chu_yoko: a.tate_chu_yoko, ..b.clone() }
 }
 
 /// The bytes a copy of `style` holds outside itself, of the attributes the legacy format sets: its
@@ -485,15 +515,11 @@ fn mark_kumi(runs: &mut Vec<TextRun>, blocks: &[HorizontalBlock]) {
     for run in std::mem::take(runs) {
         let mut rest = run.text.as_str();
         while !rest.is_empty() {
-            while blocks.next_if(|b| b.chars.end <= at).is_some() {}
-            // The characters up to where a block starts or ends.
-            let next = blocks.peek().copied();
-            let inside = next.filter(|b| b.chars.start <= at);
-            let to = inside.map(|b| b.chars.end).or(next.map(|b| b.chars.start));
+            let (to, mark) = next_piece(&mut blocks, at);
             let cut = to.and_then(|to| rest.char_indices().nth(to - at)).map_or(rest.len(), |(byte, _)| byte);
             let (piece, after) = rest.split_at(cut);
             at += piece.chars().count();
-            let tate_chu_yoko = inside.map_or(run.style.tate_chu_yoko, |b| !b.kumi);
+            let tate_chu_yoko = mark.unwrap_or(run.style.tate_chu_yoko);
             push_run(runs, piece.to_string(), CharStyle { tate_chu_yoko, ..run.style.clone() });
             rest = after;
         }
@@ -1579,12 +1605,13 @@ mod tests {
         assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1)], &mut totals), (true, false));
         assert_eq!(runs.iter().map(|r| r.style.tate_chu_yoko).collect::<Vec<_>>(), [false, true]);
         assert_eq!(totals, TypeTotals { blocks: 2, styles: MAX_STYLES });
-        // Past the total, a line of horizontal type marked as a Kumi block loses its mark.
+        // Past the total, a line of horizontal type marked as a Kumi block loses its mark. It joins the
+        // run before it, whose style alone stays counted.
         let kumi = CharStyle { tate_chu_yoko: true, ..style.clone() };
         let mut runs = vec![TextRun::new("A1\n", style.clone()), TextRun::new("Phone", kumi)];
         assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1), (true, 1), (false, 5)], &mut totals), (true, true));
         assert_eq!(runs.iter().map(|r| (r.text.as_str(), r.style.tate_chu_yoko)).collect::<Vec<_>>(), [("A1\nPhone", false)]);
-        assert_eq!(totals, TypeTotals { blocks: 3, styles: MAX_STYLES });
+        assert_eq!(totals, TypeTotals { blocks: 3, styles: MAX_STYLES - each });
         // Default fonts counted past the total don't stop a block that copies nothing.
         let mut totals = TypeTotals { blocks: 0, styles: MAX_STYLES + 1 };
         let mut runs = vec![TextRun::new("A", style.clone()), TextRun::new("1", CharStyle { size: 9.0, ..style.clone() })];
@@ -1608,6 +1635,43 @@ mod tests {
             (CharStyle { stroke_dash: Some(dash), ..CharStyle::default() }, 10 * size_of::<f64>()),
         ] {
             assert!(style_bytes(&style) >= plain + least, "{least}");
+        }
+    }
+
+    /// Marking horizontal blocks counts the styles of the runs there are after it: a piece cut from a
+    /// run that joins the run before it counts nothing, also when the file's total is reached.
+    #[test]
+    fn blocks_that_join_a_kumi_block_count_the_runs_that_stay() {
+        let style = CharStyle { font_family: "x".repeat(MAX_FONT_NAME), ..CharStyle::default() };
+        let kumi = CharStyle { tate_chu_yoko: true, ..style.clone() };
+        let other = CharStyle { size: 9.0, ..style.clone() };
+        let each = style_bytes(&style);
+        let (a, b, block) = (TextRun::new("A", style.clone()), TextRun::new("B", style.clone()), TextRun::new("12", kumi.clone()));
+        for (parts, directions, expected) in [
+            // The digit after the Kumi block is cut from the run it is in, and joins the block.
+            (vec![("A", &style), ("1", &kumi), ("2B", &style)], [(true, 1), (false, 2), (true, 1)], vec![a.clone(), block.clone(), b.clone()]),
+            // The digit before it is.
+            (vec![("A1", &style), ("2", &kumi), ("B", &style)], [(true, 1), (false, 2), (true, 1)], vec![a.clone(), block, b]),
+            // One in another style joins nothing.
+            (
+                vec![("A", &style), ("1", &kumi), ("2B", &other)],
+                [(true, 1), (false, 2), (true, 1)],
+                vec![
+                    a,
+                    TextRun::new("1", kumi.clone()),
+                    TextRun::new("2", CharStyle { size: 9.0, ..kumi.clone() }),
+                    TextRun::new("B", other.clone()),
+                ],
+            ),
+        ] {
+            let read: Vec<TextRun> = parts.iter().map(|(text, style)| TextRun::new(*text, (*style).clone())).collect();
+            let after = expected.len() * each;
+            // Room for the runs that stay and no more.
+            let start = MAX_STYLES - after;
+            let (mut runs, mut totals) = (read.clone(), TypeTotals { blocks: 0, styles: start + read.len() * each });
+            assert_eq!(settle_direction(&mut runs, &directions, &mut totals), (true, false), "{parts:?}");
+            assert_eq!(runs, expected);
+            assert_eq!((totals.blocks, totals.styles), (1, start + after), "{parts:?}");
         }
     }
 
