@@ -241,6 +241,9 @@ pub const OFF_ARTBOARD_NOTE: &str =
 /// Warning: art reaching past the page box was clipped to it.
 pub const PAST_PAGE_NOTE: &str = "art reaching past the page was clipped to it, as PDF viewers show it";
 
+/// How far past its page box, in points, a page's art may reach and still import unclipped.
+pub const PAGE_EDGE_TOLERANCE: f64 = 0.01;
+
 /// Warning: glyphs were kept as outlines rather than read as type.
 pub const OUTLINED_TEXT_NOTE: &str = "text was converted to outlines";
 
@@ -552,7 +555,7 @@ fn read_opened(
         // PDF-compatible `.ai`: its PDF part stands in for the editable document, whose art
         // crossing the artboard edge isn't clipped, so it opens whole (#646).
         let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
-        let page_box = shown.inflate(0.01, 0.01);
+        let page_box = shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
         }
