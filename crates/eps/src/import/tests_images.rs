@@ -1041,35 +1041,155 @@ fn a_pattern_with_two_swatches_counts_its_colors_once() {
     assert_eq!(r.document.color_mode, ColorMode::Cmyk, "3 CMYK fills, 2 RGB fills in the cell");
 }
 
-/// A pattern whose `PaintProc` raises an error, draws nothing or finds its image's file at the end
-/// when it runs again for another size keeps the swatch it has, and the program goes on. It isn't
-/// run a third time for one more use at that size.
+/// After `D begin 42`, whether 42 is still the one operand and `D` the current dictionary.
+const STACKS_KEPT: &str = "count 1 eq exch 42 eq and currentdict D eq and";
+
+/// A pattern whose `PaintProc` raises an error, draws nothing or finds its image's file at or near
+/// the end when it runs again for another size keeps the swatch it has, and the program goes on
+/// with its stacks as they were. It isn't run a third time for one more use at that size.
 #[test]
 fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
     let image = "2 2 8 [2 0 0 -2 0 2]";
-    let once = |again: &str| format!("runs 1 eq {{ {image} {{<00ffff00>}} image }} {{ {again} }} ifelse");
-    let drained = format!("{image} data image");
-    for proc in [once("1 dict begin 5 6 (abc) 9 get"), once("stop"), once("exit"), once(""), drained] {
+    let once = |again: &str| ("00ffff00", format!("runs 1 eq {{ {image} {{<00ffff00>}} image }} {{ {again} }} ifelse"));
+    // The file has 4 bytes for the image, then none, or 2 of the 4.
+    let file = |data| (data, format!("{image} data image"));
+    // An `ImageType 3` whose image and mask share the file, a row at a time.
+    let masked = "/DeviceGray setcolorspace << /ImageType 3 /InterleaveType 2 \
+                  /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource data >> \
+                  /MaskDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] >> >> image";
+    let cases = [
+        once("1 dict begin 5 6 (abc) 9 get"),
+        once("stop"),
+        once("exit"),
+        once(""),
+        // Nothing is drawn, with an operand or a dictionary left behind or replaced.
+        once("5"),
+        once("pop 5"),
+        once("pop 5 stop"),
+        once("end 1 dict begin"),
+        once("end 1 dict begin stop"),
+        file("00ffff00"),
+        file("00ffff0000ff"),
+        ("0000ff00ff0000ff", masked.to_string()),
+    ];
+    for (data, proc) in cases {
         let r = read(&format!(
-            "/runs 0 def /data (00ffff00>) /ASCIIHexDecode filter def \
+            "/runs 0 def /data ({data}>) /ASCIIHexDecode filter def \
              /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
-             /PaintProc {{ pop userdict /runs runs 1 add put {proc} }} >> def \
+             /PaintProc {{ pop userdict /runs runs 1 add put {proc} }} >> def /D 1 dict def D begin 42 \
              P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill \
              P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
              P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
-             1 0 0 setrgbcolor count 0 eq runs 2 eq and {{ 30 0 8 8 rectfill }} if"
+             1 0 0 setrgbcolor {STACKS_KEPT} runs 2 eq and {{ 30 0 8 8 rectfill }} if"
         ));
         assert!(r.warnings.is_empty(), "{proc}: {:?}", r.warnings);
         assert_eq!(r.document.patterns.len(), 1, "{proc}");
         let squares = objects(&r.document);
-        // The last square is there only when the operand stack is as it was and the `PaintProc`
-        // ran twice.
+        // The last square is there only when the stacks are as they were and the `PaintProc` ran
+        // twice.
         assert_eq!(squares.len(), 4, "{proc}");
         for square in &squares[..3] {
             let kept = matches!(fill(square), Some(Paint::Pattern { pattern, .. }) if *pattern == r.document.patterns[0].name);
             assert!(kept, "{proc}: {:?}", fill(square));
         }
     }
+}
+
+/// A pattern whose image is short of data every time its `PaintProc` runs is drawn again for
+/// another size, as one that has all its data is. What the second run leaves on the stacks or takes
+/// from them doesn't reach the program.
+#[test]
+fn a_pattern_drawn_again_may_be_short_of_data_and_leaves_the_stacks_alone() {
+    let image = "2 2 8 [2 0 0 -2 0 2] (00ff>) /ASCIIHexDecode filter image";
+    for again in ["", "5", "pop 5", "end 1 dict begin"] {
+        let r = read(&format!(
+            "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put {image} runs 2 eq {{ {again} }} if }} >> def /D 1 dict def D begin 42 \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             1 0 0 setrgbcolor {STACKS_KEPT} {{ 20 0 8 8 rectfill }} if"
+        ));
+        let marks: Vec<bool> = r.document.patterns.iter().map(|p| p.art[0].extras().pixelated).collect();
+        assert_eq!(marks, [true, false], "{again}");
+        assert_eq!(objects(&r.document).len(), 3, "{again}: the stacks");
+    }
+}
+
+/// A pattern whose cell has images of more sizes than are measured is drawn again at every other
+/// size, so its last image has hard pixels just where it is coarse. It shares a swatch with one
+/// that is only moved, turned or reflected. The same goes for a pattern that paints with it.
+#[test]
+fn a_pattern_with_images_of_many_sizes_measures_them_all() {
+    // 64 images of a pixel 0.001 to 0.064 units across, then one of 0.5 units.
+    let patterns = "/dot { gsave dup scale 1 1 8 [1 0 0 -1 0 1] {<80>} image grestore } def \
+                    /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                    /PaintProc { pop 1 1 64 { 1000 div dot } for 0.5 dot } >> def \
+                    /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                    /PaintProc { pop P matrix makepattern setpattern 0 0 4 4 rectfill } >> def ";
+    for (name, swatches) in [("P", 2), ("Q", 4)] {
+        let r = read(&format!(
+            "{patterns} {name} [1 0 0 1 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             {name} [5 0 0 5 0 0] makepattern setpattern 10 0 8 8 rectfill {name} [5 0 0 5 3 0] makepattern setpattern 20 0 8 8 rectfill \
+             {name} [3 4 -4 3 0 0] makepattern setpattern 30 0 8 8 rectfill {name} [5 0 0 -5 0 0] makepattern setpattern 40 0 8 8 rectfill"
+        ));
+        let d = &r.document;
+        // 0.5 and 2.5 points a pixel.
+        let last: Vec<bool> = d.patterns.iter().filter(|p| p.art.len() == 65).map(|p| p.art[64].extras().pixelated).collect();
+        assert_eq!(last, [false, true], "{name}");
+        assert_eq!(d.patterns.len(), swatches, "{name}");
+        assert_eq!(objects(d).len(), 5, "{name}");
+    }
+    // Set at 20 sizes, it is drawn for the first 16 and keeps the swatch of the 16th, the nearest,
+    // for the larger ones.
+    let r = read(&format!("{patterns} 1 1 20 {{ /k exch def P [k 0 0 k 0 0] makepattern setpattern 0 0 8 8 rectfill }} for"));
+    let d = &r.document;
+    let names: Vec<&String> = objects(d)
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Pattern { pattern, .. }) => d.patterns.iter().map(|p| &p.name).find(|name| *name == pattern).unwrap(),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    let made: Vec<&String> = d.patterns.iter().map(|p| &p.name).collect();
+    assert_eq!(made.len(), 16);
+    assert_eq!(names[..16], made[..]);
+    assert!(names[16..].len() == 4 && names[16..].iter().all(|name| *name == made[15]), "{names:?}");
+}
+
+/// A pattern whose `PaintProc` takes much of the operations a program may run is not run again for
+/// another size: it keeps the swatch it has, and the art after it is read.
+#[test]
+fn a_pattern_too_costly_to_draw_again_keeps_the_swatch_it_has() {
+    let program = "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                   /PaintProc { pop 1 1 100000 { pop } for 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+                   P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+                   1 0 0 setrgbcolor 20 0 8 8 rectfill";
+    // The loop takes at least one operation a turn, and more than a quarter of the limit.
+    let r = super::interp::with_ops_limit(320_000, || read(program));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
+}
+
+/// An image left out of a pattern's cell because the data of its file is too large to hold, and
+/// whose file is at its end when the cell is drawn for another size, isn't drawn there as zeros:
+/// the pattern keeps the swatch it has. The reader holds 12 MiB here.
+#[test]
+fn an_image_left_out_of_a_pattern_stays_out_at_another_size() {
+    const LIMIT: usize = 12 << 20;
+    // 9000 × 9000 one-bit samples, 10 MB, are read at a lower resolution and not a row at a time
+    // through a predictor. The file decodes to 24 MiB, more than the image has.
+    let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+        /data currentfile << /Predictor 15 /Columns 10000 >> /FlateDecode filter def \
+        /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+        /PaintProc { pop 9000 9000 1 [9000 0 0 -9000 0 9000] data image 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+        P [20 0 0 20 0 0] makepattern setpattern\n"
+        .to_vec();
+    file.extend(crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
+    file.extend(b"\n0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill\nshowpage\n%%EOF\n");
+    let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+    assert_eq!(objects(&r.document).len(), 2, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    let art: Vec<usize> = r.document.patterns.iter().map(|p| p.art.len()).collect();
+    assert_eq!(art, [1], "the small image alone, in one swatch");
 }
 
 /// A pattern set where art is nested too deep to draw its cell keeps the swatch it has, also when

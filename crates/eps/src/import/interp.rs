@@ -471,6 +471,17 @@ impl<'a> Interp<'a> {
         self.max_ops.saturating_sub(self.ops)
     }
 
+    /// The memory (bytes) and operations the program has used so far.
+    pub fn used(&self) -> (usize, u64) {
+        (self.allocated, self.ops)
+    }
+
+    /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
+    /// what it may use?
+    pub fn affords(&self, cost: (usize, u64)) -> bool {
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+    }
+
     /// Count `ops` operations' worth of work against the budget (`max_ops`): what an operator that costs
     /// far more than one operation (laying out type) does in a loop has to end too.
     pub fn spend(&mut self, ops: u64) -> Res {

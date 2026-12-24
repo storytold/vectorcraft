@@ -693,13 +693,14 @@ impl Interp<'_> {
         self.spend_bytes(seen)?;
         used?;
         *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
-        rows.resize(kept, 0);
+        self.pad(&mut rows, kept);
         Ok(Some(rows))
     }
 
     /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
     fn leave_out(&mut self, s: &Spec) -> Option<Pixels> {
         self.out.warn(TOO_LARGE);
+        self.out.leave_out();
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
         let per_source = if s.sources.len() > 1 { 1 } else { n };
         let bytes = (s.w.saturating_mul(per_source).saturating_mul(usize::from(s.bpc))).div_ceil(8).saturating_mul(s.h);
@@ -717,8 +718,14 @@ impl Interp<'_> {
     /// `n` bytes of image data from `src` (zeros past its end).
     fn source_bytes(&mut self, src: &Source, n: usize) -> Res<Vec<u8>> {
         let mut v = self.read_sources(std::slice::from_ref(src), n, n)?.pop().unwrap_or_default();
-        v.resize(n, 0);
+        self.pad(&mut v, n);
         Ok(v)
+    }
+
+    /// Fill image data `v` up to `n` bytes with zeros, and note how many its source didn't have.
+    fn pad(&mut self, v: &mut Vec<u8>, n: usize) {
+        self.out.miss(n.saturating_sub(v.len()));
+        v.resize(n, 0);
     }
 
     /// Up to `n` bytes from each of `sources`, read in turn as an image reads several data sources
@@ -759,9 +766,6 @@ impl Interp<'_> {
                 drop(chunk);
                 self.unalloc(copied);
             }
-        }
-        if n > 0 && out.iter().any(Vec::is_empty) {
-            self.out.drained = self.out.drained.saturating_add(1);
         }
         Ok(out)
     }
@@ -1074,7 +1078,7 @@ impl Interp<'_> {
                 self.alloc(plane_bytes)?;
                 let mut planes = self.read_sources(sources, row * s.h, if multi { row } else { row * s.h })?;
                 for p in &mut planes {
-                    p.resize(row * s.h, 0);
+                    self.pad(p, row * s.h);
                 }
                 (planes, plane_bytes)
             }

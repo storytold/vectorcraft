@@ -153,11 +153,8 @@ pub(crate) struct Out {
     /// The space art is drawn in → the document: a pattern cell's placement by its pattern (and
     /// by those around it) while the cell is drawn, else the identity.
     pub cell: Affine,
-    /// The images drawn so far in that space whose size there tells whether they are coarse
-    /// ([`coarse`]): what maps their samples into the space, without its translation, each once.
-    pub(super) measured: Vec<Affine>,
-    /// How many times image data was read from a source that gave none, its file at the end.
-    pub drained: usize,
+    /// The images drawn so far in that space.
+    pub(super) images: Images,
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
@@ -174,10 +171,11 @@ pub(super) struct Tiling {
     pub tile: Rect,
     /// The colour an uncoloured one painted in.
     pub under: Option<Paint>,
-    /// The placement ([`Out::cell`]) its cell was drawn at, and the images measured in it
-    /// ([`Out::measured`]).
+    /// The placement ([`Out::cell`]) its cell was drawn at, and the images drawn in it.
     pub cell: Affine,
-    pub measured: Vec<Affine>,
+    pub images: Images,
+    /// The memory and operations its cell took to draw (see [`super::Interp::used`]).
+    pub cost: (usize, u64),
     /// The swatch's name. A pattern that couldn't be drawn again for another placement is listed
     /// for that one too, with the swatch it kept.
     pub name: String,
@@ -185,14 +183,71 @@ pub(super) struct Tiling {
 
 impl Tiling {
     /// Would the cell placed by `cell` draw the same images with hard pixels as this swatch does?
+    /// With images of more sizes than are listed, only a cell of the same size and shape (moved,
+    /// turned or reflected) surely does.
     pub fn same_pixels(&self, cell: Affine) -> bool {
-        self.measured.iter().all(|samples| coarse(self.cell * *samples) == coarse(cell * *samples))
+        if self.images.more {
+            return same_lengths(self.cell, cell);
+        }
+        self.images.sizes.iter().all(|samples| coarse(self.cell * *samples) == coarse(cell * *samples))
     }
 }
 
-/// Most sizes of images measured in one space ([`Out::measured`]). The images of further sizes in a
-/// pattern's cell stay as the first use of the pattern draws them.
-const MAX_MEASURED: usize = 64;
+/// Do `a` and `b` map every line to one of the same length, but for rounding?
+fn same_lengths(a: Affine, b: Affine) -> bool {
+    let products = |xf: Affine| {
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        [a * a + b * b, a * c + b * d, c * c + d * d]
+    };
+    let (a, b) = (products(a), products(b));
+    let within = 1e-9 * (a[0] + a[2]);
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= within)
+}
+
+/// Most sizes of images listed for one space ([`Images::sizes`]).
+const MAX_SIZES: usize = 64;
+
+/// The images drawn in one space (a pattern's cell, or the document), with those of the patterns
+/// painted there.
+#[derive(Clone, Default)]
+pub(super) struct Images {
+    /// The sizes of those whose size tells whether they are coarse ([`coarse`]): what maps their
+    /// samples into the space, without its translation, each once.
+    pub sizes: Vec<Affine>,
+    /// Are there more sizes than [`MAX_SIZES`]?
+    more: bool,
+    /// How many bytes of image data their sources didn't have, read as zeros.
+    pub missing: usize,
+    /// How many images were left out, too large to read.
+    pub left_out: usize,
+}
+
+impl Images {
+    fn measure(&mut self, samples: Affine) {
+        let samples = samples.with_translation(Vec2::ZERO);
+        if self.sizes.contains(&samples) {
+            return;
+        }
+        if self.sizes.len() < MAX_SIZES {
+            self.sizes.push(samples);
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// Add the images of a pattern's cell, which `m` maps into this space.
+    pub fn add(&mut self, cell: &Self, m: Affine) {
+        cell.sizes.iter().for_each(|samples| self.measure(m * *samples));
+        self.more |= cell.more;
+        self.missing = self.missing.saturating_add(cell.missing);
+        self.left_out = self.left_out.saturating_add(cell.left_out);
+    }
+
+    /// Were the images read with as much of their data as `first`, the same ones read before?
+    pub fn as_whole_as(&self, first: &Self) -> bool {
+        self.missing <= first.missing && self.left_out == first.left_out
+    }
+}
 
 /// A hash of what tells tiling patterns apart in [`Out::tilings`]. Patterns that compare equal
 /// hash alike: each number goes in by its bits, and −0 goes in as 0.
@@ -235,19 +290,25 @@ impl Out {
             tilings: HashMap::new(),
             apart: 0,
             cell: Affine::IDENTITY,
-            measured: vec![],
-            drained: 0,
+            images: Images::default(),
             file_glyphs: Default::default(),
         }
     }
 
     /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
-    /// art is drawn in ([`Self::measured`]).
+    /// art is drawn in.
     pub fn measure(&mut self, samples: Affine) {
-        let samples = samples.with_translation(Vec2::ZERO);
-        if self.measured.len() < MAX_MEASURED && !self.measured.contains(&samples) {
-            self.measured.push(samples);
-        }
+        self.images.measure(samples);
+    }
+
+    /// Note `bytes` of image data that its source didn't have.
+    pub fn miss(&mut self, bytes: usize) {
+        self.images.missing = self.images.missing.saturating_add(bytes);
+    }
+
+    /// Note an image left out, too large to read.
+    pub fn leave_out(&mut self) {
+        self.images.left_out = self.images.left_out.saturating_add(1);
     }
 
     pub fn warn(&mut self, w: &str) {

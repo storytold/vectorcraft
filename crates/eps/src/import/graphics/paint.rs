@@ -5,6 +5,11 @@ use super::{
     PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
 
+/// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
+/// Set at yet another size, it keeps the swatch drawn nearest that size: a cell with many images set
+/// at a thousand sizes would otherwise use up the memory and operations a program may take.
+const MAX_PLACEMENTS: usize = 16;
+
 #[cfg(test)]
 thread_local! {
     /// How many patterns the lookups of tiling patterns on this thread compared with the pattern
@@ -229,8 +234,9 @@ impl Interp<'_> {
         // the pattern has the same ones drawn with hard pixels, it gets another swatch.
         let around = self.out.cell;
         let cell = around * m;
-        // Another swatch of the pattern, and how many images the lookup measured.
-        let (mut other, mut measured) = (None, 0u64);
+        // Another swatch of the pattern, the one drawn nearest this size, how many placements the
+        // pattern is listed for, and how many images the lookup measured.
+        let (mut other, mut nearest, mut listed, mut measured) = (None, f64::INFINITY, 0usize, 0u64);
         let made = self.out.tilings.get(&hash).and_then(|list| {
             list.iter().find(|t| {
                 #[cfg(test)]
@@ -238,31 +244,43 @@ impl Interp<'_> {
                 if !(t.proc.same(&key) && t.tile == tile && t.under == under) {
                     return false;
                 }
-                measured = measured.saturating_add(t.measured.len() as u64);
-                other = other.or(Some(*t));
+                measured = measured.saturating_add(t.images.sizes.len() as u64);
+                listed += 1;
+                let apart = (t.cell.determinant() / cell.determinant()).abs().ln().abs();
+                if other.is_none() || apart < nearest {
+                    (other, nearest) = (Some(*t), apart);
+                }
                 t.same_pixels(cell)
             })
         });
         let deepest = self.out.apart >= MAX_APART;
-        let keep = |t: &Tiling| (t.name.clone(), t.measured.clone());
-        // Nested too deep to draw another, the pattern keeps the swatch it has.
-        let made = made.or(other.filter(|_| deepest)).map(keep);
+        let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.cost);
+        // Nested too deep to draw another, listed for as many placements as it can be, or too
+        // costly to draw again, the pattern keeps that swatch.
+        let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || !self.affords(t.cost))).map(keep);
         let other = other.map(keep);
         self.spend(measured)?;
-        if let Some((name, images)) = made {
-            images.into_iter().for_each(|samples| self.out.measure(m * samples));
+        if let Some((name, images, _)) = made {
+            self.out.images.add(&images, m);
             return Ok(Paint::Pattern { pattern: name, xf });
         }
         if deepest {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
+        // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
+        // `PaintProc` only once.
+        let stacks = if other.is_some() {
+            self.spend_bytes(self.stack.len() + self.dicts.len())?;
+            Some((self.stack.clone(), self.dicts.clone()))
+        } else {
+            None
+        };
+        let (depth, before) = (self.depth, self.used());
         let paint = under.clone();
         self.out.cell = cell;
-        let measured_around = std::mem::take(&mut self.out.measured);
+        let images_around = std::mem::take(&mut self.out.images);
         let colors = (self.out.cmyk, self.out.rgb);
-        let marks = (self.depth, self.stack.len(), self.dicts.len());
-        let drained = self.out.drained;
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
@@ -271,32 +289,35 @@ impl Interp<'_> {
             it.call(proc)
         });
         self.out.cell = around;
-        let measured = std::mem::replace(&mut self.out.measured, measured_around);
-        measured.iter().for_each(|samples| self.out.measure(m * *samples));
-        if let Some((name, images)) = other {
+        let images = std::mem::replace(&mut self.out.images, images_around);
+        let after = self.used();
+        let drawn = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+        if let Some((name, first, cost)) = other {
             // The colors of the cell count once toward the document's color mode.
             (self.out.cmyk, self.out.rgb) = colors;
-            // A `PaintProc` that draws once only (it reads a file that is at its end now, say)
-            // leaves the pattern the swatch it has.
+            // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
+            // say) leaves the pattern the swatch it has.
             let failed = match &art {
-                Ok(art) => art.is_empty() || self.out.drained != drained,
+                Ok(art) => art.is_empty() || !images.as_whole_as(&first),
                 Err(e) => matches!(e, PsError::Ps(..) | PsError::Stop | PsError::Exit),
             };
+            if let Some((stack, dicts)) = stacks {
+                (self.stack, self.dicts) = (stack, dicts);
+            }
             if failed {
                 if art.is_err() {
-                    self.depth = marks.0;
-                    self.stack.truncate(marks.1);
-                    self.dicts.truncate(marks.2);
+                    self.depth = depth;
                     self.fault = None;
                 }
-                images.iter().for_each(|samples| self.out.measure(m * *samples));
+                self.out.images.add(&first, m);
                 // The next use at this size finds the swatch without drawing the cell.
-                let kept = Tiling { proc: key, tile, under, cell, measured: images, name: name.clone() };
+                let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
                 self.out.tilings.entry(hash).or_default().push(kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
             }
         }
         let art = art?;
+        self.out.images.add(&images, m);
         if art.is_empty() {
             return Ok(Paint::None);
         }
@@ -308,7 +329,7 @@ impl Interp<'_> {
         self.out.doc.patterns.push(def);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
-            let made = Tiling { proc: key, tile, under, cell, measured, name: name.clone() };
+            let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };
             self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push(made);
         }
         Ok(Paint::Pattern { pattern: name, xf })
