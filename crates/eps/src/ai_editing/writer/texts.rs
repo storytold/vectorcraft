@@ -42,8 +42,6 @@ const HIDDEN_GLYPH_FONT: &str = "AdobeInvisFont";
 /// The hidden characters that font shows: each whitespace character and the glyph it shows as.
 const HIDDEN_GLYPHS: [(&str, &str); 7] =
     [(" ", "1"), ("\r", "6"), ("\t", "0"), ("\u{2029}", "5"), ("\u{3}", "5"), ("\u{3000}", "1"), ("\u{ad}", "3")];
-/// Most characters a line of ASCII85 holds.
-const LINE: usize = 100;
 /// Room kept in the text document for the fonts, sheets and settings ([`TextDoc::fits`]): bytes, and
 /// values.
 const RESERVE: usize = 1 << 20;
@@ -2080,21 +2078,9 @@ impl TextDoc {
             let _ = write!(Bytes(&mut bytes), "/{k} ");
             v.write(&mut bytes);
         }
-        let packed: String = ps::ascii85(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
         let mut s = String::from("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n");
-        // Each line starts with `%`, no line's data starts with `_` (a `%_` line is content), and the
-        // end marker `~>` stays on one line (earlier versions of the reader look for it before they join the lines).
-        let mut col = 0;
-        s.push('%');
-        for ch in packed.chars() {
-            if col >= LINE && ch != '_' && !(ch == '>' && s.ends_with('~')) {
-                s.push_str("\n%");
-                col = 0;
-            }
-            s.push(ch);
-            col += 1;
-        }
-        s.push_str("\n;\n%AI11_EndTextDocument\n");
+        ps::push_ascii85_comments(&mut s, &bytes);
+        s.push_str(";\n%AI11_EndTextDocument\n");
         s
     }
 

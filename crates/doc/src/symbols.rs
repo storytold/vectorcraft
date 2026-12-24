@@ -226,6 +226,9 @@ pub struct SymbolBoxes<'a> {
     consulted: RefCell<Option<HashSet<String>>>,
     /// The most any measure has read from these boxes since [`Self::reading`] started.
     reads: Cell<Reads>,
+    /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
+    /// it was made at.
+    placed_resources: RefCell<Option<(u64, Option<Arc<Document>>)>>,
 }
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
@@ -415,6 +418,7 @@ impl Document {
             empty: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
+            placed_resources: RefCell::default(),
         }
     }
 
@@ -523,6 +527,25 @@ impl<'a> SymbolBoxes<'a> {
     pub fn document(&self) -> &'a Document {
         self.note(Reads::Symbols);
         self.doc
+    }
+
+    /// A copy of the document with the symbols, patterns, images and swatches of its placed files
+    /// that are read already, under the names the art of a placed document asks for once an effect
+    /// or a live object expands it. Files are not read for it. `None` when the document holds all of
+    /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
+    /// Made once, and again after a file is read or a read is let go
+    /// ([`crate::placed_document::reads_revision`]).
+    pub fn placed_resources(&self) -> Option<Arc<Document>> {
+        if crate::placed_document::crossed() {
+            return None;
+        }
+        let doc = self.document();
+        let revision = crate::placed_document::reads_revision();
+        let mut kept = self.placed_resources.borrow_mut();
+        match &*kept {
+            Some((made_at, d)) if *made_at == revision => d.clone(),
+            _ => kept.insert((revision, doc.with_read_resources().map(Arc::new))).1.clone(),
+        }
     }
 
     /// Runs `measure`, and returns with its result the most it read from these boxes.

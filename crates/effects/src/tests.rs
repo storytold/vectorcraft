@@ -7,6 +7,7 @@ use super::*;
 mod clipfx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
 mod rasterfollow;
 mod scale;
@@ -468,12 +469,17 @@ fn projected_type_for_warp() -> Node {
 /// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
 #[test]
 fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
-    let mut type_node = projected_type_for_warp();
-    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
-    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
-    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+    // With a shadow before the Transform effect, each copy carries it.
+    for before in [vec![], vec![fx("stylize.dropShadow", json!({}))]] {
+        let shadows = before.len();
+        let mut type_node = projected_type_for_warp();
+        let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+        type_node.appearance.effects = before;
+        type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "{shadows} shadows: the copies alone fit");
+        type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "{shadows} shadows: the mesh pieces do not fit");
+    }
 }
 
 /// A Warp refused because a supplied image has a linked mask is incomplete too.

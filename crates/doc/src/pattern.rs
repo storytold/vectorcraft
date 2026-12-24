@@ -2621,7 +2621,7 @@ impl RepeatSpec {
     /// clipped Repeater's clip group, or the group that carries the boundary's distortion effects.
     /// Drawing gives that group the Repeater's id too, so Random in a Transform effect takes the
     /// same seed live and expanded.
-    pub(crate) fn expands_to_one_group(&self) -> bool {
+    pub fn expands_to_one_group(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped) || self.distorted()
     }
     /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).

@@ -85,11 +85,13 @@ fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
 /// still or animated WebP's canvas, BMP's header ([`craft_image_codecs::probe_allocation_size`],
 /// with no size limit), and a GIF's logical screen and the other formats' headers
 /// ([`craft_image_codecs::probe_size`]). Not turned by an EXIF orientation. `None` when no header
-/// gives a size.
+/// gives a size, and for an AVIF file, whose pixels [`crate::decode`] refuses.
 pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::Gif) {
+    match craft_image_codecs::detect(bytes) {
         // A GIF frame may be larger than the logical screen the image crate gave as its size.
-        return craft_image_codecs::probe_size(bytes).ok();
+        Some(craft_image_codecs::Format::Gif) => return craft_image_codecs::probe_size(bytes).ok(),
+        Some(craft_image_codecs::Format::Avif) => return None,
+        _ => {}
     }
     craft_image_codecs::probe_allocation_size(bytes)
         .ok()

@@ -1057,6 +1057,207 @@ fn gradients_stitched_from_linear_pieces_keep_or_sample_their_stops() {
     assert_eq!(stitch_stops(&stitched(1025)).len(), 33);
 }
 
+/// The colors between the stops of a gradient in two inks have a budget of their own. A tint
+/// transform that runs longer between the stops than the whole program may costs the gradient
+/// those colors, and the rest of the page is still read.
+#[test]
+fn a_tint_transform_that_runs_too_long_between_the_stops_of_a_gradient_keeps_the_rest_of_the_page() {
+    let r = read(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         { pop dup 0.4 gt 1 index 0.6 lt and { 1000000000 { 0 pop } repeat } if 0 0 }] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill 0 0 10 10 rectfill",
+    );
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{:?}", r.warnings);
+    let o = objects(&r.document);
+    let [gradient, rect] = o.as_slice() else { panic!("the gradient and the rectangle: {o:?}") };
+    let size = bounds(rect).size();
+    assert!((size.width - 10.0).abs() < 1e-6 && (size.height - 10.0).abs() < 1e-6, "{size:?}");
+    let Some(Paint::Gradient(g)) = fill(gradient) else { panic!("{gradient:?}") };
+    let colors: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
+    assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 0.0)]);
+}
+
+/// `shfill` of a gradient in two inks whose tint transform runs `middle` for the colors in the
+/// middle, not for those of the two ends.
+fn shfill_with(middle: &str) -> String {
+    format!(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         {{ pop dup 0.4 gt 1 index 0.6 lt and {{ {middle} }} if 0 0 }}] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill"
+    )
+}
+
+/// The width of the last object of `program`, whose gradient warned that its colors may differ.
+fn last_width_after_a_cut_gradient(program: &str) -> f64 {
+    let r = read(program);
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+    bounds(objects(&r.document).last().unwrap()).width()
+}
+
+/// The colors between the stops are extra work of the reader, so what a tint transform does for
+/// them beyond working out a color doesn't happen: it draws nothing, also when it catches errors,
+/// and leaves the operands and the open `save` of the program alone.
+#[test]
+fn a_tint_transform_draws_nothing_and_leaves_operands_and_saves_for_the_colors_between_the_stops() {
+    let forever = "1000000000 { 0 pop } repeat";
+    let kept = "/kept 1 array def kept 0 save put";
+    for program in [
+        format!("{} 0 0 10 10 rectfill", shfill_with(&format!("75 10 20 20 rectfill {forever}"))),
+        format!("{} 0 0 10 10 rectfill", shfill_with("75 10 20 20 rectfill")),
+        format!("{} 0 0 10 10 rectfill", shfill_with("{ 75 10 20 20 rectfill } stopped pop")),
+        format!("0 0 10 10 {} rectfill", shfill_with(&format!("clear {forever}"))),
+        format!("{kept} {} kept 0 get restore 0 0 10 10 rectfill", shfill_with(&format!("kept 0 get restore {forever}"))),
+        format!("{kept} {} kept 0 get restore 0 0 10 10 rectfill", shfill_with("kept 0 get restore")),
+    ] {
+        let r = read(&program);
+        assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+        clean(&r);
+        let widths: Vec<f64> = objects(&r.document).iter().skip(1).map(|n| bounds(n).width()).collect();
+        assert!(matches!(widths[..], [w] if (w - 10.0).abs() < 1e-6), "{program}: only the rectangle after the gradient: {widths:?}");
+    }
+}
+
+/// A tint transform that gets to its end for the colors between the stops leaves nothing behind
+/// either: dictionaries, arrays, strings, the operands and the numbers `rand` gives are what they
+/// were. `cond` is true after the gradient only then.
+#[test]
+fn a_tint_transform_leaves_values_as_they_were_after_the_colors_between_the_stops() {
+    for (before, middle, cond) in [
+        ("/n 10 def", "/n n 1 add def", "n 10 eq"),
+        ("/n 10 def", "/m 1 def", "/m where { pop false } { true } ifelse"),
+        ("/a [10 20] def", "a 0 a 0 get 1 add put a 1 [7] putinterval", "a 0 get 10 eq a 1 get 20 eq and"),
+        ("/a [10 20] def", "1 2 a astore pop [3 4] a copy pop", "a 0 get 10 eq a 1 get 20 eq and"),
+        ("/s (abc) def", "s 0 65 put s 1 (Z) putinterval 12 s cvs pop (xyz) s copy pop", "s (abc) eq"),
+        // It does so for each color: the second one doesn't find what the first one changed.
+        ("/n 10 def", "/n n 1 add def n 11 ne { stop } if", "n 10 eq"),
+        // The room a dictionary has shows too.
+        ("/d 1 dict def d 0 1 put /room d maxlength def", "0 1 99 { d exch 1 put } for", "d maxlength room eq"),
+        ("/seed 5 srand rrand def", "rand pop", "rrand seed eq"),
+        ("1 2", "clear 8 9 0", "2 eq exch 1 eq and"),
+        // The operands of the program are under the transform's own, as they are at the stops.
+        ("1 2", "1 index 2 ne { stop } if", "2 eq exch 1 eq and"),
+    ] {
+        let program = format!("{before} {} {cond} {{ 0 0 10 10 rectfill }} if", shfill_with(middle));
+        let r = read(&program);
+        clean(&r);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+        assert_eq!(objects(&r.document).len(), 2, "{program}");
+    }
+}
+
+/// A tint transform doesn't read the program's own file for the colors between the stops: the
+/// program would go on after the part that was read.
+#[test]
+fn a_tint_transform_does_not_read_the_file_for_the_colors_between_the_stops() {
+    let program = format!("{} 0 0 10 10 rectfill", shfill_with("currentfile 20 string readstring pop pop"));
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// Nor does the function of the shading, when the tint transform gives it samples that wait in the
+/// program's own file: the transform does so at the last stop, and the rectangle after the gradient
+/// is part of those samples.
+#[test]
+fn a_function_does_not_read_the_file_for_the_colors_between_the_stops() {
+    let program = "/pending currentfile 0 (%end) /SubFileDecode filter def \
+                   /fn << /FunctionType 0 /Domain [0 1] /Range [0 1 0 1] /Size [2] /BitsPerSample 8 /DataSource <FF0000FF> >> def \
+                   << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+                   { pop dup 0 eq { fn /DataSource pending put } if 0 0 }] /Coords [0 0 100 0] /Function fn >> shfill\n\
+                   0 0 10 10 rectfill\n%end\n";
+    let width = last_width_after_a_cut_gradient(program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// What a tint transform makes for the colors between the stops counts against the memory they
+/// have, whichever operator makes it: each of these asks for more than there is.
+#[test]
+fn a_tint_transform_that_makes_too_much_keeps_the_stops_of_the_gradient() {
+    for (before, middle) in [
+        ("/zeros [ 65536 { 0 } repeat ] def", "64 { [ zeros aload pop ] pop } repeat"),
+        ("/zeros [ 65536 { 0 } repeat ] def", "64 { zeros aload pop 65536 packedarray pop } repeat"),
+        ("/zeros [ 65536 { 0 } repeat ] def", "100 { << zeros aload pop >> pop } repeat"),
+        ("/text 4194304 string def", "32 { text { pop exit } forall } repeat"),
+        ("/table 8192 dict def 0 1 8191 { table exch 0 put } for", "400 { table { pop pop exit } forall } repeat"),
+        ("/table 8192 dict def 0 1 8191 { table exch 0 put } for 0 1 8191 { table exch undef } for", "400 { table 1 dict copy pop } repeat"),
+        // The keys that strings make, in a dictionary and in `<< >>`.
+        ("/text 4194304 string def", "32 { text 0 def } repeat"),
+        ("/text 4194304 string def", "32 { << text 0 >> pop } repeat"),
+        // A string that runs stops at once here.
+        ("/text 4194304 string def text 0 (stop ) putinterval", "32 { text cvx stopped pop } repeat"),
+    ] {
+        let width = last_width_after_a_cut_gradient(&format!("{before} {} 0 0 10 10 rectfill", shfill_with(middle)));
+        assert!((width - 10.0).abs() < 1e-6, "{middle}: {width}");
+    }
+}
+
+/// A full dictionary moves all its entries to a larger table for one more, and back for the next
+/// color, so that counts too. The program stops filling it when its table has no room left.
+#[test]
+fn a_tint_transform_that_grows_a_full_dictionary_for_each_color_runs_out_of_its_budget() {
+    let program = format!(
+        "/table 1 dict def /n 0 def {{ table n 0 put /n n 1 add def n 200000 ge table length table maxlength eq and {{ exit }} if }} loop \
+         {} 0 0 10 10 rectfill",
+        shfill_with("table (new) 0 put")
+    );
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 10.0).abs() < 1e-6, "{width}");
+}
+
+/// Painting a gradient reads the arrays of the shading and of its function, so long ones count
+/// against the operations a program may run.
+#[test]
+fn the_long_arrays_of_a_gradient_count_against_the_operation_budget() {
+    for (shading, function) in [("[0 1]", "wide"), ("wide", "[0 1]")] {
+        let r = super::interp::with_ops_limit(20_000, || {
+            read(&format!(
+                "/wide 1048576 array def wide 0 0 put wide 1 1 put /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                 /Domain {shading} /Function << /FunctionType 2 /Domain {function} /C0 [0] /C1 [1] /N 1 >> >> def 20 {{ sh shfill }} repeat"
+            ))
+        });
+        assert!(r.warnings.iter().any(|w| w.contains("the program runs too long")), "{shading} {function}: {:?}", r.warnings);
+    }
+}
+
+/// A tint transform that changes the graphics state or takes a dictionary off the stack leaves
+/// them as they were before the gradient, also when it is stopped before it puts them back.
+#[test]
+fn a_stopped_tint_transform_leaves_the_graphics_state_and_the_dictionary_stack() {
+    let forever = "1000000000 { 0 pop } repeat";
+    let scaled = shfill_with(&format!("2 2 scale {forever} 0.5 0.5 scale"));
+    // The states saved before the gradient are there for the program's own `grestore`.
+    let all = shfill_with(&format!("grestoreall {forever}"));
+    let ended = shfill_with(&format!("end {forever} mine begin"));
+    for program in [
+        format!("{scaled} 0 0 10 10 rectfill"),
+        format!("gsave 2 2 scale gsave 2 2 scale {all} grestore 0 0 5 5 rectfill"),
+        format!("/mine 1 dict def mine begin /w 10 def {ended} 0 0 w 10 rectfill"),
+    ] {
+        let width = last_width_after_a_cut_gradient(&program);
+        assert!((width - 10.0).abs() < 1e-6, "{program}: {width}");
+    }
+}
+
+/// A `def` that finds no memory left to note the old value changes nothing, so a tint transform
+/// stopped there leaves the dictionaries as they were.
+#[test]
+fn a_tint_transform_that_runs_out_of_memory_in_a_def_leaves_the_dictionaries() {
+    // The strings leave room for some of the entries only.
+    let fill = shfill_with("15 { 4194304 string pop } repeat 0 { dup 1 def 1 add } loop");
+    let program = format!("/before 0 def /before userdict length def {fill} 0 0 userdict length before sub 1 add 10 rectfill");
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
+}
+
+/// A gradient that a tint transform draws while its own gradient is sampled is not made, so it
+/// can't take from the budget a second time: `n` counts the colors worked out for it.
+#[test]
+fn a_gradient_drawn_by_a_tint_transform_does_not_spend_the_budget_again() {
+    let inner = shfill_with("/n n 1 add def");
+    let program = format!("/n 0 def {} 0 0 n 1 add 10 rectfill", shfill_with(&inner));
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
+}
+
 /// A malformed stitching function with a single piece but thousands of bounds is sampled, not
 /// turned into thousands of stops. This is the one case the stop-count `.filter` catches on its
 /// own: the one piece is under the Functions-length guard, so only the bound count is out of range.
@@ -1177,6 +1378,8 @@ fn restore_puts_dictionaries_back() {
     // A save restored (itself, or through an outer one) is no longer valid: `invalidrestore`.
     super::tests::check("save dup restore { restore } stopped");
     super::tests::check("save save exch restore { restore } stopped");
+    // Nor does a later `save` make it valid: an array keeps it, as `restore` leaves arrays alone.
+    super::tests::check("/kept 1 array def kept 0 save put kept 0 get restore save pop { kept 0 get restore } stopped");
     // `cachestatus` gives a device's cache sizes; its last, the most bytes one cached glyph may
     // take, is positive (chapter 8), and programs divide by it.
     super::tests::check("cachestatus 7 1 roll 6 { pop } repeat 0 gt");
