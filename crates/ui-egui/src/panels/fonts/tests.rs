@@ -42,12 +42,15 @@ fn store(folder: &Folder) -> Arc<FakeStore> {
     Arc::new(FakeStore::new(folder.to_path_buf(), files).with_index(list()))
 }
 
-/// An app with a new document, over `store`, whose background work goes to `jobs`.
+/// An app with a new document, over `store`, whose background work goes to `jobs`: the app's own through the host of the
+/// window's context, and the panel's installs through the host each frame gets.
 fn app(store: Arc<FakeStore>, jobs: Arc<dyn Jobs>) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
     app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
     let ctx = crate::testing::ui_context();
-    Host::builder(AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") }).jobs(jobs).install(&ctx);
+    let host = Host::builder(AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") }).jobs(jobs).build();
+    host.clone().install(&ctx);
+    app.host = Arc::new(host);
     app.ui_ctx = Some(ctx);
     app.fonts_panel.store = Some(store);
     app
