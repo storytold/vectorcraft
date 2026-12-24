@@ -81,6 +81,9 @@ fn type_symbols_and_blends_stay_live() {
     live(typed(), &|n| matches!(n.kind, NodeKind::Text(_)));
     live(symbols_document(), &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
+    // Type written with an art style too.
+    let (program, ..) = written(&type_with_appearances());
+    assert!(program.contains("/AI11Text :") && !program.contains("/TextAntialiasing"), "{program}");
 }
 
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
