@@ -2431,7 +2431,7 @@ fn has_spaces(art: &Node, want: &[(f64, [f64; 2], [f64; 4])]) -> bool {
     let drawn = filters_in(art);
     drawn.len() == want.len()
         && drawn.iter().zip(want).all(|(e, (scale, origin, axes))| {
-            let stored = e.params.get("axes").map_or(UPRIGHT.to_vec(), &numbers);
+            let stored = e.params.get("axes").map_or(UPRIGHT.to_vec(), numbers);
             e.params["scale"].as_f64().is_some_and(|s| (s - scale).abs() < 1e-9) && same(&numbers(&e.params["origin"]), origin) && same(&stored, axes)
         })
 }

@@ -1459,7 +1459,9 @@ pub fn user_space(ts: Affine) -> Option<UserSpace> {
 /// whole one leave rounding errors in the axes, which still count as the document's.
 fn stored_axes(ts: Affine, scale: f64) -> Option<Option<[f64; 4]>> {
     let [a, b, c, d, _, _] = ts.as_coeffs();
-    if b.abs().max(c.abs()) <= 1e-12 * scale && a > 0.0 && (a - d).abs() <= 1e-9 * a.max(1.0) {
+    let upright = b.abs().max(c.abs()) <= 1e-12 * scale && a > 0.0 && (a - d).abs() <= 1e-9 * a.max(1.0);
+    // Upright axes that hold a size of their own are kept.
+    if upright && (a - scale).abs() <= 1e-6 * scale {
         return Some(None);
     }
     let axes = [a, b, c, d].map(|v| v / scale);
@@ -1473,25 +1475,34 @@ pub(crate) fn draws(p: &Value) -> bool {
 }
 
 /// Map the user space of `e`, an SVG filter effect, by `a`: the filter then paints what it painted
-/// before, moved, turned, reflected and scaled by `a`. A move changes `origin` alone. A `scale`
-/// that would leave 0.001..1000 stops at that limit (0.001 when `a` flattens the space), and `axes`
-/// the effect would refuse ([`valid_axes`]) keep their values. An `a` that takes the space to one
-/// that isn't finite, or an `e` with `axes` the effect refuses, leaves `e` as it is.
+/// before, moved, turned, reflected and scaled by `a`. A move changes `origin` alone. The size of the
+/// space, the square root of its area scale, stops at 0.001 and 1000 (at 0.001 when `a` flattens the
+/// space), or at the size it had when `scale` and `axes` together held one past that limit: `scale`
+/// then holds as much of it as it can, and `axes` the rest. When the effect would refuse the new
+/// `axes` ([`valid_axes`]), they hold the size they had, and when it refuses those too, they keep
+/// their values and `a` scales `scale` alone. An `a` that takes the space to one that isn't finite,
+/// or an `e` with `axes` the effect refuses, leaves `e` as it is.
 pub(crate) fn map_user_space(e: &mut vectorcraft_doc::Effect, a: Affine) {
     let Some(axes) = axes_param(&e.params) else { return };
-    let to_doc = Affine::translate(origin_param(&e.params)) * Affine::scale(scale_param(&e.params)) * axes;
-    let mapped = a * to_doc;
-    let scale = mapped.determinant().abs().sqrt();
-    let Some(p) = e.params.as_object_mut().filter(|_| mapped.is_finite() && scale.is_finite()) else { return };
+    let own = scale_param(&e.params);
+    let mapped = a * Affine::translate(origin_param(&e.params)) * Affine::scale(own) * axes;
+    let size = mapped.determinant().abs().sqrt();
+    let Some(p) = e.params.as_object_mut().filter(|_| mapped.is_finite() && size.is_finite()) else { return };
     let origin = mapped.translation();
     p.insert("origin".into(), serde_json::json!([origin.x, origin.y]));
     if a.with_translation(Vec2::ZERO) == Affine::IDENTITY {
         return;
     }
-    p.insert("scale".into(), serde_json::json!(scale.clamp(1e-3, 1e3)));
-    match stored_axes(mapped, scale) {
-        Some(Some(axes)) => _ = p.insert("axes".into(), serde_json::json!(axes)),
-        Some(None) => _ = p.remove("axes"),
+    let had = own * axes.determinant().abs().sqrt();
+    let kept = size.clamp(had.min(1e-3), had.max(1e3));
+    let space = mapped * Affine::scale(kept / size);
+    let whole = kept.clamp(1e-3, 1e3);
+    let alone = (own * a.determinant().abs().sqrt()).clamp(1e-3, 1e3);
+    let stored = [whole, alone].into_iter().find_map(|scale| Some((scale, stored_axes(space, scale)?)));
+    p.insert("scale".into(), serde_json::json!(stored.map_or(alone, |(scale, _)| scale)));
+    match stored {
+        Some((_, Some(axes))) => _ = p.insert("axes".into(), serde_json::json!(axes)),
+        Some((_, None)) => _ = p.remove("axes"),
         None => {}
     }
 }

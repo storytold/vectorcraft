@@ -1151,8 +1151,9 @@ fn scaling_the_effect_scales_its_units() {
 
 /// Mapping a filter's user space takes every point of it where the map takes what it painted. A
 /// move changes `origin` alone, and turning back to the document's axes drops `axes`. A scale past
-/// the effect's range stops at its limit, the least one for a map that flattens the space. A map
-/// that isn't finite, or a filter with `axes` the effect refuses, changes nothing.
+/// the effect's range stops at its limit, the least one for a map that flattens the space, and the
+/// size that `axes` hold stays in them. A map that isn't finite, or a filter with `axes` the effect
+/// refuses, changes nothing.
 #[test]
 fn mapping_the_user_space_takes_the_filter_with_it() {
     let effect = |params: serde_json::Value| Effect { id: SVG_FILTER.into(), params, visible: true };
@@ -1189,6 +1190,31 @@ fn mapping_the_user_space_takes_the_filter_with_it() {
     let upright = effect(json!({"xml": RED_FLOOD}));
     let e = mapped(&upright, Affine::scale_non_uniform(-4096.0, 4096.0));
     assert_eq!((&e.params["scale"], &e.params["axes"]), (&json!(1000.0), &json!([-1.0, 0.0, 0.0, 1.0])));
+    // A size that `scale` and `axes` hold together past the range stays: a turn or a mirror changes
+    // no length, and a scale further out stops there.
+    let close = |a: Affine, b: Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() <= 1e-9 * y.abs().max(1.0));
+    for (scale, size) in [(1000.0, 2.0), (0.001, 0.5)] {
+        let sized = effect(json!({"xml": RED_FLOOD, "scale": scale, "axes": [size, 0.0, 0.0, size]}));
+        for a in [Affine::rotate(0.4), Affine::rotate(std::f64::consts::PI), Affine::scale_non_uniform(-1.0, 1.0)] {
+            let (got, want) = (to_doc(&mapped(&sized, a)), a * to_doc(&sized));
+            assert!(close(got * Affine::scale(1.0 / scale), want * Affine::scale(1.0 / scale)), "{scale} {a:?}: {got:?} {want:?}");
+        }
+        let past = mapped(&sized, Affine::scale(if size > 1.0 { 3.0 } else { 0.25 }));
+        assert!(close(to_doc(&past) * Affine::scale(1.0 / scale), Affine::scale(size)), "{scale}: {:?}", past.params);
+    }
+    // A size inside the range stops at its limit, whatever part of it the axes held.
+    for (scale, size, by) in [(1000.0, 0.5, 2.1), (0.001, 2.0, 0.25)] {
+        let e = mapped(&effect(json!({"xml": RED_FLOOD, "scale": scale, "axes": [size, 0.0, 0.0, size]})), Affine::scale(by));
+        assert!(close(to_doc(&e) * Affine::scale(1.0 / scale), Affine::IDENTITY), "{scale}: {:?}", e.params);
+    }
+    // Axes the effect refuses once `scale` holds the whole size keep their size, or their values.
+    let thin = effect(json!({"xml": RED_FLOOD, "axes": [1000.0, 0.0, 0.0, 0.00001]}));
+    let e = mapped(&thin, Affine::scale_non_uniform(-1.0, 1.0));
+    assert_eq!((&e.params["scale"], &e.params["axes"]), (&json!(1.0), &json!([-1000.0, 0.0, 0.0, 0.00001])));
+    let double = effect(json!({"xml": RED_FLOOD, "axes": [2.0, 0.0, 0.0, 2.0]}));
+    let e = mapped(&double, Affine::scale_non_uniform(100.0, 0.00001));
+    assert!((e.params["scale"].as_f64().unwrap() - 0.001_f64.sqrt()).abs() < 1e-9, "{:?}", e.params);
+    assert_eq!(e.params["axes"], double.params["axes"]);
     assert_eq!(mapped(&start, Affine::translate((f64::INFINITY, 0.0))), start);
     let refused = effect(json!({"xml": RED_FLOOD, "axes": [1.0, 0.0, 0.0, 0.0]}));
     assert_eq!(mapped(&refused, Affine::translate((5.0, 5.0))), refused);
