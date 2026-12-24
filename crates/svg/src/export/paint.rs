@@ -1087,7 +1087,7 @@ impl Writer<'_> {
                         flood(color, *opacity)
                     )
                 }
-                RasterFx::Feather { radius } => feather_filter(*radius, blurred_solid(n, fx.get(..k).unwrap_or_default())),
+                RasterFx::Feather { radius } => feather_filter(*radius),
                 RasterFx::GaussianBlur { radius, linear } => {
                     let space = if *linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
                     format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(*radius))
@@ -1183,12 +1183,11 @@ fn sd(blur: f64) -> String {
 }
 
 /// The primitives of a Feather: the blurred object, faded out to nothing at its outline as the canvas
-/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette, so faint art doesn't
-/// fade out whole: all that has any alpha or, of `blurred` solid art, what has at least half, which
-/// ends at the outline it had.
-fn feather_filter(radius: f64, blurred: bool) -> String {
-    let solid = if blurred { "<feFuncA type=\"discrete\" tableValues=\"0 1\"/>" } else { "<feFuncA type=\"linear\" slope=\"255\"/>" };
-    let mut xml = format!("<feComponentTransfer in=\"SourceAlpha\" result=\"shape\">{solid}</feComponentTransfer>");
+/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette (alpha × 255 makes any
+/// alpha full), so faint art doesn't fade out whole.
+fn feather_filter(radius: f64) -> String {
+    let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
+    let mut xml = solid.to_string();
     let mut steps = String::new();
     for (i, (share, shown)) in crate::import::FEATHER_STEPS.iter().enumerate() {
         let table: Vec<String> = crate::import::feather_table(shown).map(|v| v.to_string()).collect();
@@ -1204,25 +1203,6 @@ fn feather_filter(radius: f64, blurred: bool) -> String {
         sd(radius)
     ));
     xml
-}
-
-/// Whether the effects `before` a Feather only blur `n`, and `n` is solid, so that its outline is where
-/// the blur left half its alpha. The inside of images and symbol art is not looked at.
-fn blurred_solid(n: &Node, before: &[vectorcraft_effects::RasterFx]) -> bool {
-    use vectorcraft_effects::RasterFx;
-    let spreads = |f: &&RasterFx| matches!(f, RasterFx::DropShadow { .. } | RasterFx::OuterGlow { .. } | RasterFx::GaussianBlur { .. });
-    let mut spreading = before.iter().filter(spreads).peekable();
-    if spreading.peek().is_none() || !spreading.all(|f| matches!(f, RasterFx::GaussianBlur { .. })) {
-        return false;
-    }
-    let mut art = n.clone();
-    (art.opacity, art.blend) = (1.0, BlendMode::Normal);
-    art.extras_mut().mask = None;
-    art.appearance.effects.clear();
-    art.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
-    let mut unknown = false;
-    art.walk(&mut |c| unknown |= matches!(c.kind, vectorcraft_doc::NodeKind::Image(_) | vectorcraft_doc::NodeKind::SymbolInstance { .. }));
-    !unknown && !art.shows_transparency()
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?

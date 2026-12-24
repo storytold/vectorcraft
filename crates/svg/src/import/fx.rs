@@ -434,11 +434,7 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
         [Some(r), Some(g), Some(b)] if r == g && g == b && (srgb || r == 0.0 || r == 1.0) => Some(r),
         _ => None,
     };
-    let solid = match a {
-        TransferFunction::Linear { slope, intercept } => *slope >= 255.0 && *intercept == 0.0,
-        TransferFunction::Discrete(t) => t.as_slice() == [0.0, 1.0],
-        _ => false,
-    };
+    let solid = matches!(a,TransferFunction::Linear {slope,intercept} if *slope>=255.0 && *intercept==0.0);
     let subtract = |f: &TransferFunction| match f {
         TransferFunction::Linear { slope, intercept } if *slope == 1.0 && (-1.0..=0.0).contains(intercept) => Some(-*intercept),
         _ => None,

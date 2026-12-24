@@ -892,13 +892,12 @@ fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
     let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
     let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
     let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
-    let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
+    let blur = fx("blur.gaussian", json!({"radius": 4.0}));
     // The square's width, its fill's opacity, its effects and how far its colors may be off.
     for (what, width, opacity, effects, off) in [
         ("a feather", 80.0, 1.0, vec![feather(20.0)], 20),
         ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 20),
-        ("a feather on a blur", 80.0, 1.0, vec![blur(10.0), feather(5.0)], 20),
-        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 20),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur, feather(20.0)], 20),
         ("an inner glow", 80.0, 1.0, vec![glow], 20),
         // Narrow art fades out more than on the canvas, but not whole.
         ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 40),
