@@ -262,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Image into Clipboard",
             [],
             None,
-            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PCX, PSD, PSB or JPEG XL bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight}; then run edit.paste. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
+            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PSD, PSB, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF (in native builds), JPEG XL or .pcraft bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight}; then run edit.paste. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
             has_doc,
             import_image
         ),
@@ -656,6 +656,7 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let style = super::super::create::new_type_style(s, &Value::Null, C)?;
     let system_layout = s.doc()?.doc.setup.system_layout;
+    let fonts = super::super::fonts::generation();
     let layout = |t: &mut TextObject| {
         t.system_layout = system_layout;
         crate::cmd::typecmd::refresh_bounds(t);
@@ -667,14 +668,25 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     // Cells copied from a spreadsheet paste as a table of type over gridlines.
     if let Some(rows) = table.then(|| super::table::parse(text)).flatten() {
         let n = super::table::table(&rows, &style, layout);
-        let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+        let clip = new_type_clip(s, n, fonts)?;
+        let count = s.load_clipboard(clip, p)?;
         return Ok(json!({ "count": count, "rows": rows.len(), "columns": rows.first().map_or(0, Vec::len) }));
     }
     let mut t = TextObject::point(Point::ZERO, text, style);
     layout(&mut t);
     let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
-    let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+    let clip = new_type_clip(s, n, fonts)?;
+    let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count }))
+}
+
+/// `node`, new type measured in the fonts of count `fonts`, with the composite fonts of the
+/// document in front that it is set in: it is measured in them again when the fonts change.
+fn new_type_clip(s: &Session, node: Node, fonts: u64) -> Result<Clipboard> {
+    let Clipboard { nodes, composite_fonts, .. } = Clipboard::gather(&s.doc()?.doc, vec![node]);
+    let clip = Clipboard { nodes, composite_fonts, ..Default::default() };
+    clip.type_measured.set(fonts);
+    Ok(clip)
 }
 
 /// The objects of vector art another app copied, read by [`read_art`], for
@@ -778,7 +790,8 @@ fn import_art(s: &mut Session, p: &Value, cmd: &str, read: ArtReader) -> Result<
 
 /// The objects of the art `bytes`, read as the file `name` is opened, for command `cmd`.
 fn read_picture(cmd: &'static str, name: &str, bytes: &[u8]) -> Result<ArtRead> {
-    art_of(cmd, load_picture(cmd, name, bytes)?)
+    let fonts = super::super::fonts::generation();
+    art_of(cmd, load_picture(cmd, name, bytes)?, fonts)
 }
 
 /// `bytes` read as the file `name` is opened, for command `cmd`.
@@ -789,9 +802,9 @@ fn load_picture(cmd: &str, name: &str, bytes: &[u8]) -> Result<fileio::Loaded> {
     })
 }
 
-/// The objects of the picture `loaded`, for command `cmd`.
-fn art_of(cmd: &'static str, mut loaded: fileio::Loaded) -> Result<ArtRead> {
-    let clip = objects_of(&mut loaded, cmd)?;
+/// The objects of the picture `loaded`, read when the fonts had count `fonts`, for command `cmd`.
+fn art_of(cmd: &'static str, mut loaded: fileio::Loaded, fonts: u64) -> Result<ArtRead> {
+    let clip = objects_of(&mut loaded, cmd, fonts)?;
     Ok(ArtRead { cmd, clip, warnings: loaded.warnings, preview: loaded.eps_preview })
 }
 
@@ -840,6 +853,7 @@ fn read_eps(bytes: &[u8]) -> Result<ArtRead> {
     if !bytes.starts_with(b"%!") && !vectorcraft_pdf::is_postscript(bytes) {
         return Err(bad(IMPORT_EPS, "the data isn't an EPS or PostScript picture"));
     }
+    let fonts = super::super::fonts::generation();
     let mut loaded = load_picture(IMPORT_EPS, "Clipboard.eps", bytes)?;
     // An EPS that carries VectorCraft's own document has no such marks: each point in it was drawn.
     if !loaded.restored {
@@ -849,7 +863,7 @@ fn read_eps(bytes: &[u8]) -> Result<ArtRead> {
             }
         }
     }
-    art_of(IMPORT_EPS, loaded)
+    art_of(IMPORT_EPS, loaded, fonts)
 }
 
 fn read_freehand(bytes: &[u8]) -> Result<ArtRead> {
@@ -885,21 +899,27 @@ fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
     if !is_it(&bytes) {
         return Err(bad(C, not_it));
     }
+    let fonts = super::super::fonts::generation();
     let loaded = fileio::load(name, &bytes).map_err(|e| bad(C, e.to_string()))?;
-    import_loaded(s, p, C, loaded)
+    import_loaded(s, p, C, loaded, fonts)
 }
 
-/// Replace the clipboard with every object of `loaded` ([`objects_of`]), for command `cmd`.
-fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded) -> Result<Value> {
-    let clip = objects_of(&mut loaded, cmd)?;
+/// Replace the clipboard with every object of `loaded` ([`objects_of`]), read when the fonts had
+/// count `fonts`, for command `cmd`.
+fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded, fonts: u64) -> Result<Value> {
+    let clip = objects_of(&mut loaded, cmd, fonts)?;
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
 
-/// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`). The layers
-/// are left out, and the objects of a hidden layer come in hidden.
-fn objects_of(loaded: &mut fileio::Loaded, cmd: &str) -> Result<Clipboard> {
-    loaded.doc.drop_edit_modes();
+/// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
+/// had count `fonts`. The layers are left out, and the objects of a hidden layer come in hidden.
+fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clipboard> {
+    for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
     for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
         for object in std::sync::Arc::make_mut(layer).children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(object).visible = false;
@@ -924,11 +944,12 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
     let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
+    let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
         match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
-            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded),
+            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
         }
@@ -942,10 +963,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
             let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
-            return import_loaded(s, p, C, loaded);
+            return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,
     };
+    doc.type_measured.set(fonts);
     doc.drop_edit_modes();
     let clip = Clipboard::from_document(&doc);
     if clip.is_empty() {

@@ -1,3 +1,5 @@
+#[path = "paint.rs"]
+mod paint;
 #[path = "stacked.rs"]
 mod stacked;
 
@@ -1589,9 +1591,20 @@ fn compare_page_type_measured(
     Some(PageComparison { left_out: left.len(), left, unchecked, flowed_paths, shown_in_frames: shares.known, boxes: vec![] })
 }
 
-/// Made type the line pass looks at: its slot, where it draws, its words as it shows them, how many
-/// pieces they have ([`word_pieces`]), and what their private-use characters stand for.
-type LooseType = (usize, LineBox, Vec<String>, usize, Vec<WordGlyphs>);
+/// Made type the line pass looks at.
+struct LooseType {
+    slot: usize,
+    /// Where it draws.
+    made: LineBox,
+    /// Its words as it shows them.
+    written: Vec<String>,
+    /// How many pieces they have ([`word_pieces`]).
+    pieces: usize,
+    /// What the private-use characters of each word stand for.
+    glyphs: Vec<WordGlyphs>,
+    /// How the letters of each word are painted.
+    paint: Vec<Vec<paint::Inks>>,
+}
 
 /// Shown made type set along a line (not on a path, not vertical, laid out on one line), with where it
 /// draws in its own space and its words as it shows them (see [`shown_text`]), split at spaces as the
@@ -1623,7 +1636,8 @@ fn line_type(at: usize, node: &Node, shares: &ThreadedShares, budget: &mut usize
     let mut drawn =
         text.char_indices().take_while(|&(byte, _)| byte < visible).filter(|&(_, c)| private_use(c)).map(|(byte, _)| by_byte.get(&byte).copied());
     let glyphs = written.iter().map(|w| w.chars().filter(|&c| private_use(c)).map(|_| drawn.next().flatten()).collect()).collect();
-    Some((at, placed, written, pieces, glyphs))
+    let paint = paint::made_paint(node, frame, visible, budget)?;
+    Some(LooseType { slot: at, made: placed, written, pieces, glyphs, paint })
 }
 
 /// Account for a line drawn as one piece only after the regular allocation has
@@ -1653,7 +1667,7 @@ fn match_page_lines(
         }
         // An object no loose made type reaches has no words where one draws: it isn't laid out. These
         // checks, one per made type and piece, are within the comparisons counted at the start.
-        let Some(o) = shown.get(k).filter(|o| loose.iter().any(|(_, made, ..)| reaches(o, *made))) else { continue };
+        let Some(o) = shown.get(k).filter(|o| loose.iter().any(|l| reaches(o, l.made))) else { continue };
         // Where the page draws the object's words comes from laying it out: in a font that isn't
         // there (nor carried by the file), the fallback's, which would make the result depend on the
         // fonts of the machine. Such an object isn't looked at this way.
@@ -1666,11 +1680,20 @@ fn match_page_lines(
         // All of the object's words that are left, or none: a piece the text objects only partly
         // account for isn't theirs (the page may be of another state of the file).
         let mut line = page_line(o, words);
+        let Some(drawn) = paint::page_paint(o, &line, &mut budget) else { continue };
         let mut left: Vec<String> = words.iter().map(|(s, _)| s.clone()).collect();
         let mut takers = vec![];
-        for (i, (_, made, written, _, glyphs)) in loose.iter().enumerate() {
-            if line.take(&mut left, written, *made, glyphs) {
+        for (i, l) in loose.iter().enumerate() {
+            let before = (line.claimed.clone(), left.clone());
+            if !line.take(&mut left, l) {
+                continue;
+            }
+            // The page draws each letter filled, stroked or both: the made type's has to be painted so.
+            let taken = (0..line.claimed.len()).filter(|&w| line.claimed[w] && !before.0[w]);
+            if taken.zip(&l.paint).all(|(w, made)| paint::can_draw(made, &drawn[w])) {
                 takers.push(i);
+            } else {
+                (line.claimed, left) = before;
             }
         }
         if left.is_empty() && !takers.is_empty() {
@@ -1680,8 +1703,7 @@ fn match_page_lines(
             words.clear();
             *held = true;
             for i in takers.into_iter().rev() {
-                let (at, ..) = loose.remove(i);
-                if let Some(Content::Made(_, _, seen)) = content.get_mut(at) {
+                if let Some(Content::Made(_, _, seen)) = content.get_mut(loose.remove(i).slot) {
                     *seen = true;
                 }
             }
@@ -1703,9 +1725,7 @@ fn line_cost<'a>(o: &[Arc<Node>], words: &Placed, types: impl Iterator<Item = &'
         ),
         _ => (chars, count),
     });
-    types.fold(laying, |sum, (.., written, pieces, _)| {
-        sum.saturating_add(most.saturating_mul(written.len().max(1))).saturating_add(pieces.saturating_mul(words.len()))
-    })
+    types.fold(laying, |sum, l| sum.saturating_add(most.saturating_mul(l.written.len().max(1))).saturating_add(l.pieces.saturating_mul(words.len())))
 }
 
 /// The words of an object of the page where it draws them ([`positioned_line_words`]), each with its
@@ -1713,6 +1733,8 @@ fn line_cost<'a>(o: &[Arc<Node>], words: &Placed, types: impl Iterator<Item = &'
 struct PageLine {
     words: Vec<(String, LineBox)>,
     pieces: Vec<usize>,
+    /// The byte of its piece's text each word starts at.
+    starts: Vec<usize>,
     claimed: Vec<bool>,
     glyphs: Vec<WordGlyphs>,
 }
@@ -1722,9 +1744,10 @@ struct PageLine {
 /// are left.
 fn page_line(o: &[Arc<Node>], left: &[(String, At)]) -> PageLine {
     let mut remaining = left.iter().map(|(_, at)| (at.piece, at.byte)).peekable();
-    let (mut pieces, mut claimed, mut page_glyphs) = (vec![], vec![], vec![]);
+    let (mut pieces, mut starts, mut claimed, mut page_glyphs) = (vec![], vec![], vec![], vec![]);
     let words = positioned_line_words(o, |piece, start, word, glyphs| {
         pieces.push(piece);
+        starts.push(start);
         page_glyphs.push(glyphs);
         let mut available = true;
         for part in word_pieces(word).filter(|part| !spelling(part).is_empty()) {
@@ -1734,16 +1757,15 @@ fn page_line(o: &[Arc<Node>], left: &[(String, At)]) -> PageLine {
         }
         claimed.push(!available);
     });
-    PageLine { words, pieces, claimed, glyphs: page_glyphs }
+    PageLine { words, pieces, starts, claimed, glyphs: page_glyphs }
 }
 
 impl PageLine {
-    /// [`take_words_drawn_at`] for made type `written` with `glyphs` that draws at `made`. A
-    /// private-use character is the same glyph on both sides only when the same glyph of the same
-    /// face draws it ([`same_glyphs`]).
-    fn take(&mut self, left: &mut Vec<String>, written: &[String], made: LineBox, glyphs: &[WordGlyphs]) -> bool {
-        let same = |p: usize, w: usize| self.glyphs.get(p).zip(glyphs.get(w)).is_some_and(|(a, b)| same_glyphs(a, b));
-        take_words_drawn_at(&self.words, &mut self.claimed, left, written, made, &same)
+    /// [`take_words_drawn_at`] for the made type `l`. A private-use character is the same glyph on both
+    /// sides only when the same glyph of the same face draws it ([`same_glyphs`]).
+    fn take(&mut self, left: &mut Vec<String>, l: &LooseType) -> bool {
+        let same = |p: usize, w: usize| self.glyphs.get(p).zip(l.glyphs.get(w)).is_some_and(|(a, b)| same_glyphs(a, b));
+        take_words_drawn_at(&self.words, &mut self.claimed, left, &l.written, l.made, &same)
     }
 }
 
