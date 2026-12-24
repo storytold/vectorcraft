@@ -11,16 +11,16 @@
 //! These are not reported:
 //!
 //! - A closure that looks at anything else, such as the color, the bounds or the name of the entry.
-//! - A list that a `filter` of the chain or of its `let` narrows.
+//! - A list that a `filter` of the chain, of its `let` or of a function of the file it calls narrows.
 //! - A test that uses the list for more than its length or a second such assertion: a loop over it, an
 //!   entry taken from it, or a call that gets it. A list that is written as an expression counts as used
-//!   when the test has the same expression again, unless it has a `&mut`, which can give another list
-//!   each time.
+//!   when the test has the same expression again, also for another value of its names, unless it has a
+//!   `&mut`, which can give another list each time.
 //! - A closure passed by name, a list that a loop, a pattern or a parameter gives, and an assertion in a
 //!   function that the test calls.
 
 use super::empty_maximum::{call_end, parts, plain};
-use super::flow::{Callable, Source, Span, arguments, binding, callables, locals, receiver, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, binding, callables, called, locals, receiver, unborrowed};
 use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm, skip_ws, words};
 
 /// The names of a tuple's entry that says whether its path is filled.
@@ -130,22 +130,29 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
         list = unborrowed(m, receiver(m, copy));
     }
     let text = norm(&m[list.0..list.1]);
-    if text.contains(".filter(") || text.contains(".filter_map(") {
+    // Also in a function or a closure of the file that gives the list.
+    let narrows = |(from, to): Span| contains(&m[from..to], b".filter(") || contains(&m[from..to], b".filter_map(");
+    let calls = calls_at(m, list.0, list.1).into_iter().filter(|(.., method)| !method);
+    if narrows(list) || calls.flat_map(|(at, name, _)| called(file, all, &name, at)).any(|i| narrows(all[i].body)) {
         return true;
     }
     let outside = |at: usize| !idle.iter().any(|&(from, to)| from <= at && at < to);
     let measured = |at: usize| repeats(m, at, &text).is_some_and(|end| only_length(m, end));
-    // A local, or a field of one.
+    // A local, or what one holds: a field, an entry, a slice or the result of a method.
     let root = list.0 + m[list.0..list.1].iter().take_while(|&&c| is_ident(c)).count();
     let field = m[list.0..list.1].iter().all(|&c| is_ident(c) || c == b'.' || c.is_ascii_whitespace());
-    if let Some(name) = plain(m, (list.0, root)).filter(|_| field) {
-        let Some((from, Some(Source::Let(value)))) = binding(m, all, name, list.0) else { return true };
+    let held = field || matches!(m[skip_ws(m, root)], b'.' | b'[');
+    let local = plain(m, (list.0, root)).filter(|name| held && !name.is_empty()).map(|name| (name, binding(m, all, name, list.0)));
+    if let Some((name, Some((from, Some(Source::Let(value)))))) = local {
         // Another `let` of the name can follow.
         let same = |at: usize| binding(m, all, name, at).is_none_or(|(other, _)| other == from) && !binds(m, at);
         // The list can also have the name that the `let` reads.
         let idle = [idle, &[value]].concat();
         return locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && outside(at) && same(at) && !measured(at))
             || used_again(file, all, t, value, &idle);
+    }
+    if field {
+        return true;
     }
     // `held(&mut s)` can give another list after each step of the test.
     if words(m, b"mut", list.0, list.1).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b"&")) {
@@ -264,6 +271,12 @@ mod tests {
         assert_eq!(in_test("assert!(leaves(&muted).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&leaves(&muted)), square);"), 0);
         assert_eq!(in_test("let out = export(&n);\nassert!(out.paths.iter().any(|(_, fill, _)| *fill));\nassert_eq!(out.bounds(), square);"), 0);
         assert_eq!(in_test(&format!("for art in arts() {{\n{asked}\n}}")), 0, "a list that a loop gives");
+        // A slice, and a closure that narrows the list.
+        let slice = "let art = leaves(&n);\nassert!(art[1..].iter().any(|(_, fill, _)| *fill));";
+        assert_eq!(in_test(slice), 1);
+        assert_eq!(in_test(&format!("{slice}\nassert_eq!(art[1].0.bounds(), Some(square));")), 0);
+        let there = "let there = |art: Vec<Leaf>| art.into_iter().filter(|(path, ..)| covers(path)).collect::<Vec<_>>();";
+        assert_eq!(in_test(&format!("{there}\nassert!(there(leaves(&n)).iter().any(|(_, fill, _)| *fill));")), 0);
         // The list has another name, or the expression of its `let` comes again.
         for list in ["&art", "art.clone()", "&art.clone()"] {
             let body = format!("let art = leaves(&n);\nlet list = {list};\nassert!(list.iter().any(|(_, fill, _)| *fill));");
