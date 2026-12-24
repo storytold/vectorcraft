@@ -24,6 +24,7 @@ use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch};
 use vectorcraft_doc::Node;
 use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME};
+use vectorcraft_doc::swatches::map_node_paints;
 
 use crate::import_profile::IccDigest;
 
@@ -212,21 +213,24 @@ enum FileRgb {
     Srgb,
 }
 
-/// The most numbers tried for a color that comes in with those of a different one
-/// ([`Colors::rgb_apart`]).
+/// The most [`f32::EPSILON`]s a number is raised by to tell a color from a different one that comes in
+/// with the same numbers ([`Colors::rgb_apart`]).
 const MAX_APART: u16 = 64;
 
-/// The RGB numbers `rgb`, of three decimals, with one of them raised, further for each `n`: at most by
-/// 22 [`f32::EPSILON`] for an `n` up to [`MAX_APART`]. It is never lowered: one like 0.7, halfway
+/// The RGB numbers `rgb`, of three decimals, with one of them raised, further for each `n` from 1;
+/// `None` past [`MAX_APART`], and for ones that are all full. One is never lowered: 0.7, halfway
 /// between two 8-bit values, would round to the lower one. A full one stays as it is.
-fn moved(rgb: [f32; 3], n: u16) -> [f32; 3] {
-    let mut moved = rgb;
-    if let Some(n) = n.checked_sub(1)
-        && let Some(v) = moved.get_mut(usize::from(n % 3)).filter(|v| **v < 1.0)
-    {
-        *v += f32::from(n / 3 + 1) * f32::EPSILON;
+fn moved(rgb: [f32; 3], n: u16) -> Option<[f32; 3]> {
+    let Some(n) = n.checked_sub(1) else { return Some(rgb) };
+    let free = |v: &f32| *v < 1.0;
+    let count = u16::try_from(rgb.iter().filter(|v| free(v)).count()).ok()?;
+    let (steps, which) = (n.checked_div(count)? + 1, n.checked_rem(count)?);
+    if steps > MAX_APART {
+        return None;
     }
-    moved
+    let mut moved = rgb;
+    *moved.iter_mut().filter(|v| free(v)).nth(usize::from(which))? += f32::from(steps) * f32::EPSILON;
+    Some(moved)
 }
 
 /// The RGB numbers `a` and `b` mixed at `t` as they are, in the space they are in: [`Color::lerp`]
@@ -274,9 +278,24 @@ impl RgbNumbers {
     }
 
     /// [`Self::moved_back`] for the colors of `node` and its subtree, the art of opacity masks
-    /// included: art that isn't put in a profile has equal colors where they came in equal.
+    /// included: art that isn't put in a profile has equal colors where they came in equal, and its
+    /// gradients no stop between two others like it.
     pub fn move_back(&self, node: &mut Node) {
         if self.any_moved() {
+            map_node_paints(node, &mut |paint| {
+                let Paint::Gradient(g) = paint else { return None };
+                let mut stops = g.gradient.stops.clone();
+                stops.iter_mut().for_each(|s| s.color = self.moved_back(&s.color));
+                if stops == g.gradient.stops {
+                    return None;
+                }
+                let like = |a: &GradientStop, b: &GradientStop| GradientStop { offset: b.offset, ..a.clone() } == *b;
+                let alone = |k: usize| !k.checked_sub(1).and_then(|k| stops.get(k..k + 3)).is_some_and(|s| s.windows(2).all(|s| like(&s[0], &s[1])));
+                let kept = stops.iter().enumerate().filter(|(k, _)| alone(*k)).map(|(_, s)| s.clone()).collect();
+                let mut g = g.clone();
+                g.gradient.stops = kept;
+                Some(Paint::Gradient(g))
+            });
             map_node_colors(node, &mut |color, _| self.moved_back(color));
             self.move_masks_back(node);
         }
@@ -303,9 +322,8 @@ impl RgbNumbers {
     fn note(&mut self, color: Color, file: FileRgb, apart: bool) -> Color {
         let Color::Rgb { r, g, b } = color else { return color };
         let rgb = [r, g, b];
-        let tries = if apart && rgb != [0.0; 3] && rgb != [1.0; 3] { MAX_APART } else { 0 };
-        for n in 0..=tries {
-            let [r, g, b] = moved(rgb, n);
+        let last = if apart && rgb != [0.0; 3] { u16::MAX } else { 0 };
+        for [r, g, b] in (0..=last).map_while(|n| moved(rgb, n)) {
             let bits = [r, g, b].map(f32::to_bits);
             if *self.file.entry(bits).or_insert(file) == file {
                 if [r, g, b] != rgb {
@@ -539,6 +557,15 @@ impl<'p> Colors<'p> {
         };
         let [r, g, b] = rgb;
         self.rgb_numbers.note(Color::rgb(r, g, b), file, self.rgb_apart)
+    }
+
+    /// The components `comps` of a color of `space` in an ICC profile, when each color keeps its own
+    /// ([`Self::rgb_apart`]); empty for another space, and when it doesn't.
+    pub fn profiled_numbers(&self, space: Space, comps: &[f32]) -> Tints {
+        if !self.rgb_apart || space != Space::Profiled {
+            return Tints::new();
+        }
+        comps.iter().map(|v| v.clamp(0.0, 1.0)).collect()
     }
 
     /// The RGB color `color` with the file's own numbers, as it comes in; another color as it is.

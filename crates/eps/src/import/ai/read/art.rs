@@ -18,6 +18,21 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
+/// The samples a raster's pixels come from ([`Reader::add_raster`]).
+#[derive(Clone, Copy)]
+enum Samples {
+    /// RGB ones, numbers in the document's RGB profile when it has one ([`Reader::rgb_rasters`]).
+    Rgb,
+    /// Ones of another color space, read as RGB pixels in sRGB.
+    ReadAsRgb,
+    /// Ones of another color space, which the image keeps.
+    Own,
+}
+
+/// What ends the key of an image of [`Samples::ReadAsRgb`]: the same pixels from RGB samples are
+/// other colors in a file with a profile, so the two are never one image.
+const READ_AS_RGB: &str = "-read-as-rgb";
+
 /// Open-check results by content and nesting depth: the remaining depth changes their warnings.
 type EpsChecks = Vec<((String, usize), Option<Vec<String>>)>;
 
@@ -752,7 +767,7 @@ impl<'a> Reader<'a> {
             && *bits == 8.0
             && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| ImageBlob::cmyk_tiff(&i))
         {
-            return self.add_raster(blob, false, opacity, &m, (w as u32, h as u32), None);
+            return self.add_raster(blob, Samples::Own, opacity, &m, (w as u32, h as u32), None);
         }
         if mask {
             let paint = self.mask_paint();
@@ -803,7 +818,8 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), channels == 3, None, &m, (w as u32, h as u32), None)
+        let samples = if channels == 3 { Samples::Rgb } else { Samples::ReadAsRgb };
+        self.add_raster(ImageBlob::new("image/png", png), samples, None, &m, (w as u32, h as u32), None)
     }
 
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
@@ -834,7 +850,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), false, alpha, m, (w, h), Some(paint))
+        self.add_raster(ImageBlob::new("image/png", png), Samples::Own, alpha, m, (w, h), Some(paint))
     }
 
     /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
@@ -931,7 +947,7 @@ impl<'a> Reader<'a> {
             let Some(png) = raster::gray1_png(samples, ow, oh, s.row().unwrap_or(0) as usize) else {
                 return self.too_large_image(m, s.w, s.h);
             };
-            return self.add_raster(ImageBlob::new("image/png", png), false, None, m, (ow, oh), colorize);
+            return self.add_raster(ImageBlob::new("image/png", png), Samples::Own, None, m, (ow, oh), colorize);
         }
         let cmyk = s.channels == 4;
         // A colorized image's alpha channel becomes its opacity mask, as at its full size: a
@@ -965,7 +981,8 @@ impl<'a> Reader<'a> {
         if k > 1 {
             self.warn(&format!("an embedded image of {} × {} pixels was reduced to {ow} × {oh} pixels to keep the layers", s.w, s.h));
         }
-        self.add_raster(blob, s.channels == 3, mask.as_deref(), &m, (ow, oh), colorize)
+        let samples = if s.channels == 3 { Samples::Rgb } else { Samples::Own };
+        self.add_raster(blob, samples, mask.as_deref(), &m, (ow, oh), colorize)
     }
 
     /// An image of `w` × `h` pixels past the hard limits, which matrix `m` maps into art space: a
@@ -988,11 +1005,11 @@ impl<'a> Reader<'a> {
     /// Add the image `blob` (`w` × `h` pixels), which the matrix `m` maps into art space, with
     /// `alpha` (its alpha channel, one byte a pixel) as its opacity mask when it hides part of the
     /// image, and `colorize` as the color that colorizes it. It is on `%_` lines when its samples
-    /// are ([`Self::image`]). `rgb`: its samples are RGB.
+    /// are ([`Self::image`]).
     fn add_raster(
         &mut self,
         blob: ImageBlob,
-        rgb: bool,
+        samples: Samples,
         alpha: Option<&[u8]>,
         m: &[f64],
         (w, h): (u32, u32),
@@ -1015,9 +1032,13 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let mask = alpha.and_then(|a| self.alpha_mask(a, w, h, xf));
-        let key = blob.content_key();
-        if rgb {
-            self.rgb_rasters.insert(key.clone());
+        let mut key = blob.content_key();
+        match samples {
+            Samples::Rgb => {
+                self.rgb_rasters.insert(key.clone());
+            }
+            Samples::ReadAsRgb => key.push_str(READ_AS_RGB),
+            Samples::Own => {}
         }
         self.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
