@@ -11422,18 +11422,25 @@ without changes for art it flattens or visible art it keeps. A hidden object it 
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
-reported. The rule is the same when only an object inside a group is selected.
+reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
+an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
-objects that effects such as Transform make in them, those that a later effect takes away again and the copies inside
-one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. In EPS, PDF
-and print output that flattens transparency, only the
-masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
-than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
-the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
-envelope or repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks when
-the placed file itself has an effect. The linked masks that an envelope bends always count with the art it makes.
+and repeats make too many objects". The symbol art in the opacity masks
+of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
+effects and the objects that effects such as Transform make in the masks, those that a later effect takes away again
+and the copies inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's
+own. The mask of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound
+shape, or in a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an
+effect that changes shapes). In EPS, PDF and print output that flattens
+transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
+effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
+file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
+the file. In a blend, envelope or repeat of the file, the masks of the copies and steps in the exported area count, or
+all of its masks when the placed file itself has an effect. The linked masks that an envelope bends always count with
+the art it makes. When the art of the masks does not fit, the command fails without changes: "Flatten Transparency: the
+opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
+or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
@@ -23968,12 +23975,29 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
+and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
+Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
 the type still bend, and Expand gives the bent outlines with the strokes on them, which Object › Expand or Outline
-Stroke outlines later. Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
+Stroke outlines later. Type that is a clipping path clips to its bent letters. Visible type that is not inside
+another clipping path also keeps its paint there: its characters' fills paint behind the clipped art, their strokes
+over it, and its painted frame or path behind the letters, outside the clip. Expand gives such type with a stroke or a
+painted frame as a group of the clip group and that art. Hidden clipping type, and type whose clip group is in another
+clipping path inside the envelope, supplies only a clipping region: it paints none of that, and Expand adds no
+separate art for its fills, strokes or frame.
+Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
 now draw their strokes at their own weight. A transformed envelope keeps its warp in its own
 frame (`kind.frame` in `document.inspect`; rotating a warp envelope turns the warp with it), and move and scale keep
 it square to the page.
