@@ -255,7 +255,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
-        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+        let (story, warnings) = docx::import(bytes, cmd)?;
+        return Ok(Some((story, &docx::FORMAT, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
@@ -557,11 +558,7 @@ fn load_into(
         }
         shown_bounds(&symbols, &nodes)
     });
-    // What the read left out (a referenced drawing not found) can be why nothing is left.
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
-        let none = format!("`{name}` has no art to place");
-        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
-    })?;
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -1042,7 +1039,7 @@ fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
 
 /// `rect` fitted with `natural`'s aspect, centred.
 fn fit(natural: Rect, r: Rect) -> Affine {
-    let ratio = |a: f64, b: f64| (b > 1e-9).then(|| a / b);
+    let ratio = |a: f64, b: f64| (b > 1e-9).then_some(a / b);
     let k = [ratio(r.width(), natural.width()), ratio(r.height(), natural.height())].into_iter().flatten().reduce(f64::min).unwrap_or(1.0);
     Affine::translate(r.center().to_vec2()) * Affine::scale(k) * Affine::translate(-natural.center().to_vec2())
 }
@@ -1058,6 +1055,8 @@ pub struct PlaceJob {
     old: Option<NodeId>,
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
+    /// With `parent`, what its id depended on when Place started.
+    parent_state: Option<ParentState>,
     target: Option<Rect>,
     /// The destination coordinate limit when the file is read.
     limit: f64,
@@ -1126,10 +1125,16 @@ impl Session {
     /// reply. The document Place started in must be the active one, and the object Replace swaps
     /// must still be in it as it was when Place started; when the selection changed meanwhile,
     /// `select.set` selects that object again first, so a replay of the journal replaces the same
-    /// object.
+    /// object. With `parent`, an undo, a redo, File › Revert, the cancel of the preview that made the
+    /// parent and leaving the symbol editing it belongs to are errors: the id can name another layer
+    /// or group since.
     pub fn place_read(&mut self, read: PlaceRead) -> Result<Value> {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
+        }
+        let st = self.doc()?;
+        if read.job.parent_state.as_ref().is_some_and(|p| !p.holds(st)) {
+            return Err(bad(PLACE, "parent: the id may name another layer or group since the file was being read; place the file again"));
         }
         if let Some(old) = read.job.old {
             // Keep the asynchronous target check against the drawing currently on show.
@@ -1215,6 +1220,13 @@ impl Session {
     }
 }
 
+/// The error of command `cmd` for `what`, a file or a part of one, that has no art to place, with the
+/// read's `warnings`: what the read left out can be why.
+fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
+    let none = format!("{what} has no art to place");
+    bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let read = match s.place_hand_off.take() {
         Some(read) => read,
@@ -1229,6 +1241,16 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         s.image_only.set(Some(false));
         return Err(bad(PLACE, "the file is not an image"));
     }
+    if s.vector_only.get().is_some() {
+        let Art::Vector { nodes, .. } = &read.loaded.art else {
+            s.vector_only.set(Some(false));
+            return Err(bad(PLACE, "the file is not vector art"));
+        };
+        // A page's or artboard's art is measured by its frame, so an empty one is read without an error.
+        if !nodes.iter().any(Node::shows_art) {
+            return Err(no_art(PLACE, &format!("the first page or artboard of `{}`", read.loaded.name), &read.loaded.warnings));
+        }
+    }
     apply(s, read)
 }
 
@@ -1241,7 +1263,8 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
     if replace && (template || at.is_some() || rect.is_some()) {
         return Err(bad(PLACE, "replace keeps the replaced object's place and transform: drop template, at and rect"));
     }
-    if super::create::art_parent(s, p, PLACE)?.is_some() && (replace || template) {
+    let parent = super::create::art_parent(s, p, PLACE)?;
+    if parent.is_some() && (replace || template) {
         return Err(bad(PLACE, "replace and template choose where the art goes: drop parent"));
     }
     let corners = [at, rect.map(|r| r.origin()), rect.map(|r| Point::new(r.x1, r.y1))];
@@ -1261,7 +1284,51 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), limit, bytes: None })
+    Ok(PlaceJob {
+        doc: st.uid,
+        params: s.prefs.with_pdf_font_choice(p),
+        old,
+        replaced,
+        parent_state: parent.map(|parent| ParentState::new(st, parent)),
+        target: board_at(&st.doc, at),
+        limit,
+        bytes: None,
+    })
+}
+
+/// What a document was like when Place started with a `parent`, to tell whether the parent's id can
+/// name another layer or group since.
+struct ParentState {
+    /// How often File › Revert (`DocState::reverts`), and an undo, a redo or a canceled undo group
+    /// (`DocState::history_restores`), had taken the document back.
+    restores: [u64; 2],
+    /// For a parent that only a preview has made, how often previews had been taken back
+    /// (`DocState::rollbacks`). Every other parent keeps its id through them.
+    rollbacks: Option<u64>,
+    /// For a parent in the layer that shows the symbol being edited, that layer and the serial of
+    /// the step that entered symbol editing: leaving it with no change takes the step back.
+    editing: Option<(NodeId, Option<u64>)>,
+}
+
+impl ParentState {
+    fn new(st: &crate::DocState, parent: NodeId) -> Self {
+        let layer = st.doc.symbol_edit.as_ref().map(|e| e.layer).filter(|l| st.doc.ancestry(parent).unwrap_or_default().contains(l));
+        Self {
+            restores: [st.reverts, st.history_restores],
+            rollbacks: st.history_document().node(parent).is_none().then_some(st.rollbacks),
+            editing: layer.map(|l| (l, st.history.symbol_edit_return.entry)),
+        }
+    }
+
+    /// Whether the parent's id names no other layer or group in `st`.
+    fn holds(&self, st: &crate::DocState) -> bool {
+        // The serial goes once the entering step is out of the history's reach, and then leaving
+        // takes no step back.
+        let (shown, entry) = (st.doc.symbol_edit.as_ref().map(|e| e.layer), st.history.symbol_edit_return.entry);
+        self.restores == [st.reverts, st.history_restores]
+            && self.rollbacks.is_none_or(|n| n == st.rollbacks)
+            && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
+    }
 }
 
 /// Place the file `read` holds in the active document.
@@ -1687,7 +1754,7 @@ pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
             _ => "RGB",
         },
         _ if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::WebP) => "RGB",
-        _ => match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
+        _ => match vectorcraft_doc::decode::decode_stored(bytes, &Default::default()).ok().map(|img| img.layout()) {
             Some(L::Gray | L::GrayA) => "Grayscale",
             Some(L::Cmyk | L::CmykA) => "CMYK",
             _ => "RGB",
