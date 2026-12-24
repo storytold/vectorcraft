@@ -1,7 +1,7 @@
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
-    Point, Rc, Rect, STROKED_FILL, Shared, StrokeLayer, TOO_MUCH,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
+    FillRule, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj,
+    Paint, PathData, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -157,6 +157,8 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
+    /// What is left of [`CURVE_BUDGET`].
+    pub(super) curve_budget: Spare,
     /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
     /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
     /// the swatch's name, with the [`Self::enlarged`] its art was drawn for when that shaped it.
@@ -218,6 +220,7 @@ impl Out {
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
+            curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
             apart: 0,
             file_glyphs: Default::default(),

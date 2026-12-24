@@ -6,9 +6,9 @@ use vectorcraft_text::with_deep_stack;
 use super::cid::drawn_paths;
 use super::state::{Builder, OutlinedLines, touches};
 use super::{
-    Affine, Appearance, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet,
-    ImportOptions, ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs,
-    Ordering, Paint, PathData, PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
+    Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
+    ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
+    PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
 };
 use crate::import_text::keep_file_fonts;
 
@@ -585,15 +585,8 @@ fn read_opened(
         only_text &= ai && is_only_text(&children);
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
-        // A clip group with an empty box shows none of its art.
-        let empty = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.geometric_bounds().is_some_and(|b| b.area() <= 0.0);
-        let shown = || {
-            let mut art: Vec<_> = children.iter().filter(|n| !empty(n)).cloned().collect();
-            measure_lines_by_path(&mut art, &b.outlined_lines);
-            art
-        };
         if opts.crop == CropTo::Bounding
-            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&shown())
+            && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
@@ -757,6 +750,18 @@ fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) 
     }
 }
 
+/// Union of the geometric bounds of `nodes`, without the clip groups in them whose clip has no area,
+/// which show none of their art. The outline of a line (`outlined`) is measured by the path the line
+/// goes along, as a stroke is.
+fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
+    let bounds = nodes.iter().filter_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => shown_bounds(children, outlined),
+        NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
+        _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| *along)),
+    });
+    bounds.reduce(|a, b| a.union(b))
+}
+
 /// Is this art text and nothing else (in groups and clips), with some text?
 fn is_only_text(nodes: &[Arc<Node>]) -> bool {
     fn walk(nodes: &[Arc<Node>], text: &mut bool) -> bool {
@@ -873,23 +878,6 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
     }
     dx
-}
-
-/// Puts the box of the path a line goes along in place of each outline of a line (`outlined`) among
-/// `art` and in its groups: the bounds of art are those of its paths, without the weight of strokes.
-fn measure_lines_by_path(art: &mut [Arc<Node>], outlined: &OutlinedLines) {
-    if outlined.is_empty() {
-        return;
-    }
-    for n in art {
-        if let Some((along, _)) = outlined.get(&n.id).filter(|_| n.geometric_bounds().is_some()) {
-            *n = Arc::new(Node::path(n.id, PathData::from_bezpath(&along.to_path(0.1)), Appearance::default()));
-        } else if n.children().is_some_and(|c| !c.is_empty())
-            && let Some(children) = Arc::make_mut(n).children_mut()
-        {
-            measure_lines_by_path(children, outlined);
-        }
-    }
 }
 
 /// Clips each object reaching past `page_box` to `shown`. Tells whether any did.

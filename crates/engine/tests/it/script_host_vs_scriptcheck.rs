@@ -213,7 +213,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("RasterItem.", "prototype"),
     (
         "RasterItem.prototype.",
-        "bitsPerChannel boundingBox channels colorants colorants= colorize colorize= colorizedGrayscale constructor \
+        "bitsPerChannel boundingBox channels colorants colorize colorizedGrayscale constructor \
          contentVariable contentVariable= embedded embedded= file imageColorSpace matrix matrix= overprint overprint= status \
          trace transparent",
     ),

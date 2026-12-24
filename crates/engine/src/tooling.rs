@@ -77,6 +77,8 @@ pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
     pub smart_guides: bool,
     /// View → Show Guides: the ruler guides show (and, unlocked, can be picked).
     pub guides: bool,
@@ -117,6 +119,7 @@ impl Default for ViewInfo {
         Self {
             zoom: 1.0,
             outline: false,
+            show_artboards: true,
             smart_guides: true,
             guides: true,
             hide_templates: false,
@@ -824,7 +827,11 @@ impl Session {
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,
+            new_art_basic: self.prefs.new_art_basic,
             outline: view.outline,
+            show_artboards: view.show_artboards,
+            show_transparency_grid: st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent,
+            mask_view: st.shown_mask().is_some(),
             smart_guides,
             snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
                 st.snap_size_reference
