@@ -568,6 +568,8 @@ fn tagged_raised_black_maps_to_builtin_press_black_with_intent_specific_bpc() {
     assert!(c.max(m).max(y).max(k) < 0.005, "tagged {tagged:?}, sRGB {assumed:?}");
 }
 
+/// The destination's black is read back colorimetrically, so a profile without a table that reads
+/// saturation inks back converts as the complete one does.
 #[test]
 fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
     let source_bytes = icc_bytes(FOGRA51_CMYK).unwrap();
@@ -583,10 +585,11 @@ fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
     let color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
     let inks = [1.0, 0.0, 0.0, 0.0];
     let direct = uncompensated.convert_into(&dest, &color, intent);
+    let complete = Cms::default().with_cmyk_icc(&icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let compensated = source.convert_into(&complete, &color, intent);
     let [c, m, y, k] = dest.lab_to_cmyk(source.cmyk_display_lab(inks), intent);
-    assert_ne!(direct, Color::cmyk(c, m, y, k), "the fixture distinguishes the display fallback");
-    assert_eq!(source.convert_into_with_status(&dest, &color, intent), (direct, true));
-    assert_eq!(source.convert_into(&dest, &color, intent), direct);
+    assert_ne!(compensated, Color::cmyk(c, m, y, k), "the fixture distinguishes the display fallback");
+    assert_eq!(source.convert_into_with_status(&dest, &color, intent), (compensated, false));
     assert_eq!(uncompensated.convert_into_with_status(&dest, &color, intent), (direct, false));
     for intent in [Intent::RelativeColorimetric, Intent::AbsoluteColorimetric] {
         assert!(!source.convert_into_with_status(&dest, &color, intent).1);
@@ -648,6 +651,57 @@ fn a_cmyk_description_alone_does_not_disable_destination_compensation() {
         let off = without_bpc.profile_to_cmyk(&srgb, &sample, intent).unwrap();
         assert!(on.into_iter().zip(off).any(|(a, b)| (a - b).abs() > 0.005), "{intent:?}: with {on:?}, without {off:?}");
     }
+}
+
+/// With Perceptual and Saturation, black becomes the inks for the black that the profile's table is
+/// made for, which is not the darkest ink it prints: the reference medium's in a version 4 profile,
+/// and in an earlier one where the shadows start.
+#[test]
+fn compressing_intents_map_black_to_the_black_of_the_table() {
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.description = "Some Press".into();
+    let mapped = profile.b2a.clone();
+    let colorimetric = std::array::from_fn(|_| profile.b2a[1].clone());
+    // The luminance of black: LittleCMS 2.20 finds the same in files with these tables. The mapped
+    // tables compress the shadows from L* 0 on, the colorimetric one clips them at L* 12.45.
+    for (version, tables, black) in [((4, 0x30), &mapped, 0.003_473_1f32), ((2, 0x40), &mapped, 0.0), ((2, 0x40), &colorimetric, 0.014_752_4)] {
+        (profile.version, profile.b2a) = (version, tables.clone());
+        let press = IccProfile::from_profile(None, profile.clone().with_encoded_bytes()).unwrap();
+        for intent in [Intent::Perceptual, Intent::Saturation] {
+            let inks = press.from_srgb_with_bpc([0.0; 3], intent, true).unwrap();
+            let expected = press.from_srgb([lab::linear_to_srgb(black); 3], intent).unwrap();
+            assert!(inks.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 0.002), "{version:?} {intent:?}: {inks:?}, not {expected:?}");
+        }
+    }
+}
+
+/// The tables of version 4 presses share one black, so compensation leaves inks converted between
+/// two of them with Perceptual or Saturation as they are, and dark ones don't clip.
+#[test]
+fn compressing_intents_keep_the_black_between_version_4_presses() {
+    let press = |name| IccProfile::from_bytes(None, &icc_bytes(name).unwrap()).unwrap();
+    let (source, dest) = (press(FOGRA51_CMYK), press(GENERIC_CMYK));
+    let black = source.from_srgb([0.0; 3], Intent::RelativeColorimetric).unwrap();
+    for intent in [Intent::Perceptual, Intent::Saturation] {
+        let convert = |bpc| source.to_cmyk_of(&dest, &black, intent, bpc).unwrap();
+        let (on, off) = (convert(true), convert(false));
+        assert!(on.iter().zip(&off).all(|(a, b)| (a - b).abs() < 0.002), "{intent:?}: with {on:?}, without {off:?}");
+    }
+}
+
+/// A table that prints every gray alike has no black to measure: colors separate without
+/// compensation, and the status says so.
+#[test]
+fn a_table_that_prints_every_gray_alike_has_no_black() {
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    (profile.version, profile.description) = ((2, 0x40), "Flat".into());
+    let full = craft_cms::Curve::Table(vec![1.0; 2]);
+    profile.b2a[0].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![full; 4]));
+    let press = IccProfile::from_profile(None, profile).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let separate = |intent, bpc| srgb.to_cmyk_of_with_status(&press, &[0.2, 0.5, 0.7], intent, bpc).unwrap();
+    assert_eq!(separate(Intent::Perceptual, true), (separate(Intent::Perceptual, false).0, true));
+    assert!(!separate(Intent::Saturation, true).1, "the saturation table is as it was");
 }
 
 /// With black-point compensation, a CMYK profile's darkest ink converts into an ink as dark as a
@@ -1102,9 +1156,12 @@ fn black_that_is_not_a_number_is_not_a_measurement() {
     let press = IccProfile::from_profile(None, p).unwrap();
     let source = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
     let color = [0.2, 0.5, 0.7];
-    let (inks, skipped) = source.to_cmyk_of_with_status(&press, &color, Intent::Saturation, true).unwrap();
+    let rel = Intent::RelativeColorimetric;
+    let (inks, skipped) = source.to_cmyk_of_with_status(&press, &color, rel, true).unwrap();
     assert!(skipped);
-    assert_eq!(Some(inks), source.to_cmyk_of(&press, &color, Intent::Saturation, false));
+    assert_eq!(Some(inks), source.to_cmyk_of(&press, &color, rel, false));
+    // The saturation table is sound, and so is its black.
+    assert!(!source.to_cmyk_of_with_status(&press, &color, Intent::Saturation, true).unwrap().1);
     // Into RGB as well, still with the intent asked for.
     let rgb = |bpc| press.to_rgb_of(&source, &[0.1, 0.2, 0.3, 0.4], Intent::Saturation, bpc);
     assert!(rgb(true).is_some());
