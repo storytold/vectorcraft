@@ -9808,20 +9808,23 @@ fn styled_labels_graph_text() -> String {
 proptest! {
     #![proptest_config(config())]
 
-    /// A `.ai` graph with customized labels, cut or damaged, or with any numbers for the customizations' part,
-    /// axis, target and value and for a label's size and place, never panics, opens as one graph at most, whose
-    /// label styles have finite sizes, and keeps its two drawn paths and its type.
+    /// A `.ai` graph with customized labels, cut or damaged, or with any values for the customizations' part,
+    /// axis, target and value and for a label's size, place and color, never panics and opens as one graph at
+    /// most, whose label styles have sizes from 0.1 to 1,296 points. Values on its `%_` lines leave it its two
+    /// drawn paths. One in its drawn art can be an operator the reader doesn't know, which leaves the graph out.
     #[test]
     fn ai_graphs_with_label_styles_never_panic(cut in 0usize..1500, edits in prop::collection::vec((0usize..1500, prop::sample::select(vec!['0', '1', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'T', 'X', 'f', 'i', 'k', 'o', 'p', 'v', 'x'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
         let [a, b, c, d] = &numbers;
         let graph = styled_labels_graph_text();
+        // Whether the drawn art is as written, and the text.
         let hostile = [
-            graph.replace("%_10 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_5 Gv", &format!("%_{c} Gv")),
-            graph.replace("%_14 0 Gx", &format!("%_{a} {b} Gx")).replace("%_15 0 Gx", &format!("%_{c} {d} Gx")),
-            graph.replace("Helvetica 8 Tf", &format!("Helvetica {a} Tf")).replace(" 30 2 0 Tp", &format!(" {b} {c} 0 Tp")),
-            graph.replace("0 1 0 0 k", &format!("{a} {b} {c} {d} k")),
+            (false, mutate_text(&graph, cut, &edits)),
+            (true, graph.replace("%_10 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_5 Gv", &format!("%_{c} Gv"))),
+            (true, graph.replace("%_14 0 Gx", &format!("%_{a} {b} Gx")).replace("%_15 0 Gx", &format!("%_{c} {d} Gx"))),
+            (false, graph.replace("Helvetica 8 Tf", &format!("Helvetica {a} Tf")).replace(" 30 2 0 Tp", &format!(" {b} {c} 0 Tp"))),
+            (false, graph.replace("0 1 0 0 k", &format!("{a} {b} {c} {d} k"))),
         ];
-        for (whole, text) in std::iter::once((false, mutate_text(&graph, cut, &edits))).chain(hostile.into_iter().map(|t| (true, t))) {
+        for (whole, text) in hostile {
             let (mut graphs, mut paths) = (vec![], 0);
             survive(".ai graph with label styles", || {
                 let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;

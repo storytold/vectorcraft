@@ -16476,6 +16476,30 @@ fn a_graph_whose_labels_dont_show_their_style_later_is_plain_art_without_its_des
     assert!(painted, "the swatch paints with the design's pattern");
 }
 
+/// The pattern that such a design becomes again links to the file's graphic styles, and to the numbered name of
+/// a named color whose own name a gradient swatch of the palette has, as every other pattern does.
+#[test]
+fn a_design_that_is_a_pattern_again_keeps_its_links_to_swatches_and_styles() {
+    let gradient = "%AI5_BeginGradient: (Brand)\n(Brand) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Brand) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
+    let layers = format!(
+        "(0 O 0 R 0 1 1 0 \\(Brand\\) 0 x) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r{}) &\n",
+        styled_square("Blue").replace('\n', "\r")
+    );
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styled = designed_columns("%_(Bars) 6 0 0 GD\n%_1 2 Gx\n%_GX\n%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n");
+    let graph = layer7("Graph", &with_edges(&styled, &format!("{LEFT_EDGE}{slot}")));
+    let Structure { mut doc, graph_labels, .. } = pattern_read7(&format!("{gradient}{palette}{styles}{}", pattern7("Bars", &layers)), &graph);
+    assert_eq!((live_graphs(&doc).0.len(), doc.graph_designs.len(), doc.patterns.len()), (1, 1, 0));
+    settle_label_styles(&mut doc, graph_labels, &mut vec![]);
+    let def = doc.pattern("Bars").expect("the design's pattern");
+    let [colored, square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+    assert!(matches!(fill(colored), Paint::Solid { swatch: Some(link), .. } if link == "Brand 2"), "{colored:#?}");
+    assert!(matches!(doc.swatch("Brand 2").map(|s| &s.paint), Some(Paint::Solid { .. })));
+    assert_eq!(square.extras().graphic_style, Some(1), "{square:#?}");
+}
+
 /// A graph applies 4,096 customizations at most, those of series' styles and paints counted with the rest.
 #[test]
 fn a_graphs_customizations_have_a_limit() {
