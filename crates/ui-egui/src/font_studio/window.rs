@@ -976,10 +976,10 @@ impl Contents<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(done) = s.install.done {
-                notice(ui, Tone::Good, tr(done).to_owned());
+                found(Message::Installed, notice(ui, Tone::Good, tr(done).to_owned()));
             }
             if let Some(error) = &s.install.error {
-                show_error(ui, lang, error);
+                found(Message::Installed, show_error(ui, lang, error).rect);
             }
         }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {

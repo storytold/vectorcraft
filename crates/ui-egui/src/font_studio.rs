@@ -170,6 +170,9 @@ enum Message {
     Error,
     SpecimenSizes,
     Suggestion,
+    /// What an install, an update or a removal did, or why it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    Installed,
     Warnings,
 }
 
@@ -2496,6 +2499,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         install::update(&mut s, app, &ctx, asked_install);
     } else {
+        // `window_closed` reaches only the settings in the window state, and these are not back there yet.
+        #[cfg(not(target_arch = "wasm32"))]
+        s.install.window_closed();
         window_closed(app);
         clear_panel_error(app);
     }
