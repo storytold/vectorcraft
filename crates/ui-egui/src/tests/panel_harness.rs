@@ -637,6 +637,47 @@ impl Panel {
         self.fixture.by_role(role).into_iter().nth(index).unwrap_or_else(|| panic!("no {role:?} at {index} in {:?}", self.names()))
     }
 
+    /// Opens the menu of the row named `row` in the list of the preset picker `field`, and the list first when it is
+    /// closed.
+    pub(crate) fn open_preset_menu(&mut self, field: &str, row: &str) {
+        if !self.shows_role(row, Role::TREE_ITEM) {
+            self.click_role(field, Role::COMBO_BOX);
+        }
+        self.secondary_click_role(row, Role::TREE_ITEM);
+    }
+
+    /// Renames the row named `row` in the list of the preset picker `field` to `name` through the row's menu.
+    pub(crate) fn rename_preset_row(&mut self, field: &str, row: &str, name: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Rename…");
+        self.key(Key::A, Modifiers::COMMAND);
+        self.type_text(name);
+        self.key(Key::Enter, Modifiers::NONE);
+        self.frame();
+    }
+
+    /// Deletes the row named `row` in the list of the preset picker `field` through the row's menu.
+    pub(crate) fn delete_preset_row(&mut self, field: &str, row: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Delete");
+        self.frame();
+    }
+
+    /// Closes the open list of the preset picker that shows the row named `row`.
+    pub(crate) fn close_preset_list(&mut self, row: &str) {
+        if self.shows_role(row, Role::TREE_ITEM) {
+            self.key(Key::Escape, Modifiers::NONE);
+        }
+        assert!(!self.shows_role(row, Role::TREE_ITEM), "the list with {row:?} closes");
+    }
+
+    /// Opens the name prompt of the preset row `field` for the preset picked, through the menu of its picker.
+    pub(crate) fn prompt_preset_name(&mut self, field: &str) {
+        self.secondary_click_role(field, Role::COMBO_BOX);
+        self.click_menu_item("Rename…");
+        assert!(self.shows("Name"), "the name prompt opens");
+    }
+
     fn secondary_click_at(&mut self, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         self.frame_with(vec![Event::PointerMoved(at)]);
