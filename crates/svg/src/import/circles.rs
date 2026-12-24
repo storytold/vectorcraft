@@ -24,8 +24,9 @@
 //! (`budget`). Values follow usvg's own cascade: presentation attributes, then the style sheets'
 //! rules, then the `style` attribute. Where usvg's choice depends on more than is kept here (an
 //! invalid shape or transform, a pattern without a size, a `switch`, `systemLanguage` and the other
-//! conditions, `inherit`), every possible link counts. So do two rare links usvg leaves out: a
-//! `filter` inside the filter it names, and one back to a resource from a resource inside another.
+//! conditions, `inherit`), every possible link counts. So do three rare links usvg leaves out: a
+//! `filter` inside the filter it names, one back to a resource from a resource inside another, and
+//! the markers of a shape whose `visibility` hides it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -54,6 +55,12 @@ const BREAKABLE: [usize; 4] = [0, STROKE, CLIP, MASK];
 const INHERITED: usize = 5;
 /// How many of those are paints.
 const PAINTS: usize = 2;
+
+/// Most times [`Reader::marker_depths`] looks at each link of a circle of markers, on average, while it
+/// follows the ways through it, whose number can double with each marker.
+const LINK_LOOKS: usize = 256;
+/// Most looks in one SVG: each link of one with many links gets fewer, but at least one.
+const LOOKS: usize = 200_000;
 
 /// The value an element gives a property itself.
 #[derive(Clone, Copy, Default)]
@@ -546,35 +553,85 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         let is_marker = |at: usize| self.parts.get(at).is_some_and(|p| svg_name(p.node) == Some("marker"));
         // How deep the circles of markers, and the parts behind them, nest on the deepest way to each
-        // part. Circles that don't lead to each other don't nest in each other. What is around the
-        // first circle is left to `depth`.
-        let mut around = vec![0; self.parts.len()];
+        // part from the groups before it: `None` for a part none of them leads to. Circles that don't
+        // lead to each other don't nest in each other. What is around the first circle is left to
+        // `depth`.
+        let mut around: Vec<Option<usize>> = vec![None; self.parts.len()];
         for circle in circles(&to, &back) {
-            let mut nested = circle.iter().filter_map(|at| around.get(*at)).copied().max().unwrap_or(0);
-            if let [only] = circle[..] {
+            let nested = if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
                     return true;
                 }
-                if nested > 0 {
-                    nested += self.heights.get(only).copied().unwrap_or(0);
-                }
+                let before = around.get(only).copied().flatten().unwrap_or(0);
+                vec![(only, if before > 0 { before + self.height(only) } else { 0 })]
             } else if circle.iter().all(|at| is_marker(*at)) {
-                // Markers of a circle nest in one another, each once.
-                nested += circle.iter().filter_map(|at| self.heights.get(*at)).sum::<usize>();
+                self.marker_depths(&circle, &to, &around)
             } else {
                 return true;
-            }
-            if nested > MAX_ELEMENT_DEPTH {
+            };
+            if nested.iter().any(|(_, nested)| *nested > MAX_ELEMENT_DEPTH) {
                 return true;
             }
-            for next in circle.iter().filter_map(|at| to.get(*at)).flatten() {
-                if let Some(around) = around.get_mut(*next) {
-                    *around = nested.max(*around);
+            for (at, nested) in nested {
+                for next in to.get(at).into_iter().flatten() {
+                    if let Some(around) = around.get_mut(*next) {
+                        *around = (*around).max(Some(nested));
+                    }
                 }
             }
         }
         false
+    }
+
+    /// How deep the elements in the part at index `at` are, with the part itself.
+    fn height(&self, at: usize) -> usize {
+        self.heights.get(at).copied().unwrap_or(0)
+    }
+
+    /// How deep each marker of `circle` nests on the deepest way to it, with what is `around` the one
+    /// the way starts at. usvg draws no marker inside itself, so a way has each marker once. Stops at
+    /// the first way that is too deep. Once the looks at its links are used up ([`LINK_LOOKS`]), each
+    /// marker counts as nested in all the others. Each circle has looks of its own, because the order
+    /// the circles are read in isn't fixed.
+    fn marker_depths(&self, circle: &[usize], to: &[Vec<usize>], around: &[Option<usize>]) -> Vec<(usize, usize)> {
+        let members: HashSet<usize> = circle.iter().copied().collect();
+        let inside = |at: &usize| {
+            let next: HashSet<usize> = to.get(*at).into_iter().flatten().copied().filter(|next| next != at && members.contains(next)).collect();
+            (*at, next)
+        };
+        let links: HashMap<usize, HashSet<usize>> = circle.iter().map(inside).collect();
+        let looks = (LOOKS / self.links.len().max(1)).clamp(1, LINK_LOOKS);
+        let mut left = links.values().map(HashSet::len).sum::<usize>().saturating_mul(looks);
+        let mut depths: HashMap<usize, usize> = HashMap::new();
+        // Markers to follow, each with how deep what is around it nests, and how many markers of the
+        // way are around it.
+        let entered = |at: &usize| around.get(*at).copied().flatten().map(|before| (*at, before, 0));
+        let mut stack: Vec<(usize, usize, usize)> = circle.iter().filter_map(entered).collect();
+        // The markers around the one being followed, and the same ones to look one up.
+        let (mut way, mut drawn) = (vec![], HashSet::new());
+        while let Some((at, before, markers)) = stack.pop() {
+            for left_behind in way.drain(markers..) {
+                drawn.remove(&left_behind);
+            }
+            let nested = before + self.height(at);
+            let deepest = depths.entry(at).or_default();
+            *deepest = nested.max(*deepest);
+            if nested > MAX_ELEMENT_DEPTH {
+                break;
+            }
+            way.push(at);
+            drawn.insert(at);
+            let Some(next) = links.get(&at) else { continue };
+            let Some(fewer) = left.checked_sub(next.len()) else {
+                let before = circle.iter().filter_map(|at| around.get(*at).copied().flatten()).max().unwrap_or(0);
+                let all = before + circle.iter().map(|at| self.height(*at)).sum::<usize>();
+                return circle.iter().map(|at| (*at, all)).collect();
+            };
+            left = fewer;
+            stack.extend(next.iter().filter(|at| !drawn.contains(*at)).map(|at| (*at, nested, way.len())));
+        }
+        depths.into_iter().collect()
     }
 }
 
@@ -791,6 +848,59 @@ mod tests {
         // The groups between the circles count too.
         assert!(!is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4 - 6)));
         assert!(is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4)));
+    }
+
+    /// Markers that use each other nest only along a way through them: one that uses many others, which
+    /// use only it, nests two markers deep however many there are.
+    #[test]
+    fn markers_next_to_each_other_in_a_circle_do_not_nest() {
+        let marker = |id: &str, next: &[String]| {
+            let paths: String = next.iter().map(|next| format!("<path d='M0 0h1' marker-start='url(#{next})'/>")).collect();
+            format!("<marker id='{id}' markerWidth='3' markerHeight='3'>{paths}</marker>")
+        };
+        let drawn = "<path d='M0 0h9' marker-start='url(#m)'/>";
+        // Two levels a marker, so these come to more than the limit when they are added up.
+        let many = MAX_ELEMENT_DEPTH / 2;
+        let ids: Vec<String> = (0..many).map(|i| format!("s{i}")).collect();
+        let around: String = ids.iter().map(|id| marker(id, &["m".into()])).collect();
+        let star = format!("{}{around}{drawn}", marker("m", &ids));
+        assert_read(&star);
+        // As many, each leading to the next, do nest.
+        let ring: String =
+            ids.iter().zip(ids.iter().skip(1).chain([&"m".to_string()])).map(|(id, next)| marker(id, std::slice::from_ref(next))).collect();
+        assert!(is_endless(&format!("{}{ring}{drawn}", marker("m", &ids[..1]))));
+        // Ten that all use each other have nearly a million ways through them, which aren't all
+        // followed. They count as nested in one another, which is still within the limit.
+        let all: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let others = |id: &String| all.iter().filter(|other| *other != id).cloned().collect::<Vec<_>>();
+        let every: String = all.iter().map(|id| marker(id, &others(id))).collect();
+        let every_drawn = format!("{every}<path d='M0 0h9' marker-start='url(#c0)'/>");
+        assert!(!is_endless(&every_drawn));
+        // Nor do they change how another circle counts.
+        assert!(!is_endless(&format!("{star}{every_drawn}")));
+        // Together with the many above, which count as nested too then, they are past it.
+        let every = every.replacen("</marker>", "<path d='M0 0h1' marker-start='url(#m)'/></marker>", 1);
+        let both = marker("m", &[ids, vec!["c0".into()]].concat());
+        assert!(is_endless(&format!("{both}{around}{every}{drawn}")));
+    }
+
+    /// What each of these masks holds is a hundredth of the size of what the one before holds, so every
+    /// lap through them is smaller, and usvg would go on until a size is too small for a number. They
+    /// are refused for the links between them, whatever their size. The first assertion fails when the
+    /// check doesn't follow the `mask` of a shape inside a mask.
+    #[test]
+    fn a_ring_of_masks_that_shrink_on_each_lap_is_endless() {
+        let mask = |id: &str, next: &str| {
+            let shape = format!("<rect width='50%' height='50%' fill='white' {next}/>");
+            format!("<mask id='{id}'><svg width='1%' height='1%'>{shape}</svg></mask>")
+        };
+        let ring = |last: &str| {
+            let masks = [mask("a", "mask='url(#b)'"), mask("b", "mask='url(#c)'"), mask("c", last)].concat();
+            format!("{masks}<rect width='9' height='9' mask='url(#a)'/><rect width='9' height='9'/>")
+        };
+        assert!(is_endless(&ring("mask='url(#a)'")));
+        // The same masks in a row end after the third.
+        assert_read(&ring(""));
     }
 
     #[test]
