@@ -111,14 +111,15 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     false
 }
 
-/// Makes the outlines of `out` run one way, when a run of `t` has bars ([`decorations`]) and the
-/// outlines run both ways (`glyf` and `CFF` fonts together): the fewer glyphs, or those that run
-/// against a [`Rect`]'s path when there are as many of each, are turned round, strokes too. The
-/// canvas and the exporters fill outlines and bars as one nonzero path, where contours that run
-/// opposite ways cancel, and the type object's own fills paint every run in one such path. Type
-/// whose outlines run one way keeps them: its bars run the way they do.
-fn align_outline_directions(out: &mut TextLayout, t: &TextObject) {
-    if out.on_path || out.vertical || !t.runs.iter().any(|r| r.style.underline || r.style.strikethrough) {
+/// Makes the outlines of `out` run one way, when `t` laid out as `out` has bars ([`decorations`])
+/// and the outlines run both ways (`glyf` and `CFF` fonts together): the fewer glyphs, or those
+/// that run against a [`Rect`]'s path when there are as many of each, are turned round, strokes
+/// too. The canvas and the exporters fill outlines and bars as one nonzero path, where contours
+/// that run opposite ways cancel, and the type object's own fills paint every run in one such path.
+/// Type whose outlines run one way keeps them: its bars run the way they do. So does type whose
+/// underlined and struck runs draw no bar, such as one that holds only a line break.
+fn align_outline_directions(out: &mut TextLayout, db: &FontDb, t: &TextObject) {
+    if !t.runs.iter().any(|r| r.style.underline || r.style.strikethrough) {
         return;
     }
     let (mut forward, mut backward) = (0_usize, 0_usize);
@@ -126,7 +127,7 @@ fn align_outline_directions(out: &mut TextLayout, t: &TextObject) {
         forward += usize::from(area > 0.0);
         backward += usize::from(area < 0.0);
     }
-    if forward == 0 || backward == 0 {
+    if forward == 0 || backward == 0 || bar_rects(out, db, t).is_empty() {
         return;
     }
     let turned = if backward > forward { 1.0 } else { -1.0 };
@@ -151,6 +152,14 @@ fn outlines_run_backward(layout: &TextLayout) -> bool {
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_decorations();
+    let bars = bar_rects(layout, db, t);
+    let backward = !bars.is_empty() && outlines_run_backward(layout);
+    let path = |bar: Rect| if backward { bar.to_path(0.1).reverse_subpaths() } else { bar.to_path(0.1) };
+    bars.into_iter().map(|(run, bar)| (run, path(bar))).collect()
+}
+
+/// The boxes of the bars [`decorations`] gives, with their runs.
+fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Rect)> {
     let mut out = vec![];
     if layout.on_path || layout.vertical {
         return out;
@@ -189,12 +198,9 @@ pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usi
             let (top, bottom) = ((g.xf * Point::new(0.0, -offset)).y, (g.xf * Point::new(0.0, -offset + thickness)).y);
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));
             if bar.width() > 0.0 && bar.height() > 0.0 && bar.width().is_finite() && bar.height().is_finite() {
-                out.push((g.run, bar.to_path(0.1)));
+                out.push((g.run, bar));
             }
         }
-    }
-    if !out.is_empty() && outlines_run_backward(layout) {
-        out.iter_mut().for_each(|(_, bar)| *bar = bar.reverse_subpaths());
     }
     out
 }
@@ -663,7 +669,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         cx.out.line_xf = line_xf;
     }
     keep_lone_ligature_carets(&mut cx.out.glyphs);
-    align_outline_directions(&mut cx.out, t);
+    align_outline_directions(&mut cx.out, db, t);
     let ink = finish_bounds(&mut cx.out, t.runs.len());
     MeasuredLayout { layout: cx.out, ink }
 }

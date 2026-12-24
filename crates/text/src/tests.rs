@@ -764,6 +764,8 @@ fn bars_turn_only_the_fewer_letters_of_type_that_mixes_directions() {
         (vec![struck_run('I'), plain_run(CFF), plain_run('I')], vec![false, true, false]),
         // Without bars nothing is turned.
         (vec![plain_run(CFF), plain_run('I')], vec![false, false]),
+        // A struck line break draws no bar.
+        (vec![plain_run(CFF), plain_run('I'), struck_run('\n')], vec![false, false]),
     ];
     for (runs, turned) in cases {
         let t = TextObject { runs, ..point("", style(20.0)) };
