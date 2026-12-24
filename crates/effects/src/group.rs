@@ -1292,8 +1292,10 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             }
             continue;
         }
-        if image && !DrawnPlaced::has_image_room(crate::reshape::image_art_nodes(c)) {
-            crate::reshape::note_inline_art_left(|| true);
+        if image {
+            if let Some(art) = drawn_image(doc, c) {
+                *c = Arc::new(art);
+            }
             continue;
         }
         if has_undrawn_mask(c) {
@@ -1312,16 +1314,40 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             None
         };
         match art {
-            Some(a) => {
-                if image {
-                    DrawnPlaced::take(a.count_with_masks() as u64);
-                }
-                *c = Arc::new(a);
-            }
+            Some(a) => *c = Arc::new(a),
             None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
             None => {}
         }
     }
+}
+
+/// The art of image `n` with its own geometry effects applied ([`crate::reshape::own_effects_art`]),
+/// its linked opacity mask drawn as those of other members are ([`has_undrawn_mask`]). `None`, for an
+/// image that stays as it is with its effects and those in its mask, when that art, its mask included,
+/// would pass the total of [`DrawnPlaced`]: checked before it is made
+/// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
+/// those in its mask can make more objects. Art that is made counts toward the total even when it does
+/// not fit, so the images after it do not make more.
+fn drawn_image(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let fits = |nodes: u64| {
+        let fits = DrawnPlaced::has_image_room(nodes);
+        if !fits {
+            crate::reshape::note_inline_art_left(|| true);
+        }
+        fits
+    };
+    if !fits(crate::reshape::image_art_nodes(n)) {
+        return None;
+    }
+    let mut source = std::borrow::Cow::Borrowed(n);
+    if has_undrawn_mask(n) {
+        draw_mask(doc, source.to_mut());
+    }
+    let art = crate::reshape::own_effects_art(doc, &source)?;
+    let nodes = art.count_with_masks() as u64;
+    let fits = fits(nodes);
+    DrawnPlaced::take(nodes);
+    fits.then_some(art)
 }
 
 /// The art of symbol instance `n` with its own geometry effects applied
@@ -1415,7 +1441,7 @@ pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &
 /// Does the linked opacity mask of `n` hold, at any depth, art other than paths, groups and
 /// type without inline graphics? An image or symbol instance in a mask takes only Transform effects,
 /// and an effect that a mask cannot take leaves the whole art as it is, the objects beside `n`
-/// included.
+/// included. A disabled mask counts too: it keeps its link, so the effects reshape it with `n`.
 pub(crate) fn has_placed_mask(n: &Node) -> bool {
     n.extras().mask.as_deref().filter(|m| m.linked).is_some_and(|m| {
         let mut placed = false;

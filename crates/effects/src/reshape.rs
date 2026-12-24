@@ -2897,7 +2897,8 @@ fn apply_row_effects(doc: Option<&Document>, art: &mut Node) {
 
 /// At least how many objects [`own_effects_art`] makes of image `n`, before the limits on copies: its
 /// frame, the image or the pieces a Warp effect cuts it into, and a path for each fill or stroke that
-/// paints a shape, for each copy that its own Transform effects make.
+/// paints a shape, for each copy that its own Transform effects make, and once the art of its opacity
+/// mask, which those effects leave alone.
 pub(crate) fn image_art_nodes(n: &Node) -> u64 {
     let mut pieces = 1;
     for e in geometry_effects(n) {
@@ -2907,7 +2908,8 @@ pub(crate) fn image_art_nodes(n: &Node) -> u64 {
         }
     }
     let rows = n.appearance.items.iter().filter(|i| shapes_image(i)).count() as u64;
-    own_transform_copies(n).saturating_mul(pieces + rows + 2)
+    let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
+    own_transform_copies(n).saturating_mul(pieces + rows + 2).saturating_add(mask)
 }
 
 /// How many times `n` is drawn after its own visible Transform effects, itself included, before the
@@ -6616,7 +6618,7 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => *at += 1,
             NodeKind::Group { .. } if drawn && is_drawn_piece(c) => {
                 if !held {
-                    vectorcraft_doc::live::move_warp_piece(Arc::make_mut(c), &**f, WARP_IMAGE_CELLS);
+                    vectorcraft_doc::live::move_warp_piece(Arc::make_mut(c), &**f);
                 }
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => mark_warped_within(Arc::make_mut(c), f, kept, (held, drawn), at, warped),

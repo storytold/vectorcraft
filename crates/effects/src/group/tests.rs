@@ -1391,6 +1391,41 @@ fn the_art_of_a_groups_images_keeps_to_one_total() {
     assert_eq!(drawn(nodes - 1), [(1, 1), (1, 2), (0, 0)], "the path's own effect still runs first");
 }
 
+/// The art of an image's opacity mask counts toward that total: before the image's art is made, and
+/// after it with what the effects in the mask make. An image that does not fit keeps its effect and
+/// those in its mask.
+#[test]
+fn the_masks_of_a_groups_images_count_toward_their_total() {
+    let doc = Document::new(800.0, 800.0);
+    let left = |room: u64, images: Vec<Node>| -> Vec<usize> {
+        let g = with_effect(Node::group(NodeId(10), images.into_iter().map(Arc::new).collect()), scaled(50.0));
+        let art = with_placed_room(room, || evaluate_container(Some(&doc), &g)).unwrap();
+        let members = art.children().unwrap().iter().map(|c| {
+            let mut effects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(c, &mut |c| effects += crate::reshape::geometry_effects(c).len());
+            effects
+        });
+        members.collect()
+    };
+    // The frame, the image and their group, and a mask of a group of twenty squares.
+    let squares = Node::group(NodeId(50), (30..50).map(|id| Arc::new(white_square(id))).collect());
+    let masked = |id: u64| masked_by(with_effect(image_node(id), offset_10()), squares.clone(), true);
+    let nodes = crate::reshape::image_art_nodes(&masked(1));
+    assert_eq!(nodes, 3 + 21);
+    assert_eq!(left(2 * nodes, vec![masked(1), masked(2)]), [0, 0]);
+    assert_eq!(left(2 * nodes - 1, vec![masked(1), masked(2)]), [0, 1]);
+    // Each of the six copies of the square in the mask carries its feathered edge, an object of its own.
+    let mut copied = white_square(4);
+    copied.appearance.effects =
+        vec![effect("stylize.feather", serde_json::json!({"radius": 5})), effect("distort.transform", serde_json::json!({"moveH": 5, "copies": 5}))];
+    let copied = masked_by(with_effect(image_node(1), offset_10()), copied, true);
+    let before = crate::reshape::image_art_nodes(&copied);
+    assert_eq!(before, 3 + 1);
+    let plain = || with_effect(image_node(2), offset_10());
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES, vec![copied.clone(), plain()]), [0, 0]);
+    assert_eq!(left(before + 1, vec![copied, plain()]), [2, 1], "the copies in the mask pass the total");
+}
+
 /// An image whose linked mask holds an image keeps its own effect, as that mask cannot take a group's
 /// Offset Path, and the path beside it takes the group's effect, also one after a Transform effect
 /// that makes copies.
@@ -1774,16 +1809,22 @@ fn an_instance_of_a_symbol_in_itself_or_of_no_symbol_ends() {
 
 /// An instance keeps its own effect when an effect of the group could not reach all it shows: when its
 /// linked mask, or that of an image or a path in its symbol, holds what an Offset Path does not
-/// reshape. The path beside it still takes the group's Offset Path.
+/// reshape. The path beside it still takes the group's Offset Path. A disabled mask does the same, as
+/// the group's effects reshape it with the instance too.
 #[test]
 fn an_instance_with_a_mask_an_effect_cannot_reshape_leaves_the_path_beside_it_its_groups_effect() {
     let masked_path = masked_by(square_at_100(), image_node(4), true);
     let masked_image = masked_by(image_node(3), white_square(4), true);
     let doc = doc_with_symbols(vec![("plain", square_at_100()), ("path", masked_path), ("image", masked_image)]);
     let own = |symbol: &str| with_effect(instance_of(6, symbol), offset_10());
-    for (what, member) in
-        [("its mask", masked_by(own("plain"), image_node(4), true)), ("a path's mask", own("path")), ("an image's mask", own("image"))]
-    {
+    let mut disabled = masked_by(own("plain"), image_node(4), true);
+    disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
+    for (what, member) in [
+        ("its mask", masked_by(own("plain"), image_node(4), true)),
+        ("its disabled mask", disabled),
+        ("a path's mask", own("path")),
+        ("an image's mask", own("image")),
+    ] {
         let art = drawn_group(&doc, vec![member, square_at_100()], offset_10());
         let (paths, instances, effects) = paths_and_rest(&art);
         let [path] = paths[..] else { panic!("{what}: one path, not {paths:?}") };

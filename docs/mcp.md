@@ -11430,8 +11430,13 @@ If the edit's automatic Text Wrap passes exceed their shared work limit, the edi
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
 or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
-final IDs after applying effects that make copies. In a group with a geometry effect, Object Expand turns a sampled
-copy with a geometry effect on its own topmost fill or stroke into the editable art it draws there. Repeat Expand also keeps uncolored symbol copies linked.
+final IDs after applying effects that make copies. When Object Expand also expands a group around the Repeater that has
+a geometry effect, a sampled copy with a geometry effect on its own topmost fill or stroke becomes the editable art it
+draws there; it stays linked when only the Repeater is expanded. In such a group these copies still stay linked: a copy
+whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
+with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
+copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies and
+of the images in the group can hold together. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also a button and a menu row of the Repeater
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group

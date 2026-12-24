@@ -452,17 +452,17 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
 
-/// Move piece `n` of an image that [`mesh_warp_image`] cut into `cells`² cells
+/// Move piece `n` of an image that [`mesh_warp_image`] cut into any number of cells
 /// ([`warp_piece_corners`]) through point map `f`, as that function places a piece: the image takes
 /// the affine map from the corners of the piece in its pixels to where `f` takes them, so pieces
 /// that share a corner still meet there, and the triangle that clips it reaches past them again. A
 /// piece whose triangle does not match one of a cell takes `f` at the triangle's own corners. Other
 /// objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
-pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point, cells: usize) {
+pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
     let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
     let NodeKind::Image(im) = &image.kind else { return };
-    let (triangle, xf) = match piece_pixels(im, clipped, cells) {
+    let (triangle, xf) = match piece_pixels(im, clipped) {
         Some(pixels) => {
             let to = pixels.map(|p| f(im.xf * p));
             (overlapped_triangle(to), affine_between(pixels, to))
@@ -485,32 +485,52 @@ pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point, cells: usize) {
 /// the two triangles that [`mesh_warp_image`] cuts a cell into. [`overlapped_triangle`] moves each
 /// corner away from the center of its triangle, and a corner of a thin, sheared piece can move
 /// across several cells of the image. It stays on its line through the center under every affine
-/// map, so the three lines meet at the center of the piece in the pixels, which names the cell.
-fn piece_pixels(im: &ImageObject, clipped: [Point; 3], cells: usize) -> Option<[Point; 3]> {
+/// map, so the three lines meet at the center of the piece in the pixels. The size of the piece gives
+/// the number of cells to within the overlap, and the center must be that of a cell: together they
+/// name the cell, whatever number of cells the image was cut into.
+fn piece_pixels(im: &ImageObject, clipped: [Point; 3]) -> Option<[Point; 3]> {
     /// How far, in cells, a corner can be off its line.
-    const OFF: f64 = 0.1;
-    let k = cells.max(1) as f64;
-    let (w, h) = (f64::from(im.width) / k, f64::from(im.height) / k);
+    const OFF: f64 = 0.01;
+    /// How far the corner that moved least can have moved, as a part of its distance from the center.
+    /// The overlap is at most 2% of a side, and one corner is at least half the longest side from the
+    /// center.
+    const GROWN: f64 = 0.04;
+    let (width, height) = (f64::from(im.width), f64::from(im.height));
     let inverse = im.xf.inverse();
     let at = clipped.map(|p| {
         let p = inverse * p;
-        Point::new(p.x / w, p.y / h)
+        Point::new(p.x / width, p.y / height)
     });
     let mut best: Option<(f64, [Point; 3])> = None;
     for corners in [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]] {
         let corners = corners.map(Point::from);
         let center = Point::new((corners[0].x + corners[1].x + corners[2].x) / 3.0, (corners[0].y + corners[1].y + corners[2].y) / 3.0);
         let lines = corners.map(|p| p - center);
-        // Where the lines of the first two corners meet, to the nearest cell.
+        // The least that the corners reach from `from` along their lines, 1 at the corners of a cell.
+        let least = |from: Point, at: [Point; 3]| {
+            [0, 1, 2].map(|i| (at[i] - from).dot(lines[i]) / lines[i].hypot2()).into_iter().fold(f64::INFINITY, f64::min)
+        };
+        // Where the lines of the first two corners meet.
         let met = at[0] + lines[0] * ((at[1] - at[0]).cross(lines[1]) / lines[0].cross(lines[1]));
-        let cell = Vec2::new((met.x - center.x).round(), (met.y - center.y).round());
-        let reach = [0, 1, 2].map(|i| at[i] - (center + cell));
-        let off = [0, 1, 2].map(|i| reach[i].cross(lines[i]).abs() / lines[i].hypot()).into_iter().fold(0.0, f64::max);
-        // The overlap is at most 2% of a side, and one corner is at least half the longest side from
-        // the center, so that corner moves by at most 4% of its distance.
-        let grown = [0, 1, 2].map(|i| reach[i].dot(lines[i]) / lines[i].hypot2()).into_iter().fold(f64::INFINITY, f64::min);
-        if off <= OFF && (grown - 1.0).abs() <= OFF && best.is_none_or(|(least, _)| off < least) {
-            best = Some((off, corners.map(|p| Point::new((p.x + cell.x) * w, (p.y + cell.y) * h))));
+        let size = least(met, at);
+        if !(size.is_finite() && size > 0.0) {
+            continue;
+        }
+        let most = ((1.0 + GROWN + OFF) / size).floor() as usize;
+        for cells in (((1.0 - OFF) / size).ceil() as usize).max(1)..=most {
+            if mesh_warp_cost(cells) > MAX_GENERATED {
+                break;
+            }
+            let k = cells as f64;
+            let at = at.map(|p| Point::new(p.x * k, p.y * k));
+            // The nearest cell.
+            let cell = Vec2::new((met.x * k - center.x).round(), (met.y * k - center.y).round());
+            let from = center + cell;
+            let off = [0, 1, 2].map(|i| (at[i] - from).cross(lines[i]).abs() / lines[i].hypot()).into_iter().fold(0.0, f64::max);
+            let grown = least(from, at) - 1.0;
+            if off <= OFF && (-OFF..=GROWN + OFF).contains(&grown) && best.is_none_or(|(other, _)| off < other) {
+                best = Some((off, corners.map(|p| Point::new((p.x + cell.x) / k * width, (p.y + cell.y) / k * height))));
+            }
         }
     }
     best.map(|(_, pixels)| pixels)

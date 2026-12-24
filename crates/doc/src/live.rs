@@ -1646,21 +1646,27 @@ mod tests {
             let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
             // The pieces as they were cut, and scaled out of proportion since.
             for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5)] {
-                let mut g = mesh_warp_image(&n, &im, &bend, 10, false, false);
-                g.transform(since, true);
-                let pieces = g.children().unwrap();
-                assert_eq!(pieces.len(), 200);
-                for (at, piece) in pieces.iter().enumerate() {
-                    let mut piece = (**piece).clone();
-                    move_warp_piece(&mut piece, &next, 10);
-                    let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
-                    // Two pieces a cell of 40 by 40 pixels, by rows.
-                    let (x, y) = (40.0 * (at / 2 % 10) as f64, 40.0 * (at / 20) as f64);
-                    let corner = if at % 2 == 0 { (40.0, 0.0) } else { (0.0, 40.0) };
-                    for (dx, dy) in [(0.0, 0.0), (40.0, 40.0), corner] {
-                        let p = Point::new(x + dx, y + dy);
-                        let want = next(since * bend(xf * p));
-                        assert!((moved.xf * p).distance(want) < 1e-6, "{xf:?} {since:?} piece {at}: {:?} {want:?}", moved.xf * p);
+                // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the
+                // overlap makes a piece about as large as one of 39 cells.
+                for cells in [4_usize, 10, 11, 16, 40] {
+                    let mut g = mesh_warp_image(&n, &im, &bend, cells, false, false);
+                    g.transform(since, true);
+                    let pieces = g.children().unwrap();
+                    assert_eq!(pieces.len(), 2 * cells * cells);
+                    for (at, piece) in pieces.iter().enumerate() {
+                        let mut piece = (**piece).clone();
+                        move_warp_piece(&mut piece, &next);
+                        let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                        // Two pieces a cell, by rows.
+                        let side = 400.0 / cells as f64;
+                        let (x, y) = (side * (at / 2 % cells) as f64, side * (at / (2 * cells)) as f64);
+                        let corner = if at % 2 == 0 { (side, 0.0) } else { (0.0, side) };
+                        for (dx, dy) in [(0.0, 0.0), (side, side), corner] {
+                            let p = Point::new(x + dx, y + dy);
+                            let want = next(since * bend(xf * p));
+                            let got = moved.xf * p;
+                            assert!(got.distance(want) < 1e-6, "{cells} cells, {xf:?} {since:?} piece {at}: {got:?} {want:?}");
+                        }
                     }
                 }
             }
