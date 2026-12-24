@@ -190,7 +190,7 @@ pub use realm::{
 };
 pub use reflect::MAX_REFLECTED_MEMBERS;
 pub use token::{Directive, DirectiveName, Keyword, Punct, Span, Token, TokenKind};
-pub use xmp::{MAX_BYTES as XMP_MAX_BYTES, PacketSpan, find_packet as find_xmp_packet};
+pub use xmp::{MAX_BYTES as XMP_MAX_BYTES, PacketSpan, find_packet as find_xmp_packet, is_packet_writeable as is_xmp_packet_writeable};
 
 /// How a script is read.
 #[derive(Clone, Debug, PartialEq, Eq)]

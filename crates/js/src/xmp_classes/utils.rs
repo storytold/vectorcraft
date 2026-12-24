@@ -20,7 +20,7 @@ use crate::heap::ObjId;
 use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
 use crate::value::Value;
 use crate::xmp::list::{Joint, QUOTES, is_separator, separate};
-use crate::xmp::merge::{How, Merged, add_texts, is_blank, is_internal, merge, prune};
+use crate::xmp::merge::{How, Merged, add_texts, deletes, is_blank, is_internal, merge, prune};
 use crate::xmp::path::{MAX_STEPS, checked, local_name, parse_path, steps_bytes};
 use crate::xmp::tree::{Data, Fault, Field, MAX_TREE_NODES, Tree};
 use crate::xmp::{self, Form, Prop, Step, XmpError};
@@ -515,16 +515,18 @@ enum Plan {
 }
 
 fn plan(new: &xmp::Value, old: Option<&xmp::Value>, how: How) -> Plan {
+    let merged = old.is_some() && !how.replace;
     let blank = match new {
         xmp::Value::Simple { text, .. } => text.is_empty(),
-        xmp::Value::Array { items, .. } => items.iter().all(|item| item.text.is_empty()),
+        // An empty item of an array that is merged deletes only its language.
+        xmp::Value::Array { items, .. } => items.is_empty() || (!merged && items.iter().all(|item| item.text.is_empty())),
         // Reading its parts tells.
         xmp::Value::Other { .. } => false,
     };
     let simple = |v: &xmp::Value| matches!(v, xmp::Value::Simple { .. });
     match old {
         _ if how.delete_empty && blank => Plan::Delete,
-        Some(old) if !how.replace => {
+        Some(old) if merged => {
             if simple(new) || (simple(old) && !how.delete_empty) {
                 Plan::Keep
             } else {
@@ -557,7 +559,7 @@ fn copy_prop(i: &mut Interp, held: &mut HeldBytes, edits: &mut Edits, c: Copying
             Some(tree) => {
                 spend_tree(i, tree.heap_bytes())?;
                 trees.add(i, tree.heap_bytes())?;
-                if how.delete_empty && is_blank(&tree) {
+                if deletes(&tree, how) || (c.old.is_none() && how.delete_empty && is_blank(&tree)) {
                     plan = Plan::Delete;
                 } else {
                     read = Some(tree);
@@ -589,13 +591,18 @@ fn copy_prop(i: &mut Interp, held: &mut HeldBytes, edits: &mut Edits, c: Copying
                     let Some(mut old) = nodes::tree_within(i, c.to, at, what)? else { return Ok(()) };
                     trees.add(i, old.heap_bytes())?;
                     spend_tree(i, old.heap_bytes())?;
-                    // Merging holds the names or the languages of both beside them.
+                    // Merging holds the names or the languages of both beside them, or their items in
+                    // the order they are compared in.
                     let both = old.heap_bytes().saturating_add(new.heap_bytes());
                     i.reserve_heap(both.saturating_mul(2))?;
-                    if merge(&mut old, new, how) != Merged::Changed {
-                        return Ok(());
+                    match merge(&mut old, new, how) {
+                        Merged::Changed => old,
+                        Merged::Same => return Ok(()),
+                        Merged::Gone => {
+                            edits.at.insert(at, None);
+                            return Ok(());
+                        }
                     }
-                    old
                 }
             };
             count_made(1);
@@ -667,10 +674,11 @@ fn duplicate_subtree(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRes
     let d = target(i, to, &dest, 0, what)?;
     let options = options(i, &arg(args, 6), APPEND, what)?;
     let how = how(options);
-    if is_left(&s, options & APPEND_ALL_PROPERTIES != 0) {
-        return Ok(Value::Undefined);
-    }
     let Some(at) = meta_of(i, from)?.find(&s.ns, &s.name) else { return Err(nodes::faulted(i, what, &s.path, Fault::Missing)) };
+    if is_left(&s, options & APPEND_ALL_PROPERTIES != 0) {
+        let missing = nodes::is_missing(i, from, at, &s, what)?;
+        return if missing { Err(nodes::faulted(i, what, &s.path, Fault::Missing)) } else { Ok(Value::Undefined) };
+    }
     // The XML of a value kept as XML has the name of its property.
     let same_name = s.ns == d.ns && s.name == d.name;
     let movable = same_name || !matches!(nodes::prop_at(i, from, at)?.value, xmp::Value::Other { .. });
@@ -690,9 +698,16 @@ fn duplicate_subtree(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRes
     let mut held = HeldBytes::new(i);
     held.add(i, bytes)?;
     if how.delete_empty && is_blank(&new) {
-        return delete_node(i, to, &d, what);
+        // Nothing is made for a value with only empty ones.
+        let old = meta_of(i, to)?.find(&d.ns, &d.name);
+        let Some(old) = old.filter(|_| !deletes(&new, how)) else { return delete_node(i, to, &d, what) };
+        // A value that is not read by part stays as it is.
+        if !matches!(nodes::exists(i, to, &d, what)?, Value::Bool(true)) || nodes::tree_within(i, to, old, what)?.is_none() {
+            return Ok(Value::Undefined);
+        }
     }
     count_made(1);
+    let mut gone = false;
     let room = |tree: &Tree| bytes.saturating_add(tree.heap_bytes()).saturating_mul(2);
     nodes::edit_within(i, to, &d, what, true, room, |tree, fresh| {
         let array = d.steps.split_last().and_then(|(_, array)| tree.find(array).ok().flatten());
@@ -710,9 +725,11 @@ fn duplicate_subtree(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRes
             *node = new;
             return Ok(true);
         }
-        Ok(merge(node, new, how) == Merged::Changed)
+        let merged = merge(node, new, how);
+        gone = merged == Merged::Gone;
+        Ok(merged == Merged::Changed)
     })?;
-    Ok(Value::Undefined)
+    if gone { delete_node(i, to, &d, what) } else { Ok(Value::Undefined) }
 }
 
 // ---- removing properties ----

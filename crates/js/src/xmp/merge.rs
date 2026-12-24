@@ -1,10 +1,11 @@
 //! What copying a value onto one that is there makes, for `XMPUtils.appendProperties`,
 //! `duplicateSubtree` and `separateArrayItems`, and which properties are internal.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::tree::{Data, Field, Tree};
-use super::{DC, PDF, PHOTOSHOP, XMP};
+use super::{DC, Form, PDF, PHOTOSHOP, XMP};
 
 /// The XMP media management namespace.
 const XMP_MM: &str = "http://ns.adobe.com/xap/1.0/mm/"; // brand-ok: the XMP namespace the files use
@@ -105,6 +106,17 @@ pub(crate) fn is_blank(tree: &Tree) -> bool {
     }
 }
 
+/// Does copying `new` delete the value that is there, whatever it is? One that is replaced goes when
+/// `new` has nothing but empty values. One that is merged goes when `new` itself is empty; an empty
+/// field or language of `new` deletes only the one of its name ([`merge`]).
+pub(crate) fn deletes(new: &Tree, how: How) -> bool {
+    let empty = match &new.data {
+        Data::Simple { .. } | Data::Kept { .. } => is_blank(new),
+        Data::Array { .. } | Data::Struct(_) => new.is_leaf() || (how.replace && is_blank(new)),
+    };
+    how.delete_empty && empty
+}
+
 /// Takes the empty values out of `tree` at every depth.
 pub(crate) fn prune(tree: &mut Tree) {
     match &mut tree.data {
@@ -122,9 +134,10 @@ pub(crate) fn prune(tree: &mut Tree) {
 
 /// Copies `new` onto `old`. Without [`How::replace`], a structure gains the fields it lacks, and the
 /// fields both have are merged in turn; a language alternative gains the languages it lacks, and any
-/// other array the items it holds no equal of; and values of different kinds leave `old` as it is.
+/// other array the items it holds no equal of; and values of different kinds leave `old` as it is. A
+/// value whose last field or language is deleted is deleted too.
 pub(crate) fn merge(old: &mut Tree, mut new: Tree, how: How) -> Merged {
-    if how.delete_empty && is_blank(&new) {
+    if deletes(&new, how) {
         return Merged::Gone;
     }
     let changed = if how.replace {
@@ -137,12 +150,16 @@ pub(crate) fn merge(old: &mut Tree, mut new: Tree, how: How) -> Merged {
     } else {
         let languages = |t: &Tree| t.is_alt_text() && !t.is_leaf();
         let (from, to, bare) = (languages(&new), languages(old), old.is_leaf());
-        match (&mut old.data, new.data) {
+        let changed = match (&mut old.data, new.data) {
             (Data::Struct(old), Data::Struct(new)) => merge_fields(old, new, how),
             (Data::Array { items: old, .. }, Data::Array { items: new, .. }) if from && to => merge_languages(old, new, how),
             (Data::Array { items: old, .. }, Data::Array { items: new, .. }) if from == to || bare => merge_items(old, new, how),
             _ => false,
+        };
+        if changed && old.is_leaf() {
+            return Merged::Gone;
         }
+        changed
     };
     if changed { Merged::Changed } else { Merged::Same }
 }
@@ -202,12 +219,54 @@ pub(crate) fn add_texts(old: &mut Vec<Tree>, items: Vec<Tree>) -> bool {
     old.len() != len
 }
 
+/// Are the parts of `tree` in the order [`order`] gives them?
+fn is_ordered(tree: &Tree) -> bool {
+    let in_order = |fields: &[Field]| fields.is_sorted_by(|a, b| (&a.ns, &a.name) <= (&b.ns, &b.name)) && fields.iter().all(|f| is_ordered(&f.tree));
+    in_order(&tree.quals)
+        && match &tree.data {
+            Data::Array { form, items } => items.iter().all(is_ordered) && (*form != Form::Bag || items.is_sorted()),
+            Data::Struct(fields) => in_order(fields),
+            Data::Simple { .. } | Data::Kept { .. } => true,
+        }
+}
+
+/// Puts the parts of `tree` whose order means nothing in one order: its qualifiers, the fields of a
+/// structure and the items of an unordered array.
+fn order(tree: &mut Tree) {
+    let in_order = |fields: &mut Vec<Field>| {
+        fields.iter_mut().for_each(|f| order(&mut f.tree));
+        fields.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
+    };
+    in_order(&mut tree.quals);
+    match &mut tree.data {
+        Data::Array { form, items } => {
+            items.iter_mut().for_each(order);
+            if *form == Form::Bag {
+                items.sort();
+            }
+        }
+        Data::Struct(fields) => in_order(fields),
+        Data::Simple { .. } | Data::Kept { .. } => {}
+    }
+}
+
+/// `tree` as it is compared with another: two values that differ only in the order of parts whose order
+/// means nothing are the same.
+fn compared(tree: &Tree) -> Cow<'_, Tree> {
+    if is_ordered(tree) {
+        return Cow::Borrowed(tree);
+    }
+    let mut tree = tree.clone();
+    order(&mut tree);
+    Cow::Owned(tree)
+}
+
 fn merge_items(old: &mut Vec<Tree>, new: Vec<Tree>, how: How) -> bool {
     // An item is compared as it would be added.
     let new: Vec<Tree> = new.into_iter().filter_map(|item| added(item, how)).collect();
     let lacking: Vec<bool> = {
-        let mut held: HashSet<&Tree> = old.iter().collect();
-        new.iter().map(|item| held.insert(item)).collect()
+        let mut held: HashSet<Cow<Tree>> = old.iter().map(compared).collect();
+        new.iter().map(|item| held.insert(compared(item))).collect()
     };
     let len = old.len();
     old.extend(new.into_iter().zip(lacking).filter_map(|(item, lacking)| lacking.then_some(item)));

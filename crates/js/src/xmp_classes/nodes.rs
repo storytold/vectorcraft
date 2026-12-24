@@ -142,6 +142,20 @@ pub(super) fn exists(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResu
     }
 }
 
+/// Is there no node `t` names in the property at `at` of `o`? No when the property cannot be read by
+/// part, since that does not tell.
+pub(super) fn is_missing(i: &mut Interp, o: ObjId, at: usize, t: &Target, what: &str) -> JsResult<bool> {
+    let by_item = matches!(t.steps.first(), Some(Step::Item(_) | Step::Lang(_)));
+    if t.steps.is_empty() || (by_item && matches!(prop_at(i, o, at)?.value, xmp::Value::Array { .. })) {
+        return Ok(!matches!(exists(i, o, t, what)?, Value::Bool(true)));
+    }
+    let Some(tree) = tree_within(i, o, at, what)? else { return Ok(false) };
+    Ok(match tree.find(&t.steps) {
+        Ok(found) => found.is_none(),
+        Err(fault) => !matches!(fault, Fault::Kept),
+    })
+}
+
 /// Changes the property `t` names with `f`, which says whether it changed anything. `f` is given the
 /// property's tree and whether the node `t` names is new: with `make`, a property that does not
 /// exist is made, and so is the array item an alias stands for.

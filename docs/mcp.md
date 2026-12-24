@@ -7048,21 +7048,26 @@ rules for these objects:
 - `XMPUtils.separateArrayItems(meta, ns, array, options, text)` splits such a text and adds the items whose text the array lacks. A
   missing array is made unordered. `APPEND_REPLACE_OLD_VALUES` makes the items those of the text, and
   `APPEND_DELETE_EMPTY_VALUES` drops empty items and deletes the property when the text has no other. A run of separators
-  counts as one. A language alternative and an array with items that are not simple throw.
+  counts as one. A language alternative and an array with items that are not simple throw. An internal property, such as
+  `dc:relation`, is neither made nor changed unless `APPEND_ALL_PROPERTIES` is given.
 - `XMPUtils.appendProperties(source, dest, options?)` copies the external properties of `source`, and the internal ones too with
   `APPEND_ALL_PROPERTIES`. Internal properties are the ones an application sets, as chapter 4 of the
   [XMP Specification Part 2](https://raw.githubusercontent.com/adobe/XMP-Toolkit-SDK/main/docs/XMPSpecificationPart2.pdf)
   lists them, such as `dc:format` and `xmp:ModifyDate`, with every property of `http://cipa.jp/exif/1.0/`; any other property
   is external. A value `dest` has is kept: a structure gains the fields it lacks, a language alternative the
-  languages it lacks, and another array the items it lacks.
+  languages it lacks, and another array the items it lacks. Two items are the same when they differ only in the order of
+  their fields, their qualifiers or the items of an unordered array in them.
   `APPEND_REPLACE_OLD_VALUES` replaces the whole value. `APPEND_DELETE_EMPTY_VALUES` deletes the value in `dest`, at any
-  depth, for which `source` has an empty one, and adds no empty value. A value with parts that cannot be
+  depth, for which `source` has an empty one, and adds no empty value. An empty field or language deletes only the one of its
+  name, and the value it was in only when nothing else is left there. An empty item of another array deletes nothing. A
+  value that is replaced is deleted when every part of the new one is empty. A value with parts that cannot be
   reached, in an RDF form without parts or with more than 65,536 of them, is copied whole when `dest` has none or it is
   replaced, and one `dest` has stays as it is.
 - `XMPUtils.duplicateSubtree(source, dest, sourceNS, sourceRoot, destNS, destRoot?, options?)` copies a property or a part of
   a value to a path, with the same options. `source` and `dest` can be one object. Without `destRoot`, the path is `sourceRoot`
   in `destNS`. A source that does not exist throws, and an internal property is copied only with `APPEND_ALL_PROPERTIES`. An
-  item of a language alternative that is replaced keeps its language.
+  item of a language alternative that is replaced keeps its language. The values around the one at `destRoot` stay when it is
+  deleted, also when nothing else is left in them.
 - `XMPUtils.removeProperties(meta, ns?, name?, options?)` deletes one property, those of a namespace or all of them. It leaves
   internal properties unless `REMOVE_ALL_PROPERTIES` is given. With a namespace alone, `REMOVE_INCLUDE_ALIASES` also deletes what
   the aliases in that namespace stand for, and leaves a property that does not have the item an alias stands for. A name

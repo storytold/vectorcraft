@@ -704,6 +704,22 @@ fn iterators_charge_the_heap_for_their_copies() {
     assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
 }
 
+/// An iterator over one namespace takes no room or fuel for the values in the others.
+#[test]
+fn an_iterator_is_charged_for_the_properties_it_visits() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} m.setProperty(DC, 'source', new Array(1000001).join('x')); m.setProperty(NS, 'p', 'v'); 0"
+    );
+    realm.run(&src).unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    realm.set_limits(Limits { heap_bytes: baseline + (256 << 10), ..Limits::default() });
+    assert_eq!(realm.run("m.iterator(0, NS).next().path").ok(), Some(JsValue::String("ex:p".into())));
+    let all = realm.run("m.iterator(); 0");
+    assert!(matches!(all, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{all:?}");
+}
+
 /// Each step of an iterator's path has a copy of its namespace, which counts toward the heap limit.
 #[test]
 fn iterators_charge_the_heap_for_the_steps_of_their_paths() {

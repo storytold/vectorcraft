@@ -186,6 +186,27 @@ fn packet_info_gives_the_padding() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `getPacketInfo().writeable` of a sidecar follows the wrapper around its metadata, and not the marks
+/// in a comment.
+#[test]
+fn marks_in_a_comment_do_not_make_a_sidecar_read_only() {
+    let base = folder("comment-marks");
+    let marks = "<!-- <?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><?xpacket end=\"r\"?> -->";
+    let bare = &PACKET[PACKET.find("<x:xmpmeta").unwrap()..PACKET.find("<?xpacket end=").unwrap()];
+    write(&base.join("main/bare.xmp"), format!("{marks}{bare}").as_bytes());
+    write(&base.join("main/read-only.xmp"), PACKET.replace("end=\"w\"", "end=\"r\"").as_bytes());
+    let mut s = Session::new();
+    let log = logged(
+        &mut s,
+        &base,
+        "vc.log(['bare.xmp', 'read-only.xmp'].map(function (n) {\n\
+           var x = new XMPFile(File(n).fsName, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); var w = x.getPacketInfo().writeable; x.closeFile(); return w;\n\
+         }));",
+    );
+    assert_eq!(log[0], json!([true, false]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A packet serialized to an exact length, read only, has that length and mark in the file it is
 /// written to.
 #[test]

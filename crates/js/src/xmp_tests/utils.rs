@@ -244,6 +244,50 @@ fn an_empty_value_deletes_only_with_its_option() {
     );
 }
 
+/// An empty field or language deletes the one of its name, and the value it was in only when nothing
+/// else is left there.
+#[test]
+fn an_empty_part_deletes_only_the_part_of_its_name() {
+    let fields = "n.setStructField(NS, 'thing', NS, 'a', ''); m.setStructField(NS, 'copy', NS, 'a', '1');";
+    for (call, name) in [("U.appendProperties(n, m, EMPTY)", "thing"), ("U.duplicateSubtree(n, m, NS, 'thing', NS, 'copy', EMPTY)", "copy")] {
+        let kept = format!("m.setStructField(NS, '{name}', NS, 'b', '2'); {call}; !m.doesPropertyExist(NS, '{name}/ex:a')");
+        holds(&format!("{fields} {kept} && m.getProperty(NS, '{name}/ex:b').value === '2'"));
+        holds(&format!("{fields} {call}; !m.doesPropertyExist(NS, '{name}')"));
+        // A value that is replaced goes as a whole.
+        let replaced = call.replace("EMPTY", "EMPTY | REPLACE");
+        holds(&format!("{fields} m.setStructField(NS, '{name}', NS, 'b', '2'); {replaced}; !m.doesPropertyExist(NS, '{name}')"));
+    }
+    holds("n.setStructField(NS, 'thing', NS, 'a', ''); U.duplicateSubtree(n, m, NS, 'thing', NS, 'copy', EMPTY); !m.doesPropertyExist(NS, 'copy')");
+    let language = "n.setLocalizedText(DC, 'title', null, 'x-default', '');";
+    assert_eq!(text(&format!("{language} U.appendProperties(n, m, EMPTY); U.catenateArrayItems(m, DC, 'title')")), "Bonjour");
+    assert_eq!(text(&format!("{language} U.duplicateSubtree(n, m, DC, 'title', DC, null, EMPTY); U.catenateArrayItems(m, DC, 'title')")), "Bonjour");
+    // An empty item of another array names nothing.
+    let item = "n.appendArrayItem(DC, 'subject', 0, '', C.PROP_IS_ARRAY); U.appendProperties(n, m, EMPTY);";
+    assert_eq!(text(&format!("{item} U.catenateArrayItems(m, DC, 'subject')")), "one; two");
+}
+
+/// Two items with the same fields are the same in any order of the fields.
+#[test]
+fn an_item_is_found_whatever_the_order_of_its_fields() {
+    let lists = "var list = function (x, name, fields) {
+            x.appendArrayItem(NS, name, C.PROP_IS_STRUCT, null, C.PROP_IS_ARRAY);
+            for (var k = 0; k < fields.length; k++) x.setStructField(NS, name + '[last()]', NS, fields[k], fields[k] + '1');
+        };
+        list(n, 'list', ['a', 'b']); list(m, 'list', ['b', 'a']); list(m, 'copy', ['b', 'a']);";
+    for (call, name) in [("U.appendProperties(n, m)", "list"), ("U.duplicateSubtree(n, m, NS, 'list', NS, 'copy')", "copy")] {
+        holds(&format!("{lists} {call}; m.countArrayItems(NS, '{name}') === 1"));
+        holds(&format!("{lists} list(n, 'list', ['a', 'c']); {call}; m.countArrayItems(NS, '{name}') === 2"));
+    }
+    // The same goes for the items of an unordered array in an item, and not for those of an ordered one.
+    let leaf = |text: &str| Tree::leaf(text.into(), false);
+    for (form, same) in [(Form::Bag, true), (Form::Seq, false)] {
+        let holder = |texts: [&str; 2]| Tree::array(Form::Bag, vec![Tree::array(form, texts.map(leaf).into())]);
+        let mut old = holder(["x", "y"]);
+        let merged = merge(&mut old, holder(["y", "x"]), How::default());
+        assert_eq!(merged, if same { Merged::Same } else { Merged::Changed }, "{form:?}");
+    }
+}
+
 /// The properties a call copies before it throws are not kept.
 #[test]
 fn a_copy_that_throws_changes_nothing() {
@@ -286,12 +330,20 @@ fn a_subtree_is_copied_to_a_path() {
     holds(
         "U.duplicateSubtree(m, n, DC, 'format', NS, 'kind'); var left = names(n); U.duplicateSubtree(m, n, DC, 'format', NS, 'kind', ALL); left === '' && names(n) === 'ex:kind'",
     );
+    // Also when its parts cannot be reached.
+    holds(
+        "var kept = new XMPMeta(m.serialize().replace('<dc:format>', '<dc:relation rdf:parseType=\"Literal\"><dc:b>x</dc:b></dc:relation><dc:format>'));
+         U.duplicateSubtree(kept, n, DC, 'relation[1]', DC); kept.doesPropertyExist(DC, 'relation') && names(n) === ''",
+    );
     holds(
         "n.setProperty(DC, 'source', ''); U.duplicateSubtree(n, m, DC, 'source', NS, 'thing/ex:a', EMPTY); !m.doesStructFieldExist(NS, 'thing', NS, 'a')",
     );
     for (call, message) in [
         ("U.duplicateSubtree(m, n, DC, 'missing', DC)", "Error: XMPUtils.duplicateSubtree: missing does not exist"),
         ("U.duplicateSubtree(m, n, DC, 'subject[9]', DC, 'source')", "Error: XMPUtils.duplicateSubtree: subject[9] does not exist"),
+        // An internal property is left out only when it is there.
+        ("U.duplicateSubtree(n, m, DC, 'format', DC)", "Error: XMPUtils.duplicateSubtree: format does not exist"),
+        ("U.duplicateSubtree(m, n, DC, 'format/?ex:q', DC)", "Error: XMPUtils.duplicateSubtree: format/?ex:q does not exist"),
         ("U.duplicateSubtree(m, n, DC, 'title')", "TypeError: XMPUtils.duplicateSubtree: destNS is not a string"),
         ("U.duplicateSubtree(m, n, DC, 'title', DC, 5)", "TypeError: XMPUtils.duplicateSubtree: destRoot is not a string"),
     ] {
@@ -423,8 +475,10 @@ fn an_array_with_more_items_than_can_be_read_by_part_is_separated_and_kept() {
     let src = "var fill = function (x) { var texts = []; for (var k = 0; k < 40000; k++) texts.push(x + k); U.separateArrayItems(n, DC, 'subject', 0, texts.join(';')); };
         fill('i'); fill('j'); fill('i'); var counts = [n.countArrayItems(DC, 'subject')];
         U.appendProperties(m, n); counts.push(n.countArrayItems(DC, 'subject'), n.doesPropertyExist(DC, 'title'));
+        U.duplicateSubtree(n, m, DC, 'subject[79999]', DC, 'source'); counts.push(m.getProperty(DC, 'source').value);
+        m.setStructField(NS, 'blank', NS, 'a', ''); U.duplicateSubtree(m, n, NS, 'blank', DC, 'subject', EMPTY); counts.push(n.countArrayItems(DC, 'subject'));
         U.separateArrayItems(n, DC, 'subject', REPLACE, 'a; b'); counts.push(U.catenateArrayItems(n, DC, 'subject')); counts.join('|')";
-    assert_eq!(text(src), "80000|80000|true|a; b");
+    assert_eq!(text(src), "80000|80000|true|j39998|80000|a; b");
 }
 
 /// More items than a value can hold are refused before any is made.

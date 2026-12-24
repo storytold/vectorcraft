@@ -127,6 +127,29 @@ fn packet_padding_requires_an_actual_wrapper_trailer() {
 }
 
 #[test]
+fn only_the_wrapper_of_the_packet_makes_it_read_only() {
+    let read_only = PACKET.replace("end=\"w\"", "end=\"r\"");
+    let bare = PACKET.lines().filter(|line| !line.starts_with("<?xpacket")).collect::<Vec<_>>().join("\n");
+    let marks = "<!-- <?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><?xpacket end='r'?> -->";
+    assert!(xmp::is_packet_writeable(PACKET));
+    assert!(xmp::is_packet_writeable(&bare));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{bare}")));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{PACKET}")));
+    assert!(!xmp::is_packet_writeable(&read_only));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{read_only}</doc>")));
+    let inner = marks.trim_start_matches("<!-- ").trim_end_matches(" -->").replace("?><?", "?><a/><?");
+    for text in [PACKET, bare.as_str()] {
+        assert!(xmp::is_packet_writeable(&text.replace("<dc:format>", &format!("<dc:format>{inner}"))));
+    }
+    assert!(xmp::is_packet_writeable(&format!("<doc>{inner}{bare}</doc>")));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{}{read_only}</doc>", inner.replace("'r'", "'w'"))));
+    // The mark counts also when the metadata cannot be read.
+    assert!(!xmp::is_packet_writeable(&read_only.replace("Bonjour", "A & B")));
+    assert!(!xmp::is_packet_writeable(&read_only.replace("</dc:format>", "")));
+    assert!(!xmp::is_packet_writeable(&format!("<?xml version=\"1.0\"?>\n{}{read_only}", marks.replace("'r'", "'w'"))));
+}
+
+#[test]
 fn packet_padding_ignores_invalid_trailer_values() {
     for value in ["note", "", "ww", "W"] {
         let packet = PACKET.replace("<?xpacket end=\"w\"?>", &format!("  <?xpacket end=\"{value}\"?>\n     <?xpacket end=\"w\"?>"));
