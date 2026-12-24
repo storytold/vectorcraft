@@ -1263,6 +1263,26 @@ fn paths_in_a_group_in_a_compound_shape_read_and_set_the_compound_shapes_paint()
 }
 
 #[test]
+fn a_compound_shape_and_a_group_in_one_take_new_paths() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [group.0, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = node(&s, shape).appearance.clone();
+    log(
+        &mut s,
+        "var p = null, all = app.activeDocument.pathItems; for (var i = 0; i < all.length; i++) if (all[i].geometricBounds[0] < 50) p = all[i];\
+         var g = p.parent, c = g.parent; g.pathItems.rectangle(90, 10, 20, 20); c.pathItems.rectangle(60, 10, 20, 20); c.pathItems.add();",
+    );
+    assert_eq!(node(&s, group).children().map(|c| c.len()), Some(2), "the group in the compound shape takes the rectangle");
+    assert_eq!(node(&s, shape).children().map(|c| c.len()), Some(4), "the compound shape takes the rectangle and the path with no points");
+    assert_eq!(node(&s, shape).appearance, before, "the compound shape keeps its paint");
+}
+
+#[test]
 fn closed_set_on_an_empty_path_holds_until_it_has_points() {
     let (mut s, _, _) = doc();
     let out = log(

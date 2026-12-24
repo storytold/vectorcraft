@@ -16,7 +16,8 @@
 //!   groups and compound paths included. A layer's or group's `pathItems` list the paths directly in
 //!   it, topmost first, and make their paths on top of its contents; a layer or group that is hidden
 //!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`], and a
-//!   group that takes no new art ([`refuses_art`]) throws, with nothing made.
+//!   group that takes no new art ([`refuses_art`]) throws, with nothing made. A compound shape takes
+//!   the path as a new member.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
@@ -942,11 +943,13 @@ pub(super) fn is_live_paint_group(st: &DocState, id: NodeId) -> bool {
 
 /// Whether a path for `container` is drawn on its layer and then moved into it. A compound path takes
 /// no new object from a creation command, and a group's contents on a locked artboard take no edit,
-/// so a path drawn in one could not be reversed or given its paint.
+/// so a path drawn in one could not be reversed or given its paint. The paint given to a path in a
+/// compound shape, or in a group inside one, would go to the compound shape.
 fn drawn_beside(d: &Document, container: NodeId) -> bool {
+    let in_shape = || d.ancestry(container).unwrap_or_default().into_iter().any(|id| d.node(id).is_some_and(crate::doc::Node::is_compound_shape));
     match d.node(container).map(|n| &n.kind) {
         Some(NodeKind::Compound { .. }) => true,
-        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked),
+        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked) || in_shape(),
         _ => false,
     }
 }
@@ -970,7 +973,7 @@ fn make_in(
         let (open, live, refused, layer) = with_doc(h, doc, |_, st| {
             let d = &st.doc;
             let is_compound = d.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
-            let refused = if is_compound { None } else { refuses_art(d, c) };
+            let refused = if is_compound { None } else { refuses_art(d, c, true) };
             (editable(d, c), is_live_paint_group(st, c), refused, drawn_beside(d, c).then(|| d.layer_containing(c)))
         });
         if !open {

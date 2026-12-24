@@ -5648,8 +5648,9 @@ through `$`:
   have the same members, and their `parent` is that layer or group. Their `add()` and shape creators put the new path
   on top of that layer's or group's contents, with the current layer left as it was: the creation command makes the
   path there with `parent`, so an isolated group, or the layer of an opacity mask, pattern or symbol being edited, does
-  not get the path first. A path made by a compound path's `pathItems`, or by a group's while an artboard is locked, is
-  made on the layer that holds the compound path or group and moved in with `node.move`, in the run's one undo step.
+  not get the path first. A path made by the `pathItems` of a compound path, of a compound shape or a group inside one,
+  or of a group while an artboard is locked, is made on the layer that holds them and moved in with `node.move`, in the
+  run's one undo step. In a compound shape it becomes a member, or a part of the member it goes in.
   VectorCraft's own rules: a layer's or group's `pathItems` list the paths directly in it, topmost first, leaving out
   paths in its groups, compound paths and sublayers; a layer or group that is hidden or locked, or that is in a
   hidden or locked layer or group, throws `Cannot add a path to a hidden or locked layer or group` and no path is made.

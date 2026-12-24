@@ -1209,15 +1209,16 @@ pub(super) fn check_art_parent(d: &Document, parent: NodeId, cmd: &str) -> Resul
     if !d.is_editable(parent) {
         return Err(bad(cmd, "the layer or group is hidden or locked"));
     }
-    refuses_art(d, parent).map_or(Ok(()), |why| Err(bad(cmd, why)))
+    refuses_art(d, parent, false).map_or(Ok(()), |why| Err(bad(cmd, why)))
 }
 
 /// Why the layer or group `parent` takes no new art, whether or not it is editable; `None` when it
 /// takes some. Refused are the objects that make what they show from a source of their own (a graph,
 /// a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a flare and a
 /// plug-in's generated art), an Objects on Path group, which would move the object along its path,
-/// and every group inside one.
-pub(crate) fn refuses_art(d: &Document, parent: NodeId) -> Option<String> {
+/// and every group inside one. With `member_path`, the new art is a path that can become a member of
+/// a compound shape, so a compound shape and the groups inside one are not refused.
+pub(crate) fn refuses_art(d: &Document, parent: NodeId, member_path: bool) -> Option<String> {
     for n in d.ancestry(parent).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
         let what = if n.extras().graph.is_some() {
             "a graph, which draws its art from its data"
@@ -1225,7 +1226,7 @@ pub(crate) fn refuses_art(d: &Document, parent: NodeId) -> Option<String> {
             "a Shaper group, whose contents are made from its source art"
         } else if vectorcraft_tools::builder::is_live_paint(n) {
             "a Live Paint group, which takes paths with Live Paint › Merge"
-        } else if n.is_compound_shape() {
+        } else if n.is_compound_shape() && !member_path {
             "a compound shape, which draws the shapes of its members only"
         } else if super::is_trace_group(n) {
             "an Image Trace object, which draws its art from its source image"
