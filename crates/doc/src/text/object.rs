@@ -95,7 +95,7 @@ impl TextObject {
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let (mut sx, sy) = (a.hypot(b), c.hypot(d));
         // Characters a Horizontal Scale would draw another way keep a stretch on the object.
-        if !self.runs.iter().all(|run| run.style.takes_stretch()) {
+        if !self.proxy_styles().all(CharStyle::takes_stretch) {
             scale.horizontal = 1.0;
             sx = sy;
         }

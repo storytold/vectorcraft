@@ -2485,7 +2485,9 @@ fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
             let mut t = TextObject { xf, ..t.clone() };
             let (before, was) = (on_page(&t), t.style_scale().unwrap());
             assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}");
-            let apart = before.iter().zip(on_page(&t)).map(|(a, b)| a.distance(b)).fold(0.0, f64::max);
+            let after = on_page(&t);
+            assert_eq!(after.len(), before.len(), "{name}");
+            let apart = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
             if apart > 1e-6 {
                 moved.push(format!("{name}, stretched {:.2}: {apart:.3} pt", was.horizontal));
             }
@@ -2498,4 +2500,15 @@ fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
         }
     }
     assert!(moved.is_empty(), "{}", moved.join("\n"));
+
+    // A run without characters draws nothing, so its rotation doesn't count.
+    let mut t = point("Rotate AV", style(40.0));
+    t.runs.push(TextRun::new("", turned(30.0)));
+    t.xf = Affine::scale_non_uniform(2.0, 1.0);
+    let before = on_page(&t);
+    assert_eq!(t.try_scale_text_attributes(), Ok(true));
+    assert_eq!(t.xf, Affine::IDENTITY, "nothing is left on the object");
+    let after = on_page(&t);
+    assert_eq!(after.len(), before.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6), "{before:?} became {after:?}");
 }
