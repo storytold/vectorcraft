@@ -1914,6 +1914,11 @@ fn text_boxes_of_doc_headers_place_after_them_in_the_order_of_their_anchors() {
     // The first page's header is not used, and its text box is left out with it.
     let warnings = json!([shown, hidden, HEADERS_PLACED, HEADERS_UNUSED]);
     assert_eq!(place_doc(&mut s, &doc()), Ok(("Main\nM\no\nOh\nB1\nB3\nB5".into(), warnings)));
+    // Entries whose positions, 7 and 9, hold no anchor don't count for shapes that have one elsewhere:
+    // B4 is still left out with the first page's header, and B3 is still placed at its anchor.
+    let twice = Word97 { header_anchors: vec![(6, 1), (7, 4), (9, 3), (10, 3), (12, 2), (16, 4)], ..doc() };
+    let warnings = json!([shown, hidden, HEADERS_PLACED, HEADERS_UNUSED]);
+    assert_eq!(place_doc(&mut s, &twice), Ok(("Main\nM\no\nOh\nB1\nB3\nB5".into(), warnings)));
     // It is placed before the odd pages' header, and so is its text box.
     let first = Word97 { sections: vec![title_page()], ..doc() };
     let warnings = json!([shown, hidden, HEADERS_PLACED]);
@@ -2000,23 +2005,36 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let within = place_doc(&mut s, &long(most - 5));
     assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this header can't be read");
     // 60,000 paragraphs in the main text and 40,000 or 40,001 in a header, all but the last of each
-    // hidden.
+    // hidden. The mark that guards the header is not a paragraph of it, and it ends the last one when
+    // that has no mark of its own.
     let hidden = prls(&[(0x083C, &[1])]);
-    let paragraphs = |in_header: u32| {
-        let text = format!("{}x\r{}y\r\r", "\r".repeat(59_999), "\r".repeat(in_header as usize - 1));
+    let paragraphs = |in_header: u32, last: &str| {
+        let text = format!("{}x\r{}{last}\r\r", "\r".repeat(59_999), "\r".repeat(in_header as usize - 1));
+        let len = in_header + last.len() as u32;
         Word97 {
             pieces: vec![(text.leak(), true)],
             ccp_text: Some(60_001),
-            stories: [0, in_header + 2, 0, 0, 0, 0],
-            header_cps: cps(in_header + 1),
+            stories: [0, len + 1, 0, 0, 0, 0],
+            header_cps: cps(len),
             sections: vec![None],
             chpx: vec![(0, 59_999, hidden.clone()), (60_001, 60_000 + in_header, hidden.clone())],
             ..Word97::default()
         }
     };
-    let e = place_doc(&mut s, &paragraphs(40_001)).unwrap_err();
-    assert!(e.contains("at most 100000 paragraphs"), "{e}");
-    assert_eq!(place_doc(&mut s, &paragraphs(40_000)).map(|r| r.0), Ok("x\ny".into()));
+    for last in ["y\r", "y"] {
+        let e = place_doc(&mut s, &paragraphs(40_001, last)).unwrap_err();
+        assert!(e.contains("at most 100000 paragraphs"), "{last:?}: {e}");
+        assert_eq!(place_doc(&mut s, &paragraphs(40_000, last)).map(|r| r.0), Ok("x\ny".into()), "{last:?}");
+    }
+    // The headers and footers of up to 100,000 sections are read.
+    let sections = |sections: usize| {
+        let mut stories = vec![[""; 6]; sections];
+        stories[0][1] = "Top\r";
+        with_headers("Main\r", &stories)
+    };
+    let left_out = json!(["the Word document's headers and footers were left out"]);
+    assert_eq!(place_doc(&mut s, &sections(100_001)), Ok(("Main".into(), left_out)));
+    assert_eq!(place_doc(&mut s, &sections(100_000)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
     // Sections that share one list of 32,767 bytes of properties, which counts for each of them: 512
     // of them are within 16 MB. The list is one property the reader doesn't use (sprmTDefTable).
     let properties = [&[0x08, 0xD6, 0xFC, 0x7F][..], &[0; 32_763]].concat();

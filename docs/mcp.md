@@ -17420,15 +17420,17 @@ any other section. Table cells are separated by tabs and each row is a paragraph
 places as its result. Hidden and deleted text, field instructions, pictures and embedded objects, symbols that name
 their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text, and text boxes, notes, headers and footers that can't be read; the text boxes of headers and footers that
-can't be read are left out with them. A text box whose anchor can't be read is placed after the other text boxes, in the
-order the document lists them, even when it is anchored in hidden or deleted text or in a header that is not placed,
+can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
+A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
+order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size or is missing though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
 that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text that
 no text box takes count as pictures.
-`warnings` names each kind of content left out or changed once (pictures and objects, symbols, fields, tracked changes,
-tables, text boxes, footnotes, endnotes, headers and footers, and comments); a field with no result is left out
-with its own warning. A document last saved with fast save places as it was last saved, with the formatting its piece
+`warnings` names the kinds of content left out or changed (pictures and objects, symbols, fields, tracked changes,
+tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+that was partly placed and partly left out has a warning for each, and a field with no result is left out with its own
+warning. A document last saved with fast save places as it was last saved, with the formatting its piece
 table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,

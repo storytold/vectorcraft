@@ -35,7 +35,9 @@ pub(super) enum Owner {
     Headers = 1,
 }
 
-/// Where a shape is anchored, the first anchor first.
+/// Where an entry of a PlcfSpa anchors its shape. Of several entries for one shape, the least one
+/// counts: the first anchor in the text to place, else one in a header or footer that is not placed.
+/// An entry without an anchor counts only when the shape has no other.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Anchor {
     /// At this place in the text to place.
@@ -189,7 +191,7 @@ fn anchors(owner: Owner, places: &[(u32, Option<usize>)], table: &[u8], fib: &Fi
     };
     let mut out = (0..n).map(anchor).collect::<Option<Vec<(u32, Anchor)>>>()?;
     out.sort_unstable();
-    // A shape listed twice has its first anchor.
+    // A shape listed twice has the least of its anchors.
     out.dedup_by_key(|a| a.0);
     Some(out)
 }

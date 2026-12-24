@@ -63,10 +63,12 @@
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
 //! Hidden text, deleted revisions, field instructions, pictures and embedded objects, symbols,
-//! comment references and the comments are left out. The reply's warnings name each kind of content
-//! that was left out or changed, once: pictures and objects, symbols, fields, fields left out (no
+//! comment references and the comments are left out. The reply's warnings name the kinds of content
+//! that were left out or changed: pictures and objects, symbols, fields, fields left out (no
 //! result, or nested too deep), text boxes, notes, headers and footers, comments, tracked changes
-//! and tables. A stream larger than
+//! and tables. Each warning comes once; content of one kind that was partly placed and partly left
+//! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
+//! ones that can't be read are. A stream larger than
 //! [`MAX_STREAM`] bytes, a main text, text boxes, notes, headers and footers that together are
 //! longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
@@ -1451,6 +1453,12 @@ impl<'a> Reader<'a> {
             };
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
+            // The mark that guards a header or footer, after the mark of its last paragraph.
+            if matches!(self.part, Part::Header) && end == story_end && matches!(segment, [('\r', ..)]) {
+                start = end;
+                self.at = start;
+                continue;
+            }
             paragraphs_read += 1 + segment.iter().filter(|&&(c, ..)| c == '\u{B}').count();
             if paragraphs_read > MAX_PARAGRAPHS {
                 self.full = true;
