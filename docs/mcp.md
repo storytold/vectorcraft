@@ -22317,21 +22317,23 @@ size smaller than fixed preview margins, such as those of a stroke that does not
 These lengths are those of the art without its preview margins. With Use Preview Bounds, a width of 0 or 5 for art with
 a 10 pt stroke that does not scale leaves the path 0.001 pt wide, and the art measures 10.001 pt wide. With `basis`
 `page`, when a stroke that scales gives a line all of its measured width, a width of 0 leaves the stroke itself
-0.001 pt thick, and another width is the thickness it gets. A small width other than 0 with a stroke that scales also
-keeps the path long enough to scale back; that length grows with the distance of the art, before and after the edit,
-from the page's origin, where neighboring coordinates are farther apart.
+0.001 pt thick, and another width is the thickness it gets. With `proportional`, the stroke is scaled with the line, so
+a width of 0 leaves a vertical line 100 pt long with a 10 pt stroke 0.001 pt long and 0.0001 pt thick. A small width
+other than 0 with a stroke that scales also keeps the path long enough to scale back; that length grows with the
+distance of the art, before and after the edit, from the page's origin, where neighboring coordinates are farther apart.
 
 A positive size that would leave a side shorter than 0.000001 pt counts as 0. A size of 0 that changes no length adds
 no undo step, unless the request also copies or moves the art. Art aligned to the pixel grid snaps after it is
 sized, which keeps its straight edges at least 1 pt apart. Repeating a size of 0 for such art
 changes nothing once its preview margins that scale add less than 1 pt: it adds no undo step and gives no pixel
-alignment warning. A request with `copy`, `x`, `y` or an `origin` the art can still move toward, or one made during
-Global Edit, runs as an edit. A negative size turns the art over; with Use Preview Bounds, twice any fixed margins are
-added to its magnitude, so a width of -10 for art with a 10 pt stroke that does not scale draws it 30 pt wide. These
-lengths are VectorCraft's own.
+alignment warning. For such art, a request that gives `copy`, `x` or `y`, or an `origin` it can still move toward, runs
+as an edit, and so does one made during Global Edit. A negative size turns the art over; with Use Preview Bounds, twice
+any fixed margins are added to its magnitude, so a width of -10 for art with a 10 pt stroke that does not scale draws
+it 30 pt wide. These lengths are VectorCraft's own.
 
 A side with no length, such as the height of a horizontal line, has nothing to scale. A new length for it leaves the
-side as it is, and the reply has a `warning`, which the panels show in the status bar.
+side as it is, and the reply has a `warning`, which the panels show in the status bar. A preview of whole objects
+leaves the warning out unless `clampPreview` is false.
 
 ## Transform panel menu
 
