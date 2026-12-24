@@ -1866,6 +1866,24 @@ fn scissors_pref_on_nearest_search_counts_validations() {
     }
 }
 
+/// With Smart Guides and Snap to Pixel on, the search for the nearest cut gathers no guides for its
+/// candidates: only the hover itself gathers the art, once.
+#[test]
+fn scissors_nearest_search_on_whole_pixels_gathers_no_guides() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { highlight_nearest_scissors_cut: true, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+    crate::guides::DRAWING_GATHERS.with(|gathers| gathers.set(0));
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 250.0, 150.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(200.0, 150.0)) < 1e-6, "{marks:?}");
+    assert!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()) > 0, "the search validated a candidate");
+    assert_eq!(crate::guides::DRAWING_GATHERS.with(|gathers| gathers.get()), 1);
+}
+
 /// On a segment shorter than twice an end's hit region, the highlighted point is the
 /// click-eligible middle, not an offset that lands inside the other end's region.
 #[test]

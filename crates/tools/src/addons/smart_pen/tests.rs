@@ -43,6 +43,21 @@ fn smart_pen_labels_a_visible_direction_handle() {
     assert!(!label(&t, &c));
 }
 
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with.
+#[test]
+fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let mut t = SmartPenTool::default();
+    for kind in [PointerKind::Move, PointerKind::Down] {
+        t.pointer(&c, &ev(kind, 201.6, 100.1, NO));
+        let guides = t.snap.guides();
+        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"), "{kind:?}: {guides:?}");
+    }
+}
+
 fn ev(kind: PointerKind, x: f64, y: f64, m: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(m)
 }

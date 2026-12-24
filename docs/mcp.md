@@ -15889,7 +15889,8 @@ whose option is off snaps as it does with Snap to Pixel off. With Snap to Pixel 
 takes its place, the options do nothing. While an
 edit lands on whole pixels, Smart Guides, when they are on, show the lines and labels of what it lines up with there,
 and no Spacing Guides; the Pencil shows none. With `anchorPathLabels` on, a moved selection grabbed by a point that
-comes to another object's anchor, corner or center shows only that point's label. They do not pull an edit, except a
+comes to another object's anchor, corner or center shows only that point's label, and the Pen, Curvature, Smart Pen and
+Quick Pen tools label an anchor that a click would take instead of a whole pixel. They do not pull an edit, except a
 moved selection, which goes to the nearest whole pixels from where they pull it. A move that Shift constrains stays on
 its line, so on a diagonal its top-left can reach a whole pixel on one axis only.
 `{}` reads

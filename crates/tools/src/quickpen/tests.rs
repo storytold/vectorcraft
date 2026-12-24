@@ -533,6 +533,24 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     (d, id, t)
 }
 
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
+    let ends = [pt(300.0, 300.0), pt(400.0, 350.0)];
+    let (d, id, drawing) = drawing_line(ends[0], ends[1]);
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (mut t, active) in [(drawing, true), (QuickPenTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for end in ends {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, end.x + 1.6, end.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == end && text == "anchor"), "active {active}, {end:?}: {guides:?}");
+        }
+    }
+}
+
 /// The actions of a click at `at`. Its press must do nothing yet, and leave the tool waiting.
 fn click_on_end(t: &mut QuickPenTool, cx: &ToolContext, at: Point) -> Vec<Action> {
     assert!(t.pointer(cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "the press waits");

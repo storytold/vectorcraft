@@ -853,6 +853,12 @@ pub(super) fn visible(cx: &ToolContext) -> Option<Rect> {
     Some(Rect::from_points(s.at(0.0, 0.0), s.at(w, h)).union_pt(s.at(w, 0.0)).union_pt(s.at(0.0, h)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times drawing snaps have gathered the art (tests count gathers, not time).
+    pub(crate) static DRAWING_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DrawSnap {
     /// Whether the last hover or press still has the current targets, without gathering the art
     /// again. A caller caching the snapped point can use this before reusing it for a cursor.
@@ -1017,12 +1023,11 @@ impl DrawSnap {
     /// Replace the guides with one label `text` at `p`, for a point a tool placed by a rule of its
     /// own (an anchor or a path it found itself). The label uses the style of the targets the last
     /// snap gathered. No label shows when Smart Guides or Anchor/Path Labels are off (Snap to Point
-    /// alone gathers targets without labels), or when the last snap gathered no targets.
+    /// alone gathers targets without labels), or when the last snap gathered no targets, whether to
+    /// pull the point or to show what it lines up with on a whole pixel.
     pub(crate) fn label(&mut self, p: Point, text: &str) {
-        self.guides = match &self.targets {
-            Some((_, PointSnap { targets: Some((t, _)), .. })) => t.all.label(p, text).into_iter().collect(),
-            _ => vec![],
-        };
+        let targets = self.targets.as_ref().and_then(|(_, snap)| snap.targets.as_ref().map(|(t, _)| t).or(snap.pixels.as_ref()));
+        self.guides = targets.and_then(|t| t.all.label(p, text)).into_iter().collect();
     }
 
     /// Gather the targets for the art but `exclude` unless the last hover or press gathered them
@@ -1035,7 +1040,11 @@ impl DrawSnap {
     }
 
     fn gather(&mut self, cx: &ToolContext, key: SnapKey) {
-        let snap = PointSnap::new(cx, || Targets::for_drawing_in_view(cx.snap_art(), &key.exclude, visible(cx), key.snap_to_glyph, cx.hit_options()));
+        let snap = PointSnap::new(cx, || {
+            #[cfg(test)]
+            DRAWING_GATHERS.with(|gathers| gathers.set(gathers.get() + 1));
+            Targets::for_drawing_in_view(cx.snap_art(), &key.exclude, visible(cx), key.snap_to_glyph, cx.hit_options())
+        });
         self.targets = Some((Some(key), snap));
     }
 

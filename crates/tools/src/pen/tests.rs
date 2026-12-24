@@ -1772,6 +1772,26 @@ fn info_readout_follows_space_and_alt() {
     assert_eq!(t.readout(&cx), drag_readout(0.0, 70.0));
 }
 
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with, from the hover through the press: an end of the path being drawn, and
+/// while none is drawn also a middle anchor, which the click deletes.
+#[test]
+fn an_anchor_a_press_takes_is_labeled_with_snap_to_pixel() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(350.0, 350.0), Point::new(400.0, 250.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, at) in [(true, anchors[0]), (true, anchors[2]), (false, anchors[1])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+        }
+    }
+}
+
 /// A dropped press and switching tools clear the readout.
 #[test]
 fn info_readout_clears_on_a_dropped_press_and_deactivate() {
