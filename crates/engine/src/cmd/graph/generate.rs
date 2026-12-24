@@ -6,7 +6,9 @@ use super::labels::{
     recolour_text, runs, shadow_of,
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
-use super::series::{picks_legend_fill, series_marks, with_series_gradients, with_series_group_opacity, with_series_opacity};
+use super::series::{
+    SeriesStroke, picks_legend_fill, series_marks, series_stroke, with_series_gradients, with_series_group_opacity, with_series_opacity,
+};
 use super::{
     Arc, BezPath, Color, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, shapes,
 };
@@ -1055,6 +1057,14 @@ impl<'a> Plot<'a> {
         let g = self.g;
         if !g.drop_shadow || self.shadowed.len() > SHADOW_BUDGET {
             self.shadowed.clear();
+        }
+        // The caps, joins, miter limit and dashes each series keeps go on its marks and their shadows.
+        let kept: Vec<Option<SeriesStroke<'_>>> = (0..self.nser).map(|s| series_stroke(g, s)).collect();
+        let marks = self.series.iter_mut().enumerate().flat_map(|(s, items)| items.iter_mut().map(move |n| (s, n)));
+        for (s, n) in marks.chain(self.shadowed.iter_mut().map(|(s, n)| (*s, n))) {
+            if let Some(stroke) = nth(&kept, s) {
+                stroke.style(n);
+            }
         }
         let mut series: Vec<(usize, Vec<Arc<Node>>)> = std::mem::take(&mut self.series).into_iter().enumerate().collect();
         // First Column in Front: the first series drawn last in its layer, over the others.

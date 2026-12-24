@@ -10,8 +10,8 @@ use super::data::apply_data;
 use super::generate::{calculated_axes, children_bounds, generate};
 use super::series::{picked_series, reselect_series};
 use super::{
-    Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req, json,
-    named_id, number_or, switch_or, text_param,
+    Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Paint, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req,
+    json, named_id, number_or, switch_or, text_param,
 };
 
 /// An axis bound `p` gives for `key`: `None` when left out, `Some(None)` for null (calculated from the data), or the
@@ -378,6 +378,32 @@ fn query_type_options(spec: &GraphSpec, count: usize, picked: &[usize]) -> Value
     fields
 }
 
+/// Set aside the empty stroke each series of `spec` keeps when `stored` drew the series without lines and `spec` draws it
+/// with lines, so it has the line a new graph draws: the empty stroke says that its columns, areas or wedges have no
+/// outline. The series gets the empty stroke back when it is drawn without lines again and keeps no other stroke. A
+/// series drawn with lines before and after keeps its empty stroke, and so does one whose own line was given it and that
+/// was drawn without lines in between ([`vectorcraft_doc::SeriesPaint::no_line`]).
+fn draw_new_lines(stored: &GraphSpec, spec: &mut GraphSpec) {
+    let lines = |g: &GraphSpec, i: usize| matches!(g.series_kind(i), GraphKind::Line | GraphKind::Scatter | GraphKind::Radar);
+    let drawn: Vec<(bool, bool)> = (0..spec.series_paints.len()).map(|i| (lines(stored, i), lines(spec, i))).collect();
+    for (slot, drawn) in spec.series_paints.iter_mut().zip(drawn) {
+        let empty = slot.stroke.as_ref().is_some_and(Paint::is_none);
+        match drawn {
+            (false, true) if !std::mem::take(&mut slot.no_line) && empty => {
+                (slot.stroke, slot.stroke_width, slot.stroke_style, slot.stroke_unit_box) = (None, None, None, false);
+                slot.no_outline = true;
+            }
+            (true, false) => {
+                slot.no_line = empty;
+                if std::mem::take(&mut slot.no_outline) && slot.stroke.is_none() {
+                    slot.stroke = Some(Paint::None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graph.setType";
     let id = target(s, p, C)?;
@@ -456,6 +482,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
                 spec.series_kinds.pop();
             }
         }
+        draw_new_lines(&stored, &mut spec);
     }
     if let Some(v) = new_axis {
         let side = ValueAxisSide::parse(v).ok_or_else(|| bad(C, format!("unknown value axis `{v}` (left, right or both)")))?;

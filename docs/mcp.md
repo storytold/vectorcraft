@@ -2338,8 +2338,16 @@ to the box of the path it was stored from (a stroke's box is the path's bounds g
 of the series, the legend swatch included, takes it at the same place on its own box when the graph is drawn again, also
 after the data changes or the graph moves. The graph saves this as `fillUnitBox` and `strokeUnitBox` in its series
 paints. A gradient stored from a path with no width or no height is drawn at the place in the document where it was
-stored. So is a gradient a graph stored without these flags. The graph does not store a stroke's dashes, caps, joins,
-arrowheads, width profile or brush. On a graph label, given the label or something that holds it,
+stored. So is a gradient a graph stored without these flags. Every command here that stores a stroke's paint or weight
+stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
+The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
+series takes them when the graph is drawn again, except the outlines Draw Filled Lines draws around its bands. The graph
+does not store dashes of more than 64 lengths, or a stroke's alignment, arrowheads, width profile or brush. A stroke
+stored as none stays none until `graph.setType` changes the series from a type without lines to a line, scatter or radar
+graph: the series then has the 1 pt line a new graph of that type draws, and its stored paint has `noOutline`. A change
+back to a type without lines gives it the stroke of none again, unless a stroke was set on it in between. A line stored
+with a stroke of none stays without one through a type without lines (`noLine`). On a graph label, given the label or
+something that holds it,
 these commands, `paint.swap` and `paint.default` store what they change for every label of its kind: the label's object
 rows, as the `appearance.*` commands store them, and the fill, stroke, stroke weight, caps, joins, miter limit, dashes
 and stroke alignment of its characters when all of its characters show them alike. A gradient on the characters is

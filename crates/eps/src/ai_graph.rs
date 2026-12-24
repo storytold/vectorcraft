@@ -19,10 +19,10 @@ use kurbo::{PathSeg, Point};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, TickLength, ValueAxisSide,
+    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SeriesStrokeStyle, TickLength, ValueAxisSide,
 };
-use vectorcraft_effects::stroke;
 
+use crate::ai_ops::plain_stroke;
 use crate::ps;
 
 /// Most cells of a graph's table, its label row and column included.
@@ -254,7 +254,9 @@ fn settings_kept(g: &GraphSpec) -> bool {
         && g.right_series.is_empty()
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
-        && !(g.kind == GraphKind::Line && g.filled_lines && g.series_paints.iter().any(|p| band_outline(&p.stroke.clone().zip(p.stroke_width))))
+        && !(g.kind == GraphKind::Line
+            && g.filled_lines
+            && g.series_paints.iter().any(|p| p.stroke.as_ref().zip(p.stroke_width).is_some_and(|(s, w)| outlines_band(s, w))))
         && g.series_markers.iter().all(Option::is_none)
         && g.series_columns.iter().all(Option::is_none)
         && g.label_styles == LabelStyles::default()
@@ -298,11 +300,15 @@ fn as_drawn(n: &Node) -> bool {
         && !n.appearance.effects.iter().any(|e| e.visible)
 }
 
+/// The shown stroke of a series mark, as the graph keeps it for the series: its paint, weight, and
+/// caps, joins, miter limit and dashes (`None` for the default ones).
+pub(crate) type Line = (Paint, f64, Option<SeriesStrokeStyle>);
+
 /// The visible fill and line `p` is written with as one path object: a solid fill, and a solid
-/// plain line with its weight, each opaque, in Normal mode and without effects of its own. `None`
-/// when it has other paint, more than one of either, or isn't one path of one subpath.
-#[allow(clippy::type_complexity)]
-fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
+/// [`Line`] written as a stroke ([`plain_stroke`]) that a series holds ([`SeriesStrokeStyle::holds`]),
+/// each opaque, in Normal mode and without effects of its own. `None` when it has other paint, more
+/// than one of either, or isn't one path of one subpath.
+fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &p.kind else { return None };
     (path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() == 1).then_some(())?;
     let (mut fill, mut line) = (None, None);
@@ -320,7 +326,9 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
         plain.then_some(())?;
         match item {
             AppearanceItem::Fill(f) if fill.is_none() && line.is_none() => fill = Some(f.paint.clone()),
-            AppearanceItem::Stroke(s) if line.is_none() && stroke::is_plain(s) => line = Some((s.paint.clone(), s.width)),
+            AppearanceItem::Stroke(s) if line.is_none() && plain_stroke(s) && SeriesStrokeStyle::holds(s) => {
+                line = Some((s.paint.clone(), s.width, SeriesStrokeStyle::of(s)));
+            }
             _ => return None,
         }
     }
@@ -328,11 +336,11 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
 }
 
 /// The `Go` line of each series' group among `children`: a group whose series index is one of the
-/// `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike
-/// ([`plain_paint`]), every path filled unless the graph draws lines (`line`). With filled lines
-/// (`bands`), a filled path outlined as [`band_outline`] says is a band, any other filled path is a
-/// [`square`] marker or swatch, and the line of the paths that are not bands is the series' line,
-/// as the reader reads it. Its column is the
+/// `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike, caps,
+/// joins, miter limit and dashes included ([`plain_paint`]), every path filled unless the graph draws
+/// lines (`line`). With filled lines (`bands`), a filled path outlined as [`band_outline`] says,
+/// without dashes, is a band, any other filled path is a [`square`] marker or swatch, and the line of
+/// the paths that are not bands is the series' line, as the reader reads it. Its column is the
 /// table's: after the label column when there is one (`first_col`). `None` when a series has no
 /// such group.
 fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: usize, line: bool, bands: bool) -> Option<HashMap<NodeId, String>> {
@@ -350,8 +358,9 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
         for p in paths {
             as_drawn(p).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
-            if bands && fill.is_some() && band_outline(&outline) {
+            if bands && fill.is_some() && band_outline(outline.as_ref()) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
+                (!dashed(outline.as_ref())).then_some(())?;
             } else if bands && fill.is_some() && !square(p) {
                 return None;
             } else {
@@ -369,12 +378,20 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
     seen.iter().all(|s| *s).then_some(tags)
 }
 
-/// Whether `stroke`, a path's line and its weight, is the thin black outline Draw Filled Lines
-/// draws around a band, whatever the series' own line.
-pub(crate) fn band_outline(stroke: &Option<(Paint, f64)>) -> bool {
-    stroke
-        .as_ref()
-        .is_some_and(|(paint, width)| *width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3]))
+/// Whether `stroke`, a path's line, has the paint and weight of the thin black outline Draw Filled
+/// Lines draws around a band, whatever the series' own line.
+pub(crate) fn band_outline(stroke: Option<&Line>) -> bool {
+    stroke.is_some_and(|(paint, width, _)| outlines_band(paint, *width))
+}
+
+/// Whether `paint` at weight `width` is the outline of a band ([`band_outline`]).
+fn outlines_band(paint: &Paint, width: f64) -> bool {
+    width == FILLED_LINE_OUTLINE_WIDTH && paint.color().is_some_and(|c| c.to_rgb_uncalibrated() == [0.0; 3])
+}
+
+/// Whether `stroke` has dashes. The graph draws a band's outline ([`band_outline`]) without them.
+pub(crate) fn dashed(stroke: Option<&Line>) -> bool {
+    stroke.is_some_and(|(.., style)| style.as_ref().is_some_and(|s| s.dash.is_some()))
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
@@ -730,6 +747,36 @@ mod tests {
         assert!(records(&sized(MAX_GRAPH_CATEGORIES + 1, 1), Affine::IDENTITY).is_none());
         assert!(records(&sized(1, MAX_GRAPH_SERIES), Affine::IDENTITY).is_some_and(|r| r.tags.len() == MAX_GRAPH_SERIES));
         assert!(records(&sized(1, MAX_GRAPH_SERIES + 1), Affine::IDENTITY).is_none());
+    }
+
+    /// A graph whose first series has marks stroked alike is written with its records, dashes the
+    /// writers shorten to a list of six lengths at most included. Marks with other caps have no one
+    /// stroke, and longer dashes are written as filled outlines, which no series is read back from.
+    #[test]
+    fn series_with_one_plain_stroke_are_written() {
+        use vectorcraft_doc::{Dash, LineCap, StrokeLayer};
+        let written = |strokes: &[StrokeLayer]| {
+            let mut n = sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), sample::spec(GraphKind::Column));
+            let series = std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[1]);
+            let marks = series.children_mut().unwrap();
+            assert_eq!(marks.len(), 3);
+            for (mark, stroke) in marks.iter_mut().zip(strokes.iter().cycle()) {
+                let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::gray(0.5)), Paint::None, 0.0);
+                ap.items.retain(AppearanceItem::is_fill);
+                ap.items.push(AppearanceItem::Stroke(stroke.clone()));
+                std::sync::Arc::make_mut(mark).appearance = ap.into();
+            }
+            records(&n, Affine::IDENTITY).is_some()
+        };
+        let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let dashed = |pattern: Vec<f64>| StrokeLayer { dash: Some(Dash { pattern, offset: 0.0, align_corners: false }), ..plain.clone() };
+        let round = StrokeLayer { cap: LineCap::Round, ..plain.clone() };
+        assert!(written(std::slice::from_ref(&round)), "round caps");
+        assert!(!written(&[plain.clone(), round]), "butt and round caps");
+        assert!(!written(&[plain.clone(), dashed(vec![6.0, 3.0])]), "solid and dashed");
+        assert!(written(&[dashed(vec![6.0, 3.0])]), "a dash and a gap");
+        assert!(written(&[dashed([6.0, 3.0].repeat(4))]), "a dash and a gap four times over");
+        assert!(!written(&[dashed((1..=8).map(f64::from).collect())]), "eight lengths");
     }
 
     /// Tick-mark counts of 0, which mean one tick mark as 1 does, are written as 1, the count the

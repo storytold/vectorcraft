@@ -7,7 +7,7 @@
 //! record has the shape and values appendix A gives and the model holds each setting, the table
 //! has data, the art draws the plot's left and bottom edges, and each series' group is tagged, is
 //! one of the graph's own groups and paints its paths with one fill and one stroke, which the
-//! graph keeps as the series' paint.
+//! graph keeps as the series' paint, with the stroke's weight, caps, joins, miter limit and dashes.
 //! Any other graph stays plain art, with a note.
 
 use std::collections::{HashMap, HashSet};
@@ -16,13 +16,13 @@ use std::sync::Arc;
 use kurbo::{PathSeg, Point};
 use vectorcraft_doc::{
     Appearance, DEFAULT_FILLED_LINE_WIDTH, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, SeriesPaint,
-    TickLength,
+    SeriesStrokeStyle, TickLength,
 };
 
 use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
-use crate::ai_graph::{band_outline, square};
+use crate::ai_graph::{Line, band_outline, dashed, square};
 
 /// Most cells of a graph's table, its label row and column included.
 const MAX_CELLS: usize = 2_600_000;
@@ -458,10 +458,11 @@ fn tags_groups(n: &Node, tags: &HashMap<NodeId, u32>) -> bool {
     found == tags.len()
 }
 
-/// The paint of the shown fill (`fill`) or stroke of `p`, with a stroke's weight; `None` when it
-/// has none. `Err` when it has more than one, or that fill or stroke has an opacity, a blend mode
-/// or effects of its own, which a series' paint doesn't hold.
-fn shown(p: &Node, fill: bool) -> Result<Option<(Paint, f64)>, ()> {
+/// The paint of the shown fill (`fill`) or stroke of `p`, with a stroke's weight, caps, joins, miter
+/// limit and dashes; `None` when it has none. `Err` when it has more than one, or that fill or stroke
+/// has an opacity, a blend mode, effects, or stroke settings of its own that a series' paint doesn't
+/// hold ([`SeriesStrokeStyle::holds`]).
+fn shown(p: &Node, fill: bool) -> Result<Option<Line>, ()> {
     let mut items = p.appearance.items.iter().filter(|it| it.is_fill() == fill && it.visible());
     let Some(item) = items.next() else { return Ok(None) };
     if items.next().is_some() || item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
@@ -470,11 +471,12 @@ fn shown(p: &Node, fill: bool) -> Result<Option<(Paint, f64)>, ()> {
     if item.paint().is_none() {
         return Ok(None);
     }
-    let width = match item {
-        AppearanceItem::Stroke(s) => s.width,
-        AppearanceItem::Fill(_) => 0.0,
+    let (width, style) = match item {
+        AppearanceItem::Stroke(s) if !SeriesStrokeStyle::holds(s) => return Err(()),
+        AppearanceItem::Stroke(s) => (s.width, SeriesStrokeStyle::of(s)),
+        AppearanceItem::Fill(_) => (0.0, None),
     };
-    Ok(Some((item.paint().clone(), width)))
+    Ok(Some((item.paint().clone(), width, style)))
 }
 
 /// Whether `n` is shown, fully opaque, in Normal mode, not isolated and without an opacity mask:
@@ -484,15 +486,15 @@ fn as_drawn(n: &Node) -> bool {
 }
 
 /// Each series' fill and stroke, read from its group (`tags`), which holds paths only, one at
-/// least: the paths with a fill share it, and every path has the same stroke or none. Only a line
-/// graph (`line`) has paths without a fill: its lines. With filled lines (`bands`), a filled path
-/// outlined as [`band_outline`] says is a band or a mark drawn like one and gives no stroke; any
-/// other filled path but a [`square`] marker or legend swatch is a band outlined otherwise. The
-/// other paths give the series' stroke, and without them the series has none. A series with a band
-/// and no stroke on its other paths keeps no stroke at all, so with filled lines turned off its thin
-/// line is drawn in the series color at 1 pt, as for a graph drawn here. `None` when they
-/// differ, a band has another outline, or the group, its own appearance or a path is drawn
-/// otherwise than [`as_drawn`].
+/// least: the paths with a fill share it, and every path has the same stroke, caps, joins, miter limit
+/// and dashes included, or none. Only a line graph (`line`) has paths without a fill: its lines. With
+/// filled lines (`bands`), a filled path outlined as [`band_outline`] says is a band or a mark drawn like
+/// one and gives no stroke; any other filled path but a [`square`] marker or legend swatch is a band
+/// outlined otherwise. The other paths give the series' stroke, and without them the series has none.
+/// In a line graph, a series with a band and no stroke on its other paths, or of filled marks alone
+/// without a stroke, keeps no stroke at all, so when the graph draws thin lines, its line has the
+/// series color at 1 pt, as for a graph drawn here. `None` when they differ, a band has another
+/// outline or dashes, or the group, its own appearance or a path is drawn otherwise than [`as_drawn`].
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -505,8 +507,10 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
             as_drawn(p).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
-            if bands && filled.is_some() && band_outline(&outline) {
-                // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands.
+            if bands && filled.is_some() && band_outline(outline.as_ref()) {
+                // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands, and
+                // draws their outline again without dashes.
+                (!dashed(outline.as_ref())).then_some(())?;
                 banded = true;
             } else if bands && filled.is_some() && !square(p) {
                 // A band outlined otherwise: the graph draws it again with the thin black outline only.
@@ -516,16 +520,18 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
             }
             fills.extend(filled);
         }
-        let fill = fills.first().map(|(paint, _)| paint.clone());
-        fills.iter().all(|(paint, _)| Some(paint) == fill.as_ref()).then_some(())?;
-        (line || fills.len() == paths.len()).then_some(())?;
+        let fill = fills.first().map(|(paint, ..)| paint.clone());
+        fills.iter().all(|(paint, ..)| Some(paint) == fill.as_ref()).then_some(())?;
+        // Every mark is filled: a line graph's series shows no line.
+        let marks_only = fills.len() == paths.len();
+        (line || marks_only).then_some(())?;
         let stroke = strokes.first().cloned().flatten();
         strokes.iter().all(|s| *s == stroke).then_some(())?;
         slot.fill = fill;
-        (slot.stroke, slot.stroke_width) = match stroke {
-            Some((paint, width)) => (Some(paint), Some(width)),
-            None if banded => (None, None),
-            None => (Some(Paint::None), None),
+        (slot.stroke, slot.stroke_width, slot.stroke_style) = match stroke {
+            Some((paint, width, style)) => (Some(paint), Some(width), style),
+            None if banded || (line && marks_only) => (None, None, None),
+            None => (Some(Paint::None), None, None),
         };
     }
     Some(paints)
@@ -679,7 +685,7 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH;
+    use vectorcraft_doc::{Dash, FILLED_LINE_OUTLINE_WIDTH, LineCap, LineJoin, StrokeLayer};
 
     /// A graph's art: one series group (id 2) holding one mark painted `ap`, the group changed by
     /// `group`.
@@ -750,6 +756,73 @@ mod tests {
     /// A red mark stroked 2 pt in `paint`.
     fn stroked_like(paint: &Paint) -> Appearance {
         Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), paint.clone(), 2.0)
+    }
+
+    /// A graph's art: one series group (id 2) holding a mark for each of `strokes`, a red 5 pt square with that stroke or
+    /// none.
+    fn stroked_marks(strokes: &[Option<StrokeLayer>]) -> Node {
+        let marks = (3u32..).zip(strokes).map(|(id, stroke)| {
+            let mut ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            ap.items.retain(AppearanceItem::is_fill);
+            ap.items.extend(stroke.clone().map(AppearanceItem::Stroke));
+            Arc::new(Node::path(NodeId(u64::from(id)), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), ap))
+        });
+        Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), marks.collect()))])
+    }
+
+    /// A series keeps the caps, joins, miter limit and dashes its marks share. Marks that differ in one of them have no
+    /// one stroke, and a series doesn't keep a stroke inside its path.
+    #[test]
+    fn a_series_keeps_the_caps_joins_miter_limit_and_dashes_its_marks_share() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let plain = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+        let dash = Some(Dash { pattern: vec![6.0, 3.0], offset: 1.0, align_corners: false });
+        let look = StrokeLayer { cap: LineCap::Round, join: LineJoin::Bevel, miter_limit: 4.0, dash: dash.clone(), ..plain.clone() };
+        let kept = |strokes: &[&StrokeLayer]| {
+            let strokes: Vec<_> = strokes.iter().map(|s| Some((*s).clone())).collect();
+            series_paints(&stroked_marks(&strokes), &tags, false, false).map(|k| k[0].clone())
+        };
+        let slot = kept(&[&look, &look]).expect("marks stroked alike");
+        assert_eq!((slot.stroke.as_ref(), slot.stroke_width), (Some(&plain.paint), Some(2.0)));
+        assert_eq!(slot.stroke_style, Some(SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Bevel, miter_limit: 4.0, dash: dash.clone() }));
+        assert_eq!(kept(&[&plain, &plain]).expect("plain marks").stroke_style, None, "the default style is not stored");
+        for (what, other) in [
+            ("caps", StrokeLayer { cap: LineCap::Butt, ..look.clone() }),
+            ("joins", StrokeLayer { join: LineJoin::Round, ..look.clone() }),
+            ("miter limit", StrokeLayer { miter_limit: 5.0, ..look.clone() }),
+            ("dashes", StrokeLayer { dash: None, ..look.clone() }),
+        ] {
+            assert!(kept(&[&look, &other]).is_none(), "marks with other {what}");
+        }
+        let inside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..plain.clone() };
+        assert!(kept(&[&inside, &inside]).is_none(), "a stroke inside its path");
+        for (count, held) in [(64, true), (65, false)] {
+            let dashed = StrokeLayer { dash: Some(Dash { pattern: vec![1.0; count], offset: 0.0, align_corners: false }), ..plain.clone() };
+            assert_eq!(kept(&[&dashed, &dashed]).is_some(), held, "dashes of {count} lengths");
+        }
+    }
+
+    /// Marks without a stroke keep an empty stroke in a graph without lines, whose own outline would show otherwise. In a
+    /// line graph, a series of such marks alone keeps no stroke, so its line is the graph's own.
+    #[test]
+    fn a_line_graph_series_of_unstroked_marks_keeps_no_stroke() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let marks = stroked_marks(&[None, None]);
+        let columns = series_paints(&marks, &tags, false, false).expect("columns");
+        assert_eq!((columns[0].stroke.as_ref(), columns[0].stroke_width), (Some(&Paint::None), None));
+        let line = series_paints(&marks, &tags, true, false).expect("a line graph's markers");
+        assert_eq!((line[0].stroke.as_ref(), line[0].stroke_width), (None, None));
+        assert!(line[0].fill.is_some());
+    }
+
+    /// A band whose outline is dashed would be drawn again without its dashes, so the series is not kept.
+    #[test]
+    fn a_filled_line_band_with_a_dashed_outline_has_no_series_paint() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let outline = StrokeLayer::new(Paint::solid(Color::BLACK), FILLED_LINE_OUTLINE_WIDTH);
+        assert!(series_paints(&stroked_marks(&[Some(outline.clone())]), &tags, true, true).is_some(), "a solid outline");
+        let dash = Some(Dash { pattern: vec![1.0], offset: 0.0, align_corners: false });
+        assert!(series_paints(&stroked_marks(&[Some(StrokeLayer { dash, ..outline })]), &tags, true, true).is_none(), "a dashed outline");
     }
 
     /// A series group that is hidden, see-through or in another blending mode is not drawn again so.
