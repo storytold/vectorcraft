@@ -816,7 +816,8 @@ impl<'a> Reader<'a> {
         let read = (self.brush_drafts.len(), self.brush_art_sections);
         if self.brushes_kept.read != read {
             brush::note_art(&self.brush_drafts, &self.brush_art, &mut self.brushes_kept.art);
-            self.brushes_kept.kept = brush::kept_noted(&self.brush_drafts, &self.brushes_kept.art);
+            self.brushes_kept.kept = brush::kept_noted(&self.brush_drafts, &self.brushes_kept.taken, &self.brushes_kept.art);
+            self.brushes_kept.taken.resize_with(self.brush_drafts.len(), Default::default);
             self.brushes_kept.read = read;
         }
     }
@@ -917,6 +918,7 @@ impl<'a> Reader<'a> {
             v7_patterns: &self.v7_patterns,
             brushes: &self.brush_drafts,
             kept: &self.brushes_kept.kept,
+            taken: &self.brushes_kept.taken,
             sections: &self.brush_art,
             art: &self.brushes_kept.art,
             arrowheads: &self.arrowheads,
@@ -962,7 +964,7 @@ impl<'a> Reader<'a> {
                 alike.then_some(ap)
             }
             Some(ap) if centered || aligns_dashes(&ap) => {
-                let varied = if centered { varied_stroke(object, &ap) } else { None };
+                let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let alike = self.dash_checks > 0 && varied.is_some() == centered && {
                     self.dash_checks -= 1;
                     #[cfg(test)]
@@ -987,7 +989,7 @@ impl<'a> Reader<'a> {
             other => other,
         };
         if let Some(appearance) = appearance {
-            paints.take_art(read);
+            paints.take_brushes(read);
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
@@ -1242,6 +1244,8 @@ struct StylePaints<'a> {
     brushes: &'a [super::super::brush::BrushDraft],
     /// Which of [`Self::brushes`] are kept as brushes ([`super::super::brush::kept`]).
     kept: &'a [bool],
+    /// Which of them an object has opened with ([`Self::take_brushes`]).
+    taken: &'a [std::cell::Cell<bool>],
     /// The brushes' art, by section name ([`Reader::brush_art`]).
     sections: &'a HashMap<String, Node>,
     /// What is worked out about [`Self::sections`] ([`super::super::brush::note_art`]).
@@ -1262,13 +1266,16 @@ impl StylePaints<'_> {
         kept_brush(self.brushes, self.kept, name)
     }
 
-    /// Note that an object opens with style `st`, on the art of the Art brush its stroke has
-    /// ([`super::super::brush::BrushArt::take`]).
-    fn take_art(&self, st: Option<&crate::import::ai::style::ArtStyle>) {
+    /// Note that an object opens with style `st`, on the brush its stroke has ([`Self::taken`]) and on
+    /// the art of an Art brush ([`super::super::brush::BrushArt::take`]).
+    fn take_brushes(&self, st: Option<&crate::import::ai::style::ArtStyle>) {
         use crate::import::ai::brush::DraftKind;
         for item in st.into_iter().flat_map(|st| &st.items) {
-            if let crate::import::ai::style::StyleItem::Stroke { brush: Some((name, _)), .. } = item
-                && let Some(DraftKind::Art { art, .. }) = self.brush(name).map(|d| &d.kind)
+            let crate::import::ai::style::StyleItem::Stroke { brush: Some((name, _)), .. } = item else { continue };
+            let mut brushes = self.brushes.iter().zip(self.kept).zip(self.taken);
+            let Some(((draft, _), taken)) = brushes.find(|((d, kept), _)| **kept && d.name == *name) else { continue };
+            taken.set(true);
+            if let DraftKind::Art { art, .. } = &draft.kind
                 && let Some(art) = self.art.get(art)
             {
                 art.take();
@@ -2554,6 +2561,7 @@ mod tests {
             v7_patterns: &v7_patterns,
             brushes: &brushes,
             kept: &[true],
+            taken: &[],
             sections: &HashMap::new(),
             art: &HashMap::new(),
             arrowheads: &HashMap::new(),
@@ -2601,6 +2609,7 @@ mod tests {
             v7_patterns: &v7_patterns,
             brushes: &[],
             kept: &[],
+            taken: &[],
             sections: &HashMap::new(),
             art: &HashMap::new(),
             arrowheads: &HashMap::new(),

@@ -538,6 +538,8 @@ struct BrushesKept {
     read: (usize, usize),
     /// Which of [`Reader::brush_drafts`] are kept as brushes.
     kept: Vec<bool>,
+    /// Which of them an object has opened with: these stay kept, whatever is read after.
+    taken: Vec<std::cell::Cell<bool>>,
     /// What is worked out about the sections of [`Reader::brush_art`] that brushes use, by name, each
     /// once ([`super::brush::note_art`]): a section that replaces another takes the other's out.
     art: HashMap<String, super::brush::BrushArt>,

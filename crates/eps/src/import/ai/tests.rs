@@ -14849,6 +14849,31 @@ fn brush_art_kept_from_a_section_defined_again_replaces_no_other_art() {
     assert_eq!(fills("Ribbon", &body), grays.map(gray));
 }
 
+/// A brush that a path opened with stays in the panel under its name when the art of a brush of the
+/// same name before it is read later, and the paths after that art open with it too: an Art brush, and
+/// a Calligraphic brush behind a Scatter one.
+#[test]
+fn a_brush_a_path_opened_with_keeps_its_name_from_a_brush_whose_art_comes_later() {
+    use vectorcraft_brush::BrushKind;
+    let late = lopsided_art("Late art");
+    let read = |before: &str, setup: &str, path: &str| {
+        let r = read_ok(&format!("{before}{setup}{}", layer(&format!("{path}{late}{path}"))));
+        let a = art(&r.doc);
+        assert_eq!(a.iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect::<Vec<_>>(), [true, true], "{before}: {a:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("left out of the Brushes panel (1)")), "{before}: {:?}", r.warnings);
+        vectorcraft_brush::library(&r.doc)
+    };
+    let before = plugin_object(ART_BRUSH, "Ribbon", &RIBBON.replace("Ribbon art", "Late art"));
+    let def = format!("{}{}", brush_art("Ribbon art", 4.0), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let lib = read(&before, &format!("{def}{}", art_style("Ribbon", 1.0, &STRETCHED, "")), &brushed_path());
+    let BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert_eq!(ribbon.art.geometric_bounds().map(|b| b.width()), Some(4.0), "not the late art, 40 wide");
+    let before = plugin_object(SCATTER, "Six D", &SPRAY.replace("Dot art", "Late art"));
+    let style = brushed_style("Six D", 0.5, SIX_D_SETTINGS, [2, 5, 6], 0);
+    let lib = read(&before, &format!("{}{style}", plugin_object(CALLIGRAPHIC, "Six D", SIX_D)), &brushed_path());
+    assert!(matches!(brush_named(&lib, "Six D"), BrushKind::Calligraphic(_)), "{lib:?}");
+}
+
 /// A path like [`styled_square`]'s in the style `Stacked`, whose drawn look is black.
 fn stacked_block() -> String {
     let own = rect_path(0.0, 0.0, 2.0, 4.0).replace('\n', "\n%_");

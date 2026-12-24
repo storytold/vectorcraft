@@ -1387,16 +1387,40 @@ mod tests {
             kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
         };
         let drafts: Vec<_> = (0..5).map(draft).collect();
-        let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &reader.brush_art, None, 3 * nodes);
+        let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &[], &reader.brush_art, None, 3 * nodes);
         assert_eq!((kept.len(), left_out), (3, 2));
-        let (kept, left_out) = brush::finish_brushes_within(drafts, &reader.brush_art, None, 5 * nodes);
+        let (kept, left_out) = brush::finish_brushes_within(drafts, &[], &reader.brush_art, None, 5 * nodes);
         assert_eq!((kept.len(), left_out), (5, 0));
         // A second brush of the same name is left out without using the budget.
         let mut repeated: Vec<_> = (0..2).map(draft).collect();
         repeated.insert(1, draft(0));
-        assert_eq!(brush::kept_brushes(&repeated, &reader.brush_art, 2 * nodes), [true, false, true]);
-        let (kept, left_out) = brush::finish_brushes_within(repeated, &reader.brush_art, None, 2 * nodes);
+        assert_eq!(brush::kept_brushes(&repeated, &[], &reader.brush_art, 2 * nodes), [true, false, true]);
+        let (kept, left_out) = brush::finish_brushes_within(repeated, &[], &reader.brush_art, None, 2 * nodes);
         assert_eq!((kept.len(), left_out), (2, 1));
+    }
+
+    /// A brush that an object opened with keeps its room in the budget when the art of a brush before it
+    /// is defined again with more points.
+    #[test]
+    fn a_taken_brush_keeps_its_room_in_the_budget_of_copied_nodes() {
+        let mut reader = Reader::new(b"");
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        reader.define_brush_art(b"(B)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        let weight = |reader: &Reader<'_>, name: &str| reader.brush_art.get(name).map(brush::art_weight).unwrap_or_default();
+        let budget = 2 * weight(&reader, "A");
+        let draft = |name: &str| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: name.to_string(), settings: None },
+        };
+        let drafts = vec![draft("A"), draft("B")];
+        let taken = [false, true].map(std::cell::Cell::new);
+        assert_eq!(brush::kept_brushes(&drafts, &taken, &reader.brush_art, budget), [true, true]);
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 2 L\n4 4 L\nf\n");
+        assert!(weight(&reader, "A") > weight(&reader, "B") && weight(&reader, "A") <= budget);
+        assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, budget), [true, false]);
+        assert_eq!(brush::kept_brushes(&drafts, &taken, &reader.brush_art, budget), [false, true]);
+        let (kept, left_out) = brush::finish_brushes_within(drafts, &taken, &reader.brush_art, None, budget);
+        assert_eq!((kept.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), left_out), (vec!["B"], 1));
     }
 
     #[test]

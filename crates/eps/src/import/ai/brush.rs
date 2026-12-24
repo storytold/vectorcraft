@@ -976,9 +976,15 @@ fn turn_unlinked_masks(n: &mut Node) {
 /// `order` (brushes it doesn't list after those it does, in the order of their objects), each
 /// kept within its ranges → the brushes and how many were left out: those whose art isn't read,
 /// pattern brushes (which slot holds which tile isn't known), a second brush of the same name, and
-/// brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`].
-pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node>, order: Option<&[(Tool, String)]>) -> (Vec<Brush>, usize) {
-    finish_brushes_within(drafts, art, order, MAX_BRUSH_ART_NODES)
+/// brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`]. `taken`: which of `drafts` objects
+/// opened with, which are kept before the others ([`kept_weighed`]).
+pub(super) fn finish_brushes(
+    drafts: Vec<BrushDraft>,
+    taken: &[Cell<bool>],
+    art: &HashMap<String, Node>,
+    order: Option<&[(Tool, String)]>,
+) -> (Vec<Brush>, usize) {
+    finish_brushes_within(drafts, taken, art, order, MAX_BRUSH_ART_NODES)
 }
 
 /// What copying `art` costs: its nodes, the art of their opacity masks, and what each node holds that
@@ -1046,33 +1052,42 @@ fn held(n: &Node) -> usize {
     kind.saturating_add(tags).saturating_add(graph)
 }
 
-/// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.
+/// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art, before
+/// an object opens with one.
 pub(super) fn kept(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> Vec<bool> {
-    kept_brushes(drafts, art, MAX_BRUSH_ART_NODES)
+    kept_brushes(drafts, &[], art, MAX_BRUSH_ART_NODES)
 }
 
-/// [`kept`], from what [`note_art`] worked out about the art sections.
-pub(super) fn kept_noted(drafts: &[BrushDraft], art: &HashMap<String, BrushArt>) -> Vec<bool> {
-    kept_weighed(drafts, |name| art.get(name).map(|a| a.weight), MAX_BRUSH_ART_NODES)
+/// [`kept`], from what [`note_art`] worked out about the art sections, once objects have opened with
+/// the brushes `taken` ([`kept_weighed`]).
+pub(super) fn kept_noted(drafts: &[BrushDraft], taken: &[Cell<bool>], art: &HashMap<String, BrushArt>) -> Vec<bool> {
+    kept_weighed(drafts, taken, |name| art.get(name).map(|a| a.weight), MAX_BRUSH_ART_NODES)
 }
 
 /// Which of `drafts` become brushes, with at most `budget` of [`art_weight`] copied into them.
-pub(super) fn kept_brushes(drafts: &[BrushDraft], art: &HashMap<String, Node>, budget: usize) -> Vec<bool> {
+/// `taken`: as [`kept_weighed`] takes it.
+pub(super) fn kept_brushes(drafts: &[BrushDraft], taken: &[Cell<bool>], art: &HashMap<String, Node>, budget: usize) -> Vec<bool> {
     let mut weights: HashMap<&str, usize> = HashMap::new();
     let weigh = |name: &str| art.get_key_value(name).map(|(key, a)| *weights.entry(key.as_str()).or_insert_with(|| art_weight(a)));
-    kept_weighed(drafts, weigh, budget)
+    kept_weighed(drafts, taken, weigh, budget)
 }
 
 /// Which of `drafts` become brushes, with at most `budget` of the weights `weigh` gives art sections
 /// by name (`None` for art that isn't read) copied into them: not a pattern brush, a brush whose art
-/// isn't read, a brush whose art would go past `budget`, or a brush named as one kept before it.
-fn kept_weighed(drafts: &[BrushDraft], mut weigh: impl FnMut(&str) -> Option<usize>, budget: usize) -> Vec<bool> {
+/// isn't read, a brush whose art would go past `budget`, or a brush named as one kept before it. The
+/// brushes `taken` (by index, none past its end), which objects opened with, come first, then the
+/// others in their order: art read later for a brush before a taken one takes neither its name nor
+/// its room.
+fn kept_weighed(drafts: &[BrushDraft], taken: &[Cell<bool>], mut weigh: impl FnMut(&str) -> Option<usize>, budget: usize) -> Vec<bool> {
     let mut copied = 0usize;
     let mut names: HashSet<&str> = HashSet::new();
-    drafts
-        .iter()
-        .map(|d| {
-            let fits = match &d.kind {
+    let mut kept = vec![false; drafts.len()];
+    for first in [true, false] {
+        for (i, (d, kept)) in drafts.iter().zip(&mut kept).enumerate() {
+            if taken.get(i).is_some_and(Cell::get) != first {
+                continue;
+            }
+            *kept = match &d.kind {
                 _ if names.contains(d.name.as_str()) => false,
                 DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => true,
                 DraftKind::Pattern { .. } => false,
@@ -1085,12 +1100,12 @@ fn kept_weighed(drafts: &[BrushDraft], mut weigh: impl FnMut(&str) -> Option<usi
                     fits
                 }),
             };
-            if fits {
+            if *kept {
                 names.insert(&d.name);
             }
-            fits
-        })
-        .collect()
+        }
+    }
+    kept
 }
 
 /// The brush of draft `d`, a copy of its art from the sections `art` (by name), kept within its
@@ -1131,11 +1146,12 @@ fn finished(d: BrushDraft, art: &HashMap<String, Node>) -> Option<Brush> {
 /// that uses a section holds its own copy): a brush whose art would go past it is left out.
 pub(super) fn finish_brushes_within(
     drafts: Vec<BrushDraft>,
+    taken: &[Cell<bool>],
     art: &HashMap<String, Node>,
     order: Option<&[(Tool, String)]>,
     budget: usize,
 ) -> (Vec<Brush>, usize) {
-    let kept = kept_brushes(&drafts, art, budget);
+    let kept = kept_brushes(&drafts, taken, art, budget);
     let mut left_out = 0;
     let mut made: Vec<Option<(Tool, Brush)>> = vec![];
     for (d, kept) in drafts.into_iter().zip(kept) {
@@ -1277,7 +1293,7 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
     let drafts = [draft];
     let mut art = HashMap::new();
     note_art(&drafts, &sections, &mut art);
-    let live = kept_noted(&drafts, &art).first().copied().unwrap_or(false)
+    let live = kept_noted(&drafts, &[], &art).first().copied().unwrap_or(false)
         && match &drafts[0].kind {
             DraftKind::Calligraphic(_) => true,
             DraftKind::Art { settings: Some(s), art: name, .. } => {
@@ -1287,7 +1303,7 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
             _ => false,
         };
     let [draft] = drafts;
-    let (mut brushes, _) = finish_brushes(vec![draft], &sections, None);
+    let (mut brushes, _) = finish_brushes(vec![draft], &[], &sections, None);
     Some(BrushRead { brush: brushes.pop()?, live })
 }
 
@@ -1355,7 +1371,7 @@ impl BrushesRead {
         let mut art = HashMap::new();
         note_art(&drafts, &sections, &mut art);
         let mut by_name = HashMap::new();
-        for (i, (d, k)) in drafts.iter().zip(kept_noted(&drafts, &art)).enumerate() {
+        for (i, (d, k)) in drafts.iter().zip(kept_noted(&drafts, &[], &art)).enumerate() {
             if k {
                 by_name.entry(d.name.clone()).or_insert(i);
             }
