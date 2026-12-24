@@ -285,7 +285,10 @@ without anti-aliasing), before and after: Black and White Logo misses 2,786 true
 25,647 false ones (was 25,635) and 158,124 anchors (was 159,073); the median root mean square
 difference from the drawn art is 3.97% (was 4.04%). Silhouettes misses 9,392 (was 10,717) and Sketched Art 4,800 (was 6,388). Default's median share of
 wrong pixels rises from 0.180% to 0.182%. Traces take about 2% longer. The color and gray modes do not change.
-Two gentle corners less than about 10 px apart stay round. Rough scans and enlarged pictures change little.
+Two gentle corners stay round when they are closer than the length of edge checked on each side: about
+10 px, or at Paths 50 about 8 px for each 1,000 px of the image's longer side where that is more, and
+twice that at Paths 0. A bend whose curve is about 3 px long or less (a radius of about 4 px for a turn of
+40°) can become a sharp corner, less than 1 px outside the bend. Rough scans and enlarged pictures change little.
 Tests: `fit::sharp_corner_tests` and `logo::sharp::tests`.
 
 ## High Fidelity Photo in Full Tone
