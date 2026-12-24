@@ -6344,6 +6344,35 @@ fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_document
     }
 }
 
+/// A pattern whose tile holds a graph drawn with another design of the same name is another
+/// library item, also when the item the library has holds no thumbnail to tell them apart.
+#[test]
+fn a_pattern_with_a_graph_of_another_design_is_another_library_item() {
+    let charts = |save: &dyn Fn(&mut Session)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save(&mut s);
+        let id = graph(&mut s, "column");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+        s
+    };
+    let mut coin = charts(&save_coin_design);
+    let add = json!({"kind": "fillPattern", "swatch": "Charts"});
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], false);
+    let mut lib = coin.libraries.all()[0].1.clone();
+    lib.patterns[0].thumbnail.clear();
+    let lib = json!({"data": serde_json::to_string(&lib).unwrap()});
+    coin.execute("library.import", &lib).unwrap();
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], true, "the same design");
+    let mut other = charts(&|s| save_design(s, "Coin"));
+    other.execute("library.import", &lib).unwrap();
+    assert_eq!(other.execute("library.add", &add).unwrap()["existing"], false, "another design");
+}
+
 #[test]
 fn a_design_brought_in_from_a_library_redraws_the_graphs_in_symbols_that_name_it() {
     let mut s = Session::new();

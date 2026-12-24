@@ -117,9 +117,11 @@ impl Parts {
                 _ => {}
             }
         }
+        // A stroke with a width profile is part of the head: the sample is the plain line.
         if top
             && !filled
             && let [line] = strokes.as_slice()
+            && line.profile.is_none()
             && let Some(sample) = sample_line(path)
         {
             // The sample is 1 pt, the weight of a head at one unit; another weight (art stored

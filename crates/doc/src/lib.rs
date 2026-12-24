@@ -33,6 +33,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -103,7 +104,7 @@ mod symbols;
 pub use symbols::SymbolBoxes;
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
-pub use symbols::symbols_read;
+pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 pub mod trace;
 pub mod twist;
@@ -563,6 +564,10 @@ pub struct Document {
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// For the document of a placed file's read that leaves out template sublayers: the document
+    /// and art with them ([`Document::keep_editable_read`]), never saved.
+    #[serde(skip)]
+    editable_read: Option<placed_document::EditableRead>,
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,

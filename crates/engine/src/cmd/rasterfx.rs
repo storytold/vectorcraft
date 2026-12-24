@@ -163,7 +163,15 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height). With
 /// `shadows_only`, only the shadows and outer glows below their art
 /// ([`RenderOptions::shadows_only`]).
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias, shadows_only: bool) -> vectorcraft_render::Rendered {
+fn render(
+    doc: &mut Document,
+    nodes: Vec<Node>,
+    region: Rect,
+    scale: f64,
+    anti_alias: AntiAlias,
+    shadows_only: bool,
+    fine_images: bool,
+) -> vectorcraft_render::Rendered {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -186,7 +194,8 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, rasterize_bands: true, ..Default::default() };
+    let opts =
+        RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
@@ -267,7 +276,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(&full));
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
     warnings.extend(linked);
     (drawn, warnings)
 }
@@ -359,9 +368,9 @@ fn effect_image_with_cache(
     if matches!(holds, Holds::Shadows) {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows));
+    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows), false);
     if let Holds::Around(bare) = holds {
-        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false);
+        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false, false);
         for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
             let keep = 1.0 - o[3] as f32 / 255.0;
             for c in px.iter_mut() {
@@ -386,7 +395,10 @@ fn effect_image_with_cache(
 /// with; `None` when it keeps none, or an image can't be made.
 fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
     let found = spots::Spots::of(out, whole)?;
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false);
+    // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
+    // colors are, so each plate and the process image sample the same art.
+    let fine = out.color_mode == ColorMode::Cmyk;
+    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false, fine);
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
@@ -690,7 +702,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
     let mut image = match rasterize_in_spots(d, &whole, &p) {
         Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false).ok()?.into_node(d),
+        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false).ok()?.into_node(d),
     };
     let image = match maps.as_deref() {
         None => image,
@@ -724,7 +736,9 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
         return None;
     }
     let found = spots::Spots::of(d, whole)?;
-    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false).ok();
+    // As in `effect_images_in_spots`: the plates sample the art as the process image does.
+    let fine = d.color_mode == ColorMode::Cmyk;
+    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false, fine).ok();
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
     clear["background"] = json!("transparent");

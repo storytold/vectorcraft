@@ -430,6 +430,13 @@ impl FontDb {
         Some(found.unwrap_or(face))
     }
 
+    /// [`FontDb::face_version`] for a file that names the type's font: `None` when the family isn't
+    /// available, where [`FontDb::face_version`] gives the face of another family that stands in.
+    pub fn own_face_version(&self, family: &str, style: &str, version: Option<&str>) -> Option<Arc<FontFace>> {
+        self.resolve(family, style).filter(|(_, m)| *m != FontMatch::Missing)?;
+        self.face_version(family, style, version)
+    }
+
     /// Every installed version of `face`'s family and style, `face` itself first.
     pub fn versions(&self, face: &Arc<FontFace>) -> Vec<Arc<FontFace>> {
         self.load_family_files(&face.family);

@@ -152,9 +152,11 @@ to the target triple, so host build scripts aren't affected.
   sandbox has no folder "beside the app", so a Flatpak install always uses its own config folder.
 - `vectorcraft.wxs` (WiX) is a dual-scope package (per-user by default into
   `%LOCALAPPDATA%\Programs\ArtCraft\VectorCraft`, per-machine into `Program Files\ArtCraft\VectorCraft` (`Program Files (x86)` for the 32-bit build),
-  see `packaging/windows/INSTALLATION.md`) with a Start Menu shortcut
+  see `packaging/windows/INSTALLATION.md`) with a plain (not advertised) Start Menu shortcut
+  that shows the icon in `vectorcraft.exe`
   and an App Paths entry (Win+R `vectorcraft`). Same-version upgrades are allowed, so release
-  candidates replace each other.
+  candidates replace each other. An update keeps the shortcuts, so a taskbar pin stays, and an update
+  that fails puts the old version back.
 - Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page; the scope page appears only for a new full-UI install, not for
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for

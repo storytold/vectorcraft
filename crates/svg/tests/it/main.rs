@@ -4,6 +4,7 @@
 
 mod basic_shapes;
 mod blend_export;
+mod brush_symbols;
 mod clip_text;
 mod colorized_images;
 mod colour_glyphs;
@@ -11,12 +12,14 @@ mod conic;
 mod container_export;
 mod converted_colors;
 mod css_rules;
+mod css_variables;
 mod dash_align;
 mod data_attributes;
 mod diamond;
 mod effects_export;
 mod encoding_profile_fonts;
 mod focal;
+mod font_names;
 mod font_weights;
 mod foreign_attributes;
 mod gradients;

@@ -532,7 +532,8 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
-    let symbols = doc.symbol_boxes();
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
     let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
@@ -550,7 +551,7 @@ fn load_into(
     let natural = clip.or_else(|| {
         if matches!(format.id, "svg" | "svgz") {
             return nodes.iter().fold(None, |bounds, node| {
-                let measured = svg_measurement_art(node, false).and_then(|art| vectorcraft_render::encode::drawn_bounds(&symbols, &art));
+                let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(&symbols, Arc::new(art.into_owned())));
                 craft_geom::union_opt(bounds, measured)
             });
         }
@@ -616,7 +617,7 @@ fn plugin_art(
     let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes = art_of(layer_art(&layers));
-    let natural = shown_bounds(&doc.symbol_boxes(), &nodes)
+    let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip: None }, natural, warnings, link: None, board: None })
@@ -748,7 +749,8 @@ pub(crate) fn pdf_art(
         doc = filled;
     }
     let layers = std::mem::take(&mut doc.layers);
-    let symbols = doc.symbol_boxes();
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
@@ -782,22 +784,35 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
     doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
-    Some(doc)
+    // The frame is measured without these sublayers.
+    Some(match doc.without_template_sublayers() {
+        Cow::Owned(drawn) => drawn,
+        Cow::Borrowed(_) => doc,
+    })
 }
 
 /// The bounds of what `nodes` draw, as an export measures art
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
-/// left out, symbol instances measured by their art in `symbols`.
+/// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
+/// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::new(n.clone()))))
+}
+
+/// The drawn bounds of `n` without the template sublayers that an appearance in it would read.
+fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
+    let mut drawn = [n];
+    Document::empty_template_sublayers(&mut drawn);
+    let [n] = drawn;
+    vectorcraft_render::encode::drawn_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
-/// ([`vectorcraft_render::encode::drawn_bounds`]) lie on it, or, for an object that draws nothing,
-/// each object whose visual bounds lie on it.
+/// ([`exported_bounds`]) lie on it, or, for an object that draws nothing, each object whose visual
+/// bounds lie on it.
 fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect) -> Vec<Node> {
     let on_board = |c: &&Arc<Node>| {
-        let b = vectorcraft_render::encode::drawn_bounds(symbols, c).or_else(|| c.visual_bounds_with(symbols));
+        let b = exported_bounds(symbols, Arc::clone(c)).or_else(|| c.visual_bounds_with(symbols));
         b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
     };
     art_of(layer_art(layers).filter(on_board))

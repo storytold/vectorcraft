@@ -57,13 +57,13 @@ pub use file_font::{
     build_merged_file_font, can_write_file_glyph,
 };
 pub use fontdb::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
-    FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
-    JoiningPosition, LACKING_GLYPHS_NOTE, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont,
-    OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind,
-    UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase,
-    set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight,
-    system_font_dirs, user_font_dirs, with_deep_stack,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace,
+    FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins,
+    InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE,
+    OTHER_FACES_NOTE, OpenedFont, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet,
+    Substitution, SubstitutionKind, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text,
+    is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
+    set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs, with_deep_stack,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use justify::is_format_control;
