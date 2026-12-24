@@ -745,3 +745,106 @@ fn resolved_objects_and_groups_in_a_three_d_group_keep_their_geometry_effects() 
     let n = with(clip_group(60, clip, Node::group(NodeId(62), vec![Arc::new(hidden)])), ROTATE, front());
     assert!(validate_three_d_in(Some(&d), &n, ROTATE, &json!({})).is_err_and(|e| e.contains("at least two anchors")));
 }
+
+/// A Shaper group that keeps `originals`, which are not drawn, and draws `shown`.
+fn shaper_group(id: u64, originals: Vec<Node>, shown: Vec<Node>) -> Node {
+    let mut sources = Node::group(NodeId(800), originals.into_iter().map(Arc::new).collect());
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    sources.opacity = 0.0;
+    let mut group = Node::group(NodeId(id), std::iter::once(sources).chain(shown).map(Arc::new).collect());
+    group.extras_mut().shaper = Some(Box::default());
+    group
+}
+
+/// A plain group of `members`.
+fn plain_group(id: u64, members: Vec<Node>) -> Node {
+    Node::group(NodeId(id), members.into_iter().map(Arc::new).collect())
+}
+
+#[test]
+fn a_shaper_groups_original_shapes_take_no_part_in_a_three_d_effect() {
+    let d = document();
+    let shown = || vec![rect(1, 100.0, 100.0, 150.0, 200.0, 2.0), rect(2, 160.0, 120.0, 200.0, 180.0, 0.0)];
+    // The originals reach far past the shapes shown, so taking them in would move the axis.
+    let originals = || vec![rect(3, 0.0, 0.0, 900.0, 300.0, 4.0)];
+    let marked = || shaper_group(90, originals(), shown());
+    let plain = || plain_group(90, shown());
+    let other = || rect(91, 600.0, 600.0, 650.0, 650.0, 0.0);
+    let with_instance = |mut n: Node| {
+        if let Some(children) = n.children_mut() {
+            children.push(Arc::new(instance(30, "Box", Affine::translate((300.0, 0.0)))));
+        }
+        n
+    };
+    let clip = Rect::new(110.0, 110.0, 190.0, 190.0);
+    let moved = |n: Node| with(n, "distort.transform", json!({"moveH": 10.0, "scaleH": 50.0}));
+    let cases = [
+        ("alone", marked(), plain()),
+        ("drawing a symbol instance", with_instance(marked()), with_instance(plain())),
+        ("with a geometry effect before", moved(marked()), moved(plain())),
+        ("in a group", plain_group(92, vec![marked(), other()]), plain_group(92, vec![plain(), other()])),
+        ("in a group, with a geometry effect", plain_group(92, vec![moved(marked()), other()]), plain_group(92, vec![moved(plain()), other()])),
+        (
+            "in a group with a symbol instance",
+            plain_group(92, vec![with_instance(marked()), other()]),
+            plain_group(92, vec![with_instance(plain()), other()]),
+        ),
+        ("in a clipping group", clip_group(40, clip, marked()), clip_group(40, clip, plain())),
+        ("in a clipping group, with a geometry effect", clip_group(40, clip, moved(marked())), clip_group(40, clip, moved(plain()))),
+    ];
+    for (what, marked, plain) in cases {
+        for id in TYPES {
+            let (marked, plain) = (with(marked.clone(), id, json!({})), with(plain.clone(), id, json!({})));
+            assert_eq!(validate_three_d_in(Some(&d), &marked, id, &json!({})), Ok(()), "{id} on a Shaper group {what}");
+            let drawn = art(&d, &marked, id).expect("drawn");
+            assert!(drawn.extras().shaper.is_none(), "{id}: the art of a Shaper group {what} is drawn from its first piece");
+            assert!(drawn == art(&d, &plain, id).expect("drawn"), "{id}: the art of a Shaper group {what} is that of the shapes it shows");
+            let meshes = three_d_meshes_in(Some(&d), &marked).unwrap();
+            assert!(!meshes.is_empty() && meshes == three_d_meshes_in(Some(&d), &plain).unwrap(), "{id}: the meshes of a Shaper group {what}");
+        }
+    }
+    // The first member of a group that is no Shaper group builds its solids.
+    for id in TYPES {
+        let first = with(plain_group(90, shown()), id, json!({}));
+        let without = with(plain_group(90, shown().split_off(1)), id, json!({}));
+        let count = |n: &Node| three_d_meshes_in(Some(&d), n).unwrap().len();
+        assert!(count(&first) > count(&without), "{id}");
+    }
+}
+
+#[test]
+fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
+    let d = document();
+    let shown = || rect(1, 100.0, 100.0, 150.0, 200.0, 2.0);
+    let mut deep = rect(3, 0.0, 0.0, 10.0, 10.0, 0.0);
+    for i in 0..200 {
+        deep = Node::group(NodeId(1000 + i), vec![Arc::new(deep)]);
+    }
+    let originals = [
+        ("an image", vec![image(53)]),
+        ("a clipping path", vec![clipping_path(54, Rect::new(0.0, 0.0, 10.0, 10.0))]),
+        ("an instance of a missing symbol", vec![instance(55, "Gone", Affine::IDENTITY)]),
+        ("more shapes than the effect takes", vec![rect(56, 0.0, 0.0, 10.0, 10.0, 0.0); MAX_MEMBERS + 1]),
+        ("a clipping group of groups nested past the limit", vec![clip_group(57, Rect::new(0.0, 0.0, 10.0, 10.0), deep)]),
+    ];
+    for (what, originals) in originals {
+        let marked = shaper_group(90, originals, vec![shown()]);
+        for id in TYPES {
+            for (n, plain) in [
+                (marked.clone(), plain_group(90, vec![shown()])),
+                (plain_group(92, vec![marked.clone()]), plain_group(92, vec![plain_group(90, vec![shown()])])),
+            ] {
+                let (n, plain) = (with(n, id, json!({})), with(plain, id, json!({})));
+                assert_eq!(validate_three_d_in(Some(&d), &n, id, &json!({})), Ok(()), "{id}: {what}");
+                assert!(art(&d, &n, id).expect("drawn") == art(&d, &plain, id).expect("drawn"), "{id}: {what}");
+            }
+        }
+    }
+    // A Shaper group that shows nothing is a group without shapes.
+    for id in TYPES {
+        let n = with(shaper_group(90, vec![shown()], vec![]), id, json!({}));
+        assert!(validate_three_d_in(Some(&d), &n, id, &json!({})).is_err_and(|e| e.contains("at least two anchors")), "{id}");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+        assert!(three_d_meshes_in(Some(&d), &n).is_err(), "{id}");
+    }
+}
