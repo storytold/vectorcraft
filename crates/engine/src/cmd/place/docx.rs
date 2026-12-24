@@ -195,6 +195,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     }
     let mut headers_placed = false;
     if let Some(body) = child(&doc, "body") {
+        r.pictures.define(body);
         r.block(body, 0);
         r.text_boxes();
         r.place_notes(cmd);

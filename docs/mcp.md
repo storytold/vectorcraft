@@ -17423,7 +17423,9 @@ with its formatting, in the order of their anchors: each text box starts a new p
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
 `warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
 field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
-forms (`mc:AlternateContent`) is placed once.
+forms (`mc:AlternateContent`) is placed once. When a form's only pictures fill
+shapes, the text of the next form that has some is placed if it has none, and the fills of the next form that has one are
+placed if none of its own can be read.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
@@ -17474,6 +17476,16 @@ format; and one that is missing or damaged. So are pictures past the limits: 1,0
 deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height, are left out without
 a warning. A photo's camera orientation is not applied: the size, crop and turn in the document are those of its pixels
 as they are stored.
+
+A picture that is stretched to fill a shape or a drawing canvas in a Word document places in the same way, with the
+shape's size, turn and flip, at the place in the text where the shape is anchored; the shape's own text follows with that
+of the other text boxes. The shape itself is not placed, and its outline doesn't cut the picture, whatever its geometry;
+its transparency is not read, as for the other pictures.
+The part of the picture that the shape shows is placed (`a:srcRect`, `a:fillRect`), and one with a margin around it has the
+size it covers. These have a warning instead: a picture repeated as tiles, one that a group shares among its shapes, one
+that doesn't turn with its shape, one behind another picture, one whose shape has no size or shows less than a thousandth of
+the picture's width or height, and in VML one with a size, a position or proportions of its own. The other fills of a shape,
+the two-color pattern of a VML image (`type="pattern"`) included, are left out with it without a warning.
 
 A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
 towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is

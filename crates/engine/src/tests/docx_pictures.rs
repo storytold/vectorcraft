@@ -58,7 +58,7 @@ fn with_picture(body: &str) -> Vec<u8> {
 
 /// The `pic:pic` element of the relationship `id`, with `crop` in its fill and `turn` on its
 /// transform, `w` by `h` points.
-fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
+pub(super) fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<pic:pic><pic:blipFill><a:blip r:embed="{id}"/>{crop}<a:stretch/></pic:blipFill><pic:spPr><a:xfrm {turn}><a:ext cx="{cx}" cy="{cy}"/></a:xfrm></pic:spPr></pic:pic>"#
@@ -66,7 +66,7 @@ fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
 }
 
 /// `graphic` in a drawing `w` by `h` points: `wp:inline` or `wp:anchor`.
-fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
+pub(super) fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<w:drawing><wp:{kind}><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Drawing"/><a:graphic><a:graphicData>{graphic}</a:graphicData></a:graphic></wp:{kind}></w:drawing>"#
@@ -74,13 +74,13 @@ fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
 }
 
 /// The DrawingML form `choice` and the VML form `fallback` of a drawing as alternate content.
-fn alternate(choice: &str, fallback: &str) -> String {
+pub(super) fn alternate(choice: &str, fallback: &str) -> String {
     format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#)
 }
 
 /// A DrawingML group `size` points holding `inside`, whose shapes are placed in units `units`
 /// points wide and high in all, with `turn` on its transform.
-fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
+pub(super) fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
     let [cx, cy, across, down] = [size.0, size.1, units.0, units.1].map(|v| v * 12_700);
     format!(
         r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm {turn}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="0" y="0"/><a:chExt cx="{across}" cy="{down}"/></a:xfrm></wpg:grpSpPr>{inside}</wpg:grpSp>"#
@@ -146,12 +146,12 @@ fn place_in(s: &mut Session, docx: &[u8], side: u32) -> TextObject {
 }
 
 /// The symbol each inline graphic of `t` shows.
-fn shown(t: &TextObject) -> Vec<&str> {
+pub(super) fn shown(t: &TextObject) -> Vec<&str> {
     t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()).collect()
 }
 
 /// The size and position of `t`'s inline graphics as they are drawn, and the baseline each is on.
-fn drawn(t: &TextObject) -> Vec<(Rect, f64)> {
+pub(super) fn drawn(t: &TextObject) -> Vec<(Rect, f64)> {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     layout.inlines.iter().map(|i| (i.bounds, layout.glyphs[i.glyph].origin.y)).collect()
 }
@@ -179,12 +179,12 @@ fn picture_symbols(s: &Session) -> usize {
 }
 
 #[track_caller]
-fn assert_size(r: Rect, (w, h): (f64, f64)) {
+pub(super) fn assert_size(r: Rect, (w, h): (f64, f64)) {
     assert!((r.width() - w).abs() < 0.01 && (r.height() - h).abs() < 0.01, "{r:?} is not {w} by {h}");
 }
 
 #[track_caller]
-fn assert_near(a: f64, b: f64) {
+pub(super) fn assert_near(a: f64, b: f64) {
     assert!((a - b).abs() < 0.01, "{a} is not {b}");
 }
 

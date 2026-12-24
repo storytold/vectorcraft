@@ -281,6 +281,7 @@ impl<'a> Reader<'a> {
                 break;
             }
             self.pictures.enter(&part.name, cmd);
+            self.pictures.define(&part.doc);
             self.lists.start_again();
             self.block(&part.doc, 0);
             self.end_story();

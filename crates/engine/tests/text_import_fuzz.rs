@@ -605,13 +605,13 @@ fn bmp() -> Vec<u8> {
 
 /// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
 /// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
-/// in or out of range.
+/// in or out of range, or the fill of a shape of either kind.
 fn arb_docx_picture() -> impl Strategy<Value = String> {
     let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
     let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
     let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
     let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
-    let drawing = (id.clone(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn, any::<bool>()).prop_map(
+    let drawing = (id.clone(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn.clone(), any::<bool>()).prop_map(
         |(id, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
             let kind = if anchored { "anchor" } else { "inline" };
             format!(
@@ -621,14 +621,41 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
             )
         },
     );
+    // The fill of a shape, with text in it or not: stretched over part of the shape or past it, tiled,
+    // or that of the group around it.
+    let mode = prop::sample::select(vec!["stretch", "tile", ""]);
+    let rect = || (part(), part(), part(), part()).prop_map(|(l, t, r, b)| format!("l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\""));
+    let filled = (id.clone(), (length(), length()), rect(), rect(), mode, turn, any::<(bool, bool, bool)>()).prop_map(
+        |(id, (cx, cy), source, rect, mode, turn, (fixed, own, text))| {
+            let mode = if mode.is_empty() { String::new() } else { format!("<a:{mode}><a:fillRect {rect}/></a:{mode}>") };
+            let fill = if own {
+                format!("<a:blipFill rotWithShape=\"{fixed}\"><a:blip r:embed=\"{id}\"/><a:srcRect {source}/>{mode}</a:blipFill>")
+            } else {
+                "<a:grpFill/>".to_string()
+            };
+            let text = if text { "<wps:txbx><w:txbxContent><w:p><w:r><w:t>text</w:t></w:r></w:p></w:txbxContent></wps:txbx>" } else { "" };
+            format!(
+                "<w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm rot=\"{turn}\">\
+                 <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm>{fill}</wps:spPr>{text}</wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
+            )
+        },
+    );
+    let drawing = prop_oneof![2 => drawing, 1 => filled];
     let side = || prop::sample::select(vec!["72pt", "1in", "96", "-3px", "1e999", "auto"]);
     let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
     let holder = prop::sample::select(vec!["pict", "object"]);
+    let kind = prop::sample::select(vec!["frame", "tile", "pattern", "solid"]);
+    let vml_filled = (id.clone(), side(), side(), kind, side(), crop.clone(), any::<bool>()).prop_map(|(id, w, h, kind, turn, size, rotate)| {
+        format!(
+            "<w:pict><v:oval style=\"width:{w};height:{h};rotation:{turn}\"><v:fill r:id=\"{id}\" type=\"{kind}\" size=\"0,{size}\" rotate=\"{rotate}\"/></v:oval></w:pict>"
+        )
+    });
     let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
         format!(
             "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"
         )
     });
+    let vml = prop_oneof![2 => vml, 1 => vml_filled];
     prop_oneof![
         drawing.clone(),
         vml.clone(),

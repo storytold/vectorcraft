@@ -9,9 +9,18 @@
 //! - A drawing can hold any number of pictures and text boxes in groups and drawing canvases. A
 //!   picture in a group has the size, turn and flip that the groups around it give it (`a:xfrm`,
 //!   §20.1.7.5, or `coordsize`); where it is in its group is not read. Shapes are not placed.
+//! - A picture that is stretched to fill a shape or a drawing canvas (`a:blipFill`, §20.1.8.14, or
+//!   `v:fill`) is placed as the picture of that size, turn and flip, whatever the shape's outline.
+//!   `a:fillRect` (§20.1.8.30) says which part of the shape it covers: what is outside the shape is
+//!   cropped, and an inset picture has the size it covers. A picture that is repeated as tiles, that
+//!   a group shares among its shapes or that doesn't turn with its shape is left out with a warning.
+//!   The image of a VML pattern (`type="pattern"`) only tells where the fill's two colors go, so it
+//!   is left out with the shape like the other fills that are not pictures.
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
-//!   a text box or a picture that can be read is the one placed, and a form with something hidden is
-//!   not replaced by another.
+//!   a text box or a picture that can be read is the one placed, and a form with something hidden, or
+//!   shown in a way that isn't placed, is not replaced by another. When its only pictures fill
+//!   shapes, what it lacks can be in the next form: the text boxes when it has none, and the fills
+//!   when none of its own can be read.
 //! - An embedded object (`w:object`, Part 1 §17.3.3.19) holds a picture of what it looks like, as
 //!   VML shapes or drawings. Its shapes together are read as one form of that picture, then each
 //!   drawing as another, then those in alternate content, and the object itself never is.
@@ -71,16 +80,35 @@ impl Default for Limits {
 pub(super) enum LeftOut {
     Linked,
     Format,
+    /// It is repeated in the shape it fills.
+    Tiled,
+    /// It fills a shape in another way that isn't placed.
+    Fitted,
     Unreadable,
     Limit,
 }
 
 impl LeftOut {
-    const ALL: [Self; 4] = [Self::Linked, Self::Format, Self::Unreadable, Self::Limit];
+    const ALL: [Self; 6] = [Self::Linked, Self::Format, Self::Tiled, Self::Fitted, Self::Unreadable, Self::Limit];
 }
+
+/// How a picture shows its image, the number of its art not known yet, or why it isn't placed.
+type Shown = std::result::Result<Picture, LeftOut>;
 
 /// How many pictures are left out for each reason, in the order of [`LeftOut::ALL`].
 type LeftOutCounts = [usize; LeftOut::ALL.len()];
+
+/// What is read of a form of a drawing, each one less than the one before: the rest is that of
+/// another form.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Reads {
+    #[default]
+    All,
+    /// The text boxes and the pictures that fill shapes.
+    Fills,
+    /// The text boxes.
+    Boxes,
+}
 
 /// What a drawing holds, in the file's order.
 #[derive(Default)]
@@ -91,20 +119,32 @@ pub(super) struct Found<'e> {
     pub(super) boxes: Vec<&'e El>,
     /// Part of it isn't shown in the document: it is hidden, or a picture cropped away.
     unseen: bool,
+    /// It has a picture, placed or left out, that doesn't fill a shape.
+    pictured: bool,
+    /// A picture fills a shape in a way that isn't placed, or that shows nothing of it.
+    unplaced: bool,
     left_out: LeftOutCounts,
 }
 
 impl Found<'_> {
-    /// Does it have nothing that is placed or not shown? A shape without a text box or a picture,
-    /// or pictures that can't be read, can be in another form.
-    fn unread(&self) -> bool {
-        self.pictures.is_empty() && self.boxes.is_empty() && !self.unseen
+    /// Does it say which pictures the drawing shows? Those of another form aren't placed then. One
+    /// that can't be read can be in another form.
+    fn settles_pictures(&self) -> bool {
+        let unread = |(n, why)| n > 0 && !matches!(why, LeftOut::Tiled | LeftOut::Fitted);
+        !self.pictures.is_empty() || self.unseen || (self.unplaced && !self.left_out.into_iter().zip(LeftOut::ALL).any(unread))
+    }
+
+    /// Does it say which text boxes the drawing has? The picture that fills a shape doesn't.
+    fn settles_boxes(&self) -> bool {
+        !self.boxes.is_empty() || self.unseen || (self.pictured && !self.pictures.is_empty())
     }
 
     fn append(&mut self, mut other: Self) {
         self.pictures.append(&mut other.pictures);
         self.boxes.append(&mut other.boxes);
         self.unseen |= other.unseen;
+        self.pictured |= other.pictured;
+        self.unplaced |= other.unplaced;
         add(&mut self.left_out, other.left_out);
     }
 }
@@ -127,10 +167,12 @@ struct Space {
     flip: (bool, bool),
     /// The size the drawing gives the one thing it holds, in points.
     extent: Option<(f64, f64)>,
+    /// A picture fills the group, and the shapes in it that take the group's fill show parts of it.
+    group_fill: bool,
 }
 
 impl Space {
-    const DRAWING: Self = Self { scale: (1.0, 1.0), turn: 0.0, flip: (false, false), extent: None };
+    const DRAWING: Self = Self { scale: (1.0, 1.0), turn: 0.0, flip: (false, false), extent: None, group_fill: false };
     /// A VML length without a unit is in pixels, 96 to an inch.
     const VML: Self = Self { scale: (0.75, 0.75), ..Self::DRAWING };
 
@@ -145,8 +187,14 @@ impl Space {
             scale: if quarter { (y, x) } else { (x, y) },
             turn: (self.turn + if mirrored { -turn } else { turn }) % 360.0,
             flip: (self.flip.0 != flip.0, self.flip.1 != flip.1),
-            extent: self.extent,
+            ..self
         }
+    }
+
+    /// Is what is in it drawn as if it were neither turned nor flipped? Both flips are half a turn.
+    fn upright(self) -> bool {
+        let turn = self.turn.rem_euclid(360.0);
+        (turn == 0.0 && self.flip == (false, false)) || (turn == 180.0 && self.flip == (true, true))
     }
 
     /// A width and height of this space in points.
@@ -184,6 +232,10 @@ pub(super) struct Drawings<'a> {
     no_metafiles: bool,
     /// No more gzip data is unpacked: what some of it unpacked to was past the limit.
     no_gzip: bool,
+    /// What is read of the form of a drawing being read.
+    reads: Reads,
+    /// Whether the shapes of each VML shape type that says so are filled, by the type's id.
+    filled: HashMap<String, bool>,
     left_out: LeftOutCounts,
     notes: Vec<String>,
     pub(super) found: Pictures,
@@ -200,6 +252,16 @@ impl<'a> Drawings<'a> {
     pub(super) fn enter(&mut self, source: &str, cmd: &str) {
         self.folder = rels_part(source).0.to_string();
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
+    }
+
+    /// Reads which of the VML shape types in `doc`, a part or a piece of one, are filled: a shape can
+    /// name one that is in a drawing that isn't read.
+    pub(super) fn define(&mut self, doc: &El) {
+        for n in doc.descendants().filter(|n| n.name == "v:shapetype") {
+            if let (Some(id), Some(filled)) = (n.attr("id"), n.attr("filled")) {
+                self.filled.insert(id.to_string(), !off(Some(filled)));
+            }
+        }
     }
 
     /// The part that the relationship `id` of the part being read names. None: it names a file outside
@@ -249,14 +311,23 @@ impl<'a> Drawings<'a> {
             "v:shapetype" => {}
             _ if hidden(n) => found.unseen = true,
             "pic:pic" => {
-                let picture = self.drawing(n, space);
-                self.keep(picture, found);
+                if self.reads == Reads::All {
+                    found.pictured = true;
+                    let picture = self.drawing(n, space);
+                    self.keep(picture, found);
+                    self.fill(n, space, true, found);
+                }
             }
             "v:group" => self.shapes(n, vml_group(n, space), found),
             _ => {
-                if let Some(data) = get(n, "v:imagedata") {
+                let data = get(n, "v:imagedata");
+                if let Some(data) = data.filter(|_| self.reads == Reads::All) {
+                    found.pictured = true;
                     let picture = self.vml(n, data, space);
                     self.keep(picture, found);
+                }
+                if self.reads == Reads::All || (self.reads == Reads::Fills && data.is_none()) {
+                    self.fill(n, space, data.is_some(), found);
                 }
                 self.shapes(n, drawing_group(n, space), found);
             }
@@ -271,24 +342,49 @@ impl<'a> Drawings<'a> {
     }
 
     /// Adds what the first of `forms` with a text box or a picture that can be read, or that the
-    /// document doesn't show, holds, each read by `read`. When there is none, the pictures left out
-    /// are those of the first form that has any.
+    /// document doesn't show, holds, each read by `read`. When its only pictures fill shapes, it can
+    /// share the drawing with another form: when they are left out, the pictures are those that fill
+    /// the shapes of the next form that has one that is placed, and when it has no text box, the text
+    /// boxes are those of the next form that has one. A picture that isn't a fill can show the whole
+    /// drawing, its text included, so it doesn't join the text boxes of another form. When no picture
+    /// is placed, those left out are those of the first form that has any.
     fn first<'e, T>(&mut self, forms: impl Iterator<Item = T>, mut read: impl FnMut(&mut Self, T, &mut Found<'e>), found: &mut Found<'e>) {
-        let mut left_out = None;
+        let reads = self.reads;
+        let any = |counts: LeftOutCounts| counts.iter().any(|n| *n > 0);
+        let mut used = Found::default();
+        // Whether the pictures and the text boxes of `used` are settled.
+        let (mut pictures, mut boxes) = (false, false);
         for form in forms {
             let mut held = Found::default();
+            let rest = if pictures {
+                Reads::Boxes
+            } else if boxes {
+                Reads::Fills
+            } else {
+                Reads::All
+            };
+            self.reads = reads.max(rest);
             read(self, form, &mut held);
-            if !held.unread() {
-                found.append(held);
-                return;
+            self.reads = reads;
+            let settles_pictures = if boxes { !held.pictures.is_empty() } else { held.settles_pictures() };
+            if !boxes && held.settles_boxes() {
+                used.boxes = std::mem::take(&mut held.boxes);
+                boxes = true;
             }
-            if held.left_out.iter().any(|n| *n > 0) {
-                left_out.get_or_insert(held.left_out);
+            if !pictures && settles_pictures {
+                held.boxes = std::mem::take(&mut used.boxes);
+                used = held;
+                pictures = true;
+            } else if !pictures && !any(used.left_out) {
+                (used.left_out, used.pictured) = (held.left_out, held.pictured);
+            }
+            // Only the fills that are left out can be in a form after that of the text boxes.
+            pictures |= boxes && (used.pictured || !any(used.left_out));
+            if pictures && boxes {
+                break;
             }
         }
-        if let Some(left_out) = left_out {
-            add(&mut found.left_out, left_out);
-        }
+        found.append(used);
     }
 
     /// Adds `picture`, or why it is left out, to `found`. None: all of it is cropped away.
@@ -303,27 +399,62 @@ impl<'a> Drawings<'a> {
         }
     }
 
+    /// Adds the picture that fills the shape, picture or drawing canvas `n` in `space`, if one does,
+    /// to `found`. One that is `behind` a picture isn't placed, and whether another form is placed
+    /// depends on the picture alone.
+    fn fill(&mut self, n: &El, space: Space, behind: bool, found: &mut Found) {
+        let picture = if let Some(props) = n.elements().find(|c| matches!(c.local(), "spPr" | "bg")) {
+            if let Some(fill) = get(props, "a:blipFill") {
+                let (sides, size) = sides(get(props, "a:xfrm"), space);
+                stretched(fill, sides, size.filter(|_| !behind)).and_then(|shown| self.blip(fill, shown))
+            } else if space.group_fill && get(props, "a:grpFill").is_some() {
+                Some(Err(LeftOut::Fitted))
+            } else {
+                return;
+            }
+        } else if let Some(fill) = get(n, "v:fill")
+            && self.is_filled(n)
+            && let Some(shown) = vml_filled(n, fill, space)
+        {
+            self.vml_image(fill, shown.and_then(|p| if behind { Err(LeftOut::Fitted) } else { Ok(p) }))
+        } else {
+            return;
+        };
+        if !behind {
+            found.unplaced |= matches!(picture, None | Some(Err(LeftOut::Tiled | LeftOut::Fitted)));
+        }
+        if picture.is_some() {
+            self.keep(picture, found);
+        }
+    }
+
+    /// Is the VML shape `n` filled? One that doesn't say is as its type says, and the type of
+    /// pictures, which isn't filled, can be missing.
+    fn is_filled(&self, n: &El) -> bool {
+        if let Some(filled) = n.attr("filled") {
+            return !off(Some(filled));
+        }
+        let kind = n.attr("type").unwrap_or_default().trim_start_matches('#');
+        self.filled.get(kind).copied().unwrap_or(kind != "_x0000_t75")
+    }
+
     /// The picture of a `pic:pic` in `space`.
     fn drawing(&mut self, pic: &El, space: Space) -> Option<std::result::Result<usize, LeftOut>> {
         let Some(fill) = get(pic, "pic:blipFill") else { return Some(Err(LeftOut::Unreadable)) };
-        let xfrm = get(pic, "pic:spPr").and_then(|p| get(p, "a:xfrm"));
-        let (turn, flip) = xfrm.map(orientation).unwrap_or_default();
-        let sides = space.turned(turn, flip);
-        // The extent of a turned picture can be that of the box around it.
-        let mut sizes = [space.extent, xfrm.and_then(|x| get(x, "a:ext")).and_then(extent).and_then(|size| sides.scaled(size))];
-        if turn % 360.0 != 0.0 {
-            sizes.reverse();
-        }
-        let rect = get(fill, "a:srcRect");
-        let crop = ["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.attr(side)).and_then(percentage).unwrap_or_default());
-        let picture = Picture { art: 0, size: sizes[0].or(sizes[1]), crop, turn: sides.turn, flip: sides.flip };
+        let (sides, size) = sides(get(pic, "pic:spPr").and_then(|p| get(p, "a:xfrm")), space);
+        let crop = offsets(get(fill, "a:srcRect"));
+        self.blip(fill, Ok(Picture { art: 0, size, crop, turn: sides.turn, flip: sides.flip }))
+    }
+
+    /// The picture that `shown` makes of the image of `fill` (`a:blipFill`), or why it is left out.
+    fn blip(&mut self, fill: &El, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
         // The image can be in several formats too.
         let forms = fill.elements().filter(|c| c.name == "mc:AlternateContent").flat_map(El::elements).flat_map(El::elements);
         let mut left_out = None;
         for blip in fill.elements().chain(forms).filter(|c| c.name == "a:blip") {
             let found = match blip.attr("r:embed").filter(|id| !id.is_empty()) {
-                Some(id) => self.picture(id, picture),
-                None if blip.attr("r:link").is_some() => linked(crop),
+                Some(id) => self.shown(id, shown),
+                None if blip.attr("r:link").is_some() => linked(shown),
                 None => continue,
             };
             match found {
@@ -340,11 +471,26 @@ impl<'a> Drawings<'a> {
         let (turn, flip) = vml_orientation(shape);
         let sides = space.turned(turn, flip);
         let crop = ["cropleft", "croptop", "cropright", "cropbottom"].map(|name| data.attr(name).and_then(vml_fraction).unwrap_or_default());
-        let picture = Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip };
+        self.vml_image(data, Ok(Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip }))
+    }
+
+    /// The picture that `shown` makes of the image that `data` (`v:imagedata` or `v:fill`) names, or
+    /// why it is left out.
+    fn vml_image(&mut self, data: &El, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
         match data.attr("r:id").filter(|id| !id.is_empty()) {
-            Some(id) => self.picture(id, picture),
-            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => linked(crop),
+            Some(id) => self.shown(id, shown),
+            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => linked(shown),
             None => Some(Err(LeftOut::Unreadable)),
+        }
+    }
+
+    /// The picture that `shown` makes of the relationship `id`, or why it is left out: a file outside
+    /// the package is linked however it is shown, and a part that isn't placed isn't read.
+    fn shown(&mut self, id: &str, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
+        match shown {
+            Ok(picture) => self.picture(id, picture),
+            Err(_) if self.targets.get(id).is_some_and(|target| target.part.is_none()) => Some(Err(LeftOut::Linked)),
+            Err(why) => Some(Err(why)),
         }
     }
 
@@ -542,6 +688,8 @@ impl<'a> Drawings<'a> {
             let why = match why {
                 LeftOut::Linked => "linked to a file outside the document".to_string(),
                 LeftOut::Format => "in a format that isn't placed from a Word document".to_string(),
+                LeftOut::Tiled => "repeated as tiles to fill a shape".to_string(),
+                LeftOut::Fitted => "filling a shape in a way that isn't placed, such as without turning with it".to_string(),
                 LeftOut::Unreadable => "missing from the document or damaged".to_string(),
                 LeftOut::Limit => format!(
                     "past the limits for a Word document (at most {pictures} pictures, {} MB in a picture's file and {} MB in all of them unpacked)",
@@ -596,7 +744,10 @@ fn source(name: String, format: &'static fileio::Format, art: Art, natural: Rect
 /// shape), or by the style of a VML shape?
 fn hidden(n: &El) -> bool {
     let props = |n: &El| n.elements().any(|c| matches!(c.local(), "docPr" | "cNvPr") && on(c, "hidden"));
-    props(n) || get(n, "pic:nvPicPr").is_some_and(props) || css(n, "visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
+    // A `wps:wsp` holds its `cNvPr` itself, and other shapes, pictures and groups in an `nvSpPr` or
+    // the like.
+    let held = |n: &El| n.elements().any(|c| c.local().starts_with("nv") && props(c));
+    props(n) || held(n) || css(n, "visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
 }
 
 /// The space of what is in `n`, a DrawingML group in `space`, or another element, which has no
@@ -604,7 +755,11 @@ fn hidden(n: &El) -> bool {
 fn drawing_group(n: &El, space: Space) -> Space {
     let outer = space.extent;
     let space = Space { extent: None, ..space };
-    let Some(xfrm) = n.elements().find(|c| c.local() == "grpSpPr").and_then(|p| get(p, "a:xfrm")) else { return space };
+    let Some(props) = n.elements().find(|c| c.local() == "grpSpPr") else { return space };
+    // The group's own fill, or the one it takes from the group around it.
+    let group_fill = get(props, "a:blipFill").is_some() || (space.group_fill && get(props, "a:grpFill").is_some());
+    let space = Space { group_fill, ..space };
+    let Some(xfrm) = get(props, "a:xfrm") else { return space };
     let (turn, flip) = orientation(xfrm);
     let space = space.turned(turn, flip);
     let size = get(xfrm, "a:ext").and_then(extent).or(outer);
@@ -666,10 +821,90 @@ fn kept_crop(crop: [f64; 4]) -> Option<[f64; 4]> {
     ((1.0 - l - r).min(1.0 - t - b) >= 1e-3).then_some(crop)
 }
 
-/// Why a picture with `crop` that is linked to a file outside the package is left out. None: all of
-/// it is cropped away.
-fn linked(crop: [f64; 4]) -> Option<std::result::Result<usize, LeftOut>> {
-    kept_crop(crop).map(|_| Err(LeftOut::Linked))
+/// Why the picture `shown` that is linked to a file outside the package is left out. None: all of it
+/// is cropped away.
+fn linked(shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
+    if let Ok(picture) = shown {
+        kept_crop(picture.crop)?;
+    }
+    Some(Err(LeftOut::Linked))
+}
+
+/// The space of the sides of a DrawingML shape in `space` with the transform `xfrm`, and its size.
+fn sides(xfrm: Option<&El>, space: Space) -> (Space, Option<(f64, f64)>) {
+    let (turn, flip) = xfrm.map(orientation).unwrap_or_default();
+    let sides = space.turned(turn, flip);
+    // The extent of a turned shape can be that of the box around it.
+    let mut sizes = [space.extent, xfrm.and_then(|x| get(x, "a:ext")).and_then(extent).and_then(|size| sides.scaled(size))];
+    if turn % 360.0 != 0.0 {
+        sizes.reverse();
+    }
+    (sides, sizes[0].or(sizes[1]))
+}
+
+/// The left, top, right and bottom of the rectangle `rect` (`a:srcRect` or `a:fillRect`), as
+/// fractions from the sides of what it is in.
+fn offsets(rect: Option<&El>) -> [f64; 4] {
+    ["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.attr(side)).and_then(percentage).unwrap_or_default())
+}
+
+/// How `fill` (`a:blipFill`) shows its image in a shape `size` large whose sides are in `sides`. A fill
+/// that is neither stretched nor tiled is stretched, as a picture's is. None: all of the image is cropped
+/// away, or it covers less than a thousandth of the shape.
+fn stretched(fill: &El, sides: Space, size: Option<(f64, f64)>) -> Option<Shown> {
+    let source = kept_crop(offsets(get(fill, "a:srcRect")))?;
+    if get(fill, "a:tile").is_some() {
+        return Some(Err(LeftOut::Tiled));
+    }
+    let rect = offsets(get(fill, "a:stretch").and_then(|s| get(s, "a:fillRect"))).map(|v| v.clamp(-1e6, 1e6));
+    let covered = |start: f64, end: f64| Some(1.0 - start - end).filter(|v| *v >= 1e-3);
+    // Along a width or height: the part of the shape the image covers, and what the shape's sides cut
+    // from the image besides its crop.
+    let along = |start: usize, end: usize| {
+        let scale = covered(source[start], source[end])? / covered(rect[start], rect[end])?;
+        let part = covered(rect[start].max(0.0), rect[end].max(0.0))?;
+        Some((part, [start, end].map(|side| source[side] - rect[side].min(0.0) * scale)))
+    };
+    let ((across, [l, r]), (down, [t, b])) = (along(0, 2)?, along(1, 3)?);
+    // A fill turns with its shape unless it says otherwise.
+    let turned = sides.upright() || !off(fill.attr("rotWithShape"));
+    // A shape that shows less than a thousandth of the image isn't placed either.
+    let crop = kept_crop([l, t, r, b]).filter(|_| turned);
+    let Some(((w, h), crop)) = size.zip(crop) else { return Some(Err(LeftOut::Fitted)) };
+    Some(Ok(Picture { art: 0, size: Some((w * across, h * down)), crop, turn: sides.turn, flip: sides.flip }))
+}
+
+/// How `fill` (`v:fill`) shows its image in the VML shape `shape` in `space`. None: the fill is off, or
+/// isn't an image.
+///
+/// The types of a fill: <https://learn.microsoft.com/en-us/windows/win32/vml/type-attribute--fill--vml>.
+fn vml_filled(shape: &El, fill: &El, space: Space) -> Option<Shown> {
+    if off(fill.attr("on")) {
+        return None;
+    }
+    let kind = fill.attr("type").map(str::trim)?;
+    if kind.eq_ignore_ascii_case("tile") {
+        return Some(Err(LeftOut::Tiled));
+    }
+    if !kind.eq_ignore_ascii_case("frame") {
+        return None;
+    }
+    let (turn, flip) = vml_orientation(shape);
+    let sides = space.turned(turn, flip);
+    // An image with a size or place of its own, or that keeps its proportions, isn't stretched.
+    let unset = |name: &str| fill.attr(name).is_none_or(|v| v.split(',').all(|v| v.trim().is_empty() || vml_length(v, 1.0) == Some(0.0)));
+    let whole = ["size", "origin", "position"].into_iter().all(unset)
+        && fill.attr("aspect").is_none_or(|v| v.trim().eq_ignore_ascii_case("ignore"))
+        && !off(fill.attr("alignshape"));
+    // The image turns with the shape only when the fill says so.
+    let turned = sides.upright() || fill.attr("rotate").is_some_and(|v| !off(Some(v)));
+    let size = vml_size(shape, sides.scale).filter(|_| whole && turned);
+    Some(size.map(|size| Picture { art: 0, size: Some(size), crop: [0.0; 4], turn: sides.turn, flip: sides.flip }).ok_or(LeftOut::Fitted))
+}
+
+/// Is a DrawingML or VML attribute that can be on or off there, and off?
+fn off(v: Option<&str>) -> bool {
+    v.is_some_and(|v| ["f", "false", "0", "off"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
 /// Is `n`'s DrawingML attribute `name` on?
@@ -842,6 +1077,38 @@ mod tests {
         assert_eq!((read, shown), (1, vec![0, 0, 0]));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].starts_with("1 picture in the Word document was left out: past the limits"), "{}", warnings[0]);
+    }
+
+    /// A picture that fills a shape counts as the others do, and shares its part and its place in the
+    /// list with them. One that isn't placed as it is shown isn't read.
+    #[test]
+    fn pictures_that_fill_shapes_count_towards_the_limits() {
+        let image = png(4, 4, [9, 9, 9]);
+        let media = [("a.png", image.as_slice()), ("b.png", image.as_slice())];
+        // The pictures of `shown` as the fills of shapes 20 by 20 points, with `mode` in the first.
+        let filled = |shown: &[&str], mode: &str| {
+            let mut files = files(&media, shown);
+            let main = String::from_utf8(files[0].1.clone()).unwrap();
+            assert_eq!(main.matches("<pic:pic>").count(), shown.len());
+            let main = main
+                .replace("<wp:inline>", r#"<wp:inline><wp:extent cx="254000" cy="254000"/>"#)
+                .replace("<pic:pic><pic:blipFill>", "<s:wsp><s:spPr><a:blipFill>")
+                .replacen("</pic:blipFill>", &format!("{mode}</pic:blipFill>"), 1)
+                .replace("</pic:blipFill></pic:pic>", "</a:blipFill></s:spPr></s:wsp>")
+                .replace("<w:document ", r#"<w:document xmlns:s="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" "#);
+            files[0].1 = main.into_bytes();
+            zip::store(&files).unwrap()
+        };
+        let limits = |pictures: usize| Limits { pictures, ..Limits::default() };
+        assert_eq!(placed(&filled(&["a.png", "a.png", "b.png"], ""), limits(3)), (2, vec![0, 0, 1], vec![]));
+        let (read, shown, warnings) = placed(&filled(&["a.png", "a.png", "b.png"], ""), limits(2));
+        assert_eq!((read, shown), (1, vec![0, 0]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("1 picture in the Word document was left out: past the limits"), "{}", warnings[0]);
+        // The one part that may be read is that of the second shape.
+        let (read, shown, warnings) = placed(&filled(&["a.png", "b.png"], "<a:tile/>"), limits(1));
+        assert_eq!((read, shown), (1, vec![0]));
+        assert_eq!(warnings, ["1 picture in the Word document was left out: repeated as tiles to fill a shape"]);
     }
 
     #[test]

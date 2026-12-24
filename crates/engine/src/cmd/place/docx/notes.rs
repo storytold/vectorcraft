@@ -199,6 +199,7 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
+                self.pictures.define(text);
                 self.block(text, 0);
                 self.end_story();
                 self.text_boxes();
