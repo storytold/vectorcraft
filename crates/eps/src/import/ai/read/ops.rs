@@ -2,8 +2,8 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TypeLeftPlain, URL_TAG,
-    line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, PluginEnded, SetFor, TypeLeftPlain,
+    URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -513,8 +513,12 @@ impl<'a> Reader<'a> {
             "XP" => {
                 let name = vals.iter().find_map(V::text).unwrap_or_default();
                 let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
-                if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
-                    self.blend_record = Some((len as usize, vec![]));
+                if name == crate::import::ai::blend::PLUGIN {
+                    if len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
+                        self.blend_record = Some((len as usize, vec![]));
+                    } else {
+                        self.plugin_ended = Some(PluginEnded::Blend { own_art_out: false });
+                    }
                 } else if name == crate::import::ai::envelope::PLUGIN {
                     self.end_envelope();
                 }
@@ -676,7 +680,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
-        self.envelope_ended = None;
+        self.plugin_ended = None;
         self.legacy_apart = None;
         if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
             self.layer_state = None;
@@ -833,11 +837,13 @@ impl<'a> Reader<'a> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
-        // An envelope's plugin `XP` comes between its art and its style, and an envelope of type has its
-        // text slots, hidden, between its look and its art.
-        let (object_read, ended) = (std::mem::take(&mut self.after_object), std::mem::take(&mut self.envelope_ended));
+        // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
+        // type has its text slots, hidden, between its look and its art.
+        let object_read = std::mem::take(&mut self.after_object);
+        let ended = std::mem::take(&mut self.plugin_ended).filter(|_| !object_read);
+        let ended = ended.and_then(|ended| self.plugin_art(ended, code == 1.0 && !style.is_empty(), hidden));
         let after = object_read || ended.is_some();
-        let slots = ended.filter(|_| !object_read).unwrap_or(0);
+        let (slots, unsure) = ended.unwrap_or_default();
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
@@ -920,8 +926,11 @@ impl<'a> Reader<'a> {
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
         let waits = self.typed_envelopes.last().is_some_and(|e| e.drawn == object.id);
-        let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
-        let read = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || waits && !st.reads_on_envelopes());
+        let keeps_look = unchecked || unsure || unresolved_instance(object, self.symbol.is_some());
+        // One path as an envelope's drawn art would lose its own paint to a style without any.
+        let one_path = ended.is_some() && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
+        let read = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || waits && !st.reads_on_envelopes());
         let appearance = self.styles.get(&style).filter(read).and_then(|st| {
             styled(
                 object,
@@ -1121,6 +1130,71 @@ impl<'a> Reader<'a> {
         if self.typed_envelopes.pop_if(|e| e.drawn == drawn).is_some() {
             self.warn(crate::import::ai::envelope::TYPE_DRAWN);
         }
+    }
+
+    /// What a style marker after the `XP` that `ended` a plugin's object finds before it: how many text
+    /// slots are between the object, the last in this container, and its drawn look, and whether the
+    /// object may not draw all that its look does. `None` when the marker isn't one of an object with
+    /// a look. A blend's own art goes only for a marker that names a style (`styled`).
+    fn plugin_art(&mut self, ended: PluginEnded, styled: bool, hidden: bool) -> Option<(usize, bool)> {
+        match ended {
+            PluginEnded::Envelope(slots) => Some((slots, false)),
+            // Its steps aren't a group: the style's fills and strokes would take the place of theirs.
+            PluginEnded::Blend { own_art_out: true } => styled.then_some((0, true)),
+            PluginEnded::Blend { own_art_out: false } if styled => Some((0, self.unread_blend_alone(hidden)?)),
+            PluginEnded::Blend { .. } => None,
+        }
+    }
+
+    /// Take the own art of a styled blend that wasn't made live out from between its drawn look and
+    /// its drawn steps, the last object in this container, with the note. The own art is the group on
+    /// `%_` lines that names key objects or a spine or, after a look on plain lines, the one group on
+    /// `%_` lines between the look and the last object. Returns whether the last object is, or may be,
+    /// itself the own art, with no steps after it, or isn't a group of steps, so that the look stays;
+    /// `None`, with nothing taken out, when it isn't clear which object is the look.
+    fn unread_blend_alone(&mut self, hidden: bool) -> Option<bool> {
+        let Some([before @ .., object]) = self.frames.last().map(|f| f.children.as_slice()) else { return None };
+        // Only as many members are looked at as a blend that reads has keys and a spine.
+        let own_art = |n: &Node| {
+            let mut parts = n.children().into_iter().flatten().take(crate::import::ai::blend::MAX_KEYS + 1);
+            matches!(n.kind, NodeKind::Group { .. }) && parts.any(|c| self.blend_roles.contains_key(&c.id))
+        };
+        let copy = |n: &Node| self.hidden_ids.contains(&n.id);
+        let look = |n: Option<&Node>| {
+            n.filter(|n| {
+                copy(n) == hidden
+                    && !own_art(n)
+                    && !self.legacy_left_out.contains(&n.id)
+                    && matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
+            })
+            .map(|n| (n.visible, n.locked))
+        };
+        let (last, rest) = before.split_last()?;
+        if !copy(object) {
+            return None;
+        }
+        // On `%_` lines all of it is, and a group that names no part can be the look or the own art.
+        let own = copy(last) && (own_art(last) || (!hidden && matches!(last.kind, NodeKind::Group { clip: false, .. })));
+        let named = own_art(object);
+        if hidden && !own && !named {
+            return None;
+        }
+        let steps = own && !named;
+        let group = matches!(object.kind, NodeKind::Group { clip: false, .. });
+        let state = look(if steps { rest.last() } else { Some(last) })?;
+        if let Some(f) = self.frames.last_mut() {
+            if steps {
+                f.children.remove(f.children.len().saturating_sub(2));
+            } else if let Some(object) = f.children.last_mut() {
+                // The group of the key objects isn't hidden or locked as the blend is, and its steps are.
+                (object.visible, object.locked) = if named { state } else { (object.visible && state.0, object.locked || state.1) };
+            }
+        }
+        // A brush's art read with a note isn't kept.
+        if !self.in_brush_art {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+        Some(!steps || !group)
     }
 }
 

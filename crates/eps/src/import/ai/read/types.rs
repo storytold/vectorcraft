@@ -261,6 +261,30 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
+    pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnEnvelope {
+    /// How many children the innermost frame had: its drawn art is the one child after them.
+    pub(super) siblings: usize,
+    /// Its contents hold type.
+    pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
+}
+
+/// What a plugin's `XP` just ended, for the style marker that may follow it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PluginEnded {
+    /// An envelope, the last child of the innermost frame, live or as its drawn art, with this many
+    /// of its text slots right before it.
+    Envelope(usize),
+    /// A blend that wasn't made live: what the file draws of it is the last child of the innermost
+    /// frame. Its own art (its key objects and spine) was taken out, or may still be there.
+    Blend { own_art_out: bool },
 }
 
 /// An envelope whose dictionary was read, waiting for its drawn art and its plugin's `XP` (see

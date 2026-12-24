@@ -9907,6 +9907,205 @@ fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
     }
 }
 
+/// `own` on `%_` lines after the drawn look `look`, with the art style `name`.
+fn styled_after_look(look: &str, own: &str, name: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{}1 ({name}) XW\n", hidden_once(own))
+}
+
+/// How many paths `n` holds.
+fn paths_in(n: &Node) -> usize {
+    let mut paths = 0;
+    n.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    paths
+}
+
+/// A blend with a style that isn't read as a live one comes in once: as its drawn steps with the style's
+/// effect, or as its drawn look where the steps aren't a group, or can't be told from its own art, or
+/// where the file doesn't hold the style. The object right before it stays. The same blend without a
+/// style comes in as many objects as the file draws of it.
+#[test]
+fn a_styled_blend_that_does_not_read_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let one_path = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    // What the blend is written as, whether its steps take the style, and how many objects it is
+    // without one.
+    let cases = [
+        ("a record that isn't one", blend.replace("%44434241", "%00434241"), true, 1),
+        ("a record too long", blend.replace(" 1 0 92 XP", " 1 0 5000 XP"), true, 2),
+        ("no part named", parts.iter().fold(blend.clone(), |b, p| b.replace(p.as_str(), "")), true, 2),
+        ("no art of its own", blend[at..].to_string(), false, 1),
+        ("one path as its steps", format!("{}{one_path}{}", &blend[..at], &blend[end..]), false, 1),
+        ("no steps", no_steps.clone(), false, 1),
+        ("no steps and no part named", parts.iter().fold(no_steps, |b, p| b.replace(p.as_str(), "")), false, 1),
+    ];
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let before = format!("u\n{}U\n", square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false));
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    for (what, own, takes, plain) in &cases {
+        for name in ["Shadow", "Missing"] {
+            let r = read_ok(&(styles.clone() + &layer(&format!("{before}{}", styled_after_look(&look, own, name)))));
+            let a = art(&r.doc);
+            let [first, shown] = a.as_slice() else { panic!("{what}, {name}: {a:#?}") };
+            let green = first.children().and_then(|c| c.first()).map(|n| fill(n));
+            assert_eq!(green.and_then(|p| p.color()), Some(Color::rgb(0.0, 1.0, 0.0)), "{what}, {name}");
+            let effects: Vec<&str> = shown.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            let styled = *takes && name == "Shadow";
+            assert_eq!((effects, paths_in(shown)), if styled { (vec!["stylize.dropShadow"], 5) } else { (vec![], 1) }, "{what}, {name}");
+            assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{what}, {name}");
+            // The look is as wide as all the steps; one of them alone is 20 points wide.
+            assert_eq!(shown.geometric_bounds().map(|b| b.width().round()), Some(120.0), "{what}, {name}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == super::blend::DRAWN).count(), 1, "{what}, {name}: {:?}", r.warnings);
+        }
+        let r = read_ok(&layer(&format!("{before}{own}")));
+        assert_eq!(art(&r.doc).len(), 1 + plain, "{what}: {:#?}", art(&r.doc));
+    }
+}
+
+/// The drawn look that stays for a styled blend keeps its own paint when the blend's steps are one path
+/// and the style has a fill, and stays hidden when it is all that says the blend is hidden: the group
+/// of its key objects shows.
+#[test]
+fn the_look_of_a_styled_blend_that_does_not_read_keeps_its_paint_and_stays_hidden() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let one_path = format!("{}{}{}", &blend[..at], square(0.0, 40.0, 20.0, [0.0, 1.0, 0.0], false), &blend[end..]);
+    let too_long = one_path.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    for own in [one_path, too_long] {
+        let a = art(&read_ok(&(ART_STYLES.to_string() + &layer(&styled_after_look(&look, &own, "Blue")))).doc);
+        let [shown] = a.as_slice() else { panic!("{a:#?}") };
+        let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+        assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{shown:#?}");
+    }
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    let unnamed = parts.iter().fold(no_steps.clone(), |b, p| b.replace(p.as_str(), ""));
+    for own in [no_steps, unnamed] {
+        let body = styled_after_look(&look, &own, "Shadow").replacen("u\n", "1 Xw\nu\n0 Xw\n", 1).replacen("6 () XW\n", "6 () XW\n0 Xw\n", 1);
+        let a = art(&read_ok(&layer(&body)).doc);
+        let [hidden] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!((hidden.visible, paths_in(hidden)), (false, 1), "{hidden:#?}");
+    }
+}
+
+/// In art that is all on `%_` lines (an opacity mask's), a styled blend that doesn't read comes in once
+/// where its own art is known. Where no part is named nothing tells its look from its own art, and
+/// all three stay.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_mask_comes_in_once_when_its_art_is_known() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let unnamed = parts.iter().fold(blend, |b, p| b.replace(p.as_str(), ""));
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let beside = square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false);
+    for (own, objects) in [(too_long, 1), (unnamed, 3)] {
+        let mask_art = hidden_once(&format!("u\n{beside}{}U\n", styled_after_look(&look, &own, "Shadow")));
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{RED}{}f\n{mask}", rect_path(0.0, 0.0, 80.0, 80.0)))));
+        let m = art(&r.doc)[0].extras().mask.clone().expect("a mask");
+        let Some([_, blend @ ..]) = m.art.children().map(Vec::as_slice) else { panic!("{:#?}", m.art) };
+        assert_eq!(blend.len(), objects, "{blend:#?}");
+        let effects: usize = blend.iter().map(|n| n.appearance.effects.len()).sum();
+        assert_eq!(effects, usize::from(objects == 1), "{blend:#?}");
+    }
+}
+
+/// A brush's art with a styled blend that doesn't read holds the blend once, and the brush is kept.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_brushs_art_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let art = styled_after_look(&look, &too_long, "Missing");
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art}%AI8_EndBrushPattern\n");
+    let r = read_ok(&format!("{section}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let spray = lib.iter().find(|b| b.name == "Spray").unwrap_or_else(|| panic!("{:?}", r.warnings));
+    assert!(matches!(spray.kind, vectorcraft_brush::BrushKind::Scatter(_)), "{:?}", spray.kind);
+    assert_eq!(spray.art().iter().map(|n| paths_in(n)).sum::<usize>(), 1, "{:#?}", spray.art());
+}
+
+/// An envelope whose drawn art is one path, not a group, keeps its drawn look under a style without
+/// fills and strokes: they would take the place of the path's own.
+#[test]
+fn a_styled_envelope_drawn_as_one_path_keeps_its_look() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &apart);
+    let own = own.replace(&format!("\nu\n{apart}U\n"), &format!("\n{apart}"));
+    assert!(!own.contains("\nu\n"), "{own}");
+    let r = read_ok(&(styles + &layer(&styled_after_look(&apart, &own, "Shadow"))));
+    let a = art(&r.doc);
+    let [shown] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+    assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert!(shown.appearance.effects.is_empty(), "{shown:#?}");
+}
+
+/// An envelope of type in a symbol's art, which never waits for its type, takes its style across its text
+/// slot and the plugin's `XP`: its drawn art has the effect, or its look stays when the file doesn't
+/// hold the style, and its type stays, hidden. Without a style it is its type and its drawn art.
+#[test]
+fn a_styled_envelope_of_type_in_a_symbol_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    // Its contents are being edited: their type is on the symbol's canvas, where it can be placed.
+    let own = mesh_envelope(&shape, true, &format!("{}{}", envelope_content(), slot_object(3)), &drawn);
+    let cases = [
+        (styled_after_look(&drawn, &own, "Shadow"), vec!["stylize.dropShadow"]),
+        (styled_after_look(&drawn, &own, "Missing"), vec![]),
+        (own.clone(), vec![]),
+    ];
+    for (body, effects) in cases {
+        let def = symbols(&symbol("Typed", &body, 5));
+        let placed = layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+        let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{def}{placed}"));
+        let [symbol] = r.doc.symbols.as_slice() else { panic!("{:?} {:?}", r.unread, r.warnings) };
+        let Some([slot, shown]) = symbol.art.children().map(Vec::as_slice) else { panic!("{:#?}", symbol.art) };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{effects:?}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects);
+        assert_eq!((shown.visible, paths_in(shown)), (true, 1), "{effects:?}");
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{:?}", r.warnings);
+    }
+}
+
+/// A styled envelope past the number that may wait for their drawn art stays its drawn art and still takes
+/// its style, across its text slot when it holds type. The one before it, the last that waits, is as
+/// it was, and so is one without a style.
+#[test]
+fn a_styled_envelope_past_those_that_wait_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    let envelope = |content: &str| envelope_of(&shape, ENVELOPE_KEYS, content, 2, &drawn);
+    // A dictionary with neither drawn art nor `XP` after it goes on waiting.
+    let own = envelope(&envelope_content());
+    let waiting = &own[..own.find("\nu\n").expect("the drawn art") + 1];
+    let most = super::envelope::MAX_PENDING;
+    for typed in [false, true] {
+        let own = envelope(&(envelope_content() + &if typed { slot_object(3) } else { String::new() }));
+        for before in [most - 1, most] {
+            let read = |body: &str| read_ok(&(styles.clone() + &layer(&(waiting.repeat(before) + body))));
+            let r = read(&styled_after_look(&drawn, &own, "Shadow"));
+            let a = art(&r.doc);
+            let [slots @ .., shown] = a.as_slice() else { panic!("typed: {typed}, {before} before: {a:#?}") };
+            assert_eq!(slots.iter().filter(|n| slot_of(n.name.as_deref()) == Some(Some(3))).count(), usize::from(typed), "{before} before");
+            assert_eq!(slots.len(), usize::from(typed), "typed: {typed}, {before} before: {a:#?}");
+            assert_eq!(shown.appearance.effects.len(), 1, "typed: {typed}, {before} before: {shown:#?}");
+            assert_eq!(matches!(shown.kind, NodeKind::Envelope { .. }), !typed && before < most, "{shown:#?}");
+            assert_eq!(r.warped_type.envelope_count(), usize::from(typed && before < most), "{before} before");
+            let plain = art(&read(&own).doc);
+            assert_eq!(plain.len(), 1 + usize::from(typed), "typed: {typed}, {before} before: {plain:#?}");
+        }
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

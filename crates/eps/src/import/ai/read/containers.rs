@@ -1,7 +1,7 @@
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{keep_contents, paints_apart, path_rule, take_attributes};
-use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
+use super::types::{DrawnEnvelope, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, PluginEnded, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
@@ -56,6 +56,7 @@ impl<'a> Reader<'a> {
             compound_members: false,
             unread: Vec::new(),
             state: None,
+            drawn_envelope: None,
         });
         self.after_object = false;
         Ok(())
@@ -869,12 +870,17 @@ impl<'a> Reader<'a> {
                     // drawn art ([`crate::import::ai::envelope::TypedEnvelope`]). In a symbol's or a
                     // pattern's art it keeps them.
                     let waits = !typed || (self.symbol.is_none() && self.pattern.is_none());
-                    if !waits || self.envelopes.len() >= crate::import::ai::envelope::MAX_PENDING {
+                    let stays_drawn = !waits || self.envelopes.len() >= crate::import::ai::envelope::MAX_PENDING;
+                    let siblings = self.frames.last().map_or(0, |f| f.children.len());
+                    let slots = siblings.saturating_sub(here);
+                    // Its style marker still follows its `XP`.
+                    if let Some(f) = self.frames.last_mut() {
+                        f.drawn_envelope = stays_drawn.then_some(DrawnEnvelope { siblings, typed, slots });
+                    }
+                    if stays_drawn {
                         self.warn(crate::import::ai::envelope::drawn_note(typed));
                     } else {
-                        let siblings = self.frames.last().map_or(0, |f| f.children.len());
                         let depth = self.frames.len();
-                        let slots = siblings.saturating_sub(here);
                         self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed, slots });
                     }
                 }
@@ -1196,6 +1202,7 @@ impl<'a> Reader<'a> {
     /// the drawn steps stay, without the blend's own art drawn over them (see [`super::blend`]).
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
+        self.plugin_ended = Some(PluginEnded::Blend { own_art_out: false });
         let record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
@@ -1212,6 +1219,7 @@ impl<'a> Reader<'a> {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
             f.children.remove(at);
+            self.plugin_ended = Some(PluginEnded::Blend { own_art_out: true });
             self.warn(crate::import::ai::blend::DRAWN);
             return;
         }
@@ -1258,6 +1266,14 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
+        // The dictionary read last is that of an envelope that stays its drawn art.
+        if let Some(f) = self.frames.last_mut()
+            && let Some(p) = f.drawn_envelope.take()
+        {
+            let at = only_kept(&f.children, p.siblings, &self.legacy_left_out);
+            self.plugin_ended = at.and_then(|at| envelope_ended(at, p.siblings, p.typed, p.slots));
+            return;
+        }
         if self.envelopes.last().is_none_or(|p| p.depth != depth) {
             return;
         }
@@ -1272,9 +1288,7 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
-        // Its text slots come right before its drawn art unless type left out does too.
-        let slots = if at == p.siblings { p.slots } else { 0 };
-        self.envelope_ended = (!p.typed || slots > 0).then_some(slots);
+        self.plugin_ended = envelope_ended(at, p.siblings, p.typed, p.slots);
         if p.typed {
             self.wait_for_type(p, at);
             return;
@@ -1417,6 +1431,14 @@ impl Reader<'_> {
             self.warn(FRAME_TRANSPARENCY);
         }
     }
+}
+
+/// What an envelope's `XP` ended ([`Reader::plugin_ended`]): its art is the child at `at`, after
+/// `slots` of its text slots when it is right after the `siblings` its dictionary was read after.
+/// `None` when type left out lies between the slots of one that holds type (`typed`) and its art.
+fn envelope_ended(at: usize, siblings: usize, typed: bool, slots: usize) -> Option<PluginEnded> {
+    let slots = if at == siblings { slots } else { 0 };
+    (!typed || slots > 0).then_some(PluginEnded::Envelope(slots))
 }
 
 /// The transparency of `n`: its opacity, blending mode, isolation and knockout shape.
