@@ -2669,6 +2669,18 @@ mod tests {
         assert!(group.placed_frame().is_none() && group.with_placed_frames(None).is_none(), "nothing to replace");
     }
 
+    /// Taking the frames of a clipping blend of placed documents pays the placement budget once for
+    /// each object the blend makes.
+    #[test]
+    fn the_frames_of_a_clipping_blend_spend_its_expanded_object_count() {
+        let children = vec![Arc::new(small_art("clip-frame-budget", 2, 0.0)), Arc::new(small_art("clip-frame-budget", 3, 100.0))];
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Default::default() });
+        let mut left = crate::live::expanded_group(&blend, None).count_with_masks();
+        let framed = crate::live::with_placement_work(&mut left, || (blend.with_placed_frames(None), 0));
+        let (framed, _) = framed.expect("one charge for each object");
+        assert_eq!(region_box(&framed.unwrap()), region_box(&blend));
+    }
+
     #[test]
     fn mounted_aliases_share_reads_and_draw_after_cache_eviction() {
         let mut doc = Document::new(100.0, 100.0);
