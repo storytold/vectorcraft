@@ -1029,6 +1029,7 @@ fn envelope_top_object_keeps_its_look_when_anchors_are_added() {
         all_anchors(&live::expand_live(&node(&s, e)))
     };
     let (plain, split) = (made(false), made(true));
+    assert!(!plain.is_empty(), "the envelope gives no anchors");
     assert_eq!(plain.len(), split.len());
     let off = plain.iter().zip(&split).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
     assert!(off < 1e-6, "the art moves by up to {off} pt");

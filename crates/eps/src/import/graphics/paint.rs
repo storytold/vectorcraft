@@ -277,6 +277,7 @@ impl Interp<'_> {
         let page = std::mem::replace(&mut self.out.page, Affine::IDENTITY);
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
+        let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -286,6 +287,7 @@ impl Interp<'_> {
         let art = std::mem::replace(&mut self.out.drawn, drawn);
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
+        (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);
@@ -394,7 +396,10 @@ impl Interp<'_> {
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
         } else {
-            (GradientKind::Linear, GradientGeom { start: m * Point::new(c(0), c(1)), end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
+            // Its lines of one color are square to its axis in its own space, not after an uneven scale.
+            let mut geom = GradientGeom { start: Point::new(c(0), c(1)), end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         };
         let mut g = GradientPaint::new(Gradient::new(gk, stops));
         g.geom = Some(geom);

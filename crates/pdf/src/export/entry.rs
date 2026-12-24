@@ -79,6 +79,8 @@ fn export_with_report_inner(
         crate::tags::check_tagged(set)?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
     let pages = pages(doc, opts)?;
