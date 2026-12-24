@@ -15,6 +15,10 @@
 //! more functions. It does not report a call that the test expects to be refused, a key that another
 //! command of the same function takes, parameters that a local holds, or a command whose text leaves
 //! its keys open.
+//!
+//! The rule reads one file at a time. It takes a run with a `?`, in a function that nothing in the file
+//! calls, to need to succeed. When a test of another file expects the function to give the error, the
+//! key takes a `test-lint: allow` with the reason.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
@@ -212,7 +216,10 @@ fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize, see
         return None;
     }
     seen.push(own);
-    let mut followed = callers.into_iter().find_map(|at| must_succeed(file, all, calls, at, seen))?;
+    let mut followed: Vec<usize> = callers.into_iter().filter_map(|at| must_succeed(file, all, calls, at, seen)).flatten().collect();
+    if followed.is_empty() {
+        return None;
+    }
     followed.push(at);
     Some(followed)
 }
@@ -260,7 +267,7 @@ fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
     let key = |(from, to): Span| {
         let from = skip_ws(m, from);
         let end = from + 1 + m[from..to].strip_prefix(b"\"")?.iter().position(|&c| c == b'"')?;
-        let name = String::from_utf8_lossy(&file.src[from + 1..end]).into_owned();
+        let name = unescape(&String::from_utf8_lossy(&file.src[from + 1..end]));
         (m.get(skip_ws(m, end + 1)) == Some(&b':')).then_some((from, name))
     };
     Some(split_args(m, object + 1, close).into_iter().filter_map(key).collect())
@@ -443,6 +450,7 @@ pub fn specs() -> Vec<CommandSpec> {
         for body in [
             "s.execute(\"text.setFormat\", &json!({\"ids\": [1], \"align\": {\"tracking\": 1}})).unwrap();",
             "s.execute(\"paint.setStroke\", &json!({\"tracking\": 1})).unwrap();",
+            "s.execute(\"text.setFormat\", &json!({\"al\\x69gn\": 1})).unwrap();",
             "s.execute(\"effect.apply\", &json!({\"effect\": \"blur\", \"radius\": 1})).unwrap();",
             "s.execute(\"plugin.run\", &json!({\"any\": 1})).unwrap();",
             "s.execute(\"text.setFormat\", &json!([\"tracking\"])).unwrap();",
@@ -497,6 +505,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 format!("{inner}fn outer(s: &mut Session) -> Result<()> {{\n    {asked}\n}}\n#[test]\nfn t() {{\n    outer(&mut s).unwrap();\n}}\n");
             let lines: Vec<usize> = (1..=12).filter(|&line| touches(&hits(&src)[0], Some(&[line].into()))).collect();
             assert_eq!(lines, [2, 6, 11], "a change of the run or of a call that leads to it");
+            let more = format!(
+                "{src}#[test]\nfn u() {{\n    outer(&mut s).unwrap();\n}}\n#[test]\nfn v() {{\n    assert!(outer(&mut s).is_err());\n}}\n"
+            );
+            let lines: Vec<usize> = (9..=20).filter(|&line| touches(&hits(&more)[0], Some(&[line].into()))).collect();
+            assert_eq!(lines, [11, 15], "each test that needs the run to succeed, and not the one that expects a refusal");
         }
         let uncalled = "pub fn seed(s: &mut Session, again: bool) -> Result<()> {\n    if again {\n        seed(s, false)?;\n    }\n    \
                         s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;\n    Ok(())\n}\n";
