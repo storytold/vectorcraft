@@ -94,7 +94,7 @@ pub(crate) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (nested, &mut go_to);
+            let _ = (&nested, &mut go_to);
             web_page(app, ui);
         }
     });

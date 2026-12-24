@@ -1006,6 +1006,56 @@ fn an_account_lost_by_a_failed_save_is_reported_and_can_be_ended() {
 }
 
 #[test]
+fn a_failed_save_that_loses_an_account_this_app_never_showed_is_reported() {
+    let mut rig = Rig::open();
+    rig.sign_in_waits().send(approved()).unwrap();
+    rig.see("Is this you?");
+    // Another Craft app signs in before the person answers.
+    rig.kept.sign_in_as("user_2", "noor");
+    rig.kept.loses.store(true, Ordering::SeqCst);
+    rig.click("Continue");
+    rig.see("This computer could not save your sign-in");
+    rig.jobs_end();
+    rig.escape();
+    rig.see("The old account is signed out here");
+    assert_eq!(rig.app.artcraft_account.left_open.len(), 1, "it can still be ended");
+}
+
+#[test]
+fn a_session_that_is_still_saved_after_a_failed_save_is_not_offered_to_be_ended() {
+    let mut rig = Rig::signed_in();
+    let approval = rig.service.hold();
+    rig.click("Use Another Account...");
+    rig.see("Waiting for your approval...");
+    approval.send(approved()).unwrap();
+    rig.see("Is this you?");
+    rig.kept.sign_in_as("user_2", "noor");
+    rig.kept.loses.store(true, Ordering::SeqCst);
+    // Nothing is read while ArtCraft is off, so the reading comes when the store shows its account again.
+    rig.app.ui.artcraft.on = false;
+    rig.click("Continue");
+    rig.see("This computer could not save your sign-in");
+    rig.jobs_end();
+    rig.escape();
+    assert!(rig.app.artcraft_account.displaced.is_some());
+    rig.kept.sign_in_as("user_2", "noor");
+    rig.app.ui.artcraft.on = true;
+    rig.see("512 credits");
+    assert!(rig.says("@noor"));
+    assert!(rig.app.artcraft_account.displaced.is_none());
+    assert!(rig.app.artcraft_account.left_open.is_empty(), "the person is signed in with it");
+}
+
+/// The person can turn ArtCraft off while the sign-in they confirmed is being saved.
+#[test]
+fn a_failed_save_of_a_sign_in_that_was_given_up_is_said() {
+    let mut rig = Rig::open();
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::NotSaved }).unwrap();
+    rig.settle();
+    assert!(rig.app.ui.status.contains("could not save your ArtCraft sign-in"), "{}", rig.app.ui.status);
+}
+
+#[test]
 fn the_shared_list_names_the_account_without_the_password_storage() {
     let folder = tempfile::tempdir().unwrap();
     let store = |tokens: Memory| Store::at(Some(folder.path().to_path_buf()), tokens);

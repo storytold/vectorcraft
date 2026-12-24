@@ -140,8 +140,13 @@ impl Who {
 
     /// Tells this account from another in the settings file without naming it there.
     fn mark(&self) -> String {
-        Sha256::digest(self.id.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+        mark_of(&self.id)
     }
+}
+
+/// [`Who::mark`] of the account `id`.
+fn mark_of(id: &str) -> String {
+    Sha256::digest(id.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a reading of the sign-in and its balance found.
@@ -172,7 +177,7 @@ enum News {
     NotSaved,
     /// The session saved before, which the store may have lost while it could not save the new one. The person may still
     /// be signed in with it, which the reading after [`News::NotSaved`] tells.
-    Displaced(StillOpen),
+    Displaced(Displaced),
     /// A session that ArtCraft still accepts, and what the dialog says of it.
     LeftOpen(SignInProblem, StillOpen),
     /// An answer that may have held a session was lost for good, so nothing here can end that session.
@@ -186,6 +191,25 @@ enum News {
     },
     /// The job ended. Always its last news, also after a panic.
     Over,
+}
+
+/// A session the store held before a save that failed, and may have lost.
+struct Displaced {
+    /// The mark of its account, when the list named one right before the save.
+    of: Option<String>,
+    open: StillOpen,
+}
+
+impl Displaced {
+    /// Whether the store still holds the session, when it now holds one of the account `saved`, or none.
+    fn is_saved(&self, saved: Option<&str>) -> bool {
+        match (&self.of, saved) {
+            (_, None) => false,
+            (Some(of), Some(saved)) => of == saved,
+            // It can't be told apart from the one there, so it is taken to be in use.
+            (None, Some(_)) => true,
+        }
+    }
 }
 
 struct Update {
@@ -300,8 +324,8 @@ pub struct Runtime {
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
     left_open: Vec<(SignInProblem, StillOpen)>,
     left_open_told: bool,
-    /// A session the store may have lost ([`News::Displaced`]), with the mark of its account.
-    displaced: Option<(String, StillOpen)>,
+    /// A session the store may have lost ([`News::Displaced`]).
+    displaced: Option<Displaced>,
     /// The shared list could not be read, and no account is known from before.
     unread: bool,
     ending: Option<Ending>,
@@ -507,6 +531,8 @@ fn sign_in(host: &ArtCraftHost, cancel: &CancelToken, answers: &Receiver<bool>, 
             return;
         }
     };
+    // Another Craft app may have signed in since this one last read the list.
+    let before = host.store.listed().ok().flatten().map(|(id, _)| mark_of(&id));
     match unconfirmed.confirm(&*host.store) {
         Ok(confirmed) => {
             report.send(News::Saved(who));
@@ -516,7 +542,7 @@ fn sign_in(host: &ArtCraftHost, cancel: &CancelToken, answers: &Receiver<bool>, 
         }
         Err(SaveFailed { still_open, not_restored, .. }) => {
             if let Some(open) = not_restored.and_then(|lost| lost.earlier) {
-                report.send(News::Displaced(open));
+                report.send(News::Displaced(Displaced { of: before, open }));
             }
             report.send(News::NotSaved);
             if let Some(open) = still_open {
@@ -584,17 +610,17 @@ fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
 /// Shows what the reading `asked` for found.
 fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
     let saved = match &found {
-        Found::Nobody(_) => Some(String::new()),
-        Found::Here(who, _) => Some(who.mark()),
+        Found::Nobody(_) => Some(None),
+        Found::Here(who, _) => Some(Some(who.mark())),
         // Not known yet: a later reading tells.
         Found::Unread | Found::Locked(_) => None,
     };
     let runtime = &mut app.artcraft_account;
     if let Some(saved) = saved
-        && let Some((mark, open)) = runtime.displaced.take()
-        && mark != saved
+        && let Some(displaced) = runtime.displaced.take()
+        && !displaced.is_saved(saved.as_deref())
     {
-        runtime.left_open.push((SignInProblem::OldAccountNotEnded, open));
+        runtime.left_open.push((SignInProblem::OldAccountNotEnded, displaced.open));
         runtime.left_open_told = false;
     }
     match found {
@@ -784,7 +810,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             read_anew(app, ctx);
         }
         News::NotSaved => not_saved(app, nested, ctx, job),
-        News::Displaced(open) => app.artcraft_account.displaced = Some((app.ui.artcraft.known.clone(), open)),
+        News::Displaced(displaced) => app.artcraft_account.displaced = Some(displaced),
         News::LeftOpen(problem, open) => {
             app.artcraft_account.left_open.push((problem, open));
             // The dialog that tries again says how it went once its job is over.
@@ -861,20 +887,18 @@ fn no_answer(app: &mut VectorcraftApp) {
     }
 }
 
-/// The confirmed sign-in `job` was not saved: a dialog says so, and the page reads again who is signed in.
+/// The confirmed sign-in `job` was not saved: a dialog says so, and the page reads again who is signed in. Without
+/// Preferences, or when ArtCraft was turned off meanwhile, the status bar says it.
 fn not_saved(app: &mut VectorcraftApp, nested: Option<&mut DialogHost>, ctx: &Context, job: u64) {
-    if app.artcraft_account.sign_in_of(job).is_some() {
-        if let Some(nested) = nested {
-            let failed = SignInStage::Stopped(SignInProblem::NotSaved);
-            let dialog = nested.open(SignInDialog::new(crate::os_window::name()).page_name(PAGE_NAME).stage(failed));
-            if let Some(sign_in) = app.artcraft_account.sign_in_of(job) {
-                sign_in.dialog = Some(dialog);
-                sign_in.stopped = true;
-            }
-        } else {
-            app.artcraft_account.sign_in = None;
-            app.status(tl!("This computer could not save your ArtCraft sign-in, so you are not signed in."));
-        }
+    if let Some(sign_in) = app.artcraft_account.sign_in_of(job)
+        && let Some(nested) = nested
+    {
+        let failed = SignInStage::Stopped(SignInProblem::NotSaved);
+        sign_in.dialog = Some(nested.open(SignInDialog::new(crate::os_window::name()).page_name(PAGE_NAME).stage(failed)));
+        sign_in.stopped = true;
+    } else {
+        app.artcraft_account.sign_in.take_if(|sign_in| sign_in.job == job);
+        app.status(tl!("This computer could not save your ArtCraft sign-in, so you are not signed in."));
     }
     app.artcraft_account.account = None;
     read_anew(app, ctx);
