@@ -1139,7 +1139,7 @@ fn plu(x: f64) -> i64 {
 fn lefts(out: &HpglOutput) -> Vec<i64> {
     let mut lefts: Vec<i64> = vec![];
     for i in text(out).split_terminator(';') {
-        let xs = i.get(2..).unwrap_or_default().split(',').step_by(2).filter_map(|x| x.parse::<i64>().ok());
+        let xs = i.get(2..).unwrap_or_default().split(',').step_by(2).filter(|x| !x.is_empty()).map(|x| x.parse::<i64>().unwrap());
         match i.get(..2) {
             Some("PU") => lefts.extend(xs.min()),
             Some("PD") => {
