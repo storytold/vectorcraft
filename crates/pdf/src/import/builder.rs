@@ -552,12 +552,26 @@ impl<'p> Builder<'p> {
                 let (_, art) = clip_chain(&children);
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art);
                 let knockout = knockout && !outer;
-                // A clip round all of a knockout group's art (its form's box) goes round the group: the
-                // art in the clip is the group's elements.
-                let clips = if knockout { take_clips(&mut children) } else { vec![] };
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
+                // In a knockout group, a form with a transparency of its own round nothing but another
+                // group is that group with both: an opacity or a mask left on the group in it would lessen
+                // what the element knocks out.
+                let composited = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                let (depth, art) = clip_chain(&children);
+                let merges = composited
+                    && self.open_groups.draws_elements()
+                    && matches!(art, [only] if takes_transparency(only, blend != BlendMode::Normal, isolate, mask.is_some()));
+                // A clip round all of a knockout group's art (its form's box) goes round the group: the
+                // art in the clip is the group's elements.
+                let clips = if merges {
+                    unwrap_clips(&mut children, depth)
+                } else if knockout {
+                    take_clips(&mut children)
+                } else {
+                    vec![]
+                };
                 let knockout = knockout && several(&children);
                 if knockout {
                     self.keep_groups(&children);
@@ -591,6 +605,17 @@ impl<'p> Builder<'p> {
                     if let Some(m) = mask {
                         let m = self.fresh_mask(m);
                         only = fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
+                    }
+                    Some(only)
+                } else if merges && let [only] = children.as_slice() {
+                    let mut only = (**only).clone();
+                    only.opacity *= opacity;
+                    only.isolate |= isolate;
+                    if blend != BlendMode::Normal {
+                        only.blend = blend;
+                    }
+                    if let Some(m) = mask {
+                        only.extras_mut().mask = Some(Box::new(self.fresh_mask(m)));
                     }
                     Some(only)
                 } else if let [only] = children.as_slice()
@@ -2805,9 +2830,12 @@ fn clip_chain(children: &[Arc<Node>]) -> (usize, &[Arc<Node>]) {
 /// with its clipping path alone.
 fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
     let (depth, art) = clip_chain(children);
-    if !several(art) {
-        return vec![];
-    }
+    if several(art) { unwrap_clips(children, depth) } else { vec![] }
+}
+
+/// Takes the first `depth` clip groups of [`clip_chain`] off the art of `children`, as [`take_clips`]
+/// gives them.
+fn unwrap_clips(children: &mut Vec<Arc<Node>>, depth: usize) -> Vec<Node> {
     let mut clips = Vec::with_capacity(depth);
     for _ in 0..depth {
         let Some(mut clip) = children.pop().map(Arc::unwrap_or_clone) else { break };
@@ -2817,6 +2845,18 @@ fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
         clips.push(clip);
     }
     clips
+}
+
+/// Can `n`, all the art of a form in a knockout group, take the transparency of the form: its opacity,
+/// and its blend mode (`blends`), isolation (`isolates`) and mask (`masks`) if it has them? It can when it
+/// is a group with a knockout flag of its own, and has no mask or blend mode where the form's would
+/// replace it. In a form that isolates, a blend mode of `n` has nothing to blend with. A blend mode of
+/// the form stays off a group with a mask, which is drawn in Normal mode in a knockout group.
+fn takes_transparency(n: &Node, blends: bool, isolates: bool, masks: bool) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: false, .. })
+        && n.knockout != Knockout::Neutral
+        && (n.blend == BlendMode::Normal || !(blends || isolates))
+        && (n.extras().mask.is_none() || !(masks || blends))
 }
 
 /// Does `n` hide everything below it wherever it paints? `false` also when that is not told here: only

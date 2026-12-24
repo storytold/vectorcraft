@@ -1303,6 +1303,77 @@ fn a_knockout_group_of_one_opacity_in_a_knockout_group_replaces_the_art_below_it
     }
 }
 
+/// A page that draws `below` and then the first of `forms`, each a transparency group: whether it knocks
+/// out, the width of its box, and what it draws, where /X1 is the second of them, /X2 the third and so on.
+/// The graphics states /H and /Q are 50% and 25% opaque in Normal mode, /M multiplies, /HM and /QM do both,
+/// and /S has a soft mask, 50% left of x = 30.
+fn forms_in_each_other(below: &str, forms: &[(bool, u32, &str)]) -> Document {
+    let x = first_extra(1);
+    let next: String = (1..forms.len()).map(|i| format!("/X{i} {} 0 R ", x + i)).collect();
+    let states = format!(
+        "/H << /ca 0.5 /BM /Normal >> /Q << /ca 0.25 /BM /Normal >> /M << /ca 1 /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >>",
+        x + forms.len()
+    );
+    let form = |(knockout, width, ops): &(bool, u32, &str)| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << {next} >> /ExtGState << {states} >> >>"
+            ),
+            ops,
+        )
+    };
+    let mut objects: Vec<String> = forms.iter().map(form).collect();
+    objects.push(stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f",
+    ));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &objects))
+}
+
+/// The blend mode of a form in a knockout group reaches the page also when its only art is a group with a
+/// soft mask.
+#[test]
+fn a_blended_form_round_a_masked_group_in_a_knockout_group_blends_with_the_page() {
+    let squares = "0 0 1 rg 10 40 40 20 re f 0 1 1 rg 30 40 40 20 re f";
+    let outer = format!("{BESIDE} /M gs /X1 Do");
+    let d = forms_in_each_other("1 1 0 rg 0 0 100 100 re f", &[(true, 100, &outer), (true, 100, "/S gs /X2 Do"), (true, 100, squares)]);
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // Multiplied with the yellow (1, 1, 0), blue is (0, 0, 0), at 50% in the mask on the yellow
+    // (0.5, 0.5, 0). Cyan, where the mask shows all, is (0, 1, 0).
+    for (at, want) in [(7, [255, 255, 0]), (20, [128, 128, 0]), (40, [0, 255, 0]), (60, [0, 255, 0]), (80, [255, 255, 0])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// A form with a soft mask or an opacity whose only art is another group replaces the art of the knockout
+/// group it is in, whatever the opacity of that art (ISO 32000-1, 11.4.6 and 11.6.4.4): it is one element
+/// of that group, whose shape the mask and the opacities leave as it is. The other group knocks out, or
+/// has the opacity of its own. The box of the form holds the art, or cuts it.
+#[test]
+fn a_masked_form_round_one_group_replaces_the_art_of_a_knockout_group_below_it() {
+    let squares = "0 0 1 rg 10 40 40 20 re f 0 1 0 rg 30 40 40 20 re f";
+    let see_through = format!("/H gs {squares}");
+    // Blue is at 25% on white where the mask or the form has 50%, 255 - 0.25 * 255 = 191, and green at 50%
+    // or 25%. Neither mixes with the other, nor with the art below.
+    let states = [("S", [191, 191, 255], [128, 255, 128]), ("H", [191, 191, 255], [191, 255, 191])];
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255; 3]), ("", [255; 3])] {
+        for (state, blue, green) in states {
+            for (inner_knocks_out, draw, art) in [(true, "/X2 Do", see_through.as_str()), (false, "/H gs /X2 Do", squares)] {
+                for (knockout, width) in [(true, 100), (true, 65), (false, 100), (false, 65)] {
+                    let outer = format!("{other} /{state} gs /X1 Do");
+                    let d = forms_in_each_other("", &[(true, 100, &outer), (knockout, width, draw), (inner_knocks_out, 100, art)]);
+                    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                    let cut = if width == 65 { beside } else { green };
+                    for (at, want) in [(7, beside), (20, blue), (40, green), (60, green), (68, cut), (80, beside)] {
+                        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A group with an opacity of its own in a knockout group does not knock out as that group does: its
 /// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
 #[test]
