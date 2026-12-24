@@ -970,6 +970,147 @@ fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
     assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Give the art of symbol "Box" a member with Extrude, in Rendered mode with `rendered`, and in a
+/// group with Offset Path with `offset`.
+fn box_with_solid(s: &mut crate::Session, rendered: bool, offset: bool) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let solid = crate::tests_persp_select::group_with_solid(d, rendered);
+    let art = if offset { crate::tests_persp_select::offset_group(d, solid) } else { solid };
+    d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(art);
+    d.resolve_inline_art();
+}
+
+/// Type on a perspective plane pastes with one image of an inline graphic's member in Rendered
+/// mode, where the canvas draws it, and its letters as paths. Without Rendered mode, and in a group
+/// with Offset Path, the member pastes as its shaded faces.
+#[test]
+fn type_in_perspective_copies_a_rendered_member_of_its_inline_graphic_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (what, rendered, offset, image) in
+        [("rendered", true, false, true), ("shaded", false, false, false), ("rendered in an offset group", true, true, false)]
+    {
+        let (mut s, _, text) = in_perspective();
+        let copied = |s: &crate::Session| round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0.nodes.remove(0);
+        let (_, letters) = images_and_paths(&copied(&s));
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        box_with_solid(&mut s, rendered, offset);
+
+        let back = copied(&s);
+
+        let (images, paths) = images_and_paths(&back);
+        assert_eq!(images, usize::from(image), "{what}");
+        assert_eq!(paths > letters, !image, "{what}: {paths} paths, {letters} of letters");
+        assert!(paths >= letters, "{what}: the letters stay paths");
+        if image {
+            assert_bounds_near(back.geometric_bounds().unwrap(), drawn_on_plane(&s, text), 0.5);
+        }
+    }
+}
+
+/// A symbol instance on a perspective plane pastes with the image of a member in Rendered mode, in
+/// its symbol's art or in an inline graphic of type in that art, and without Rendered mode with
+/// the shaded faces.
+#[test]
+fn an_instance_in_perspective_copies_a_rendered_member_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (what, in_type) in [("in the symbol", false), ("in an inline graphic of its type", true)] {
+        for rendered in [true, false] {
+            let (mut s, mut instance, _) = in_perspective();
+            if in_type {
+                let id = s.execute("text.create", &json!({"x": 300, "y": 400, "text": "HI", "size": 48})).unwrap()["id"].as_u64().unwrap();
+                s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": "Box"})).unwrap();
+                s.execute("select.set", &json!({"ids": [id]})).unwrap();
+                s.execute("symbol.new", &json!({"name": "Label"})).unwrap();
+                let id = s.execute("symbol.place", &json!({"name": "Label", "x": 470, "y": 380})).unwrap()["id"].as_u64().unwrap();
+                s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+                instance = NodeId(id);
+            }
+            box_with_solid(&mut s, rendered, false);
+
+            let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[instance], false));
+
+            let (images, paths) = images_and_paths(&back.nodes[0]);
+            assert_eq!(images, usize::from(rendered), "{what}, rendered {rendered}");
+            assert_eq!(paths > 0, in_type || !rendered, "{what}, rendered {rendered}: {paths} paths");
+        }
+    }
+}
+
+/// Type on a perspective plane pastes with an image for each image in its inline graphic, up to 16
+/// of them, and with more as one image of the whole. An instance, whose images have a fallback each,
+/// pastes with all of them.
+#[test]
+fn type_in_perspective_copies_with_up_to_sixteen_images_of_its_own() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for count in [16_u32, 17] {
+        let (mut s, instance, text) = in_perspective();
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.images.insert("small-png".into(), ImageBlob::png(fixtures::PNG_2X2.to_vec()));
+        let mut images = vec![];
+        for i in 0..count {
+            let xf = Affine::translate((f64::from(i % 4) * 15.0, f64::from(i / 4) * 15.0)) * Affine::scale(6.0);
+            let image = ImageObject { key: "small-png".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            images.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))));
+        }
+        let art = Node::group(d.alloc_id(), images);
+        d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(art);
+        d.resolve_inline_art();
+        for (what, id, want, letters) in
+            [("type", text, if count == 16 { 16 } else { 1 }, count == 16), ("instance", instance, count as usize, false)]
+        {
+            let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[id], false));
+            let (images, paths) = images_and_paths(&back.nodes[0]);
+            assert_eq!((images, paths > 0), (want, letters), "{what}, {count} images: {paths} paths");
+        }
+    }
+}
+
+/// The pieces that a Warp effect cuts the image of a rendered member into paste as one image: in
+/// an inline graphic of type in perspective, in an instance there, and when the type's own Warp cuts
+/// them and a group with a Transform holds the type, whose letters stay paths. The outlines that
+/// Create Outlines makes of the warped type paste the same way.
+#[test]
+fn a_warped_rendered_member_in_perspective_copies_as_one_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let warp = |n: &mut Node| n.appearance.effects.push(Effect { id: "warp.arc".into(), params: json!({"bend": 40}), visible: true });
+    let (mut s, instance, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+    box_with_solid(&mut s, true, false);
+    let mut plain = s.doc().unwrap().doc.node(text).unwrap().clone();
+    warp(&mut plain);
+    let mut group = Node::group(NodeId(9000), vec![Arc::new(plain)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let grouped = Clipboard::gather(&s.doc().unwrap().doc, vec![group]);
+    s.execute("effect.apply", &json!({"ids": [text.0], "effect": "warp.arc", "params": {"bend": 40}})).unwrap();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let outlined = Clipboard::copy(s.doc().unwrap(), &[s.doc().unwrap().selection.objects[0]], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let sym = d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap();
+    let mut holder = Node::group(NodeId(9001), vec![sym.art.clone()]);
+    warp(&mut holder);
+    sym.art = Arc::new(holder);
+    d.resolve_inline_art();
+    for (what, clip, letters) in [
+        ("type", Clipboard::copy(s.doc().unwrap(), &[text], false), true),
+        ("instance", Clipboard::copy(s.doc().unwrap(), &[instance], false), false),
+        ("warped type in a group", grouped, true),
+        ("the outlines of warped type", outlined, true),
+    ] {
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (1, letters), "{what}: {paths} paths");
+    }
+}
+
 /// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
 #[test]
 fn incomplete_projected_type_is_rejected_as_a_vector_fallback() {

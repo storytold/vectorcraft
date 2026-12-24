@@ -1232,12 +1232,12 @@ pub(super) fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Op
 
 /// Run `f`, which evaluates groups: a member with a 3D effect in Rendered mode gives its image
 /// ([`effects::drawing_three_d_members`]), or its shaded faces with `faces`.
-fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     if faces { f() } else { effects::drawing_three_d_members(false, f) }
 }
 
 /// Whether a group, layer or live object around object `id` of `d` is one that [`draws_faces`].
-fn around_draws_faces(d: &Document, id: NodeId) -> bool {
+pub(crate) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(draws_faces))
 }
 
@@ -1245,7 +1245,7 @@ fn around_draws_faces(d: &Document, id: NodeId) -> bool {
 /// combines or extrudes the paths in it, which leaves an image as it is. Transform and Warp effects
 /// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
 /// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
-pub(super) fn draws_faces(n: &Node) -> bool {
+pub(crate) fn draws_faces(n: &Node) -> bool {
     let distorts = match &n.kind {
         NodeKind::Envelope { .. } => true,
         // The copies of a distorted Repeater take the effects kept from its boundary.
