@@ -490,6 +490,17 @@ pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=
 /// (clipping, not inverted): `noclip`, `invert`.
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
+/// Attribute of an exported group in which art blends with the art below the group, as on the
+/// canvas, though SVG isolates it. Import then opens the group as it was; browsers don't read it.
+pub(crate) const MIXES: &str = "data-vc-blend-through";
+const MIXES_ATTR: &str = " data-vc-blend-through=\"true\"";
+
+/// The [`MIXES`] attribute of the filter groups around fill or stroke `item`: the canvas blends it with
+/// the art below the object.
+fn item_mixes(item: &AppearanceItem) -> &'static str {
+    if item.blend() != BlendMode::Normal { MIXES_ATTR } else { "" }
+}
+
 /// The masks one object with an opacity mask, or one knockout group, was written with.
 struct WrittenMasks {
     of: Masked,
@@ -758,7 +769,8 @@ impl Writer<'_> {
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
-            let (filters, _) = self.open_filters(n, it.effects(), &mut None);
+            let mixes = item_mixes(it);
+            let (filters, _) = self.open_filters(n, it.effects(), &mut None, mixes);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -976,7 +988,8 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         let blend = self.attrs(&blend);
-        self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
+        let mixes = self.mixes(n);
+        self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
         self.node_body(&bare);
@@ -1300,6 +1313,15 @@ impl Writer<'_> {
             inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
         }
         Some(own + inner)
+    }
+
+    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't.
+    pub(super) fn mixes(&self, n: &Node) -> &'static str {
+        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+        let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
+        // SVG Tiny has no blend modes.
+        if is_isolated && !n.isolate && !n.knocks_out(self.knockout) && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -1669,7 +1691,9 @@ impl Writer<'_> {
                             self.line("</g>");
                         }
                     }
-                    self.line(&format!("<g clip-path=\"url(#{cid})\">"));
+                    // The group around it is what isolates: the art still blends with the paint in there.
+                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
+                    self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }

@@ -915,7 +915,8 @@ impl Writer<'_> {
         // element after its filter, so they go on the outermost filter's group. Without one they
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade);
+        let mixes = self.mixes(n);
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
@@ -943,9 +944,10 @@ impl Writer<'_> {
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
     /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Returns how
-    /// many groups to close and whether a live SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>) -> (usize, bool) {
+    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
+    /// the attribute `mixes` ([`Self::mixes`]). Returns how many groups to close and whether a live
+    /// SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
         let fx = vectorcraft_effects::raster_effects(effects);
         if self.tiny() {
@@ -1008,7 +1010,7 @@ impl Writer<'_> {
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.open_filter(n, &fid, fade.take());
+                    self.open_filter(n, &fid, fade.take(), mixes);
                     live_filter_written = true;
                     opened += 1;
                 }
@@ -1117,7 +1119,7 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.open_filter(n, &fid, fade.take());
+            self.open_filter(n, &fid, fade.take(), mixes);
             opened += 1;
         }
         (opened, live_filter_written)
@@ -1125,7 +1127,7 @@ impl Writer<'_> {
 
     /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
     /// group holds them; SVG Source finds the object's opacity by the marker on it.
-    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>) {
+    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
             if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
@@ -1133,7 +1135,7 @@ impl Writer<'_> {
             }
             attrs.push_str(&self.attrs(&props));
         }
-        self.line(&format!("<g filter=\"url(#{fid})\"{attrs}>"));
+        self.line(&format!("<g filter=\"url(#{fid})\"{mixes}{attrs}>"));
         self.depth += 1;
     }
 

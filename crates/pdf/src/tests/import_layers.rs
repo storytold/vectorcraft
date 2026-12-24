@@ -113,6 +113,64 @@ fn groups_marked_inside_forms_and_clips_reach_their_layers() {
     assert_eq!(colors(&d.layers[1]), [Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// The fill colours of the art of `nodes`, in painting order, each with whether it shows.
+fn colors_by_visibility(nodes: &[std::sync::Arc<Node>], visible: bool, out: &mut Vec<(Color, bool)>) {
+    for n in nodes {
+        let visible = visible && n.visible;
+        out.extend(n.appearance.fill().and_then(|f| f.paint.color()).map(|c| (c, visible)));
+        colors_by_visibility(n.children().map_or(&[], |c| c.as_slice()), visible, out);
+    }
+}
+
+/// Art outside every group stays visible when a form or clip round it holds a hidden layer's art
+/// too, whichever comes first, in nested forms and when the clip ends inside the layer's content.
+/// When the layer is on, the art keeps its place among the layer's (#14497).
+#[test]
+fn art_outside_the_groups_in_a_form_with_a_hidden_layer_stays_visible() {
+    let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let layer = "/OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC";
+    let (one, two) = ("1 0 0 rg 40 40 30 30 re f", "0 1 0 rg 60 60 30 30 re f");
+    // The clip cuts its art, and `Q` comes before the end of the layer's content.
+    let straddling = "q 45 45 40 40 re W n 1 0 0 rg 40 40 30 30 re f /OC /MC1 BDC Q 0 0 1 rg 50 50 30 30 re f EMC";
+    // The page, its form, the form in that one, and the colours of the art as painted.
+    let cases = [
+        ("/X0 Do", format!("{layer} {one}"), "", vec![blue, red]),
+        ("/X0 Do", format!("{one} {layer} {two}"), "", vec![red, blue, green]),
+        ("/X0 Do", format!("{one} /X1 Do {two}"), layer, vec![red, blue, green]),
+        ("/X0 Do", format!("{layer} /X1 Do"), one, vec![blue, red]),
+        (straddling, String::new(), "", vec![red, blue]),
+        // A clip larger than the artboard of a `.ai`.
+        ("q -5 -5 110 110 re W n 1 0 0 rg 40 40 30 30 re f /OC /MC1 BDC Q 0 0 1 rg 50 50 30 30 re f EMC", String::new(), AI, vec![red, blue]),
+    ];
+    for (content, form, inner, painted) in cases {
+        let (inner, entries) = if inner == AI { ("", AI) } else { (inner, "") };
+        for off in [true, false] {
+            let (objs, catalog, ids) = groups(1, if off { "/OFF [{B}]" } else { "" });
+            let first = first_extra(1) + 2;
+            let resources = format!("/Properties << /MC1 {} 0 R >> /XObject << /X0 {first} 0 R /X1 {} 0 R >>", ids[1], first + 1);
+            let xobject = |data: &str| {
+                stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Properties << /MC1 {} 0 R >> /XObject << /X1 {} 0 R >> >>",
+                        ids[1],
+                        first + 1
+                    ),
+                    data,
+                )
+            };
+            let page = PdfPage { resources, entries: entries.into(), ..PdfPage::new(100.0, 100.0, content) };
+            let d = import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &xobject(&form), &xobject(inner)], &catalog, None)).unwrap();
+            let mut art = vec![];
+            colors_by_visibility(&d.layers, true, &mut art);
+            let shown: Vec<Color> = art.iter().filter(|(_, visible)| *visible).map(|(c, _)| *c).collect();
+            let expected: Vec<Color> = painted.iter().copied().filter(|c| !off || *c != blue).collect();
+            assert_eq!(shown, expected, "{content} | {form} | {inner}, off: {off}");
+            // The clip that cuts its art is read with the layer off, which leaves its art out.
+            assert_eq!(art.contains(&(blue, false)), off && content != straddling, "{content} | {form} | {inner}, off: {off}");
+        }
+    }
+}
+
 #[test]
 fn a_form_hidden_by_its_own_group_stays_hidden() {
     let (objs, catalog, ids) = groups(1, "/OFF [{B}]");

@@ -1486,6 +1486,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
         }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
+        }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
     assert_eq!(

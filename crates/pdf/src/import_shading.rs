@@ -1260,7 +1260,8 @@ pub(crate) fn mesh_shading(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: O
     Some(out)
 }
 
-/// The only painted leaf of mask art (through groups of one object and clip groups of one).
+/// The only painted leaf of mask art (through groups of one object and clip groups of one), when no
+/// opacity mask of its own hides some of it.
 fn only_leaf(n: &Node) -> Option<&Node> {
     match &n.kind {
         NodeKind::Group { children, clip } => {
@@ -1270,7 +1271,7 @@ fn only_leaf(n: &Node) -> Option<&Node> {
                 _ => None,
             }
         }
-        NodeKind::Path { .. } => Some(n),
+        NodeKind::Path { .. } if n.extras().mask.is_none() => Some(n),
         _ => None,
     }
 }
