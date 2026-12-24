@@ -105,6 +105,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     }
 }
 
+/// Whether `xf` tilts its axes out of perpendicular (a shear / skew).
+pub fn has_shear(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let lx = a.hypot(b);
+    let ly = c.hypot(d);
+    lx > 1e-9 && ly > 1e-9 && (a * c + b * d).abs() > 1e-6 * lx * ly
+}
+
 /// The turn (counter-clockwise degrees) from the boxes of art placed by a symbol instance's
 /// transform `xf` to the instance's own box at `angle`: 0 while the box turns with the transform,
 /// otherwise the change Reset Bounding Box made to it. Under a mirroring `xf` the instance's box can
@@ -352,7 +360,11 @@ impl Node {
                     path.bounds()
                 });
                 if visual {
-                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                    let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
+                    let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
+                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
+                        key.bounds_after_transform(symbols, a, false, frame)
+                    })
                 } else {
                     union_opt(keys, spine)
                 }
@@ -787,5 +799,27 @@ mod tests {
         assert!(close(b.angle, 30.0));
         assert!(close(b.rect.width(), 40.0) && close(b.rect.height(), 10.0), "the bar, not the 20 × 20 square: {b:?}");
         assert!(b.center().distance(c) < 1e-9);
+    }
+
+    /// `Scaling::keep_box_angle` keeps the box angle through a shear, and its absence tracks the
+    /// x-axis image as before: shear operations opt in, everything else is unchanged.
+    #[test]
+    fn keep_box_angle_freezes_the_box_angle() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let shear =
+            Affine::translate(Vec2::new(100.0, 50.0)) * Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]) * Affine::translate(-Vec2::new(100.0, 50.0));
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        let keep = crate::node::Scaling { keep_box_angle: true, ..Default::default() };
+        d.node_mut(id).unwrap().transform(shear, keep);
+        let b = d.oriented_bounds(&[id], false).unwrap();
+        assert_eq!(b.angle, 0.0);
+        assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
+        // Without the flag the box tracks the shear, as before.
+        let id2 = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
+        assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }
 }

@@ -186,6 +186,23 @@ fn expand_appearance_keeps_a_path_whose_scaled_copies_stop_short() {
     refuses(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}), APPEARANCE_ERROR, "scaled copies");
 }
 
+/// The image of a Rasterize effect placed on each copy stops short with the copies, alone and
+/// after another Transform effect with copies.
+#[test]
+fn expand_appearance_keeps_a_path_whose_rasterized_copies_stop_short() {
+    let twice = Effect { id: "distort.transform".into(), params: json!({"moveV": 30, "copies": 1}), visible: true };
+    for (case, before) in [("one Transform", None), ("two Transforms", Some(twice))] {
+        let mut s = session();
+        let id = rect(&mut s, 20);
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "rasterize", "params": {}, "item": null})).unwrap();
+        if let Some(e) = before {
+            add_effect(&mut s, id, e);
+        }
+        add_effect(&mut s, id, copies_out_of_reach(json!({"copies": 400})));
+        refuses(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}), APPEARANCE_ERROR, case);
+    }
+}
+
 #[test]
 fn expand_appearance_warns_about_an_incomplete_effect_when_another_object_expands() {
     let mut s = session();
@@ -348,16 +365,29 @@ fn expanding_an_envelope_refuses_an_incomplete_effect_of_its_content() {
 }
 
 /// When Expand Appearance and Expand Envelope stop for different reasons, Expand gives the one that
-/// stopped it.
+/// stopped it. Expand Appearance outlines a plain stroke in the envelope too, so both stop for it;
+/// it leaves a stroke with a gradient along it to Expand Envelope.
 #[test]
 fn expand_gives_the_envelopes_own_reason_when_it_is_another_one() {
-    let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
-    select(&mut s, &[id]);
-    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
-    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
-    add_effect(&mut s, envelope, missing_plugin());
-    select(&mut s, &[envelope]);
-    refuses(&mut s, "object.expand", json!({}), "Expand Envelope: the stroke is too complex to outline", "complex stroke inside");
+    for (along, message) in
+        [(false, "Expand Appearance: the stroke is too complex to outline"), (true, "Expand Envelope: the stroke is too complex to outline")]
+    {
+        let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+        if along {
+            let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            edit(&mut s, id, |n| {
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.paint = vectorcraft_color::Paint::Gradient(Box::new(gradient));
+                stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+            });
+        }
+        select(&mut s, &[id]);
+        let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
+        s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        add_effect(&mut s, envelope, missing_plugin());
+        select(&mut s, &[envelope]);
+        refuses(&mut s, "object.expand", json!({}), message, &format!("complex stroke inside, gradient along it: {along}"));
+    }
 }
 
 #[test]

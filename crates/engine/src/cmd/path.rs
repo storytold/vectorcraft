@@ -1436,7 +1436,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let mut turned = Vec::new();
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
-        let Some(flip) = d.node(*id).and_then(Node::path_data).map(&flip_of).filter(|f| f.contains(&true)) else { continue };
+        let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
@@ -2066,7 +2066,7 @@ fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut
 /// The undo step `label` of a join of the paths `ids`. `f` sees them all as the first one is stored,
 /// so their ends meet where the canvas shows them when a blend turns some of them. A path left over
 /// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
-fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
+pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut seen = BTreeSet::new();
     let turned: Vec<(NodeId, Affine)> = match ids.split_first() {
@@ -2141,7 +2141,13 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
 
 /// Join subpath `sa` of path `a` and subpath `sb` of path `b` oriented as [`join_two`] takes them
 /// (one subpath: close it). Returns what to select: the joined path, or its compound path.
-fn join_pair(d: &mut Document, (a, sa): (NodeId, usize), (b, sb): (NodeId, usize), r: (bool, bool), join_kind: Option<bool>) -> Result<NodeId> {
+pub(super) fn join_pair(
+    d: &mut Document,
+    (a, sa): (NodeId, usize),
+    (b, sb): (NodeId, usize),
+    r: (bool, bool),
+    join_kind: Option<bool>,
+) -> Result<NodeId> {
     if a == b {
         join_subpaths_in_node(d, a, (sa, sb), r, join_kind)?;
     } else {

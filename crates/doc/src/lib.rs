@@ -47,7 +47,7 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
@@ -68,12 +68,13 @@ mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
 pub mod objects_on_path;
+pub mod open_fills;
 pub mod orient;
 pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -551,6 +552,13 @@ pub struct Document {
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
+    /// The objects as Don't Fill Open Paths draws them ([`Document::with_open_fills_hidden`]): a
+    /// cache, never saved.
+    #[serde(skip)]
+    open_fill_cache: open_fills::OpenFillCache,
+    /// This is a document as [`Document::with_open_fills_hidden`] gives it. Never saved.
+    #[serde(skip)]
+    open_fills_hidden: bool,
     /// The symbols that show themselves inline ([`Document::inline_art_bounds`]): a cache, never
     /// saved.
     #[serde(skip)]

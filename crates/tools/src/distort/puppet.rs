@@ -799,7 +799,9 @@ mod tests {
         // Back where it started: the original shape, not a warp of a warp.
         let back = r.doc.node(r.sel.objects[0]).unwrap();
         let (a, b) = (rest.path_data().unwrap(), back.path_data().unwrap());
-        let worst = a.subpaths[0].anchors.iter().zip(&b.subpaths[0].anchors).map(|(x, y)| x.p.distance(y.p)).fold(0.0, f64::max);
+        let (a, b) = (&a.subpaths[0].anchors, &b.subpaths[0].anchors);
+        assert!(!a.is_empty() && a.len() == b.len(), "{} anchors for {}", b.len(), a.len());
+        let worst = a.iter().zip(b).map(|(x, y)| x.p.distance(y.p)).fold(0.0, f64::max);
         assert!(worst < 0.01, "{worst}");
     }
 
