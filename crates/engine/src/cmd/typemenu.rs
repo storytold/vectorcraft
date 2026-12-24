@@ -2081,7 +2081,7 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
         return;
     }
     let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));
-    let around = breaks.then(|| vectorcraft_text::edit::ParagraphEdit::of(t, start, end));
+    let around = (breaks && styles.holds_chars()).then(|| vectorcraft_text::edit::ParagraphEdit::of(t, start, end));
     t.splice_paras(start, end, rep);
     if let Some(r) = t.runs.get_mut(run) {
         r.text.replace_range(a..b, rep);

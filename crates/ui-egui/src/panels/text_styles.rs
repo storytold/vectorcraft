@@ -18,7 +18,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_doc::text::{CharStyle, TypeStyles};
+use vectorcraft_doc::text::{CharStyle, TypeStyles, same_attr};
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
 use super::character::{end_typing, shared_in_type, text_editing, text_style};
@@ -224,7 +224,7 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
     let attrs = &style.attrs;
     let found = std::cell::Cell::new(false);
     let differs = |m: Map<String, Value>| {
-        let different = attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+        let different = attrs.iter().any(|(k, v)| !same_attr(k, m.get(k), Some(v)));
         found.set(different);
         different
     };
@@ -252,7 +252,7 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
                 return;
             }
             let m = textstyles::char_run_attrs(cur);
-            found.set(keys.iter().any(|k| m.get(k) != look.get(k) && !styles.char_style_sets(cur, k)));
+            found.set(keys.iter().any(|k| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k)));
         });
     }
     // The shared readers still visit the selection. An empty definition has nothing to compare,
