@@ -461,6 +461,19 @@ fn lines_text_and_clipped_images_take_their_blending_mode() {
 }
 
 #[test]
+fn spaces_in_a_copy_mode_fill_their_cells() {
+    let objects = |mode: i16| {
+        let green = (0x1B, be(&[0, -1, 0]));
+        let text = [be(&[30, 10]), vec![3], b"   ".to_vec()].concat();
+        let p = import_pict(&v2([0, 0, 50, 50], &[green, (0x05, be(&[mode])), (0x28, text)])).unwrap();
+        all(&p.document).iter().map(fill_rgb).collect::<Vec<_>>()
+    };
+    // srcCopy paints the background color behind the letters; srcOr draws only the letters.
+    assert_eq!(objects(0), [Some([0, 255, 0])]);
+    assert!(objects(1).is_empty());
+}
+
+#[test]
 fn a_mode_drawn_only_nearly_is_a_warning() {
     // addOver, whose sum wraps around.
     let file = |n: usize| v2([0, 0, 50, 50], &[&[(0x08, be(&[34])), fg(0xFFFF, 0, 0)][..], &vec![(0x31, rect(0, 0, 9, 9)); n]].concat());
