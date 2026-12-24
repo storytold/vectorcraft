@@ -17412,7 +17412,8 @@ out. A package with more than 10,000 files, an XML part that unpacks to more tha
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
 100,000 paragraphs or runs (those of its text boxes and notes and blank ones that are left out included) or 10,000 text
 boxes are refused, except that a document whose numbering part is too large, nested too deep or damaged is placed
-without its lists, with a warning. A document that names a numbering,
+without its lists, with a warning, one whose notes can't be read is placed without them, and one whose font table can't be
+read has its symbols placed without it, as below. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -17424,7 +17425,8 @@ character when the font isn't installed or doesn't have the character (`text.mis
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
 Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
 four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when the font table was needed and can't be read. These rules are VectorCraft's own.
+also says when the font table was needed and can't be read. A symbol in alternate content (`mc:AlternateContent`) that is
+not in a text box there is not read. These rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
@@ -17445,14 +17447,17 @@ the text of a note, was left out, and when the footnotes or the endnotes were le
 damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB unpacked, in that
 order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
 notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
-refer to, or that is itself left out for its size, takes none of the 16 MiB.
+refer to, or that is itself left out for its size, takes none of the 16 MiB. A reference in deleted text, or in a run
+with its own hidden formatting, doesn't count as one here; a reference that a style hides or that is in a field's
+instructions does.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
-inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
-picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. A
+turned picture in a stretched group is stretched along its own sides and is not skewed, as ECMA-376 Part 1 §L.4.7.5
+describes. The picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
