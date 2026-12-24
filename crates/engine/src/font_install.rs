@@ -533,14 +533,18 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
     crate::font_export::check_font_option_syntax(&parse_font_options(p, None, INSTALL, false, false)?, INSTALL)
 }
 
+/// The active drawing `st` that a command installs or removes the font of. Not what a dialog previews or a discarded
+/// batch changed: that may still be canceled, and the store has no undo. A batch that is kept also holds an interaction
+/// open, and its earlier steps count.
+fn kept_drawing<'a>(session: &Session, st: &'a crate::DocState) -> &'a vectorcraft_doc::Document {
+    if session.batch_stash.is_some() && !session.previewing { &st.doc } else { st.history_document() }
+}
+
 fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     check_option_names(p)?;
     not_confined(INSTALL)?;
     let fonts = own_fonts(session, INSTALL)?;
-    // Not what a dialog previews: the preview may still be canceled. A batch also holds an interaction open, and its
-    // earlier steps count.
-    let st = session.doc()?;
-    let doc = if session.batch_stash.is_some() && !session.previewing { &st.doc } else { st.history_document() };
+    let doc = kept_drawing(session, session.doc()?);
     let FontOptions { family, sequence, pairs, baseline, auto_space, margin, features, .. } =
         parse_font_options(p, doc.unknown.get(KEY), INSTALL, false, false)?;
     let family = family.filter(|name| !name.trim().is_empty()).ok_or_else(|| bad(INSTALL, "Specify a font family."))?;
@@ -571,7 +575,7 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     not_confined(REMOVE)?;
     let fonts = own_fonts(session, REMOVE)?;
-    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(&st.doc));
+    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(kept_drawing(session, st)));
     let family = crate::cmd::text_param(p, "family", REMOVE)?.map(|name| name.trim().to_owned());
     let style = match p.get("style").filter(|style| !style.is_null()) {
         Some(style) => {

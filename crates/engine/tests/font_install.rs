@@ -170,6 +170,12 @@ fn refusals(dir: &Path) {
     assert_eq!(batch["results"][1]["changed"], true, "{batch}");
     assert_eq!(s.execute(INSTALL, &json!({})).unwrap()["changed"], false, "the batch installed the drawing as it left it");
 
+    // A batch that is discarded removes the font of the saved settings, not of the settings its steps try.
+    let tried = json!({"family": "Tried Proof", "sequence": "A", "autoSpace": true});
+    let steps = json!([{"command": "document.setFontSettings", "params": tried}, {"command": REMOVE, "params": {}}]);
+    let batch = s.execute("command.batch", &json!({"commands": steps, "discard": true})).unwrap();
+    assert_eq!(batch["results"][1]["family"], "Kept Proof", "{batch}");
+
     s.own_fonts = None;
     let none = error(&mut s, INSTALL, &json!({}));
     assert!(none.contains("no font store folder"), "{none}");
