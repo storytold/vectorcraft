@@ -263,7 +263,7 @@ fn divide_and_outline_draw_nothing_for_unpainted_members() {
         let out = pathfinder_children(None, &g, None).unwrap();
         assert!(out.iter().any(|n| n.id == NodeId(1)) && out.iter().any(|n| n.id == NodeId(2)), "{effect}: {out:#?}");
         for n in out.iter().filter(|n| n.id == NodeId(2)) {
-            assert!(n.appearance.items.iter().all(|i| i.paint().is_none()), "{effect}: {n:#?}");
+            assert_eq!(n.appearance.items.iter().filter(|i| !i.paint().is_none()).count(), 0, "{effect}: {n:#?}");
         }
     }
 }
@@ -535,6 +535,7 @@ fn pieces_of_type_keep_its_paint_opacity_and_blend_mode() {
     let square = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0, BlendMode::Normal);
     let glyph = (Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 0.5, BlendMode::Multiply);
     let looks: Vec<_> = results(&square_and(Some(t.clone()), "pathfinder.divide")).iter().map(look).collect();
+    assert!(looks.len() > 1, "a piece of the square and one of the type: {looks:?}");
     assert!(looks.contains(&square) && looks.contains(&glyph) && looks.iter().all(|l| *l == square || *l == glyph), "{looks:?}");
     // In the shape modes a group with the type in front is one shape, styled like the type.
     let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);

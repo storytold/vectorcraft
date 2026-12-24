@@ -526,7 +526,7 @@ fn overlapping_charges_nothing_for_an_area_past_its_budget() {
         TraceParams { mode: Mode::Color, palette: Palette::Limited, colors: 4, noise: 0, method: Method::Overlapping, ..TraceParams::default() };
     let (whole, probe) = probed(layers::Probe::default(), || trace(&img, &params));
     assert_draws(&img, &whole, &[]);
-    assert!(probe.areas.iter().all(|a| a.2), "{:?}", probe.areas);
+    assert!(!probe.areas.is_empty() && probe.areas.iter().all(|a| a.2), "{:?}", probe.areas);
     // An area `j` followed in its round by a smaller one `k`: a budget just short of `j` refuses `j`, and leaves `k` room.
     let areas = &probe.areas;
     let pair = (0..areas.len()).find_map(|j| (j + 1..areas.len()).find(|&k| areas[k].0 == areas[j].0 && areas[k].1 < areas[j].1).map(|k| (j, k)));
@@ -1013,6 +1013,7 @@ fn timing_1000x1000_bw_under_300ms() {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     eprintln!("1000x1000 B&W: {} paths, {} anchors in {ms:.1} ms", res.paths.len(), res.anchor_count());
     assert!(!res.paths.is_empty());
+    // test-lint: allow wall-clock an ignored timing run by hand with --release; 300 ms is the limit in its name
     assert!(ms < 300.0, "{ms} ms");
 }
 
@@ -3319,6 +3320,7 @@ fn raising_noise_only_merges_whole_regions() {
             let mut labels = original.clone();
             denoise(&mut labels, 7, 7, noise);
             for region in &previous {
+                // test-lint: allow all-unguarded region[0] panics on an empty region
                 assert!(region.iter().all(|&i| labels[i] == labels[region[0]]), "case {case}, noise {noise}: split {region:?}");
             }
             for (before, after) in original.iter().zip(&labels) {
@@ -4162,6 +4164,7 @@ fn noise_keeps_a_kept_rare_colours_regions_but_not_its_specks() {
     denoise(&mut a, w, h, 16);
     quantize::denoise_keeping(&mut b, w, h, 16, &[]);
     assert_eq!(a, b);
+    // test-lint: allow all-unguarded a holds the label of each of the w by h pixels
     assert!(a.iter().all(|&v| v == 0));
 }
 

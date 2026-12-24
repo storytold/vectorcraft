@@ -215,6 +215,7 @@ fn two_half_transparent_rects_give_three_regions_with_their_pixels() {
     // Red alone over white is pink; blue over red over white is purple.
     let at = |p: Point| rs.iter().find(|r| outline(r).winding(p) != 0).map(shown).unwrap();
     assert_eq!(at(Point::new(30.0, 30.0)), [255, 128, 128]);
+    // test-lint: allow all-unguarded a sampled color is a `[u8; 3]`, never empty
     assert!(at(Point::new(85.0, 85.0)).iter().zip([128, 64, 191]).all(|(x, y)| x.abs_diff(y) <= 1), "{:?}", at(Point::new(85.0, 85.0)));
     assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(ids[0])]);
 }
@@ -983,6 +984,7 @@ fn flattened_art_keeps_the_random_transforms_the_canvas_drew() {
         flatten(&mut s, json!({"ids": [id.0]}));
         diffs.push((case, changed(&before, &baked), changed(&before, &picture(&s))));
     }
+    assert_eq!(diffs.len(), 5);
     assert!(diffs.iter().all(|&(_, baked, flat)| baked == 0.0 && flat < 0.03), "shares of the pixels that changed: {diffs:?}");
 }
 

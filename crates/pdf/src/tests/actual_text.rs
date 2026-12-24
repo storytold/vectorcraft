@@ -177,6 +177,7 @@ fn actual_text_across_operations_styles_and_line_flushes() {
 fn actual_text_fill_and_stroke_is_not_duplicated() {
     let report = open("2 Tr /Span << /ActualText (AB) >> BDC [(xy) 0 (zw)] TJ EMC (C) Tj");
     assert_eq!(plain(&report), "ABC");
+    // test-lint: allow all-unguarded the characters asserted above, ABC, are in runs
     assert!(texts(&report).iter().flat_map(|t| &t.runs).all(|r| r.style.has_stroke()));
 }
 
@@ -331,6 +332,7 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         let bytes = custom_pdf(&content, font, "", &extra);
         let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(plain(&report), expected);
+        // test-lint: allow all-unguarded the characters asserted above are in the text objects
         assert!(texts(&report).iter().all(|text| text.vertical));
     }
 }

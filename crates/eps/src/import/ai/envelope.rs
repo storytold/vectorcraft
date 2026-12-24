@@ -736,7 +736,11 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     });
     let (Some((at, s)), None) = (aligned.next(), aligned.next()) else { return None };
     let width = s.width * s.profile.as_ref().map_or(1.0, |p| p.widest());
-    let effects = appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
+    // Without the raster effects, the Transform effects keep the reference points they have with them.
+    let mut pinned = text.clone();
+    pinned.appearance = appearance.clone().into();
+    vectorcraft_effects::pin_transforms(&mut pinned);
+    let effects = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
     WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
 }
 
@@ -1732,6 +1736,31 @@ mod tests {
                 let text = type_node(1, CharStyle::default());
                 assert_eq!(dashed_stroke(&text, &appearance).is_some(), compared, "{on_stroke} {strokes}");
             }
+        }
+    }
+
+    /// A stroke with aligned dashes is weighed where the object draws it: a shadow 40 pt to the right
+    /// before a Transform to 50 % moves the reference point of the square (10..50) to (50, 30), and
+    /// it stays there without the shadow.
+    #[test]
+    fn dashes_are_weighed_about_the_reference_point_that_a_shadow_moves() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+        stroke.dash = Some(aligned(vec![8.0, 6.0]));
+        let mut appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        appearance.effects = vec![
+            effect("stylize.dropShadow", serde_json::json!({"x": 40, "y": 0, "blur": 0})),
+            effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50})),
+        ];
+        let weighed = dashed_stroke(&square_node(1, None), &appearance).unwrap();
+        for n in [&weighed.with, &weighed.without] {
+            assert_eq!(n.appearance.effects.len(), 1, "the Transform alone");
+            let path = n.path_data().unwrap();
+            let ctx = vectorcraft_effects::GeomContext::of(n);
+            let (made, _) = vectorcraft_effects::apply_geometry_carrying(&n.appearance.effects, path, path.bounds().unwrap(), &ctx);
+            let (at, want) = (made.bounds().unwrap(), Rect::new(30.0, 20.0, 50.0, 40.0));
+            let off = [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{at:?}, not {want:?}");
         }
     }
 
