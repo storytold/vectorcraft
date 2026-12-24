@@ -12,8 +12,8 @@ use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
-    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
-    rasterize_stage, spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran, rasterize_stage,
+    spread, staged_reach, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -144,6 +144,18 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
+            // The steps of a blend can draw brush art that its keys do not: a step takes the brush of
+            // the nearer key, and its opacity and stroke weight lie between those of both keys.
+            if let NodeKind::Blend { children, spec } = &n.kind {
+                let undrawn = |n: &Node| {
+                    let faint =
+                        |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
+                    !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
+                };
+                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, |step| {
+                    let _ = self.object(&step);
+                });
+            }
             for c in n.children().into_iter().flatten() {
                 let _ = self.object(c);
                 if let NodeKind::Repeat(r) = &n.kind
@@ -164,8 +176,8 @@ impl Measure<'_, '_> {
             return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
         }
         if let Some(art) = painted_art(self.symbols, n) {
-            let mut b = None;
-            each_brushed_piece(&art, &mut |piece| b = union_opt(b, node_bezpath(piece).and_then(|path| self.strokes(piece, piece, &path))));
+            // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
+            let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
             return b.map(|b| with_raster_reach(self.symbols, n, b));
         }
         if has_object_fx(n)
@@ -226,7 +238,7 @@ impl Measure<'_, '_> {
                 };
                 self.reach.set(self.reach.get().max(reach * geometric_scale(place)));
                 let b = b.map(|b| with_own_raster_reach(self.symbols, n, place.transform_rect_bbox(b)));
-                if exact { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
+                if exact || b.is_none() { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
             }
             _ => None,
         }
@@ -363,6 +375,21 @@ impl Measure<'_, '_> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => self.members(art).map(|b| with_own_raster_reach(self.symbols, art, b)),
             _ => self.object(art),
         }
+    }
+
+    /// The brush art of `piece`, a piece or a group of pieces in the art [`painted_art`] makes, with
+    /// the raster effects the plug-in gives it. A plug-in can return a piece at 0% opacity, which
+    /// draws none.
+    fn pieces(&self, piece: &Node) -> Option<Rect> {
+        if !piece.visible || piece.opacity <= 0.0 {
+            return None;
+        }
+        let b = match &piece.kind {
+            NodeKind::Group { children, .. } => children.iter().fold(None, |acc, c| union_opt(acc, self.pieces(c))),
+            _ if vectorcraft_brush::has_brush(piece) => self.strokes(piece, piece, &node_bezpath(piece)?),
+            _ => None,
+        };
+        b.map(|b| spread(self.symbols, effects::outer_effects(piece), b))
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its

@@ -29,6 +29,19 @@ fn install(id: &str) {
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
 }
 
+/// Installs live-effect plug-in `id`, which declares `appearanceOutput` too and returns the piece
+/// of [`install`] with `opacity` and `effects`.
+fn install_dressed(id: &str, opacity: f64, effects: &serde_json::Value) {
+    use vectorcraft_plugins::wat as tpl;
+    let paint = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    let piece = json!({"path": square_at(120.0), "strokes": [{"paint": paint, "width": 10.0}], "opacity": opacity, "effects": effects});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({"objects": [piece]}).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
 /// A document whose brush `3 pt. Round` paints a round nib 10 pt across for each point of stroke
 /// weight: 100 pt across on a piece's 10 pt stroke, reaching from 70 to 190 across the piece.
 fn document() -> Document {
@@ -105,6 +118,46 @@ fn a_painted_piece_s_brush_art_is_in_its_drawn_bounds() {
     let b = crate::drawn_bounds(&d, &n).unwrap();
     assert!(b.x0 > 65.0 && b.x0 < 75.0 && b.x1 > 185.0 && b.x1 < 195.0, "{b:?}");
     vectorcraft_plugins::registry::remove(ID);
+}
+
+/// The bounds an export crops to hold the brush art of a piece, from 70 to 190, but not of a piece
+/// at 0% opacity, also when the piece is in a group for its own Offset Path effect.
+#[test]
+fn a_piece_at_no_opacity_adds_no_brush_art_to_the_output_bounds() {
+    const ID: &str = "test.render.paintedbrush.opacity";
+    for effects in [json!([]), json!([{"id": "path.offsetPath", "params": {"offset": 1.0}}])] {
+        for opacity in [0.5, 0.0] {
+            install_dressed(ID, opacity, &effects);
+            let mut d = document();
+            let n = source(&mut d, ID, false, true);
+            let d = with(d, n);
+            let (output, plain) = (crate::encode::output_bounds(&d).unwrap(), crate::encode::art_bounds(&d).unwrap());
+            let what = format!("opacity {opacity}, effects {effects}: {output:?}, {plain:?}");
+            assert!(plain.x0 > 100.0 && plain.x1 < 160.0, "{what}");
+            if opacity > 0.0 {
+                assert!(output.x0 < 75.0 && output.x1 > 185.0, "{what}");
+            } else {
+                assert_eq!(output, plain, "{what}");
+            }
+            vectorcraft_plugins::registry::remove(ID);
+        }
+    }
+}
+
+/// The bounds an export crops to hold the shadow of a piece's brush art, 100 pt to the right of the
+/// art from 70 to 190, also when the shadow is on the group made for the piece's Offset Path effect.
+#[test]
+fn a_piece_s_own_shadow_is_in_the_output_bounds() {
+    const ID: &str = "test.render.paintedbrush.shadow";
+    let shadow = json!({"id": "stylize.dropShadow", "params": {"x": 100.0, "y": 0.0, "blur": 0.0}});
+    for effects in [json!([shadow]), json!([{"id": "path.offsetPath", "params": {"offset": 1.0}}, shadow])] {
+        install_dressed(ID, 1.0, &effects);
+        let mut d = document();
+        let n = source(&mut d, ID, false, true);
+        let output = crate::encode::output_bounds(&with(d, n)).unwrap();
+        vectorcraft_plugins::registry::remove(ID);
+        assert!(output.x0 < 75.0 && output.x1 > 285.0 && output.x1 < 340.0, "effects {effects}: {output:?}");
+    }
 }
 
 /// An instance of a symbol whose art is the path, and a one-by-one grid repeat of it, are drawn

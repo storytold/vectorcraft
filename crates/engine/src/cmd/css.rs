@@ -49,9 +49,10 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet> {
     let opts = options(p, cmd)?;
     let d = &s.doc()?.doc;
-    let drawn = d.without_template_sublayers();
-    let crops = ObjectCrops::new(d, &drawn);
-    Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id)))
+    let apart = d.with_read_symbols_apart();
+    let drawn = apart.without_template_sublayers();
+    let crops = ObjectCrops::new(&apart, &drawn);
+    Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id, opts.position)))
 }
 
 /// Every object of the active document: its layers.
