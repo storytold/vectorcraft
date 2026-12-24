@@ -320,6 +320,75 @@ fn clipping_compound_paths_and_shaper_sources_make_no_traps() {
     }
 }
 
+/// A clip group whose clipping path is a group of a [`pair`]: the pair and the clip group.
+fn clipped_by_a_group(s: &mut Session) -> ([NodeId; 2], NodeId) {
+    let masks = pair(s);
+    let mask = made(s, "object.group", &masks);
+    let art = rect(s, Rect::new(10.0, 10.0, 90.0, 90.0), RED);
+    let group = made(s, "object.group", &[mask, art]);
+    change(s, group, |g| {
+        let NodeKind::Group { clip, .. } = &mut g.kind else { panic!("not a group") };
+        *clip = true;
+    });
+    assert_eq!(members(s, group), [mask, art]);
+    (masks, group)
+}
+
+/// The source shapes of a Shaper Group and the members of a group that clips make no traps when they
+/// are selected themselves, and the document stays as it was.
+#[test]
+fn undrawn_shapes_selected_themselves_make_no_traps() {
+    let mut shaper = session();
+    let sources = pair(&mut shaper);
+    select(&mut shaper, &sources);
+    let made_group = id_of(&shaper.execute("shaper.scribble", &json!({"points": [[35, 50], [65, 50]]})).unwrap());
+    assert!(node(&shaper, made_group).extras().shaper.is_some());
+    let holder = members(&shaper, made_group)[0];
+    assert_eq!(members(&shaper, holder), sources, "the Shaper Group keeps its source shapes");
+
+    let mut clip = session();
+    let (masks, _) = clipped_by_a_group(&mut clip);
+
+    for (name, mut s, ids) in [("shaper sources", shaper, sources), ("members of a clipping group", clip, masks)] {
+        select(&mut s, &ids);
+        assert_eq!(s.doc().unwrap().selection.objects, ids, "{name}");
+        let (undo, before) = (history(&s).0, s.doc().unwrap().doc.layers.clone());
+        let e = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).unwrap_err().to_string();
+        assert!(e.contains("two or more objects"), "{name}: {e}");
+        assert_eq!(history(&s).0, undo, "{name}");
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{name}");
+    }
+}
+
+/// A live Pathfinder effect on a clipping layer combines the clipping path with the other members and
+/// clips nothing, so the shapes in the clipping path make traps when they are selected themselves, and
+/// so does a shape outside it. The same goes for a clip group inside a group with such an effect.
+#[test]
+fn clipping_shapes_that_an_effect_combines_make_traps_when_selected_themselves() {
+    let mut s = session();
+    let [yellow, blue] = pair(&mut s);
+    let mask = made(&mut s, "object.group", &[yellow, blue]);
+    let red = rect(&mut s, Rect::new(80.0, 20.0, 95.0, 80.0), RED);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    change(&mut s, layer, |l| {
+        effect(l, "pathfinder.merge", json!({}));
+        let NodeKind::Layer { clip, .. } = &mut l.kind else { panic!("not a layer") };
+        *clip = true;
+    });
+    assert_eq!(top(&s), [mask, red]);
+    let made: Vec<Rect> = trap(&mut s, &[yellow, blue, red]).iter().flat_map(|g| traps(&s, *g)).filter_map(|t| t.geometric_bounds()).collect();
+    for edge in [50.0, 80.0] {
+        assert!(made.iter().any(|b| b.x0 < edge + 0.1 && b.x1 > edge - 0.1), "no trap at the edge at {edge}: {made:?}");
+    }
+
+    let mut s = session();
+    let (masks, group) = clipped_by_a_group(&mut s);
+    let outer = self::made(&mut s, "object.group", &[group]);
+    change(&mut s, outer, |g| effect(g, "pathfinder.merge", json!({})));
+    let new = trap(&mut s, &masks);
+    assert_eq!(top(&s), [outer, new[0]]);
+}
+
 /// A blue square in the back layer and a yellow one, smaller, above it in a front layer with
 /// `look`: the layer and the two squares.
 fn layers(s: &mut Session, look: impl FnOnce(&mut Session, NodeId)) -> [NodeId; 3] {

@@ -32,6 +32,8 @@ struct Step {
     clip: Option<Arc<Node>>,
     /// Whether it names separated clipping paint ([`Node::clip_paint_bounds`]).
     clip_paint: bool,
+    /// Whether a live Pathfinder effect of it, or of an object around it, combines its members.
+    combined: bool,
 }
 
 impl Step {
@@ -45,6 +47,7 @@ impl Step {
             fixed: !group,
             clip: n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned(),
             clip_paint: n.clip_paint_bounds().is_some(),
+            combined: false,
         }
     }
 }
@@ -101,21 +104,43 @@ fn shared(a: &[usize], b: &[usize]) -> usize {
 
 impl TrapArt {
     /// The shown shapes of `roots`, objects in paint order. The clipping path of a clip group is not
-    /// among them, nor are the source shapes of a Shaper Group, which are not drawn.
+    /// among them, nor are the source shapes of a Shaper Group, which are not drawn: not even when a
+    /// root is one of them or lies inside one.
     pub(super) fn of(d: &Document, roots: &[NodeId]) -> Result<Self> {
         let mut art = TrapArt::default();
         let mut known: HashMap<NodeId, usize> = HashMap::new();
         for id in roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
             let up: Vec<&Node> = d.ancestry(*id).unwrap_or_default().into_iter().filter(|a| a != id).filter_map(|a| d.node(a)).collect();
-            let mut place: Vec<usize> = up.iter().map(|a| *known.entry(a.id).or_insert_with(|| art.step(a))).collect();
-            let clips_parent = |p: &&Node| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == *id);
-            if !up.last().is_some_and(clips_parent) {
+            let mut place: Vec<usize> = vec![];
+            for a in &up {
+                let around = place.last().copied();
+                place.push(*known.entry(a.id).or_insert_with(|| art.holder(d, a, around)));
+            }
+            let undrawn = place.iter().zip(&up).zip(up.iter().skip(1).copied().chain([n])).any(|((step, holder), member)| {
+                let sources = holder.children().filter(|_| holder.extras().shaper.is_some()).and_then(|c| c.first());
+                let clip = art.steps.get(*step).and_then(|s| s.clip.as_ref());
+                sources.into_iter().chain(clip).any(|c| c.id == member.id)
+            });
+            if !undrawn {
                 let root = place.len();
                 art.add(d, n, &mut place, root);
             }
         }
         Ok(art)
+    }
+
+    /// The step of `n`, which holds a selected object and is directly in step `around`. A clipping
+    /// path in an object whose live Pathfinder effect combines its members is one of the shapes it
+    /// combines, and clips nothing.
+    fn holder(&mut self, d: &Document, n: &Node, around: Option<usize>) -> usize {
+        let combined = around.and_then(|s| self.steps.get(s)).is_some_and(|s| s.combined) || operated_leaves(d, n).is_some();
+        let mut step = Step::of(n);
+        if combined {
+            (step.combined, step.clip) = (true, None);
+        }
+        self.steps.push(step);
+        self.steps.len() - 1
     }
 
     fn step(&mut self, n: &Node) -> usize {
