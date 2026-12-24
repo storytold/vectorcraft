@@ -10017,6 +10017,301 @@ fn a_group_with_a_listed_style_is_linked() {
     assert_eq!(a[0].extras().graphic_style, Some(1));
 }
 
+/// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
+fn gaussian_blur(radius: f64) -> String {
+    format!(
+        "/BasicFilter :\n(Adobe PSL Gaussian Blur) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{} /Real (blur) ,\n; /Dict ;\n /Part ,\n",
+        radius / 2.0
+    )
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_files_raster_effects_resolution() {
+    // GUARDS: the saved pixels came in as points, so a blur in a 300 ppi file was too wide.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (ppi, radius) in [(72, 4.0), (300, 0.96), (36, 8.0)] {
+        let settings = raster_settings(&format!("%_{ppi} /Int (dpi.) ,\n%_0 /Bool (mask) ,\n"));
+        // The settings follow the styles in the files; the other order reads the same.
+        for text in [format!("{styles}{settings}{square}"), format!("{settings}{styles}{square}")] {
+            let doc = read_ok(&text).doc;
+            let a = art(&doc);
+            for appearance in [&*a[0].appearance, &doc.graphic_styles[0].appearance] {
+                let [blur] = appearance.effects.as_slice() else { panic!("{ppi}: {appearance:?}") };
+                let read = blur.params["radius"].as_f64().unwrap();
+                assert!((read - radius).abs() < 1e-9, "{ppi}: {read}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_a_resolution_under_any_key_the_document_reads() {
+    // GUARDS: a `dpi.` or `AI Auto Rasterize` key in hex set the document's resolution, but the blur was
+    // read at 72 ppi; and a second `dpi.`, which the document leaves, replaced the first.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let hex_settings = "<4149204175746f20526173746572697a65>";
+    for (dpi, settings) in [
+        ("<6470692e>", "(AI Auto Rasterize)"),
+        ("/dpi.", "(AI Auto Rasterize)"),
+        ("(dpi.)", hex_settings),
+        ("(dpi.)", "/Dict (AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_72 /Int <6470692e>", "(AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_5000 /Int (dpi.)", "(AI Auto Rasterize)"),
+        // A `dpi.` in a dictionary inside the settings isn't theirs.
+        ("(dpi.) ,\n%_/Dictionary :\n%_72 /Int (dpi.) ,\n%_; (other)", "(AI Auto Rasterize)"),
+    ] {
+        let document = raster_settings(&format!("%_300 /Int {dpi} ,\n")).replace("(AI Auto Rasterize)", settings);
+        let doc = read_ok(&format!("{styles}{document}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, 300.0, "{dpi} {settings}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{dpi} {settings}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 0.96).abs() < 1e-9, "{dpi} {settings}: {read}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_keeps_the_drawn_look_when_the_files_resolution_isnt_read() {
+    // GUARDS: a first `dpi.` that isn't a resolution was passed over, so the blur took a later one the
+    // document leaves, or 72 ppi, for its width.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (entries, ppi, radius) in [
+        ("%_(bad) /String (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_/Int (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_300 /Real (dpi.) ,\n", 72.0, None),
+        ("%_5000 /Int (dpi.) ,\n", 72.0, None),
+        ("%_0 /Bool (mask) ,\n", 72.0, Some(4.0)),
+        // A text value isn't a key, and a last entry that ends with a name needs no comma.
+        ("%_(dpi.) /String (note) ,\n%_300 /Int (dpi.) ,\n", 300.0, Some(0.96)),
+        ("%_300 /Int /dpi.\n", 300.0, Some(0.96)),
+    ] {
+        let r = read_ok(&format!("{styles}{}{square}", raster_settings(entries)));
+        assert_eq!(r.doc.raster_effects_ppi, ppi, "{entries}");
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{entries}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), radius.is_some(), "{entries}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), radius.is_none(), "{entries}: {:?}", r.warnings);
+        let read = a[0].appearance.effects.first().and_then(|e| e.params["radius"].as_f64());
+        assert_eq!(read.is_some(), radius.is_some(), "{entries}: {a:#?}");
+        assert!(read.zip(radius).is_none_or(|(read, radius)| (read - radius).abs() < 1e-9), "{entries}: {read:?}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_dictionary_the_document_reads_as_its_raster_settings() {
+    // GUARDS: a `dpi.` in an array, or in a later dictionary or entry than the one the document reads,
+    // scaled the blur, while the document kept another resolution.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let dict = |ppi: u32| format!("%_/Dictionary :\n%_{ppi} /Int (dpi.) ,\n%_;\n");
+    let key = "%_(AI Auto Rasterize) ,\n";
+    let in_array = format!("%_[\n{}%_]\n", dict(300));
+    for (entries, ppi) in [
+        (format!("{in_array}{key}"), 72.0),
+        (format!("{in_array}{}{key}", dict(150)), 150.0),
+        (format!("{}{in_array}{key}", dict(150)), 150.0),
+        (format!("%_/Array :\n%_300 /Int (dpi.) ,\n%_;\n{key}"), 72.0),
+        (format!("{}{}{key}", dict(150), dict(300)), 150.0),
+        (format!("{}{key}{}{key}", dict(150), dict(300)), 150.0),
+    ] {
+        let doc = read_ok(&format!("{styles}%_/Document :\n%_/Dictionary :\n{entries}%_; /NotRecorded ,\n%_;\n{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, ppi, "{entries}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{entries}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 4.0 * 72.0 / ppi).abs() < 1e-9, "{entries}: {read}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_first_raster_settings_the_document_finds() {
+    // GUARDS: with settings in more than one dictionary, or in one the document doesn't look in, the
+    // blur was scaled from settings the document left, or kept its drawn look.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let key = "%_(AI Auto Rasterize) ,\n";
+    let settings = |ppi: u32| format!("%_/Dictionary :\n%_{ppi} /Int (dpi.) ,\n%_;\n{key}");
+    let without = format!("%_/Dictionary :\n%_0 /Bool (mask) ,\n%_;\n{key}");
+    let held = |entries: &str| format!("%_/Dictionary :\n{entries}%_; (held) ,\n");
+    let deep = |levels: usize| (0..levels).fold(settings(300), |entries, _| held(&entries));
+    let document = |entries: &str| format!("%_/Document :\n{}%_;\n", held(entries));
+    for (data, ppi) in [
+        // The first dictionary with the entry, even when it gives no resolution.
+        (document(&format!("{}{}", held(&without), held(&settings(300)))), 72.0),
+        (document(&format!("{}{}", held(&settings(150)), held(&settings(300)))), 150.0),
+        // A dictionary's own entry goes before those of the dictionaries in it.
+        (document(&format!("{}{}", held(&settings(300)), settings(150))), 150.0),
+        (document(&format!("{}{without}", held(&settings(300)))), 72.0),
+        // An entry without a dictionary isn't one.
+        (document(&format!("%_5 /Int {key}{}", held(&settings(300)))), 300.0),
+        // An `/Array` dictionary's entries are looked in, a `[ … ]` and a value without a key aren't.
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_; ,\n%_; (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_[\n%_/Dictionary :\n{}%_;\n%_] (list) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_;\n%_; (list) ,\n", settings(300))), 72.0),
+        // `--`, `X=` and `X+` leave the entry's dictionary, and another operator takes it.
+        (document(&format!("%_/Dictionary :\n{}%_; -- (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; X= X+ (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; H (list) ,\n", settings(300))), 72.0),
+        // A dictionary in an opacity mask's art isn't the entry's, and one before the art is.
+        (document(&format!("%_/Mask :\n%_X=\n%_/Dictionary :\n{}%_;\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 300.0),
+        // An operator in the art takes the one before it.
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_H\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        // As deep as the document looks, and one deeper.
+        (document(&deep(7)), 300.0),
+        (document(&deep(8)), 72.0),
+        // A dictionary that isn't the `/Document`.
+        (format!("%_/Dictionary :\n{}%_;\n{}", settings(300), document(&settings(150))), 150.0),
+    ] {
+        let doc = read_ok(&format!("{styles}{data}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, ppi, "{data}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{data}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 4.0 * 72.0 / ppi).abs() < 1e-9, "{data}: {read}");
+    }
+}
+
+#[test]
+fn a_style_gradient_is_not_replaced_by_the_objects_own_of_another_swatch() {
+    // GUARDS: an object whose own fill is another gradient than its style's came in with its own one,
+    // with no warning, where the file shows the style's.
+    let ramp = |name: &str| GRADIENT_G.replace("(G)", &format!("({name})"));
+    let defs = format!("{}{}", ramp("G"), ramp("H"));
+    let rect = rect_path(0.0, 0.0, 10.0, 10.0);
+    let hidden_rect = rect.replace('\n', "\n%_");
+    let raster = raster7("", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let drawn = format!("Bb\n1 (G) 2 5 0 6 1 0 0 1 0 0 Bg\n{rect}f\n0 BB\n");
+    let blur = gaussian_blur(4.0);
+    for (extra, look, own, start) in [
+        (blur.as_str(), &raster, "H", None),
+        (blur.as_str(), &raster, "G", Some(0.0)),
+        // Without an effect, the drawn look has the style's gradient placed.
+        ("", &drawn, "H", Some(2.0)),
+    ] {
+        let style = fill_style_with("Shade", "Bb\n2 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n", extra);
+        let object = format!("0 Ae\nu\n{look}U\n%_Bb\n%_1 ({own}) 0 5 0 10 1 0 0 1 0 0 Bg\n%_{hidden_rect}f\n%_0 BB\n1 (Shade) XW\n");
+        let r = read_ok(&format!("{}{defs}{}", styles_and_list(&[style], &[]), layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{own} {extra}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), start.is_some(), "{own} {extra}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), start.is_none(), "{own} {extra}: {:?}", r.warnings);
+        if let Some(start) = start {
+            let Paint::Gradient(g) = fill(&a[0]) else { panic!("{own} {extra}: {a:#?}") };
+            assert_eq!((g.swatch.as_deref(), g.geom.map(|g| g.start.x)), (Some("G"), Some(start)), "{own} {extra}");
+        }
+    }
+}
+
+#[test]
+fn objects_with_a_gaussian_blur_come_in_as_themselves_unless_a_style_gradient_needs_placing() {
+    // GUARDS: a Gaussian Blur left every object but type as its drawn look (an image), not editable.
+    let blurred_fill = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let blurred_gradient = fill_style_with("SoftG", "Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n", &gaussian_blur(4.0));
+    let blurred = format!(
+        "/KnownStyle :\n(Blur) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{};\n",
+        gaussian_blur(6.0)
+    );
+    let defs =
+        "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let read_with = |object: &str| {
+        let r =
+            read_ok(&format!("{}{defs}{}", styles_and_list(&[blurred_fill.clone(), blurred_gradient.clone(), blurred.clone()], &[]), layer(object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        (a[0].clone(), r.warnings.iter().any(|w| w.contains("drawn look")))
+    };
+    let effects = |n: &Node| n.appearance.effects.iter().map(|e| (e.id.clone(), e.params["radius"].as_f64())).collect::<Vec<_>>();
+    // A path with a fill of the style's colour.
+    let (path, drawn) = read_with(&format!("{look}%_{hidden_rect}f\n1 (Soft) XW\n"));
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    assert_eq!(fill(&path).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert_eq!(effects(&path), [("blur.gaussian".to_string(), Some(4.0))]);
+    // A group with no fills of its own blurs its members together.
+    let (group, drawn) = read_with(&format!("{look}%_0 Ae\n%_u\n%_{hidden_rect}f\n%_U\n1 (Blur) XW\n"));
+    assert!(matches!(group.kind, NodeKind::Group { .. }) && !drawn, "{group:#?}");
+    assert_eq!(effects(&group), [("blur.gaussian".to_string(), Some(6.0))]);
+    // The style's own gradient: the image the drawn look is places no gradient, so it stays.
+    let (kept, drawn) = read_with(&format!("{look}%_{hidden_rect}f\n1 (SoftG) XW\n"));
+    assert!(drawn && !matches!(kept.kind, NodeKind::Path { .. }), "{kept:#?}");
+    // The object's own gradient is placed in art space, as without the blur.
+    let own = format!("{look}%_Bb\n%_1 (G) 0 0 0 1 1 0 0 1 0 0 Bg\n%_10 0 0 10 5 5 Xm\n%_{hidden_rect}f\n%_0 BB\n1 (SoftG) XW\n");
+    let (path, drawn) = read_with(&own);
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    assert!(matches!(fill(&path), Paint::Gradient(g) if g.geom.is_some()));
+    assert_eq!(effects(&path), [("blur.gaussian".to_string(), Some(4.0))]);
+    // Type takes the style's gradient fitted to it, blurred: its drawn look can't be retyped.
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let type_look = format!(
+        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n",
+        rect_path(0.0, 0.0, 10.0, 10.0)
+    );
+    let (slot, drawn) = read_with(&format!("{type_look}{own}1 (SoftG) XW\n"));
+    assert!(slot_of(slot.name.as_deref()).is_some() && !drawn, "the type, not its look: {slot:#?}");
+    assert!(matches!(fill(&slot), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{slot:#?}");
+    assert_eq!(effects(&slot), [("blur.gaussian".to_string(), Some(4.0))]);
+}
+
+#[test]
+fn a_blur_with_a_radius_that_isnt_read_keeps_the_drawn_look() {
+    // GUARDS: a missing radius came in as 5 pt and one past 1000 pt as 1000, live, in place of the look.
+    for (radius, live) in [("2 /Real (blur) ,\n", true), ("", false), ("1000 /Real (blur) ,\n", false), ("-1 /Real (blur) ,\n", false)] {
+        let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0).replace("2 /Real (blur) ,\n", radius));
+        let r = read_ok(&format!("{}{}", styles_and_list(&[style], &[]), layer(&styled_square("Soft"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{radius}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{radius}: {a:#?}");
+        assert_eq!(a[0].appearance.effects.len(), usize::from(live), "{radius}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{radius}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_style_gradient_is_fitted_only_where_the_drawn_look_isnt_an_image() {
+    // GUARDS: a feathered object, drawn as an image too, took the style's gradient fitted to its bounds.
+    let defs =
+        "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let feather =
+        "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (Radius) ,\n; /Dict ;\n /Part ,\n";
+    let hidden_blur = gaussian_blur(4.0).replace("1 /Visible", "0 /Visible");
+    let rect = rect_path(0.0, 0.0, 10.0, 10.0);
+    let hidden_rect = rect.replace('\n', "\n%_");
+    let raster = raster7("", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let paths = format!("{RED}{rect}f\n");
+    for (extra, look, live) in [
+        (feather, &raster, false),
+        (feather, &paths, true),
+        // A blur that is off draws nothing: its look is paths, as without it.
+        (hidden_blur.as_str(), &paths, true),
+    ] {
+        let style = fill_style_with("Faded", "Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n", extra);
+        let object = format!("0 Ae\nu\n{look}U\n%_{hidden_rect}f\n1 (Faded) XW\n");
+        let r = read_ok(&format!("{}{defs}{}", styles_and_list(&[style], &[]), layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{extra}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{extra}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{extra}: {:?}", r.warnings);
+        if live {
+            assert!(matches!(fill(&a[0]), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{extra}: {a:#?}");
+        } else {
+            let mut images = 0;
+            a[0].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+            assert_eq!(images, 1, "the look's image stays: {a:#?}");
+        }
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

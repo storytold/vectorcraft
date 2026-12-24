@@ -954,7 +954,9 @@ impl Writer<'_> {
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
             }
             "blur.gaussian" => {
-                d.real("blur", num(p, "radius")?);
+                // The blur's standard deviation (half the radius) in pixels at the raster effects
+                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
+                d.real("blur", num(p, "radius")? / 2.0);
                 "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,

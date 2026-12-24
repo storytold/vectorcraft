@@ -14772,6 +14772,47 @@ fn a_link_to_a_style_that_moves_the_outline_is_kept_where_the_reader_reads_it() 
     assert!(n.extras().mask.is_some(), "{n:?}");
 }
 
+/// A path and a group linked to a graphic style with a Gaussian Blur keep their link and their live
+/// blur, and the path with a blur in linear light, which the file has no entry for, is left out with
+/// a warning.
+#[test]
+fn a_link_to_a_blurred_style_is_kept_with_the_blur() {
+    let make = |params: serde_json::Value, grouped: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let paint = if grouped { Appearance::default() } else { Appearance::basic(black_fill(), Paint::None, 0.0) };
+        let ap = Appearance { effects: vec![fx("blur.gaussian", params)], ..paint };
+        let mut g = vectorcraft_doc::GraphicStyle::new("Soft", ap.clone());
+        g.id = 9;
+        doc.graphic_styles.push(g);
+        let mut n = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 40.0), Color::BLACK);
+        if grouped {
+            n = group(&mut doc, vec![n], false);
+        }
+        n.appearance = ap.into();
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        doc
+    };
+    for grouped in [false, true] {
+        let doc = make(serde_json::json!({"radius": 2.5}), grouped);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::EFFECTS), "{grouped}: {:?}", out.warnings);
+        // The file has the standard deviation, half the radius.
+        assert!(String::from_utf8_lossy(&out.program).contains("1.25 /Real (blur) ,"), "{grouped}");
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(n.kind, NodeKind::Group { .. }), grouped, "{n:?}");
+        assert_eq!(n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id)).map(|g| g.name.as_str()), Some("Soft"));
+        let [blur] = n.appearance.effects.as_slice() else { panic!("{n:?}") };
+        assert_eq!((blur.id.as_str(), blur.params["radius"].as_f64()), ("blur.gaussian", Some(2.5)));
+    }
+    let doc = make(serde_json::json!({"radius": 2.5, "linear": true}), false);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+}
+
 /// An object linked to a graphic style that doesn't fit within the object limit is left out with
 /// the limit's warning and the warning about links left out.
 #[test]

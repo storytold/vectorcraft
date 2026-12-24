@@ -7487,6 +7487,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "0 /Bool (anch) ,",
             "(Adobe Inner Glow) 1 0 /Filter ,",
             "(Adobe Fuzzy Mask) 1 0 /Filter ,",
+            "(Adobe PSL Gaussian Blur) 1 0 /Filter ,",
             "(Adobe Round Corners) 1 0 /Filter ,",
             "(Adobe Scribble Fill) 1 0 /Filter ,",
             "(Chain Style Filter) 0 0 /Filter ,",

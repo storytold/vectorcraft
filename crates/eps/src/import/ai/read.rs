@@ -411,8 +411,9 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
 /// and patterns. Names come only from what the reader reads: not from the alternates of versioned
 /// content, the prolog, resources, sections it skips (such as symbols and the text document) or
 /// what follows the trailer. The palette the reader keeps is the last one outside those and the
-/// sections it reads on their own. Names that aren't UTF-8 are read in `encoding`.
-fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>) {
+/// sections it reads on their own. Names that aren't UTF-8 are read in `encoding`. With them, the
+/// first art styles section and the raster effects resolution, when the data has them.
+fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>, Option<f64>) {
     /// The sections the reader reads on their own whose definitions and colors it keeps.
     const READ_APART: &[&str] = &["BeginPattern", "BeginBrushPattern", "BeginPluginObject", "BeginArtStyles", "BeginArtStyleList"];
     /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind
@@ -443,6 +444,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     let (mut palette_at, mut palette) = (None, None);
     // Where the first art styles section starts, and that section.
     let (mut styles_at, mut styles) = (None, None);
+    let mut ppi = document::RasterPpi::default();
     // A pattern's name is the first string of its definition.
     let mut head = false;
     // ASCII85 data in comment lines is skipped past, as the reader skips it.
@@ -514,6 +516,9 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
             }
             _ => {}
         }
+        if section.is_none() {
+            ppi.token(&t.tok);
+        }
         colors.token(t.tok);
     }
     colors.gradients.iter().filter(|n| !n.contains('\n')).for_each(|n| names.reserve(n));
@@ -530,7 +535,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     }
     palette.own_names().for_each(|n| names.reserve(n));
     colors.names.iter().for_each(|n| names.reserve(n));
-    (names, styles)
+    (names, styles, ppi.found)
 }
 
 /// What the brushes and brush art read so far give a brushed stroke.
@@ -765,6 +770,9 @@ struct Reader<'a> {
     mixed_inks: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
+    /// The raster effects resolution the art styles' blurs are read at, found before the
+    /// `/Document` that gives it ([`document::RasterPpi`]).
+    styles_ppi: f64,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
     style_list: Vec<Vec<u8>>,
     /// `None` until the style list is read; then whether it holds something other than white space,
@@ -962,10 +970,11 @@ impl<'a> Reader<'a> {
     fn with_names(data: &'a [u8], encoding: NameEncoding) -> Self {
         let mut r = Self::new(data);
         r.names = obj::Names::new(encoding);
-        let (names, styles) = swatch_names(data, encoding);
+        let (names, styles, ppi) = swatch_names(data, encoding);
         r.global_names = names;
+        r.styles_ppi = ppi.unwrap_or(super::style::DEFAULT_PPI);
         if let Some(section) = styles {
-            r.styles = super::style::art_styles_in(section, &mut r.names);
+            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi);
         }
         r
     }
@@ -1077,6 +1086,7 @@ impl<'a> Reader<'a> {
             mesh_undo: None,
             container_undo: None,
             styles: HashMap::new(),
+            styles_ppi: super::style::DEFAULT_PPI,
             style_list: vec![],
             style_list_filled: None,
             style_links: vec![],
