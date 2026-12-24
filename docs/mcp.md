@@ -1371,10 +1371,10 @@ undo step:
 - `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
   `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
   The clipping path of a clip sent with its children goes on top of them, also when that clip is sent back
-  unchanged. Only a patch that changes nothing at all leaves each clipping path where it was. A clip sent with
-  another of its objects first, and without its old clipping path or with that one not marked `clipping`, clips by
-  the first. `index` counts from the bottom of the stacking order, where the clipping path is usually on top, and
-  not in the order of the full JSON.
+  unchanged. Only when the whole patch changes nothing does the clipping path of a clip it sends stay where it was. A
+  clip sent with another of its objects first, and without its old clipping path or with that one not marked
+  `clipping`, clips by the first. `index` counts from the bottom of the stacking order, where the clipping path is
+  usually on top, and not in the order of the full JSON.
 - `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
   the top one first).
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
