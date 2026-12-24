@@ -14920,6 +14920,40 @@ fn a_graph_bound_to_variables_is_read_back() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// Type, with and without an effect, a linked image and a graph at the top level, hidden and locked,
+/// are each written in a layer of their own: the layer keeps the visibility variable, the hidden
+/// state and the lock, and the object in it the text, image or graph variable.
+#[test]
+fn objects_at_the_top_level_keep_their_variables() {
+    use crate::ai_graph::sample;
+    let mut others = variables_doc();
+    for id in others.variables.objects_of("show") {
+        others.variables.unbind(id, "show");
+    }
+    let mut shadowed = others.clone();
+    let text = shadowed.variables.objects_of("name")[0];
+    shadowed.node_mut(text).unwrap().appearance.effects = vec![drop_shadow()];
+    let graph = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    for (what, mut doc, name) in
+        [("type", others.clone(), "name"), ("type with an effect", shadowed, "name"), ("an image", others, "picture"), ("a graph", graph, "chart")]
+    {
+        let id = doc.variables.objects_of(name)[0];
+        let mut object = doc.node(id).unwrap().clone();
+        (object.visible, object.locked) = (false, true);
+        doc.layers = vec![Arc::new(object)];
+        doc.variables.bind(id, "show");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [layer] = back.layers.as_slice() else { panic!("{what}: one layer") };
+        let [object] = layer.children().unwrap().as_slice() else { panic!("{what}: the layer holds the object") };
+        assert_eq!([layer.visible, object.visible, layer.locked, object.locked], [false, true, true, false], "{what}");
+        assert_eq!(back.variables.objects_of("show"), [layer.id], "{what}");
+        assert_eq!(back.variables.objects_of(name), [object.id], "{what}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new(), "{what}");
+    }
+}
+
 /// Type, a linked image and a graph with Crop Marks are written in a group with their marks: the
 /// group keeps the visibility variable, and the object in it the text, image or graph variable.
 #[test]

@@ -212,7 +212,9 @@ impl Writer<'_> {
     /// inside them): the reader binds them to the type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
     /// variables, and the object in it the others ([`Self::bound_id`]). Type written with an art
-    /// style is bound on the `%_` lines that hold it ([`Self::bound_type`]).
+    /// style is bound on the `%_` lines that hold it ([`Self::bound_type`]). An object at the top
+    /// level is written as a copy in a layer of its own: the layer has its visibility variables, and
+    /// the copy the others ([`Self::layered`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool, graphed: bool) -> Vec<String> {
         let doc = self.doc;
@@ -221,12 +223,14 @@ impl Writer<'_> {
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
-        let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
+        let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
         if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {
-            Some(VariableKind::Visibility) => !in_contents && !in_marks,
+            Some(VariableKind::Visibility) => !in_contents && !in_marks && !layered,
             Some(VariableKind::Image) => !in_contents && placed && matches!(n.kind, NodeKind::Image(_)),
             Some(VariableKind::Text) => typed && matches!(n.kind, NodeKind::Text(_)) && contents.is_none_or(|contents| contents.member == n.id),
             Some(VariableKind::Graph) => !in_contents && graphed,

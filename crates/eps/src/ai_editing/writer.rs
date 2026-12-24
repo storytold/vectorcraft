@@ -288,6 +288,10 @@ pub(super) struct Writer<'a> {
     /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
     /// its art style's drawn look ([`Self::styled_object`]).
     bound_type: Option<NodeId>,
+    /// The object at the top level that is being written in a layer of its own ([`Self::layer`]):
+    /// the layer has its visibility variables, and its copy in the layer the others
+    /// ([`Self::bound_variables`]).
+    layered: Option<NodeId>,
     /// The layers and objects bound to variables so far, in the order they are written: each one's
     /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
     /// ([`Self::bound_variables`]).
@@ -452,6 +456,7 @@ impl<'a> Writer<'a> {
             typed: false,
             graphed: false,
             bound_type: None,
+            layered: None,
             bound: vec![],
             marked: HashMap::new(),
             asset_ids: assets::art_ids(doc),
@@ -711,9 +716,15 @@ impl<'a> Writer<'a> {
                 let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
                 (layer.visible, layer.locked) = (n.visible, n.locked);
                 // The layer hides and locks the object, so showing or unlocking the layer again is
-                // enough. The object is a copy, which has no variables of its own.
+                // enough, also when the object is written with an art style.
                 let object = Node { visible: true, locked: false, ..n.clone() };
+                if let Some(orig) = self.styled.get_mut(&n.id) {
+                    let orig = Arc::make_mut(orig);
+                    (orig.visible, orig.locked) = (true, false);
+                }
+                self.layered = Some(n.id);
                 self.write_layer(&layer, n, &[Arc::new(object)]);
+                self.layered = None;
             }
         }
     }

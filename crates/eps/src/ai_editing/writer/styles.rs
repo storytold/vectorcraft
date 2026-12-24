@@ -1103,8 +1103,10 @@ impl Writer<'_> {
             _ => {
                 if let Some(typed) = typed {
                     self.styled_stub(typed, xy);
-                    // It is the document's own object, whose variables its dictionary names.
-                    self.bound_type = self.doc.node(n.id).filter(|d| std::ptr::eq(*d, n)).map(|d| d.id);
+                    // It is the document's own object, or its copy in a layer of its own, whose
+                    // variables its dictionary names.
+                    let own = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+                    self.bound_type = own.then_some(n.id);
                 }
             }
         }
