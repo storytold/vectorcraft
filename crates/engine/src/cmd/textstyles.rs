@@ -939,7 +939,8 @@ fn selection_attrs_as(
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its
 /// characters: those of the first character of `at..end` when it holds any, else of the character
-/// before `at`, or of the first one when `at` starts a paragraph. An attribute that the character's
+/// before `at`, or of the first one when `at` starts a paragraph. An `end` before `at` leaves `at`
+/// where it is, as the paragraph's attributes are those at `at`. An attribute that the character's
 /// own style sets stays with that style, so it takes the value it has without it in that paragraph,
 /// that of `without`. `char_map` reads a character's attributes.
 fn paragraph_chars(
@@ -951,7 +952,7 @@ fn paragraph_chars(
 ) -> Map<String, Value> {
     let text = t.plain_text();
     let end = end.unwrap_or(at);
-    let (at, end) = (vectorcraft_text::edit::floor_char(&text, at.min(end)), at.max(end));
+    let at = vectorcraft_text::edit::floor_char(&text, at);
     let starts = at == 0 || text.as_bytes().get(at - 1) == Some(&b'\n');
     let style = vectorcraft_text::edit::insertion_style(&t.runs, at, if starts { end.max(at + 1) } else { end });
     let mut attrs = char_map(&style);

@@ -1000,9 +1000,10 @@ fn a_library_text_style_brings_the_pattern_of_its_characters() {
     };
     let mut s = session();
     let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
-    let t = document(&mut s, Some(10.0));
-    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
     for kind in ["charStyle", "paraStyle"] {
+        // Type in no character style: a paragraph style leaves out the pattern of a character style.
+        let t = document(&mut s, Some(10.0));
+        run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
         let add = json!({"library": lib, "kind": kind, "name": "Dotted"});
         assert_eq!(run(&mut s, "library.add", add.clone())["existing"], false);
         assert_eq!(run(&mut s, "library.add", add)["existing"], true, "{kind}: the same style is kept once");
