@@ -1857,6 +1857,9 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
             }
+            if let Some(b) = n.extras().layout_box {
+                return Some(m.transform_rect_bbox(b));
+            }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();
             }
@@ -1960,7 +1963,7 @@ impl RepeatSpec {
     /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
     /// no name with an area. Of several sources with one name a Template draws the first that
     /// measures an area, which only a measurement tells, so all of them count.
-    fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
+    pub fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
         match &self.kind {
             RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template => {
                 let areas = grid.template.as_deref().map_or(&[][..], |template| template.areas());
@@ -1973,7 +1976,7 @@ impl RepeatSpec {
 
     /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
     /// visible paint.
-    fn samples_colors(&self) -> bool {
+    pub fn samples_colors(&self) -> bool {
         use crate::repeater::BackdropMode;
         matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
             || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
@@ -2134,7 +2137,7 @@ impl RepeatSpec {
         let bounds = self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)));
         (bounds, interrupted.get())
     }
-    pub(crate) fn template_layout(&self) -> bool {
+    pub fn template_layout(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
     }
 
@@ -2483,12 +2486,30 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        self.expand_with(doc, false, |_| true).unwrap_or_default()
+        self.expand_placed(self.placed_instances(doc), false, |_| true).unwrap_or_default()
     }
 
     /// The same expansion, reserving the cost of its output before cloning any source art.
     pub(crate) fn expand_bounded(&self, doc: Option<&Document>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.expand_with(doc, keep_source_ids, |instances| {
+        self.expand_placed_bounded(self.placed_instances(doc), keep_source_ids, reserve)
+    }
+
+    /// [`Self::expand_bounded`], keeping source ids, with each copy drawing `drawn` in place of the
+    /// repeated art ([`Self::repeated`]), one node for each source in the same order. The layout
+    /// still measures the repeated art, so every copy is placed as in the plain expansion.
+    pub(crate) fn expand_drawing_bounded(
+        &self,
+        doc: Option<&Document>,
+        drawn: Vec<Arc<Node>>,
+        reserve: impl FnOnce(usize) -> bool,
+    ) -> Option<Vec<Node>> {
+        let source = drawn.into_iter().chain(self.boundary().cloned()).collect();
+        Self { kind: self.kind.clone(), source }.expand_placed_bounded(self.placed_instances(doc), true, reserve)
+    }
+
+    /// [`Self::expand_placed`], reserving the cost of its output before cloning any source art.
+    fn expand_placed_bounded(&self, instances: Vec<RepeatInstance>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_placed(instances, keep_source_ids, |instances| {
             if instances.is_empty() {
                 return true;
             }
@@ -2500,7 +2521,7 @@ impl RepeatSpec {
                 total.saturating_add(copy)
             });
             // The clip path and its group. A compound boundary becomes one path that keeps only
-            // its own opacity mask ([`Self::expand_with`]).
+            // its own opacity mask ([`Self::expand_placed`]).
             let clipping = match (&self.kind, self.boundary()) {
                 (RepeatKind::Repeater(g), Some(b)) if g.clipped => match &b.kind {
                     NodeKind::Compound { .. } => b.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()).saturating_add(2),
@@ -2515,8 +2536,13 @@ impl RepeatSpec {
         })
     }
 
-    fn expand_with(&self, doc: Option<&Document>, keep_source_ids: bool, fits: impl FnOnce(&[RepeatInstance]) -> bool) -> Option<Vec<Node>> {
-        let instances = self.placed_instances(doc);
+    /// The source copied to each of `instances`; `None` when they do not fit.
+    fn expand_placed(
+        &self,
+        instances: Vec<RepeatInstance>,
+        keep_source_ids: bool,
+        fits: impl FnOnce(&[RepeatInstance]) -> bool,
+    ) -> Option<Vec<Node>> {
         if !fits(&instances) {
             return None;
         }
@@ -2592,7 +2618,7 @@ impl RepeatSpec {
                 let symbols = doc.symbol_boxes();
                 let mut instances = false;
                 for n in self.repeated() {
-                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_box.is_some());
                 }
                 let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
                 self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)
