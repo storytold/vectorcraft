@@ -232,7 +232,9 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
     shown.push(symbol.clone());
     let masked = RefCell::new(HashMap::new());
     let draw = |m: &Node| {
-        let stays = !nodes.spent() && stays_with_effects(doc, m, &mut masked.borrow_mut());
+        // An instance inside the art of its own symbol ends here: a later pass would draw it.
+        let cycle = matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if SHOWN.with_borrow(|shown| shown.contains(symbol)));
+        let stays = !cycle && !nodes.spent() && stays_with_effects(doc, m, &mut masked.borrow_mut());
         if stays { Some(m.clone()) } else { instance_as_drawn(doc, m, hook, nodes) }
     };
     Some(crate::reshape::symbol_art_with(&art, &|m: &Node| art_with_rows(doc, m, hook, nodes), &draw, nodes, &shown))

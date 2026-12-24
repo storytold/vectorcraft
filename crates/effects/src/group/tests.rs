@@ -2211,6 +2211,21 @@ fn the_fill_effects_of_instances_reach_the_art_of_live_objects_except_envelopes(
     }
 }
 
+/// A masked instance with an effect in its own symbol ends there, as one without a mask does, when an
+/// instance of that symbol is in the art of another.
+#[test]
+fn a_masked_instance_in_its_own_symbol_adds_nothing_inside_another_symbol() {
+    let inner = masked_by(with_effect(instance_of(7, "s"), offset_10()), image_node(4), true);
+    let doc = doc_with_symbols(vec![
+        ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(inner)])),
+        ("outer", Node::group(NodeId(21), vec![Arc::new(instance_of(8, "s"))])),
+    ]);
+    for symbol in ["s", "outer"] {
+        let widths: Vec<f64> = leaf_boxes(&doc, &instance_of(6, symbol)).iter().map(|b| b.width().round()).collect();
+        assert_eq!(widths, [100.0], "{symbol}");
+    }
+}
+
 /// The copies that an instance's Transform effect makes in an envelope count toward the symbol art
 /// before they are made, multiplied with those of the instances nested in its symbol.
 #[test]
