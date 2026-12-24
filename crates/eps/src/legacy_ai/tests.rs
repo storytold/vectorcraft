@@ -2993,9 +2993,7 @@ fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::
 /// paragraph, in Latin and Japanese type, and reads back as the break.
 #[test]
 fn a_forced_line_break_is_written_as_text_and_reads_back() {
-    for (family, text, needle) in
-        [("MissingSans", "One\u{2028}Two", "(One\\003Two) Tx\n"), ("Missingmincho", "日本\u{2028}key", "(\\003) Tx\n")]
-    {
+    for (family, text, needle) in [("MissingSans", "One\u{2028}Two", "(One\\003Two) Tx\n"), ("Missingmincho", "日本\u{2028}key", "(\\003) Tx\n")] {
         let out = write(&typed_in(family, text, |_| ()));
         assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
         let file = String::from_utf8(out.bytes.clone()).unwrap();
@@ -3003,6 +3001,42 @@ fn a_forced_line_break_is_written_as_text_and_reads_back() {
         let back = texts(&crate::import(&out.bytes).unwrap().document);
         assert_eq!(back.iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), [text], "{family}");
     }
+}
+
+/// The space before a line's first character is written before it after a forced line break too,
+/// whether the break is inside a run or ends it, and reads back there. Manual kerning on the
+/// characters around the break doesn't turn into that space.
+#[test]
+fn the_space_before_a_line_after_a_forced_break_is_written_and_read_back() {
+    use vectorcraft_doc::TextRun;
+    let read = |doc: &Document| {
+        let out = write(doc);
+        assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+        let file = String::from_utf8(out.bytes.clone()).unwrap();
+        let back = texts(&crate::import(&out.bytes).unwrap().document);
+        let runs: Vec<(String, f64)> = back[0].1.runs.iter().map(|r| (r.text.clone(), r.style.kerning_before)).collect();
+        (file, runs)
+    };
+    let s = |x: &str| x.to_string();
+
+    // The break inside one run.
+    let (file, runs) = read(&typed_in("MissingSans", "One\u{2028}Two", |t| t.runs[0].style.kerning_before = 40.0));
+    assert!(file.contains("0 40 Tk\n(One\\003) Tx\n0 40 Tk\n(Two) Tx\n"), "{file}");
+    assert_eq!(runs, [(s("O"), 40.0), (s("ne\u{2028}"), 0.0), (s("T"), 40.0), (s("wo"), 0.0)]);
+
+    // The break at the end of a run.
+    let (file, runs) = read(&typed_in("MissingSans", "A\u{2028}", |t| {
+        let mut st = t.runs[0].style.clone();
+        st.kerning_before = 250.0;
+        t.runs.push(TextRun::new("B", st));
+    }));
+    assert!(file.contains("0 250 Tk\n(B) Tx\n"), "{file}");
+    assert_eq!(runs, [(s("A\u{2028}"), 0.0), (s("B"), 250.0)]);
+
+    // Manual kerning, and no space before either line.
+    let (_, runs) = read(&typed_in("MissingSans", "A\u{2028}B", |t| t.runs[0].style.kerning = Some(-80.0)));
+    assert!(runs.iter().all(|(_, before)| *before == 0.0), "{runs:?}");
+    assert_eq!(runs.iter().map(|(text, _)| text.as_str()).collect::<String>(), "A\u{2028}B");
 }
 
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,

@@ -1063,7 +1063,7 @@ impl<'a> Writer<'a> {
         self.line("TP");
         let mut para = 0usize;
         let mut para_start = true;
-        // No character of the current paragraph has been written.
+        // No character of the current line (a paragraph's first, or one after U+2028) has been written.
         let mut line_start = true;
         for run in &t.runs {
             let text = shown_text(run);
@@ -1082,16 +1082,17 @@ impl<'a> Writer<'a> {
                 self.char_style(&run.style, t.para_at(para), &font, run_japanese);
                 // Whether the font the last `Tf` set is the Japanese form.
                 let mut japanese = run_japanese;
-                // The space before a line's first character, kerning before it (§15.4.6.1).
-                if line_start && !piece.is_empty() && run.style.kerning_before != 0.0 {
-                    self.kern(run.style.kerning_before);
-                }
-                line_start = false;
                 // Manual kerning after each character (0 included, which differs from automatic
                 // kerning), a soft hyphen as a discretionary hyphen (§15.4.10.1).
                 let kerning = run.style.kerning;
                 let mut bytes = vec![];
                 for (c, selector) in with_selectors(piece) {
+                    // The space before a line's first character, kerning before it (§15.4.6.1).
+                    if line_start && run.style.kerning_before != 0.0 {
+                        self.text_string(&mut bytes);
+                        self.kern(run.style.kerning_before);
+                    }
+                    line_start = c == '\u{2028}';
                     if c == '\u{ad}' {
                         self.text_string(&mut bytes);
                         self.line("T+");
@@ -1116,7 +1117,8 @@ impl<'a> Writer<'a> {
                         bytes.push(high);
                     }
                     bytes.push(low);
-                    if let Some(k) = kerning {
+                    // As after a paragraph return, a `Tk` after the break is the space before the next line.
+                    if let Some(k) = kerning.filter(|_| forced.is_none()) {
                         self.text_string(&mut bytes);
                         self.kern(k);
                     }
