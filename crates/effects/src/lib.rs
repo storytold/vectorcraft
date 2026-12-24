@@ -101,7 +101,7 @@ pub use live::{
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
-pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
+pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
@@ -154,8 +154,8 @@ mod geometry;
 mod params;
 
 pub use catalog::{
-    EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, number_range, plugin_effects,
-    raster_px_range, texture_surface_range,
+    EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
+    plugin_effects, raster_px_range, texture_surface_range,
 };
 pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, HiddenArt, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};

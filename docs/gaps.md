@@ -723,8 +723,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the pixel-filter pipeline and all 57 Photoshop-style filters (Artistic, Blur, Brush Strokes, Distort, Pixelate,
   Sharpen, Sketch, Stylize, Texture, Video), with live preview and editable native settings. Smart Blur supports Edge Only and Overlay Edge
   modes. Per-filter detail: [effects-parity.md](effects-parity.md).
-- **Missing:** the filters are original approximations, and their look has not been compared with the documented effects;
-  the Texture controls of some filters are number fields where the documentation shows Scaling and Relief sliders.
+- **Missing:** the filters are original approximations, and their look has not been compared with the documented effects.
 - **Estimate:** 4–10 h.
 
 ## G13 Illustrator 2026 (30.x) additions
