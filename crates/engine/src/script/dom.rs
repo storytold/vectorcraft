@@ -2753,7 +2753,14 @@ fn item_selected(h: &Host, a: &[Data]) -> Answer {
 fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
-    if with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id)) == on {
+    // Type selected by its type path alone reads as selected, and `true` selects the type itself,
+    // and with it any other type selected by its type path: a selection holds type paths only when
+    // every selected object is one.
+    let same = with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        sel.objects.contains(&item.id) == on && !(on && sel.type_paths.contains(&item.id))
+    });
+    if same {
         return Ok(Data::Undefined);
     }
     // Adding or removing the one object keeps how the others are selected (their direct-selected

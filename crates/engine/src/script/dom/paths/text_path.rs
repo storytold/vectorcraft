@@ -112,6 +112,7 @@ pub(super) fn points_selected(h: &Host, item: Item) -> Option<bool> {
 /// `PathPoint.selected` of a point of the type path `item`: `on` selects the type path as a click on
 /// one of its anchors with the Direct Selection tool does (`select.typePath`), next to the other
 /// selected type paths, or adds the type to a selection that holds anything else (`select.add`).
+/// Selected ruler guides count as something else, because `select.typePath` would deselect them.
 /// Off deselects it (`select.remove`). The selection it has already runs no command. A type path
 /// that cannot be selected, and taking one out of a selected group, throw an error.
 pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<(), HostError> {
@@ -120,7 +121,9 @@ pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<(), HostEr
     }
     let (held, selectable, type_paths) = with_doc(h, item.doc, |_, st| {
         let sel = &st.selection;
-        let selectable = crate::cmd::select::is_selectable(&st.doc, st.isolation, &st.doc.locked_artboards(), item.id);
+        let locks = st.doc.locked_artboards();
+        // `is_selectable` does not look at locked artboards while an object is isolated.
+        let selectable = st.doc.is_editable_with(&locks, item.id) && crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, item.id);
         (held_selected(&st.doc, sel, item.id), selectable, sel.guides.is_empty() && (sel.is_empty() || sel.is_type_paths()))
     });
     let id = item.id.0;

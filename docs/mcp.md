@@ -5831,9 +5831,12 @@ through `$`:
   - `selectedPathPoints` and `selected` of a point. The points of a type path are selected together. All of them read
     `ANCHORPOINT` while the type is selected, as a type path or as an object, or a group that holds it is, and
     `NOSELECTION` otherwise. Assigning `ANCHORPOINT` selects the type path (`select.typePath`) next to other selected type
-    paths, or adds the type (`select.add`) when anything else is selected, and `NOSELECTION` deselects it
-    (`select.remove`). A loop that gives the points different values leaves all of them with the last value it assigned.
-    Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws in a selected group;
+    paths, or adds the type (`select.add`) when anything else is selected, ruler guides included, which stay selected.
+    `NOSELECTION` deselects it (`select.remove`). A loop that gives the points different values leaves all of them with
+    the last value it assigned. Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws
+    in a selected group. Assigning the frame to `document.selection`, or `true` to its `selected` or its layer's
+    `hasSelectedArtwork`, selects the type itself when only its type path is selected. Each `select.add` here also turns
+    the other selected type paths into their type, because type paths are selected only next to each other;
   - `evenodd`, `opacity` and `blendingMode`, which read `false`, `100` and `BlendModes.NORMAL`. A type path fills by the
     nonzero rule and has no opacity or blend mode of its own. Assigning the value it reads does nothing, and another value
     throws. The text frame's `opacity` and `blendingMode` change the path and the characters together;

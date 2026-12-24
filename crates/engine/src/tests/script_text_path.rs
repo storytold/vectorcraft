@@ -433,6 +433,11 @@ const SELECTED: &str = "vc.log([p.selectedPathPoints.length, p.pathPoints[0].sel
 const ANCHOR: &str = "PathPointSelection.ANCHORPOINT";
 const NONE: &str = "PathPointSelection.NOSELECTION";
 
+/// Names the first text frame of the `TextType` `kind` `t` and its path `p`.
+fn path_of(kind: &str) -> String {
+    format!("var f = app.activeDocument.textFrames, n = 0; while (f[n].kind != TextType.{kind}) n++; var t = f[n], p = t.textPath;")
+}
+
 fn selection(s: &Session) -> &vectorcraft_doc::Selection {
     &s.active().unwrap().selection
 }
@@ -514,12 +519,7 @@ fn selecting_a_point_keeps_what_else_is_selected() {
     let mut s = new_doc();
     let area = area_type(&mut s);
     let on_path = path_type(&mut s);
-    let one = |id: NodeId, to: &str| {
-        format!(
-            "var f = app.activeDocument.textFrames; for (var i = 0; i < f.length; i++) if (f[i].kind == TextType.{}) f[i].textPath.pathPoints[1].selected = {to};",
-            if id == area { "AREATEXT" } else { "PATHTEXT" }
-        )
-    };
+    let one = |id: NodeId, to: &str| format!("{} p.pathPoints[1].selected = {to};", path_of(if id == area { "AREATEXT" } else { "PATHTEXT" }));
     s.execute("select.none", &json!({})).unwrap();
     // Type paths stay type paths next to each other.
     run(&mut s, &one(area, ANCHOR)).unwrap();
@@ -541,6 +541,55 @@ fn selecting_a_point_keeps_what_else_is_selected() {
     run(&mut s, &one(area, NONE)).unwrap();
     assert_eq!(selection(&s).objects, [line]);
     assert_eq!(selection(&s).anchors, picked);
+}
+
+#[test]
+fn selecting_a_point_keeps_the_selected_ruler_guides() {
+    let mut s = new_doc();
+    let area = area_type(&mut s);
+    let on_path = path_type(&mut s);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    let select = |to: &str| format!("{} p.pathPoints[1].selected = {to};", path_of("AREATEXT"));
+    // With only a guide selected, the type is added as an object.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let guides = selection(&s).guides.clone();
+    assert_eq!((guides.len(), selection(&s).len()), (1, 0));
+    let r = run(&mut s, &select(ANCHOR)).unwrap();
+    assert_eq!(select_calls(&r), [("select.add".to_string(), 1)]);
+    assert_eq!(selection(&s).objects, [area]);
+    assert_eq!(selection(&s).guides, guides);
+    assert!(!selection(&s).is_type_paths());
+    run(&mut s, &select(NONE)).unwrap();
+    assert!(selection(&s).is_empty());
+    assert_eq!(selection(&s).guides, guides);
+    // With a guide and a type path, both types are then selected as objects.
+    s.execute("select.typePath", &json!({"ids": [on_path.0]})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert!(selection(&s).is_type_paths());
+    assert_eq!(selection(&s).guides, guides);
+    run(&mut s, &select(ANCHOR)).unwrap();
+    assert_eq!(selection(&s).objects, [on_path, area]);
+    assert_eq!(selection(&s).guides, guides);
+    assert!(!selection(&s).is_type_paths());
+}
+
+#[test]
+fn selecting_a_point_in_a_document_in_the_back_changes_that_document() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let front = made(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    s.execute("select.set", &json!({"ids": [front.0]})).unwrap();
+    let source = |to: &str| format!("var p = app.documents[1].textFrames[0].textPath; p.pathPoints[0].selected = {to}; {SELECTED}");
+    assert_eq!(log(&mut s, &source(ANCHOR)), [json!([4, ANCHOR, ANCHOR])]);
+    assert_eq!(s.active_index(), Some(1));
+    assert_eq!(selection(&s).objects, [front]);
+    assert_eq!(s.documents()[0].selection.objects, [id]);
+    assert!(s.documents()[0].selection.is_type_paths());
+    assert_eq!(log(&mut s, &source(NONE)), [json!([0, NONE, NONE])]);
+    assert_eq!(selection(&s).objects, [front]);
+    assert!(s.documents()[0].selection.is_empty());
 }
 
 #[test]
@@ -583,19 +632,45 @@ fn a_type_path_that_cannot_be_selected_refuses() {
 }
 
 #[test]
+fn a_type_path_is_selected_inside_the_isolated_group_only() {
+    let mut s = new_doc();
+    let area = area_type(&mut s);
+    let on_path = path_type(&mut s);
+    let group = made(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    s.execute("object.isolate", &json!({"id": group.0})).unwrap();
+    let select = |kind: &str| format!("{} p.pathPoints[0].selected = {ANCHOR};", path_of(kind));
+    refused(&mut s, &select("PATHTEXT"), &format!("Cannot select TextPath {}", on_path.0));
+    assert!(selection(&s).is_empty());
+    run(&mut s, &select("AREATEXT")).unwrap();
+    assert_eq!(selection(&s).objects, [area]);
+    assert!(selection(&s).is_type_paths());
+    // A locked artboard protects the art in the isolated group too.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    assert_eq!(s.active().unwrap().isolation, Some(group));
+    refused(&mut s, &select("AREATEXT"), &format!("Cannot select TextPath {}", area.0));
+    assert!(selection(&s).is_empty());
+}
+
+#[test]
 fn a_point_of_a_changed_or_gone_type_path_is_stale() {
     let mut s = new_doc();
     path_type(&mut s);
+    // Before the change, the point and the path read as selected.
+    let live = format!(
+        "var q = p.pathPoints[2]; q.selected = {ANCHOR};\
+         if (q.selected != {ANCHOR} || p.selectedPathPoints.length != 3) throw new Error('not selected');"
+    );
     for use_it in ["q.selected".to_string(), format!("q.selected = {ANCHOR}")] {
         for (change, e) in [
             ("p.setEntirePath([[0, 0], [90, 0], [90, 90]]);", "Stale path point"),
             ("p.pathPoints[0].remove();", "Stale path point"),
             ("t.remove();", "Stale page item"),
         ] {
-            refused(&mut s, &format!("{PATH} var q = p.pathPoints[2]; {change} {use_it};"), e);
+            refused(&mut s, &format!("{PATH} {live} {change} {use_it};"), e);
         }
     }
-    refused(&mut s, &format!("{PATH} t.remove(); p.selectedPathPoints;"), "Stale page item");
+    refused(&mut s, &format!("{PATH} {live} t.remove(); p.selectedPathPoints;"), "Stale page item");
     assert_eq!(log(&mut s, &format!("{PATH} vc.log(p.pathPoints[3] === undefined);")), [json!(true)]);
 }
 
@@ -611,6 +686,55 @@ fn a_selected_type_path_stays_one_when_the_selection_is_put_back() {
     // The document's `selection` selects the type itself, whose characters then take the paint.
     run(&mut s, &format!("{PATH} app.activeDocument.selection = [t];")).unwrap();
     assert_eq!(selection(&s).objects, [id]);
+    assert!(!selection(&s).is_type_paths());
+}
+
+#[test]
+fn selecting_the_frame_or_its_layer_selects_the_type_itself() {
+    for assign in ["t.selected = true;", "app.activeDocument.layers[0].hasSelectedArtwork = true;"] {
+        let mut s = new_doc();
+        let id = area_type(&mut s);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+        let guides = selection(&s).guides.clone();
+        assert_eq!(guides.len(), 1);
+        assert!(selection(&s).is_type_paths());
+        let r = run(&mut s, &format!("{PATH} {assign}")).unwrap();
+        assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{assign}");
+        assert_eq!(selection(&s).objects, [id], "{assign}");
+        assert_eq!(selection(&s).guides, guides, "{assign}");
+        assert!(!selection(&s).is_type_paths(), "{assign}");
+        let r = run(&mut s, &format!("{PATH} {assign}")).unwrap();
+        assert!(select_calls(&r).is_empty(), "the type is selected already: {r}");
+    }
+    // The other selected type path becomes its type too, and both stay selected in their order.
+    let mut s = new_doc();
+    let area = area_type(&mut s);
+    let on_path = path_type(&mut s);
+    s.execute("select.typePath", &json!({"ids": [area.0, on_path.0]})).unwrap();
+    run(&mut s, &format!("{} t.selected = true;", path_of("PATHTEXT"))).unwrap();
+    assert_eq!(selection(&s).objects, [area, on_path]);
+    assert!(selection(&s).type_paths.is_empty());
+}
+
+/// Converting one of two selected type paths to point type leaves it without a type path, so both
+/// come back as objects, next to the selected ruler guide.
+#[test]
+fn selected_type_paths_come_back_as_objects_once_one_has_no_path() {
+    let mut s = new_doc();
+    let area = area_type(&mut s);
+    let on_path = path_type(&mut s);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [area.0, on_path.0]})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let guides = selection(&s).guides.clone();
+    assert_eq!(guides.len(), 1);
+    assert!(selection(&s).is_type_paths());
+    one_step(&mut s, &format!("{} t.convertAreaObjectToPointObject();", path_of("AREATEXT")));
+    assert!(matches!(type_of(&s, area).kind, TextKind::Point));
+    assert_eq!(selection(&s).objects, [area, on_path]);
+    assert_eq!(selection(&s).guides, guides);
     assert!(!selection(&s).is_type_paths());
 }
 

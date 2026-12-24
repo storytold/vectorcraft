@@ -335,8 +335,9 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 }
 
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
-/// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
-/// and no command runs when there is nothing to deselect or add.
+/// visible, unlocked art with `select.add`, type selected by its type path alone included. The rest
+/// of the selection, ruler guides included, stays, and no command runs when there is nothing to
+/// deselect or add. After `select.add`, other type selected by its type path is selected itself.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
@@ -371,8 +372,11 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
                 _ => candidates.push(o),
             }
         }
-        let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
+        // Type selected by its type path alone is added too, which selects the type itself.
+        let type_paths = &st.selection.type_paths;
+        let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().filter(|o| !type_paths.contains(o)).collect();
         let mut ids = Vec::new();
+        let mut added = 0;
         for o in candidates {
             if have.contains(&o)
                 || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
@@ -381,8 +385,11 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
                 continue;
             }
             // Only art that would be added counts toward the limit.
-            if selected.len() + ids.len() >= MAX_LISTED {
-                return Ok((ids, true));
+            if !type_paths.contains(&o) {
+                if selected.len() + added >= MAX_LISTED {
+                    return Ok((ids, true));
+                }
+                added += 1;
             }
             have.insert(o);
             ids.push(o);
