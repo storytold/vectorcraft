@@ -1324,7 +1324,9 @@ pub const SUBSTITUTIONS_IN_TEXT_FAMILY: &str = "Intexttest Sans";
 /// after that `j` + `f` into `R`, `liga` joins `c` + `b` into `V`, `ss03` gives an `a` before `x` an
 /// alternate of the set `a`, `D`, `E`, `ss04` joins `d` + `i` into `U`, and both `liga` and `dlig`
 /// join `g` + `i` into `T`. `ss05` gives an `a` before `x` an alternate of the set `D`, `E`, `D`,
-/// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. Family
+/// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. `liga`
+/// joins `q` and a combining acute into `Q`, both `liga` and `dlig` join `h` and the acute into `H`,
+/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. Family
 /// [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
 pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     use write_fonts::tables::gsub::{
@@ -1380,17 +1382,23 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
         contexts(vec![between(None, 'a', 'x', 10)?, between(Some('y'), 'd', 'i', 11)?]),
         alternates("DEDF")?,
         single('d', 'G')?,
+        ligature('q', '\u{301}', 'Q')?,
+        ligature('h', '\u{301}', 'H')?,
+        single('q', 'S')?,
+        single('Q', 'Y')?,
     ]);
     let record = |tag, lookups: &[u16]| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec()));
     let records = vec![
         record(b"calt", &[0]),
-        record(b"dlig", &[1, 5, 8]),
-        record(b"liga", &[2, 5]),
+        record(b"cv01", &[15]),
+        record(b"dlig", &[1, 5, 8, 13]),
+        record(b"liga", &[2, 5, 12, 13]),
+        record(b"salt", &[14]),
         record(b"ss03", &[3]),
         record(b"ss04", &[4]),
         record(b"ss05", &[9]),
     ];
-    let script = || Script::new(Some(LangSys::new(vec![0, 1, 2, 3, 4, 5])), vec![]);
+    let script = || Script::new(Some(LangSys::new(vec![0, 1, 2, 3, 4, 5, 6, 7])), vec![]);
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script()), ScriptRecord::new(Tag::new(b"latn"), script())]);
     builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
     for r in font.table_directory.table_records() {

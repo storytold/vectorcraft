@@ -22214,6 +22214,9 @@ contextual one. The characters keep their stylistic sets, `salt`, `aalt` and `sw
 turned on or off, unless the glyph is drawn only without them. A ligature of a feature the style has no tag for (`rlig`,
 `hlig`, `ccmp`) is not listed, and neither is one of the style's other features (`frac`, `ordn`, `titl`, `smcp`, the
 figure features and so on). A form that is drawn only when the characters after it have the feature too is not listed.
+The alternates of a letter with combining marks on it that a feature draws are listed too, and are changed together with
+the marks. Where a `liga` or `dlig` ligature of the letter and a mark keeps an alternate from being drawn, the change also
+turns that ligature off (`["-liga", "salt"]`), so the mark is a glyph of its own.
 The word is set with its paragraph's composer: a Standard composer sets a complex script such as Arabic glyph by glyph,
 so none are listed there.
 The search reads up to 32 characters on each side of the character and sets the word for up to 256 trials. It tries up to

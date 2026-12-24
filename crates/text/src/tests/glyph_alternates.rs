@@ -525,6 +525,30 @@ fn a_change_keeps_stylistic_sets_and_takes_marks_with_the_character() {
     assert_eq!(offered_in_text(&db, &marked, 1), (g('V'), vec![(g('b'), "-liga".to_string(), 3, vec!["-liga".to_string()])]));
 }
 
+/// A letter with a combining mark has the letter's alternates. Where a ligature joins the two, each
+/// alternate is offered with a change that takes the ligature apart, and drawing it leaves the mark
+/// a glyph of its own. An alternate of the joined glyph that no feature of a style draws is not
+/// offered, since a glyph choice would draw the mark a second time.
+#[test]
+fn a_letter_joined_with_its_mark_is_offered_the_letters_alternates() {
+    let db = in_text_db();
+    // No single character is `q` or `h` with an acute.
+    let word = "q\u{301}";
+    let joined = in_text(word, (0, 0), &[]);
+    let salt = vec!["-liga".to_string(), "salt".to_string()];
+    let offered = vec![(g('S'), "-liga salt".to_string(), 3, salt), (g('q'), "-liga".to_string(), 3, vec!["-liga".to_string()])];
+    assert_eq!(offered_in_text(&db, &joined, 0), (g('Q'), offered));
+    let glyphs = layout(&db, &in_text(word, (0, 3), &["-liga", "salt"])).glyphs;
+    assert_eq!(gids(&glyphs), [g('S'), g('\u{301}')], "the change draws the alternate and the mark");
+    // With the ligature off already, the alternate needs its own feature alone.
+    let offer = |c, tag: &str| (g(c), tag.to_string(), 3, vec![tag.to_string()]);
+    assert_eq!(offered_in_text(&db, &in_text(word, (0, 3), &["-liga"]), 0), (g('q'), vec![offer('S', "salt"), offer('Q', "liga")]));
+    // A ligature with the mark that both features make comes apart with both off.
+    let both = in_text("h\u{301}", (0, 3), &["dlig"]);
+    let off = vec!["-liga".to_string(), "-dlig".to_string()];
+    assert_eq!(offered_in_text(&db, &both, 0), (g('H'), vec![(g('h'), "-liga -dlig".to_string(), 3, off)]));
+}
+
 /// A stylistic set's ligature is not the default glyph of its characters: from each of them, the
 /// change back to the separate glyphs turns the set off on both. With no such feature on there is
 /// nothing to change back.
