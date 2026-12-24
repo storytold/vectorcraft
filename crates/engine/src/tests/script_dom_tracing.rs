@@ -682,6 +682,25 @@ fn tracing_parent_keeps_plugin_identity_after_retracing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Tracing again gives the tracing another `uuid`. The one it had still names it in the same run,
+/// and names nothing in a later run.
+#[test]
+fn a_uuid_read_before_retracing_names_the_tracing_in_the_same_run() {
+    let base = folder("uuid-retrace");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.rasterItems[0].trace(), old = p.uuid; p.tracing.tracingOptions.threshold = 90;\
+         vc.log(p.uuid !== old); vc.log(d.getPageItemFromUuid(old) === p); vc.log(d.getPageItemFromUuid(p.uuid) === p); vc.log(old);",
+    );
+    assert_eq!(out[..3], [json!(true), json!(true), json!(true)]);
+    let old = out[3].as_str().unwrap();
+    let later = format!("try {{ app.activeDocument.getPageItemFromUuid('{old}'); }} catch (e) {{ vc.log(e.message); }}");
+    assert_eq!(log(&mut s, &base, &later), [json!("Not found")]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn plugin_is_tracing_refuses_a_replaced_source_without_reading_tracing() {
     let base = folder("plugin-replaced-source");

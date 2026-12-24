@@ -5147,8 +5147,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/): `ENABLED`, `DISABLED` or `INHERITED`; any
   other value throws. `isIsolated` is true for the object that isolation mode is on: `true` runs `object.isolate`,
   and `false` on the isolated object runs `object.exitIsolation`. `pixelAligned` is Align to Pixel Grid, set with
-  `object.setPixelAligned`, for a path or a compound path; other objects read `false`, and `true` throws. `uRL` is the
-  Attributes panel's URL, set with `attributes.set`; `""` removes it. `uuid` is read-only text that names the object
+  `object.setPixelAligned`, for a compound path or a path that is not a guide; type, images,
+  groups and other objects read `false`, and `true` throws. `uRL` is the Attributes panel's URL, set with `attributes.set`; `""` removes it. `uuid` is read-only text that names the object
   in its document, and `Document.getPageItemFromUuid(uuid)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) gives the page item that has it. `wrapped` is whether the
   object is a wrap object (`object.textWrap.make` and `object.textWrap.release`), and `wrapOffset` (points, -1000 to
@@ -5156,7 +5156,10 @@ through `$`:
   `bringInPerspective(posX, posY, perspectiveGridPlane)` puts the object on a plane of the perspective grid, a
   `PerspectiveGridPlaneType` value.
   VectorCraft's own rules: `uuid` is the object's `id` as decimal text, and `getPageItemFromUuid` throws `Not found`
-  for any other text, a layer's id included. `isIsolated` changes the selection as those two
+  for any other text, a layer's id included. The one exception is a tracing that the run traced again, as assigning a
+  tracing option does: its `uuid` changes, and until the run ends the `uuid` it had before still gives the tracing
+  instead of throwing `Not found`. A path made into a guide keeps the `pixelAligned` value it had and still snaps, and
+  assigning a guide another value throws. `isIsolated` changes the selection as those two
   commands do, and adds an undo step only when it leaves a Live Paint group with paths drawn in it, which join the
   group. While a pattern is edited, `false` isolates the editing layer again and the editing goes on. While an
   opacity mask is edited, `true` throws, as `object.isolate` is refused then. A Shaper Group is the isolated object
@@ -5172,7 +5175,10 @@ through `$`:
   about 0.71 pt of the position. `INVALIDGRIDPLANETYPE`, the right plane of a
   one-point grid, a position the plane does not reach and an object with nothing in it throw an error, and the object
   stays where it was. Except for `isIsolated`, each change is part of the run's undo step. Assigning the value a
-  member reads changes nothing and does not throw. Assigning another `artworkKnockout`, `pixelAligned`, `wrapped`,
+  member reads changes nothing and does not throw, with two exceptions. `uuid` is read-only, so assigning it throws in
+  strict mode. On a graph's series group whose graph keeps another Knockout Group state, assigning the
+  `artworkKnockout` it has changes the graph, as with `opacity` and `blendingMode`, so it adds to the undo step and
+  can throw `Cannot edit`. Assigning another `artworkKnockout`, `pixelAligned`, `wrapped`,
   `wrapInside` or `wrapOffset` to an object in a hidden or locked layer or on a locked artboard, and
   `bringInPerspective` on one, throw `Cannot edit`; `uRL` still changes there. Another `pixelAligned` value and
   `bringInPerspective` also throw `Cannot select` for an object that cannot be selected, such as one that is itself

@@ -271,7 +271,8 @@ fn bring_in_perspective_again_leaves_a_pixel_aligned_object_where_it_is() {
     run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
     assert_eq!(undo_steps(&s), steps + 1);
     let corners = anchors(&mut s);
-    assert!(nearest(&corners, at) <= std::f64::consts::FRAC_1_SQRT_2 + 1e-6, "{corners:?} has a corner by {at:?}");
+    let by = |q: &[f64; 2]| (q[0] - at[0]).abs() <= 0.5 + 1e-6 && (q[1] - at[1]).abs() <= 0.5 + 1e-6;
+    assert!(corners.iter().any(by), "{corners:?} has a corner by {at:?}");
     let placed = s.active().unwrap().doc.node(id).unwrap().clone();
     run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
     assert_eq!(undo_steps(&s), steps + 1);

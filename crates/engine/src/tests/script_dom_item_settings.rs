@@ -232,6 +232,24 @@ fn pixel_aligned_is_align_to_pixel_grid() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// A path made into a guide keeps Align to Pixel Grid as it was, and a guide takes no other value.
+#[test]
+fn a_guide_keeps_its_pixel_alignment() {
+    for on in [true, false] {
+        let (mut s, _, b) = doc();
+        log(&mut s, &format!("var i = app.activeDocument.pathItems[0]; i.pixelAligned = {on}; i.guides = true;"));
+        let steps = undo_steps(&s);
+        let same = "var i = app.activeDocument.pathItems[0]; vc.log([i.guides, i.pixelAligned]); i.pixelAligned = i.pixelAligned;";
+        assert_eq!(log(&mut s, same), vec![json!([true, on])]);
+        let e = failure(&mut s, &format!("app.activeDocument.pathItems[0].pixelAligned = {};", !on));
+        assert!(e.contains("only paths and compound paths"), "{on}: {e}");
+        assert_eq!((node(&s, b).extras().pixel_aligned, undo_steps(&s)), (on, steps), "{on}");
+        // A path again, it takes the value the guide refused.
+        let released = format!("var i = app.activeDocument.pathItems[0]; i.guides = false; i.pixelAligned = {}; vc.log(i.pixelAligned);", !on);
+        assert_eq!(log(&mut s, &released), vec![json!(!on)]);
+    }
+}
+
 #[test]
 fn a_path_in_a_compound_path_reads_the_compound_paths_pixel_alignment() {
     let (mut s, a, b) = doc();
