@@ -110,7 +110,7 @@ pub struct Image {
     pub color: Option<Rgba>,
     /// The image file as it was placed, in its own format. This crate does not decode it. Every
     /// instance of one stored file shares the same bytes.
-    pub file: Arc<[u8]>,
+    pub file: Arc<Vec<u8>>,
 }
 
 /// One object on a layer, back to front within its parent.
@@ -215,9 +215,9 @@ struct Builder<'a> {
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     /// Image files by the id of their data list, or why one could not be read.
-    images: HashMap<u32, Result<Arc<[u8]>, &'static str>>,
+    images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
-    files: HashMap<usize, Vec<Arc<[u8]>>>,
+    files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -708,7 +708,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The image file `list` holds, joined from its pieces once however often it is drawn.
-    fn image_file(&mut self, list: u32) -> Result<Arc<[u8]>, &'static str> {
+    fn image_file(&mut self, list: u32) -> Result<Arc<Vec<u8>>, &'static str> {
         if let Some(found) = self.images.get(&list) {
             return found.clone();
         }
@@ -717,7 +717,7 @@ impl<'a> Builder<'a> {
         found
     }
 
-    fn join_pieces(&mut self, list: u32) -> Result<Arc<[u8]>, &'static str> {
+    fn join_pieces(&mut self, list: u32) -> Result<Arc<Vec<u8>>, &'static str> {
         let raw = self.raw;
         let Some(Rec::DataList(ids)) = raw.get(list) else {
             return Err("placed images whose file is not stored in the drawing were left out");
@@ -744,14 +744,16 @@ impl<'a> Builder<'a> {
         for piece in pieces {
             joined.extend_from_slice(piece);
         }
-        let file: Arc<[u8]> = joined.into();
+        // The file keeps the buffer reserved above. An `Arc<[u8]>` would copy it with an allocation
+        // that aborts when memory runs out.
+        let file = Arc::new(joined);
         self.files.entry(size).or_default().push(Arc::clone(&file));
         Ok(file)
     }
 
     /// The file already joined from another list with the same bytes. FreeHand can store a picture
     /// again for each place that shows it.
-    fn joined_before(&mut self, pieces: &[&[u8]], size: usize) -> Option<Arc<[u8]>> {
+    fn joined_before(&mut self, pieces: &[&[u8]], size: usize) -> Option<Arc<Vec<u8>>> {
         // A comparison costs this much besides its bytes.
         const STEP: usize = 64;
         for file in self.files.get(&size)? {

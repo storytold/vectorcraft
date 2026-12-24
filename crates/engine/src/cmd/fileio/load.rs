@@ -2114,6 +2114,17 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Photoshop layer when that layer reproduces its stored composite over white.
 /// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
+    read_raster(bytes, None)
+}
+
+/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
+/// `file` instead of copying it.
+pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
+    read_raster(file, Some(file))
+}
+
+/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
+fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -2183,8 +2194,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     }
     let kept = match f.id {
         _ if turned => None,
-        "png" | "jpg" | "gif" | "webp" => Some(bytes.to_vec()),
-        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi),
+        "png" | "jpg" | "gif" | "webp" => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
+        "tiff" => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map(Into::into),
         _ => None,
     };
     if let Some(kept) = kept {
@@ -2329,11 +2340,16 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(
+    bytes: impl Into<std::sync::Arc<Vec<u8>>>,
+    mime: &'static str,
+    (width, height): (u32, u32),
+    ppi: Option<(f64, f64)>,
+) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
-    let blob = ImageBlob::new(mime, bytes);
+    let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }

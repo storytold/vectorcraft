@@ -175,7 +175,8 @@ Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 M
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
 times its compressed size and at most 2 GiB. The web build reads at most 64 MiB of input and 256 MiB
 decompressed. Memory grows with the bytes that are really there, and
-the pieces of stored pictures are read in place instead of being copied. A child list spends its length from the object
+the pieces of stored pictures are read in place instead of being copied, except in version 8, whose
+stream is not compressed. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend
 their length before traversal. Local text frames, font properties and graphic style pairs
@@ -186,7 +187,9 @@ run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps 
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
-kept once; finding the copies compares at most 2 GiB. The engine decodes each file once, and the images of
+kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory
+is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
+is not turned without copying it, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
 left out with a warning.
 Record-graph cycles,
