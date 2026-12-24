@@ -1078,6 +1078,7 @@ impl Interp<'_> {
                         Some(last) if last.style.tracking == *tr => last.text.push(c),
                         _ => {
                             self.keep(copied)?;
+                            self.spend_bytes(copied)?;
                             kept_bytes += copied;
                             runs.push(vectorcraft_doc::TextRun {
                                 text: c.to_string(),

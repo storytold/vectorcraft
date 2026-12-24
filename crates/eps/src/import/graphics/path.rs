@@ -211,7 +211,9 @@ impl Interp<'_> {
             return Ok(());
         }
         // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
-        self.keep(super::paint_bytes(&self.g.paint))?;
+        let bytes = super::paint_bytes(&self.g.paint);
+        self.spend_bytes(bytes)?;
+        self.keep(bytes)?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
         self.out.fill(bp, rule, paint, overprint, &self.g.clips);
         Ok(())
