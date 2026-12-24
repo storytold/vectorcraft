@@ -601,13 +601,14 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
 /// does, so it is written as the same `<textPath>`; one that stops it sooner is outlined.
 #[test]
 fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
-    let svg = |start: f64, end: Option<f64>| {
+    let written = |text: &str, start: f64, end: Option<f64>| {
         let mut d = Document::new(200.0, 200.0);
-        let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 14.0, ..CharStyle::default() });
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
         t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start, end };
         let id = d.alloc_id();
         export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default())
     };
+    let svg = |start: f64, end: Option<f64>| written("Round", start, end);
     for (start, end) in [(0.0, 1.0), (0.0, 0.0), (0.25, 0.25)] {
         let plain = svg(start, None);
         assert!(plain.contains("<textPath"), "{start}: {plain}");
@@ -615,6 +616,9 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     }
     let stopped = svg(0.25, Some(0.75));
     assert!(!stopped.contains("<textPath"), "{stopped}");
+    // The space written for a paragraph break would move the text after it.
+    let broken = written("A\nB", 0.0, Some(0.0));
+    assert!(!broken.contains("<textPath") && broken.contains("<path"), "{broken}");
 }
 
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a

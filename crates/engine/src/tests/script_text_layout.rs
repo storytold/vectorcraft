@@ -278,6 +278,45 @@ fn t_values_go_round_a_closed_path() {
     no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 4;"));
 }
 
+/// Places in a segment that is far shorter than the path are told apart, at the start and at the end
+/// of an open path.
+#[test]
+fn t_values_in_a_very_short_segment_of_a_long_path_are_kept() {
+    let mut s = new_doc();
+    let long = json!({"anchors": [{"x": 0, "y": 0}, {"x": 0.001, "y": 0}, {"x": 1_000_000, "y": 0}, {"x": 1_000_000, "y": 0.001}], "closed": false});
+    let id = on_path(&mut s, &long);
+    let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 0.5;"));
+    let read = numbers(&mut s, &both);
+    assert!(near(read[0], 0.5) && near(read[1], 3.0), "{read:?}");
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0.5; t.startTValue = t.startTValue;"));
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 0.25;"));
+    one_step(&mut s, &format!("{FRAME} t.endTValue = 2.5;"));
+    let read = numbers(&mut s, &both);
+    assert!(near(read[0], 0.25) && near(read[1], 2.5), "{read:?}");
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 1;"));
+    assert_eq!(numbers(&mut s, &both)[0], 1.0);
+    one_step(&mut s, &format!("{FRAME} t.endTValue = 3;"));
+    assert_eq!(places(&s, id).1, None);
+}
+
+/// So are the places next to a closed path's start, which is its end too.
+#[test]
+fn t_values_next_to_the_start_of_a_closed_path_are_kept() {
+    let mut s = new_doc();
+    // The first and the last of the four sides are 0.001 pt long.
+    let long = json!({"anchors": [{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0.001}, {"x": 0.001, "y": 0}], "closed": true});
+    on_path(&mut s, &long);
+    for (t, other) in [(0.5, 3.5), (3.5, 0.5)] {
+        one_step(&mut s, &format!("{FRAME} t.startTValue = {t}; t.endTValue = {other};"));
+        let read = numbers(&mut s, &format!("{FRAME} vc.log([t.startTValue, t.endTValue]);"));
+        assert!((read[0] - t).abs() < 1e-3 && (read[1] - other).abs() < 1e-3, "{read:?}");
+    }
+    one_step(&mut s, &format!("{FRAME} t.startTValue = 4;"));
+    assert_eq!(numbers(&mut s, &format!("{FRAME} vc.log([t.startTValue]);")), [0.0]);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
+}
+
 /// The end a script gives type on a closed path stays when the start moves, in either order.
 #[test]
 fn a_given_end_on_a_closed_path_stays_when_the_start_moves() {
