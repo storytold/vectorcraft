@@ -1127,11 +1127,9 @@ impl Writer<'_> {
 
     /// The box of what the filters of `effects` run on: `n`'s visual box with the room its type needs
     /// past it ([`vectorcraft_effects::type_reach_within`]), and all that `n` paints without them, as the
-    /// canvas measures it ([`vectorcraft_render::effect_bounds`]): brush art paints past its stroke, and
-    /// the members of a group and a symbol's art can have shadows of their own. Brush art is measured as
-    /// it is drawn, except in a symbol or under effects of its own, where it gets the room the canvas
-    /// leaves for it. When `effects` are one fill's or stroke's, `n` is measured without the effects of
-    /// the others too.
+    /// canvas measures it ([`vectorcraft_render::effect_bounds`]): the members of a group and a symbol's
+    /// art can have shadows of their own, and brush art paints past its stroke ([`Self::brush_box`]).
+    /// When `effects` are one fill's or stroke's, `n` is measured without the effects of the others too.
     fn filtered_bounds(&self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> Option<Rect> {
         let symbols = self.symbol_lookup.unmeasured();
         let visual = n.visual_bounds_with(&symbols);
@@ -1146,16 +1144,30 @@ impl Writer<'_> {
         if !std::ptr::eq(effects, n.appearance.effects.as_slice()) {
             art.appearance.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
         }
-        let mut painted = craft_geom::union_opt(visual, vectorcraft_render::effect_bounds(&symbols, &art));
-        let mut room = false;
-        art.walk_art(&mut |c| {
-            let brushed = vectorcraft_brush::has_brush(c);
-            room |= matches!(c.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || (brushed && has_raster(&c.appearance.effects));
-            if brushed && let Some(drawn) = vectorcraft_brush::expand(self.doc, c) {
-                painted = craft_geom::union_opt(painted, drawn.visual_bounds_with(&symbols));
-            }
-        });
-        if room { craft_geom::union_opt(painted, vectorcraft_render::painted_bounds_with(&symbols, &art)) } else { painted }
+        let painted = craft_geom::union_opt(visual, vectorcraft_render::effect_bounds(&symbols, &art));
+        craft_geom::union_opt(painted, self.brush_box(&symbols, &art))
+    }
+
+    /// The box of the brush art in `n`, measured as it is drawn and spread by the raster effects of the
+    /// groups it is in. A symbol instance and a brushed object with raster effects of its own get the
+    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only the
+    /// clipping path counts ([`vectorcraft_brush::reach_within`]).
+    fn brush_box(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+        let brushed = vectorcraft_brush::has_brush(n);
+        let own_effects = has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_raster(i.effects()));
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
+            return vectorcraft_render::painted_bounds_with(symbols, n);
+        }
+        let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
+        let members = match &n.kind {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
+            NodeKind::Compound { .. } => &[],
+            NodeKind::Repeat(r) => r.repeated(),
+            _ => n.children().map_or(&[][..], |c| &c[..]),
+        };
+        let held = members.iter().fold(own, |b, c| craft_geom::union_opt(b, self.brush_box(symbols, c)))?;
+        let line = 72.0 / self.doc.raster_ppi();
+        Some(vectorcraft_effects::raster_effects(&n.appearance.effects).iter().fold(held, |b, f| f.spread(b, line)))
     }
 
     /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this

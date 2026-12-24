@@ -168,6 +168,46 @@ fn a_filter_region_holds_what_its_object_paints() {
     }
 }
 
+/// The region of a filter doesn't grow by brush art that a clip hides, and a symbol in a group
+/// doesn't give the brushed paths next to it more room than their art takes.
+#[test]
+fn a_filter_region_leaves_out_brush_art_that_is_not_drawn_there() {
+    let shape = |r: Rect| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let brushed = |x0: f64, x1: f64| {
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg(&format!("M{x0} 100H{x1}")).unwrap());
+        let mut n = Node::path(NodeId(0), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        n
+    };
+    // The width of the only filter's region around `members` in a blurred group that clips or not.
+    let width = |members: Vec<Node>, clip: bool| {
+        let mut d = Document::new(400.0, 200.0);
+        let nib = vectorcraft_brush::Calligraphic { size: 2.0, ..Default::default() };
+        let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
+        let art = std::sync::Arc::new(shape(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art });
+        let children = members.into_iter().map(|n| std::sync::Arc::new(Node { id: d.alloc_id(), ..n })).collect();
+        let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip });
+        g.appearance.effects.push(Effect { params: json!({"radius": 1}), ..fx("blur.gaussian") });
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let filters: Vec<_> = xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))).collect();
+        assert_eq!(filters.len(), 1, "{svg}");
+        filters[0].attribute("width").unwrap().parse::<f64>().unwrap()
+    };
+    let mut frame = shape(Rect::new(20.0, 80.0, 60.0, 120.0));
+    if let NodeKind::Path { clipping, .. } = &mut frame.kind {
+        *clipping = true;
+    }
+    let clipped = width(vec![frame, brushed(30.0, 380.0)], true);
+    assert!(clipped < 80.0, "the clip is 40 pt wide, the region {clipped}");
+    let dot = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 95.0)) });
+    let (alone, beside) = (width(vec![brushed(150.0, 250.0)], false), width(vec![brushed(150.0, 250.0), dot], false));
+    assert!((alone - beside).abs() < 1e-6, "a symbol inside the brush's box adds nothing: {alone} {beside}");
+}
+
 /// `svg` drawn on white at 1 px/pt.
 fn drawn(svg: &str, (width, height): (u32, u32)) -> vectorcraft_testkit::raster::Image {
     use craft_svg::tree::draw::resvg;
