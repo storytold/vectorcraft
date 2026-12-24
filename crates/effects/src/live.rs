@@ -330,6 +330,15 @@ mod tests {
             assert!(!want.is_empty() && want != paths(&drawn), "{case}: the art draws more than it clips to");
             assert_eq!(paths(&baked(n)), want, "{case}");
         }
+        // An envelope in a group evaluated for the group's effects gives the same region.
+        let group = Node::group(NodeId(902), vec![Arc::new(enveloped(path.clone(), options))]);
+        let member = |clipping| {
+            let art = crate::bake::with_clipping_path(clipping, || crate::reshape::evaluated(Some(&doc), &group));
+            paths(&art.children().unwrap()[0].children().unwrap()[1])
+        };
+        let canvas = paths(&live::expand_deep(&enveloped(path.clone(), options), Some(&glyphs)).children().unwrap()[1]);
+        assert_ne!(member(false), canvas, "the group's envelope draws more than it clips to");
+        assert_eq!(member(true), canvas, "an envelope in a group");
         // Type that clips in the mask, unpainted, keeps the underline in its region there.
         let mut underlined = unpainted(painted_type());
         if let NodeKind::Text(t) = &mut underlined.kind {
