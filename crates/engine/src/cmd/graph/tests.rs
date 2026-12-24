@@ -12399,6 +12399,37 @@ fn a_stroke_painted_after_its_overprint_is_set_overprints() {
     assert_eq!(kept_overprint(&s, id, 1), (false, false), "a stroke of none takes its overprint with it");
 }
 
+/// A fill of None on one column of an overprinting series clears the overprint the graph stores. The column that gives the
+/// series its color again, the same one or another, brings its own overprint back.
+#[test]
+fn a_column_painted_after_a_fill_of_none_brings_its_overprint_back() {
+    for painted in [0, 1] {
+        let (mut s, id, mark) = black_columns();
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "fill": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "none": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "a fill of none");
+        let column = series_parts(&s, id, 0)[painted].id;
+        s.execute("paint.setFill", &json!({"ids": [column.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (true, false), "column {painted}");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(true, false); 4], "column {painted}");
+    }
+}
+
+/// After a fill of None on one column, Overprint Fill goes on another column that still shows its color. The column that
+/// gives the series a color again decides whether the series overprints.
+#[test]
+fn the_column_that_gives_a_series_its_color_again_sets_its_overprint() {
+    for (painted, kept) in [(0, false), (1, true)] {
+        let (mut s, id, mark) = black_columns();
+        let columns: Vec<NodeId> = series_parts(&s, id, 0).iter().map(|n| n.id).collect();
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "none": true})).unwrap();
+        s.execute("object.setOverprint", &json!({"ids": [columns[1].0], "fill": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [columns[painted].0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (kept, false), "column {painted}");
+    }
+}
+
 /// Overprint Fill on an axis line without a fill stores nothing, and the fill color the Appearance panel sets after it brings
 /// the overprint along.
 #[test]

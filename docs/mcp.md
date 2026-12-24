@@ -2350,8 +2350,8 @@ the overprint of the topmost visible fill and stroke of a path directly in a ser
 `attributes.set`, `edit.colors.overprintBlack`, `addon.color.printFixes` or one of the commands above that store the
 row's opacity changes it, saves it as `fillOverprint` and `strokeOverprint` in its series paints when it is on, and
 draws every path of the series with it again, the legend swatch and the bands' outlines included. A command that gives
-the series its first paint for a kind of row stores the row's overprint too, and one that sets the paint to none clears
-the stored overprint. In a series that stores no stroke, `graph.setType` clears the
+the series its first paint for a kind of row, or paint again after none, stores the row's overprint too, and one that
+sets the paint to none clears the stored overprint. In a series that stores no stroke, `graph.setType` clears the
 stroke overprint when it changes the series to or from a type with white separators (stacked columns or bars, area,
 pie). Any other type change keeps it, and so does one that gives the series its stroke of none again (`noOutline`, below):
 a line changed to columns, which have no stroke, keeps the overprint for a stroke painted on the columns later. The

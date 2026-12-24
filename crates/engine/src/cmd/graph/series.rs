@@ -303,7 +303,9 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
         let style = if *fill { None } else { shown_stroke_style(node) };
-        captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, width, style, from: paint_box(node, width) });
+        let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
+        let overprint = row.is_some_and(vectorcraft_doc::AppearanceItem::overprint);
+        captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, overprint, width, style, from: paint_box(node, width) });
     }
     store_series_paints(doc, captures)
 }
@@ -476,19 +478,28 @@ struct Capture {
     index: usize,
     fill: bool,
     paint: Paint,
+    /// Whether that fill or stroke overprints.
+    overprint: bool,
     width: Option<f64>,
     style: Option<SeriesStrokeStyle>,
     /// The mark's [`paint_box`].
     from: Option<Rect>,
 }
 
+/// Does `slot` keep a fill (`fill`) or stroke of None, set by a command, and not just the default of its graph type?
+fn keeps_none(slot: &vectorcraft_doc::SeriesPaint, fill: bool) -> bool {
+    let kept = if fill { &slot.fill } else { &slot.stroke };
+    kept.as_ref().is_some_and(Paint::is_none)
+}
+
 /// Store each capture in its series; a gradient is kept relative to the unit box ([`unit_box_paint`]). Returns whether a
 /// series' captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     let mut before = SeriesPaintsBefore::new();
-    for Capture { graph, index, fill, paint, width, style, from } in captures {
+    for Capture { graph, index, fill, paint, overprint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
-        before.entry(graph).or_insert_with(|| spec.series_paints.clone());
+        let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
+        let was_none = was.get(index).is_some_and(|slot| keeps_none(slot, fill));
         // `index` is below the graph's series count (`series_members`).
         if spec.series_paints.len() <= index {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
@@ -497,8 +508,11 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
         // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is.
         let drawn = kept_on(slot, fill, from).is_some_and(|kept| same_paint_placed(&kept, &paint));
         let (paint, unit) = unit_box_paint(paint, from);
-        // A fill or stroke set to None takes its overprint with it: no edit of the overprint would reach it.
-        *(if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint }) &= !paint.is_none();
+        // A fill or stroke set to None takes its overprint with it, and the mark that gives the series its paint again
+        // brings its own overprint along, in place of one set in between on a mark that still showed paint.
+        let first_paint = was_none || keeps_none(slot, fill);
+        let kept_overprint = if fill { &mut slot.fill_overprint } else { &mut slot.stroke_overprint };
+        *kept_overprint = !paint.is_none() && if first_paint { overprint } else { *kept_overprint };
         if fill {
             if !drawn {
                 (slot.fill, slot.fill_unit_box) = (Some(paint), unit);
