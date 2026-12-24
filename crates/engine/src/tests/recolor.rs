@@ -1881,7 +1881,7 @@ fn global_adjust_changes_every_recolored_color() {
     let pink = rect(&mut s, json!("#ff8080"));
     let cmyk = rect(&mut s, json!({"c": 100, "m": 0, "y": 0, "k": 0}));
     let kept = rect(&mut s, json!("#00ff00"));
-    run(&mut s, "paint.setStroke", json!({"ids": [red.0], "color": "#0000ff", "width": 2}));
+    run(&mut s, "paint.setStroke", json!({"ids": [red.0], "color": "#0000ff"}));
     select_all(&mut s);
     let map = json!([
         {"from": ["rgb 255 0 0", "rgb 255 128 128"], "to": "rgb 255 0 0"},

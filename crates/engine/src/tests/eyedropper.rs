@@ -1736,6 +1736,7 @@ fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    // test-lint: allow unlisted-param the command has no `item`, and one given changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#00ff00".into(), "#ff0000".into()));
@@ -1753,7 +1754,7 @@ fn a_pick_onto_a_path_writes_its_active_fill_row() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
-    // The command has no `item` param: a stroke row named there changes nothing.
+    // test-lint: allow unlisted-param the command has no `item`: a stroke row named there changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#ff0000".into(), "#00ff00".into()));

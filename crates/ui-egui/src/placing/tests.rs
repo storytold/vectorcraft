@@ -544,16 +544,16 @@ fn settled(app: &mut VectorcraftApp) {
 
 /// A PNG with a wide-gamut RGB profile, which the default working space is not.
 pub(crate) fn wide_gamut_png() -> Vec<u8> {
-    wide_gamut_png_of([100, 160, 100])
+    wide_gamut_picture(20, 10, [100, 160, 100])
 }
 
-/// [`wide_gamut_png`] of another color.
-fn wide_gamut_png_of(color: [u8; 3]) -> Vec<u8> {
+/// [`wide_gamut_png`] of `w` × `h` pixels of `color`.
+fn wide_gamut_picture(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     use image::ImageEncoder as _;
     let mut png = vec![];
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
     encoder.set_icc_profile(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec()).unwrap();
-    image::RgbImage::from_pixel(20, 10, image::Rgb(color)).write_with_encoder(encoder).unwrap();
+    image::RgbImage::from_pixel(w, h, image::Rgb(color)).write_with_encoder(encoder).unwrap();
     png
 }
 
@@ -668,26 +668,88 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation embeds at once");
 }
 
-/// An image relinked to another file while its colors convert keeps its new link, and the others are
-/// embedded.
+/// An image relinked while its colors convert keeps its new link, also to a file of the same name and
+/// content, or at the same path with other content. The others are embedded.
 #[test]
 fn an_image_relinked_while_it_converts_keeps_its_new_link() {
     if !crate::testing::in_own_process("placing::tests::an_image_relinked_while_it_converts_keeps_its_new_link") {
         return;
     }
+    let small = picture(craft_image_codecs::Format::Png, 30, 30);
+    for (folder, name, bytes) in
+        [("embed-relinked", "other.png", &small), ("embed-relinked-again", "second.png", &wide_gamut_png()), ("embed-relinked", "second.png", &small)]
+    {
+        let (mut app, id) = converting_app(true);
+        let path = saved("embed-relinked", "second.png", &wide_gamut_png());
+        let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+        crate::panels::links::embed_images(&mut app, vec![id, second]);
+        let other = saved(folder, name, bytes);
+        app.run("links.relink", json!({"ids": [second], "path": other})).unwrap();
+        placed(&mut app);
+        assert!(app.ui.status.starts_with("Embedded 1 image"), "{folder}/{name}: {}", app.ui.status);
+        let link = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Image(im) => im.link.as_ref().map(|link| link.path.clone()),
+            _ => panic!("an image"),
+        };
+        assert_eq!((link(id), link(second)), (None, Some(other)));
+    }
+}
+
+/// An image whose file changed and that Update Link read again while its colors convert is embedded
+/// with the pixels its file has now.
+#[test]
+fn an_image_updated_while_it_converts_is_embedded_as_its_file_is_now() {
+    if !crate::testing::in_own_process("placing::tests::an_image_updated_while_it_converts_is_embedded_as_its_file_is_now") {
+        return;
+    }
     let (mut app, id) = converting_app(true);
-    let path = saved("embed-relinked", "second.png", &wide_gamut_png());
+    let path = saved("embed-updated", "second.png", &wide_gamut_png());
     let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
     crate::panels::links::embed_images(&mut app, vec![id, second]);
-    let other = saved("embed-relinked", "other.png", &picture(craft_image_codecs::Format::Png, 30, 30));
-    app.run("links.relink", json!({"ids": [second], "path": other})).unwrap();
+    saved("embed-updated", "second.png", &picture(craft_image_codecs::Format::Png, 30, 30));
+    assert_eq!(app.run("links.update", json!({"ids": [second]})).unwrap()["updated"], json!([second]));
     placed(&mut app);
-    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
-    let link = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        vectorcraft_doc::NodeKind::Image(im) => im.link.as_ref().map(|link| link.name().to_owned()),
+    assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
+    let image = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(im) => (im.link.is_none(), im.width, im.height),
         _ => panic!("an image"),
     };
-    assert_eq!((link(id), link(second).as_deref()), (None, Some("other.png")));
+    assert_eq!((image(id), image(second)), ((true, 20, 10), (true, 30, 30)));
+}
+
+/// When the file Update Link read again while its image waits has colors to convert too, they are
+/// converted off the UI thread before the image is embedded.
+#[test]
+fn an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded() {
+    if !crate::testing::in_own_process("placing::tests::an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded") {
+        return;
+    }
+    let (mut app, first) = converting_app(true);
+    let path = saved("embed-updated-wide", "second.png", &wide_gamut_png());
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![first, id]);
+    wait(&mut app);
+    let updated = wide_gamut_picture(30, 30, [100, 160, 100]);
+    saved("embed-updated-wide", "second.png", &updated);
+    assert_eq!(app.run("links.update", json!({"ids": [id]})).unwrap()["updated"], json!([id]));
+    // The thread that converts them is kept busy until the check below.
+    let ((started, busy), (free, freed)) = (channel(), channel::<()>());
+    let hold = Box::new(move |_: &Lane| {
+        let _ = started.send(());
+        let _ = freed.recv();
+    });
+    app.placing.lane.push(&*app.jobs(), "vectorcraft-place", hold);
+    busy.recv().unwrap();
+    let before = state(&app);
+    poll(&mut app);
+    assert!(app.placing.pending.len() == 1 && state(&app) == before, "nothing is embedded until the new colors are converted");
+    drop(free);
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
+    let doc = &app.session.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("an image") };
+    assert_eq!((im.link.is_none(), im.width, im.height), (true, 30, 30));
+    assert!(*doc.images[&im.key].bytes != *updated, "its colors are converted");
 }
 
 /// An image that Update Links read again while an embed of it was waiting is converted off the UI
@@ -699,7 +761,7 @@ fn an_image_updated_while_it_converts_is_converted_again_off_the_ui_thread() {
     }
     for policy in ["convert", "off"] {
         let update = |app: &mut VectorcraftApp, id: u64| {
-            saved("embed-policy", "wide.png", &wide_gamut_png_of([160, 100, 60]));
+            saved("embed-policy", "wide.png", &wide_gamut_picture(20, 10, [160, 100, 60]));
             assert_eq!(app.run("links.update", json!({"ids": [id]})).unwrap()["updated"], json!([id]));
             app.run("edit.colorSettings", json!({"rgbPolicy": policy})).unwrap();
         };
@@ -3091,6 +3153,12 @@ fn place_progress_waits_for_a_live_dimension_preview() {
     progress(&mut app, &ctx); // The first frame measures the new window.
     assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
     assert!(!app.any_dialog_open());
+    // Over the Home screen its window, with Cancel only, would keep the user from the document.
+    crate::menus::invoke(&mut app, "app.home", json!({}));
+    assert!(crate::menus::home_covers_document(&app) && app.session.in_interaction());
+    progress(&mut app, &ctx);
+    assert_eq!(progress(&mut app, &ctx), "", "the way back to the preview stays open");
+    app.ui.home = None;
 
     click(&mut app, 50.0, 60.0);
     assert!(!app.session.in_interaction());

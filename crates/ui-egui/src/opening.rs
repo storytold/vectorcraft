@@ -282,18 +282,15 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
 }
 
 /// Decode `bytes`, the file at `path` picked for File › New from Template…, read its linked files and
-/// lay out its type on a job of its own ([`fileio::read_for_template`]) → `{background: true,
-/// status}`. It then opens as a new untitled document, as [`fileio::open_template`] opens it.
+/// the fonts next to it and lay out its type on a job of its own ([`fileio::read_for_template`]) →
+/// `{background: true, status}`. It then opens as a new untitled document, as
+/// [`fileio::open_template`] opens it.
 pub(crate) fn start_template(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
     let name = path.to_string();
-    // The File Handling preferences apply there as they are set now.
-    let prefs = &app.session.prefs;
-    let (standard_sizing, update_links) = (prefs.svg_import_standard_sizing, prefs.update_links == "automatically");
-    let low_res_proxy_eps = prefs.low_res_proxy_eps;
+    // The preferences apply there as they are set now.
+    let prefs = fileio::TemplatePrefs::of(&app.session.prefs);
     let scope = ScopeHandle::capture();
-    let reading = read_on_job(app, scope.clone(), move || {
-        fileio::read_for_template(&name, &bytes, Some(&name), standard_sizing, update_links, low_res_proxy_eps)
-    });
+    let reading = read_on_job(app, scope.clone(), move || fileio::read_for_template(&name, &bytes, Some(&name), &prefs));
     track(app, path, reading, scope, true, false, None)
 }
 
@@ -425,8 +422,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     {
         return false;
     }
-    let s = &app.session;
-    !(s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    !crate::canvas::edit_in_progress(app)
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.
