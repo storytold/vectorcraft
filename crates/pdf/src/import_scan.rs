@@ -32,7 +32,7 @@ use crate::import_color::ink_names;
 pub(crate) const MAX_DEPTH: u32 = 50;
 
 /// The most graphics states saved at once (PDF's own limit for nesting is 28; files nest far deeper).
-const MAX_STATES: usize = 65_536;
+pub(crate) const MAX_STATES: usize = 65_536;
 /// The interpreter's limit on saved graphics states.
 const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
 /// The most content operators walked per page (a guard against forms drawn within each other
@@ -1286,8 +1286,8 @@ pub(crate) struct Walker<'w, 'p> {
     text_object: usize,
     /// The path being built.
     path: BuiltPath,
-    /// How many states were saved when the content stream walked now began.
-    stream_floor: usize,
+    /// How many states were saved when the content stream walked now began ([`Self::saves`]).
+    stream_floor: (usize, usize),
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1748,9 +1748,22 @@ impl<'p> Walker<'_, 'p> {
 
     /// `Q`. The interpreter ignores one with no `q` before it in its content stream.
     fn restore_in_stream(&mut self) {
-        if self.unkept > 0 || self.states.len() > self.stream_floor {
+        let (states, unkept) = self.stream_floor;
+        if self.unkept > unkept || self.states.len() > states {
             self.restore();
         }
+    }
+
+    /// How many states are saved now: those kept, and those past [`MAX_STATES`].
+    fn saves(&self) -> (usize, usize) {
+        (self.states.len(), self.unkept)
+    }
+
+    /// A content stream ends: restore what it left saved, down to the `saves` before it
+    /// ([`Self::saves`]).
+    fn end_stream(&mut self, saves: (usize, usize)) {
+        self.states.truncate(saves.0);
+        self.unkept = saves.1;
     }
 
     /// A clip is set in the current state, or a form's box clips its content ([`Self::open_frame`]).
@@ -2441,11 +2454,11 @@ impl<'p> Walker<'_, 'p> {
         self.note_fonts(res);
         // The interpreter saves the state for each content stream, and restores what the stream
         // left saved when it ends.
-        let saved = self.states.len();
+        let saves = self.saves();
         self.save();
         let mut mask = self.state().images.mask;
         self.enter_form_mask(dict, &mut mask);
-        if self.states.len() > saved
+        if self.states.len() > saves.0
             && let Some(state) = self.states.last_mut()
         {
             state.images.mask = mask;
@@ -2460,11 +2473,12 @@ impl<'p> Walker<'_, 'p> {
         self.path = BuiltPath::default();
         let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
-        let floor = std::mem::replace(&mut self.stream_floor, self.states.len());
+        let own = self.saves();
+        let floor = std::mem::replace(&mut self.stream_floor, own);
         self.walk_ops(&mut iter, res, depth, &mut shape, &mut text_clip);
         self.stream_floor = floor;
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
-        self.states.truncate(saved);
+        self.end_stream(saves);
     }
 
     /// Scan the same stream windows as the interpreter without materializing the page.
@@ -2472,9 +2486,9 @@ impl<'p> Walker<'_, 'p> {
     fn page(&mut self, page: &Page<'p>) {
         let resources = page.resources();
         self.note_fonts(resources);
-        let saved = self.states.len();
+        let saves = self.saves();
         self.save();
-        self.stream_floor = self.states.len();
+        self.stream_floor = self.saves();
         let mut content = page.content_reader();
         let mut window = Vec::new();
         let limit = max_window();
@@ -2515,7 +2529,7 @@ impl<'p> Walker<'_, 'p> {
             }
         }
         self.out.cut |= content.truncated();
-        self.states.truncate(saved);
+        self.end_stream(saves);
         self.close_frames(self.state().frames);
     }
 
@@ -3164,7 +3178,7 @@ pub(crate) fn walk_page<'w, 'p>(
         painted_text: None,
         text_object: 0,
         path: BuiltPath::default(),
-        stream_floor: 0,
+        stream_floor: (0, 0),
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,

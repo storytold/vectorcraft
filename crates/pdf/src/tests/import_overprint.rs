@@ -72,6 +72,21 @@ fn saved_states_and_forms_keep_their_own_overprint() {
     assert_eq!(overprints(&r.document).iter().map(|o| o.0).collect::<Vec<_>>(), [true, false, true, false, true].map(Some));
 }
 
+/// Past the most states kept, the saves of a form end with it, whether its content balances them or
+/// not, and a `Q` in it with no `q` before it restores none of the page's.
+#[test]
+fn forms_past_the_most_saved_states_leave_the_saves_of_the_page() {
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", "Q Q Q Q Q Q q q 200 10 50 50 re f");
+    // The page's state and the first are kept too, so two saves are not. The state kept last overprints.
+    let saves = "q ".repeat(crate::import_scan::MAX_STATES);
+    let r = open(
+        &format!("0 0 1 rg {saves} /On gs /X0 Do /X0 Do Q Q 10 10 50 50 re f Q 100 10 50 50 re f"),
+        &format!("/XObject << /X0 {} 0 R >>", first_extra(1)),
+        &[&form],
+    );
+    assert_eq!(overprints(&r.document).iter().map(|o| o.0).collect::<Vec<_>>(), [true, true, true, false].map(Some));
+}
+
 #[test]
 fn overprint_mode_0_is_reported() {
     // No `/OPM`: mode 0, where a DeviceCMYK colour's zero components knock out.
@@ -146,7 +161,7 @@ fn a_stroke_that_draws_nothing_leaves_the_overprint_of_the_paths_after_it() {
         assert!(about_overprint(&r).is_empty(), "{stroke}: {:?}", r.warnings);
     }
     // A form starts without the path begun before it, and leaves its own to the page.
-    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0),("", "200 200 m 220 200 l", 1)] {
+    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0), ("", "200 200 m 220 200 l", 1)] {
         let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", form);
         let r = open(
             &format!("0 0 1 rg /On gs {before} /X0 Do S 10 10 50 50 re f /Off gs 100 10 50 50 re f"),
