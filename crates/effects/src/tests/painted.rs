@@ -82,6 +82,7 @@ fn a_painted_effect_on_a_fill_or_stroke_leaves_a_compound_shape_one_shape_under_
             if offset {
                 shape.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
             }
+            assert_eq!(crate::member_leaves(None, &shape, None).len(), 1, "a member itself, plug-in on item {row}, offset: {offset}");
             let mut group = Node::group(NodeId(3), vec![std::sync::Arc::new(shape)]);
             group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
 
@@ -96,6 +97,242 @@ fn a_painted_effect_on_a_fill_or_stroke_leaves_a_compound_shape_one_shape_under_
             let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1];
             assert_eq!(off.iter().filter(|d| d.abs() < 1e-3).count(), 4, "plug-in on item {row}, offset: {offset}, {b:?}");
         }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// The 20 pt square with its left side at `x`.
+fn square_at(x: f64) -> PathData {
+    shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0))
+}
+
+/// The green fill of the objects the painting plug-ins below are on.
+fn green() -> Appearance {
+    Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)
+}
+
+/// Compound shape `id` of `members`, filled green.
+fn compound_shape_of(id: u64, members: Vec<Node>) -> Node {
+    let mut shape = Node::group(NodeId(id), members.into_iter().map(std::sync::Arc::new).collect());
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = green().into();
+    shape
+}
+
+/// A visible effect.
+fn visible(id: &str, params: serde_json::Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+/// Installs painting plug-in `id`, which returns a black square at 0 and a red one at 30, and gives
+/// its effect.
+fn two_squares(id: &str) -> Effect {
+    let piece = |x: f64, color: Color| json!({"path": square_at(x), "fills": [serde_json::to_value(Paint::solid(color)).unwrap()]});
+    install_painting(id, &json!({"objects": [piece(0.0, Color::BLACK), piece(30.0, Color::rgb(1.0, 0.0, 0.0))]}));
+    visible(&format!("plugin.{id}"), json!({}))
+}
+
+/// `members` in a group with `effect`.
+fn grouped(members: Vec<Node>, effect: Effect) -> Node {
+    let mut group = Node::group(NodeId(9), members.into_iter().map(std::sync::Arc::new).collect());
+    group.appearance.effects.push(effect);
+    group
+}
+
+/// The fill color, opacity and box, to a hundredth of a point, of each of `leaves`.
+fn looks(leaves: &[Node]) -> Vec<(Option<Color>, f32, [f64; 4])> {
+    let rounded = |v: f64| (v * 1e2).round() / 1e2;
+    leaves
+        .iter()
+        .map(|l| {
+            let b = l.geometric_bounds().unwrap();
+            (l.appearance.fill_paint().color(), l.opacity, [b.x0, b.y0, b.x1, b.y1].map(rounded))
+        })
+        .collect()
+}
+
+/// A compound shape with a painting plug-in in its own effect list gives a Pathfinder operation the
+/// pieces, each in its own paint and at the shape's opacity, as a path with the plug-in does: as a
+/// member of the operation and in a group with an effect. An Offset Path after the plug-in widens each
+/// piece, and one before it changes only what the plug-in is given. So does a compound shape that
+/// holds another one.
+#[test]
+fn a_compound_shapes_painted_effect_gives_its_pieces_as_a_path_does() {
+    let id = "test.effects.compoundmember";
+    let plugin = two_squares(id);
+    let offset = visible("path.offsetPath", json!({"offset": 10}));
+    let square = || Node::path(NodeId(1), square_at(0.0), Appearance::default());
+    let path = Node::path(NodeId(2), square_at(0.0), green());
+    let plain = compound_shape_of(2, vec![square()]);
+    let nested = compound_shape_of(2, vec![compound_shape_of(3, vec![square()])]);
+    for (what, n) in [("path", path), ("compound shape", plain), ("nested compound shape", nested)] {
+        for (effects, grow) in [(vec![&plugin], 0.0), (vec![&plugin, &offset], 10.0), (vec![&offset, &plugin], 0.0)] {
+            let mut n = n.clone();
+            n.opacity = 0.5;
+            n.appearance.effects = effects.into_iter().cloned().collect();
+            let want = |dx: f64| {
+                [(Color::BLACK, 0.0), (Color::rgb(1.0, 0.0, 0.0), 30.0)]
+                    .map(|(color, x)| (Some(color), 0.5, [x + dx - grow, -grow, x + dx + 20.0 + grow, 20.0 + grow]))
+                    .to_vec()
+            };
+            assert_eq!(looks(&crate::member_leaves(None, &n, None)), want(0.0), "{what}, {:?}", n.appearance.effects);
+            let group = grouped(vec![n.clone()], visible("distort.transform", json!({"moveH": 5})));
+            assert_eq!(looks(&crate::member_leaves(None, &group, None)), want(5.0), "{what} in a group, {:?}", n.appearance.effects);
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A symbol instance gives a Pathfinder operation the pieces of the compound shape in its symbol,
+/// without an effect of its own and with one.
+#[test]
+fn a_compound_shapes_painted_effect_gives_its_pieces_in_a_symbol() {
+    let id = "test.effects.compoundsymbol";
+    let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+    shape.appearance.effects.push(two_squares(id));
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let art = Node::group(NodeId(3), vec![shape.into()]);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "shape".into(), art: art.into() });
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let plain = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "shape".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(visible("distort.transform", json!({"moveH": 5})));
+    for (n, dx) in [(plain, 0.0), (moved, 5.0)] {
+        let leaves = looks(&crate::member_leaves(Some(&doc), &n, Some(&hook)));
+        let got: Vec<_> = leaves.iter().map(|(color, _, b)| (*color, b[0])).collect();
+        assert_eq!(got, [(Some(Color::BLACK), dx), (Some(Color::rgb(1.0, 0.0, 0.0)), 30.0 + dx)]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// Divide and Add over a compound shape with a painting plug-in give the results a path with it gives:
+/// Divide each piece in its paint, Add one area in the paint of the top piece.
+#[test]
+fn pathfinder_results_take_the_paints_of_a_compound_shapes_painted_effect() {
+    let id = "test.effects.compoundresults";
+    let plugin = two_squares(id);
+    let mut path = Node::path(NodeId(2), square_at(0.0), green());
+    let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+    path.appearance.effects.push(plugin.clone());
+    shape.appearance.effects.push(plugin);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (op, paints) in [("pathfinder.divide", vec![Color::BLACK, red]), ("pathfinder.add", vec![red])] {
+        let results = |n: &Node| {
+            let made = crate::pathfinder_children(None, &grouped(vec![n.clone()], visible(op, json!({}))), None).unwrap();
+            looks(&made.iter().map(|m| (**m).clone()).collect::<Vec<_>>())
+        };
+        let made = results(&shape);
+        assert_eq!(made, results(&path), "{op}");
+        assert_eq!(made.len(), paints.len(), "{op}");
+        for color in paints {
+            assert!(made.iter().any(|(c, ..)| *c == Some(color)), "{op}: {color:?} in {made:?}");
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A compound shape with a visible Pathfinder effect of its own that operates on its area takes part as
+/// one path in its own paint. With a hidden one, or with Trap, it gives the plug-in's pieces.
+#[test]
+fn a_compound_shape_with_a_pathfinder_effect_of_its_own_gives_no_pieces() {
+    let id = "test.effects.compoundoperates";
+    let plugin = two_squares(id);
+    let hidden = Effect { visible: false, ..visible("pathfinder.divide", json!({})) };
+    let pieces = vec![Some(Color::BLACK), Some(Color::rgb(1.0, 0.0, 0.0))];
+    for (own, want) in [
+        (visible("pathfinder.divide", json!({})), vec![Some(Color::rgb(0.0, 1.0, 0.0))]),
+        (hidden, pieces.clone()),
+        (visible(crate::trap::TRAP, json!({})), pieces),
+    ] {
+        let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+        shape.appearance.effects = vec![own.clone(), plugin.clone()];
+        let got: Vec<_> = looks(&crate::member_leaves(None, &shape, None)).into_iter().map(|(color, ..)| color).collect();
+        assert_eq!(got, want, "{own:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A compound shape whose members leave no area adds nothing to a Pathfinder operation, whatever its
+/// own effects make of an empty path: the pieces of a painting plug-in or a rectangle.
+#[test]
+fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
+    let id = "test.effects.compoundempty";
+    let mut apart = Node::path(NodeId(4), square_at(50.0), Appearance::default());
+    apart.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Intersect;
+    let empty = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default()), apart]);
+    for own in [two_squares(id), visible("convertToShape.rectangle", json!({}))] {
+        let mut shape = empty.clone();
+        shape.appearance.effects.push(own.clone());
+        let made = crate::pathfinder_children(None, &grouped(vec![shape], visible("pathfinder.add", json!({}))), None).unwrap();
+        assert_eq!(made.len(), 0, "{own:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A path or compound shape whose painting plug-in returns no pieces is still a member of the compound
+/// shape around it, without an area: Intersect with it leaves nothing, and Subtract takes nothing. In
+/// front in a group it does not give Add its paint.
+#[test]
+fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
+    let id = "test.effects.compoundnopieces";
+    install_painting(id, &json!({"objects": []}));
+    let path = Node::path(NodeId(2), square_at(0.0), green());
+    let shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+    for (what, mut n) in [("path", path), ("compound shape", shape)] {
+        n.appearance.effects.push(visible(&format!("plugin.{id}"), json!({})));
+        for (mode, empty) in [(vectorcraft_doc::ShapeMode::Intersect, true), (vectorcraft_doc::ShapeMode::Subtract, false)] {
+            n.extras_mut().shape_mode = mode;
+            let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), n.clone()]);
+            assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what}, {mode:?}");
+            let mut group = Node::group(NodeId(6), vec![n.clone().into()]);
+            group.extras_mut().shape_mode = mode;
+            let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), group]);
+            assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what} in a group, {mode:?}");
+        }
+        let black = Node::path(NodeId(4), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let inner = Node::group(NodeId(6), vec![black.into(), n.into()]);
+        let made = crate::pathfinder_children(None, &grouped(vec![inner], visible("pathfinder.add", json!({}))), None).unwrap();
+        let colors: Vec<_> = made.iter().map(|m| m.appearance.fill_paint().color()).collect();
+        assert_eq!(colors, [Some(Color::BLACK)], "{what}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// Without a document, a compound shape whose painting plug-in names a swatch takes part as its area,
+/// left to the evaluation that has one, and one whose plug-in fails is an incomplete effect.
+#[test]
+fn a_compound_shapes_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
+    let id = "test.effects.compoundnodoc";
+    let mut named = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    named["swatch"] = json!("Ink");
+    for (output, whole) in [(json!({"objects": [{"path": square_at(30.0), "fills": [named]}]}), true), (json!({"objects": "none"}), false)] {
+        install_painting(id, &output);
+        let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+        shape.appearance.effects.push(visible(&format!("plugin.{id}"), json!({})));
+        let got = crate::try_whole_effects(|| looks(&crate::member_leaves(None, &shape, None)));
+        let area = vec![(Some(Color::rgb(0.0, 1.0, 0.0)), 1.0, [0.0, 0.0, 20.0, 20.0])];
+        assert_eq!(got, if whole { Ok(area) } else { Err(crate::IncompleteEffect) }, "{output}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// A painting plug-in of a compound shape whose result is refused while a document is drawn is listed
+/// at its place in the shape's effect list, after a Trap effect too.
+#[test]
+fn a_compound_shapes_refused_painted_effect_is_deferred_at_its_place() {
+    let id = "test.effects.compounddeferred";
+    install_painting(id, &json!({"objects": "none"}));
+    let mut shape = compound_shape_of(2, vec![Node::path(NodeId(1), square_at(0.0), Appearance::default())]);
+    shape.appearance.effects = vec![visible(crate::trap::TRAP, json!({})), visible(&format!("plugin.{id}"), json!({}))];
+    let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
+    for (what, n) in [("member", shape), ("in a group", group)] {
+        let deferrals = vectorcraft_plugins::deferred::Deferrals::new();
+        let leaves = deferrals.view(|| crate::member_leaves(None, &n, None));
+        assert_eq!(leaves.len(), 1, "{what}");
+        assert_eq!(leaves[0].appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "{what}");
+        let mut stages: Vec<_> = deferrals.list().into_iter().map(|d| d.stage).collect();
+        stages.dedup();
+        assert_eq!(stages, [vectorcraft_plugins::deferred::Stage { object: 2, effect: 1, item: None }], "{what}");
     }
     vectorcraft_plugins::registry::remove(id);
 }
