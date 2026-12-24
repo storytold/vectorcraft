@@ -882,10 +882,20 @@ fn in_table(def: &CommandDef) -> bool {
     !runs_nothing(&key) || KEYED_VALUE_COMMANDS.with_borrow(|keyed| keyed.contains(key.as_ref()))
 }
 
-/// Reads [`KEYED_VALUE_COMMANDS`] from `keymap`. Returns whether they changed.
+/// Reads [`KEYED_VALUE_COMMANDS`] from `keymap`. Returns whether they changed. A hold counts while Hold Shortcuts is off
+/// too, when [`Keymap::bindings`] leaves it out: the set keeps it, and it acts again when the setting is on.
 fn read_keyed_value_commands(keymap: &Keymap) -> bool {
-    let commands = keymap.overrides().iter().filter_map(|(key, _)| craft::keymap::CommandRef::parse_key(key));
-    let keyed: HashSet<String> = commands.filter(|c| runs_nothing(&c.key_text()) && !keymap.bindings(c).is_empty()).map(|c| c.key()).collect();
+    // Copied only for an entry that has texts and no shortcut, which are holds or texts the keymap drops.
+    let with_holds = std::cell::LazyCell::new(|| {
+        let mut copy = keymap.clone();
+        copy.set_holds(true);
+        copy
+    });
+    let has_a_key = |command: &CommandRef, texts: &[String]| {
+        !keymap.bindings(command).is_empty() || !keymap.holds() && !texts.is_empty() && !with_holds.bindings(command).is_empty()
+    };
+    let commands = read_entries(keymap.overrides()).filter(|(command, _)| runs_nothing(&command.key_text()));
+    let keyed: HashSet<String> = commands.filter(|(command, texts)| has_a_key(command, texts)).map(|(command, _)| command.key()).collect();
     KEYED_VALUE_COMMANDS.with_borrow_mut(|was| {
         let changed = *was != keyed;
         *was = keyed;
@@ -1490,8 +1500,6 @@ pub(crate) struct ShortcutsDialogState {
     pub pending_import: Option<String>,
     /// The set under review, for the answers the review reports.
     pub reviewed: Option<ForeignSet>,
-    /// Flips each time [`KEYED_VALUE_COMMANDS`] changes, so the dialog builds its table again ([`lay_out_again`]).
-    rows_turn: bool,
 }
 
 /// Opens Keyboard Shortcuts on the Tools tab, with the Hold Shortcuts preferences.
@@ -1507,7 +1515,6 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
         pending_review: None,
         pending_import: None,
         reviewed: None,
-        rows_turn: false,
     });
 }
 
@@ -1559,15 +1566,6 @@ fn options() -> Options {
     })
 }
 
-/// Gives the areas of `options` a menu order for `turn`. The dialog keeps the rows of its table until the bindings or
-/// how an area lists its rows change, and it does not see that [`in_table`] answers differently. A list that is not a
-/// tree reads no menu order, so the rows stay in their places.
-fn lay_out_again(options: &mut Options, turn: bool) {
-    for area in &mut options.areas {
-        area.tree_order = if turn { &["File"] } else { &[] };
-    }
-}
-
 /// The dialog for one call, over the user's sets.
 fn dialog<'a>(keymap: &'a mut Keymap, sets: &'a mut Profiles, hold: &'a mut HoldSetting, options: &'a Options) -> ShortcutsDialog<'a> {
     ShortcutsDialog::new(keymap).sets(sets, &BUILTINS).holds(hold).options(options)
@@ -1587,12 +1585,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         current.keymap = Some(fresh);
         current.window = Some(window);
     }
-    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, rows_turn, .. } = &mut current else {
+    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, .. } = &mut current else {
         // The window's keymap comes with its first frame: the dialog shows from the next.
         app.shortcuts_dialog = Some(current);
         return;
     };
-    let mut options = options();
+    let options = options();
     let sets = &mut app.ui.shortcut_sets;
     // A set selected here is used directly (`Profiles::active_overrides`), not through `use_active_set`: pin its
     // Zoom In once when the set is shown or selected, and say when the set is too full to take the entry.
@@ -1641,12 +1639,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             "Tap a key to run its usual shortcut. Hold it past the delay to run its Hold assignment once. For example, assign Hold V to Direct Selection and tap V for Selection. Hold assignments take priority over temporary tool shortcuts in Preferences › General."
         )))
     });
-    *rows_turn ^= read_keyed_value_commands(keymap);
-    lay_out_again(&mut options, *rows_turn);
+    read_keyed_value_commands(keymap);
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
     // A shortcut taken away or a set chosen in this pass changes the table's rows in the next.
     if read_keyed_value_commands(keymap) {
-        *rows_turn = !*rows_turn;
         ui.ctx().request_repaint();
     }
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
@@ -3093,6 +3089,14 @@ mod tests {
         assert!(held.insert("document.setUnits", vec!["Hold P".to_string()]));
         keymap.set_overrides(held);
         assert!(lists(&keymap, "document.setUnits"), "with a hold alone");
+        keymap.set_holds(false);
+        assert!(lists(&keymap, "document.setUnits"), "while Hold Shortcuts is off");
+        for text in ["No Such Panel: Hold P", "Hold Cmd+P"] {
+            let mut dropped = Overrides::new();
+            assert!(dropped.insert("document.setUnits", vec![text.to_string()]));
+            keymap.set_overrides(dropped);
+            assert!(!lists(&keymap, "document.setUnits"), "{text}, which the keymap drops");
+        }
     }
 
     /// `shortcuts.exportText` writes the set in use with its name, and a path that can't be
