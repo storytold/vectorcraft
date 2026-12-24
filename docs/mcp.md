@@ -17742,11 +17742,11 @@ copied art as it looks for one of these reasons or another the status bar notes,
 type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
 same, so the EMF stays first.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
-preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
-embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
-metafiles: the Windows app; after `image/png` when it can't show the art as it looks) and `image/png` (always; PDF, EMF
-and PNG need objects with an area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
+preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the
+system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
+looks), `image/png` (always; PDF, EMF and PNG need objects with an area) and `text/plain` (the text of a type-only
+copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most 1 MiB, so a paste never reads a
+photo back as text, #2213). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
 feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.

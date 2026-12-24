@@ -64,8 +64,8 @@ pub(crate) struct CopyNotes {
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
 /// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
 /// ([`InternalClipboard::flavour_types`]: SVG, PDF, EMF and PNG, as Include SVG Code (`svg`), On
-/// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them), and text last: type's text, or
-/// the SVG markup. An app that pastes the first format it knows gets vector art before a picture,
+/// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them, and text last: type's text, or
+/// the SVG markup). An app that pastes the first format it knows gets vector art before a picture,
 /// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
 /// the encoders say goes to `notes`.
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<CopyNotes>>) -> Vec<CopyPart> {
@@ -76,12 +76,9 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
-    let mut types = clip.flavour_types(svg, pdf, emf);
-    // A stable sort: only the text moves.
-    types.sort_by_key(|mime| *mime == TEXT);
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
-    for mime in types {
+    for mime in clip.flavour_types(svg, pdf, emf) {
         if mime == TEXT
             && let Some(text) = clip.text()
         {

@@ -888,7 +888,8 @@ fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
 
 /// The metafile of art it can't show as it looks (50% opacity, a blending mode, an opacity mask)
 /// goes after the PNG, for Copy and for Cut, made on the worker or at once, and
-/// `clipboard.flavours` lists it there. Type keeps the metafile first: its note is about editing.
+/// `clipboard.flavours` lists the same order, the text last. Type keeps the metafile first: its note
+/// is about editing.
 #[test]
 fn a_metafile_that_changes_the_look_comes_after_the_picture() {
     let picture_first = [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT];
@@ -918,8 +919,7 @@ fn a_metafile_that_changes_the_look_comes_after_the_picture() {
                 run(&mut app, command, json!({}));
                 background::wait_all(&mut app);
                 assert_eq!(written(&board), order, "worker {worker}: {command} of {what}");
-                let mut listed: Vec<Value> = order.iter().filter(|m| ![PRIVATE, OBJECTS, TEXT].contains(m)).map(|m| json!(m)).collect();
-                listed.insert(0, json!(TEXT));
+                let listed: Vec<_> = order.into_iter().filter(|m| ![PRIVATE, OBJECTS].contains(m)).collect();
                 assert_eq!(run(&mut app, "clipboard.flavours", json!({}))["flavours"], json!(listed), "worker {worker}: {command} of {what}");
             }
         }
