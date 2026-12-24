@@ -673,6 +673,27 @@ fn a_transparent_gradient_covers_the_map_art_on_its_face() {
     }
 }
 
+/// The facet of a bevel with Map Art is written in more than its two triangles, each corner with a
+/// place in the picture. It keeps them with art on a wall alone, and with a map past its end, where
+/// the picture is the one of its gradient.
+#[test]
+fn export_3d_divides_a_bevel_with_map_art() {
+    let lines = |surface: u32, y: f64| {
+        let map = json!([{"surface": surface, "symbol": "Mark", "y": y}]);
+        let (mut s, asset) = classic("obj", json!({"bevel": "classic", "bevelHeight": 10, "mapArt": map}));
+        fill_with_gradient(&mut s, asset, red_to_blue());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        let text = String::from_utf8_lossy(&out[0].1).into_owned();
+        ["f ", "v ", "vt "].map(|start| text.lines().filter(|l| l.starts_with(start)).count())
+    };
+    let (wall, bevel, past) = (lines(3, 0.0), lines(7, 0.0), lines(7, 5000.0));
+    assert!(bevel[0] > wall[0], "{} and {} triangles", bevel[0], wall[0]);
+    assert_eq!(past[0], wall[0]);
+    for [triangles, corners, places] in [wall, bevel, past] {
+        assert_eq!((corners, places), (triangles * 3, triangles * 3));
+    }
+}
+
 /// The opacity of the fill applies once to a face and the art mapped onto it, as on the canvas: the
 /// art and the face around it are equally clear.
 #[test]

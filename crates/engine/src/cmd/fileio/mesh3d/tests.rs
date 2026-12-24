@@ -173,7 +173,7 @@ fn prim_names_are_usd_identifiers() {
 /// A red square, then a blue one whose corners show picture `png` (u to the right, v down).
 fn textured(png: &[u8]) -> (Vec<SolidMesh>, Vec<Option<Texture>>) {
     let uv = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv };
+    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv, map_art: false };
     // The picture's coordinates replace the mesh's own.
     let mut blue = square(BLUE);
     blue.mesh.uvs = vec![[0.25, 0.25]; 6];

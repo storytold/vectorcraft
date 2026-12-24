@@ -561,8 +561,10 @@ fn mesh_3d<'a>(
     let nodes = a.nodes.iter().map(|node| d.node(*node).ok_or_else(|| bad(C, format!("no such object {0}", node.0)))).collect::<Result<Vec<_>>>()?;
     let refused = |e: String| bad(C, format!("{} can't be exported in 3D: {e}", a.name));
     // The asset's objects share one budget of triangles.
-    let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(refused)?;
-    let pictures = textures(d, &parts, size, budget, reads).map_err(refused)?;
+    let mut parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(refused)?;
+    let mut pictures = textures(d, &parts, size, budget, reads).map_err(refused)?;
+    let on_maps = pictures.iter_mut().map(|p| p.as_mut().filter(|t| t.map_art).map(|t| &mut t.uv));
+    vectorcraft_render::effects::divide_mapped(&mut parts, on_maps);
     let library = LibrarySurfaces::new(d, format, &parts, &pictures).map_err(refused)?;
     let images = library.as_ref().map_or_else(|| image_maps(&pictures), LibrarySurfaces::image_maps);
     let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
