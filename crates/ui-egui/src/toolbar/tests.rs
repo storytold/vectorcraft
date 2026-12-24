@@ -1202,7 +1202,11 @@ fn app_with_connector() -> (VectorcraftApp, u64, u64) {
     let mut app = app_with(600, 400);
     let left = app.run("shape.rectangle", json!({"x": 60, "y": 100, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
     app.run("shape.rectangle", json!({"x": 400, "y": 250, "width": 60, "height": 60})).unwrap();
-    let wire = app.run("connector.create", json!({"start": {"object": left, "port": "right"}, "end": [300, 300]})).unwrap()["id"].as_u64().unwrap();
+    let wire = app
+        .run("connector.create", json!({"start": {"object": left, "port": "right"}, "end": [300, 300], "route": "straight", "arrow": false}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
     (app, left, wire)
 }
 

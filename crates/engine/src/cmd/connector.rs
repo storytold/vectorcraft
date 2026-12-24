@@ -11,7 +11,7 @@ use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
 
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
+use super::{CommandSpec, Result, Session, bad, cmd, given, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
 const SET: &str = "connector.set";
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded, arrow?: bool, around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded = rounded, arrow?: bool = true, like?: connector (the new connector takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and `arrow` are not given; `arrow: true` keeps the shape of its end arrowhead), around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -106,11 +106,30 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if from.at == to.at {
         return Err(bad(CREATE, "The endpoints must be at different positions"));
     }
-    let route = route_param(p, CREATE)?.unwrap_or_default();
+    // The connector whose look the new one takes: its appearance, and its route and radius unless they are given.
+    let like = match given(p, "like") {
+        None => None,
+        Some(id) => {
+            let node = id.as_u64().and_then(|id| st.doc.node(NodeId(id)));
+            let found = node.and_then(|node| Some((node.extras().connector?, Appearance::clone(&node.appearance))));
+            Some(found.ok_or_else(|| bad(CREATE, "`like` must be the id of a smart connector"))?)
+        }
+    };
+    let route = route_param(p, CREATE)?.or(like.as_ref().map(|(connector, _)| connector.route)).unwrap_or(Route::Rounded);
+    let radius = like.as_ref().and_then(|(connector, _)| connector.radius);
     let parent = st.target_parent_for_path()?;
-    let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
-    let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
-    let arrow = switch_or(p, "arrow", false, CREATE)?;
+    let arrow = match given(p, "arrow") {
+        None => None,
+        Some(_) => Some(switch_or(p, "arrow", false, CREATE)?),
+    };
+    let copied = like.is_some();
+    let mut appearance = match like {
+        Some((_, appearance)) => appearance,
+        None => {
+            let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
+            Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0))
+        }
+    };
     // The way around shapes is looked for once, here: after this the connector keeps the waypoints it was given.
     let waypoints = if switch_or(p, "around", false, CREATE)? {
         waypoints_around(&st.doc, &st.doc.symbol_boxes(), route, from, to, [start.map(|b| b.object), end.map(|b| b.object)])
@@ -118,16 +137,25 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Vec::new()
     };
     if let Some(stroke) = appearance.stroke_mut() {
-        // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
-        stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
-        // Twice the size a 1 pt line's arrowhead has, so that the direction reads on a diagram.
-        stroke.arrow_scale = (200.0, 200.0);
-        stroke.end_arrow = arrow.then_some(Arrowhead::Triangle);
+        if !copied {
+            // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
+            stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
+            // Twice the size a 1 pt line's arrowhead has, so that the direction reads on a diagram.
+            stroke.arrow_scale = (200.0, 200.0);
+        }
+        // A copied end arrowhead stays as it is unless `arrow` says otherwise, and `arrow` keeps its shape.
+        match arrow {
+            Some(false) => stroke.end_arrow = None,
+            None if copied => {}
+            Some(true) if stroke.end_arrow.is_some() => {}
+            // A connector that follows no other has an end arrowhead unless `arrow` is false.
+            Some(true) | None => stroke.end_arrow = Some(Arrowhead::Triangle),
+        }
     }
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
-        let mut node = Node::path(id, route.path_through(from, to, &waypoints, None), appearance);
-        node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius: None });
+        let mut node = Node::path(id, route.path_through(from, to, &waypoints, radius), appearance);
+        node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius });
         node.extras_mut().connector_waypoints = waypoints;
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
@@ -1033,10 +1061,43 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_made_like_another_takes_its_look_route_and_radius() {
+        let mut session = Session::new();
+        two_boxes(&mut session);
+        let first = session.execute("connector.create", &json!({"start": [20, 300], "end": [120, 360], "route": "rounded", "arrow": true})).unwrap();
+        session.execute("connector.set", &json!({"radius": 3})).unwrap();
+        session.execute("stroke.set", &json!({"weight": 5, "dash": [4, 2]})).unwrap();
+        session.execute("select.none", &json!({})).unwrap();
+        let node = |session: &Session, id: &Value| session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
+        let model = node(&session, &first["id"]);
+
+        let second = session.execute("connector.create", &json!({"start": [220, 300], "end": [320, 360], "like": first["id"]})).unwrap();
+        let copy = node(&session, &second["id"]);
+        assert_eq!(copy.appearance, model.appearance, "the stroke, its dashes and its arrowhead are the first connector's");
+        let (made, from) = (copy.extras().connector.unwrap(), model.extras().connector.unwrap());
+        assert_eq!((made.route, made.radius), (from.route, from.radius));
+
+        // What the command is given wins over the connector it follows, and the rest of the look stays.
+        let plain = json!({"start": [220, 20], "end": [320, 80], "like": first["id"], "route": "straight", "arrow": false});
+        let third = session.execute("connector.create", &plain).unwrap();
+        let third = node(&session, &third["id"]);
+        let (stroke, was) = (third.appearance.stroke().unwrap(), model.appearance.stroke().unwrap());
+        assert_eq!(third.extras().connector.unwrap().route, Route::Straight);
+        assert!(stroke.end_arrow.is_none() && was.end_arrow.is_some());
+        assert_eq!((stroke.width, &stroke.dash), (was.width, &was.dash));
+
+        let rectangle = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        assert!(session.execute("connector.create", &json!({"start": [0, 0], "end": [9, 9], "like": rectangle})).is_err(), "a shape is no connector");
+    }
+
+    #[test]
     fn connector_set_changes_the_route_and_reattaches_an_end() {
         let mut session = Session::new();
         let (left, right) = two_boxes(&mut session);
-        let id = session.execute("connector.create", &json!({"start": {"object": left, "port": "right"}, "end": [300, 150]})).unwrap()["id"].clone();
+        let id = session
+            .execute("connector.create", &json!({"start": {"object": left, "port": "right"}, "end": [300, 150], "route": "straight"}))
+            .unwrap()["id"]
+            .clone();
         let query = json!({"id": id});
         assert_eq!(corners(&session, &id).len(), 2);
 
