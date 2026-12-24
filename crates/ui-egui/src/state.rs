@@ -712,6 +712,8 @@ pub struct UiState {
     pub learn_practice: crate::panels::learn::Practice,
     /// The Learn panel's tutorials finished and steps marked done, saved with the preferences.
     pub learn_progress: crate::panels::learn::progress::Progress,
+    /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
+    pub artcraft: crate::artcraft_account::Settings,
     pub control_bar: bool,
     /// The Control bar is docked to the bottom of the window instead of the top
     /// (`window.control.dock`).
@@ -1802,6 +1804,7 @@ impl Default for UiState {
             learn_locate: None,
             learn_practice: Default::default(),
             learn_progress: Default::default(),
+            artcraft: Default::default(),
             control_bar: false,
             control_bar_bottom: false,
             control_bar_floating: false,

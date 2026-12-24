@@ -31,8 +31,9 @@ serde_json = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs).
-craft = { workspace = true, features = ["platform-clipboard-system"] }
+# The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
+# account service with the Craft apps' shared sign-in (src/host_services.rs).
+craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }

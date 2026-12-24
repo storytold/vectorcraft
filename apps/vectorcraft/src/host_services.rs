@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
 use std::sync::Arc;
 
+use craft::artcraft_account::{AccountConfig, ArtCraftAccount};
+use craft::artcraft_ui::Installation;
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
 use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
+use craft::suite_account::paths;
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_ui_egui::artcraft_account::{ArtCraftHost, SharedStore};
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
 
 #[cfg(target_os = "macos")]
@@ -961,6 +964,97 @@ pub(crate) fn services(window: Parent) -> Services {
         stylus_wheel: Some(Box::new(super::windows_wintab::set_wheel_used)),
         ..Default::default()
     }
+}
+
+/// Preferences › ArtCraft Account: the account service and the sign-in the Craft apps on this computer share. Makes no
+/// request and does not open the password storage. The error [`open_link`] gives names the address, which for the
+/// approval page is a secret, so it is dropped. `None` in a Flatpak: its sandbox does not reach the password storage, so
+/// no sign-in could be kept.
+pub(crate) fn artcraft() -> Option<ArtCraftHost> {
+    if std::path::Path::new("/.flatpak-info").exists() {
+        return None;
+    }
+    let account = match ArtCraftAccount::new(AccountConfig::default()) {
+        Ok(account) => account,
+        Err(error) => {
+            log::warn!("no ArtCraft account page: {error}");
+            return None;
+        }
+    };
+    Some(ArtCraftHost {
+        account,
+        store: Arc::new(SharedStore::open()),
+        open_page: Arc::new(opens_in_browser),
+        installation: shared_with(&paths::resolve(&paths::Probe::default()).rule),
+    })
+}
+
+/// Which Craft apps use the sign-in, from the rule that chose the shared folder.
+fn shared_with(rule: &paths::Rule) -> Installation {
+    match rule {
+        paths::Rule::Portable => Installation::PortableFolder,
+        _ => Installation::Shared,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_portable_copy_shares_its_sign_in_with_its_folder_only() {
+    assert_eq!(shared_with(&paths::Rule::Platform), Installation::Shared);
+    assert_eq!(shared_with(&paths::Rule::Portable), Installation::PortableFolder);
+}
+
+/// Opens `url` in the browser and says whether it opened, as far as the system tells. Not for the interface thread:
+/// xdg-open gets a few seconds to report that it found no browser.
+fn opens_in_browser(url: &str) -> bool {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let Ok(mut c) = link_command(url) else { return false };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        matches!(spawn_detached(&mut c), Ok(Some(reaper)) if !fails_within(&reaper_status(reaper), XDG_OPEN_SECS))
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        open_link(url).is_ok()
+    }
+}
+
+/// How long xdg-open may take to report a failure. It stays for as long as the browser when it starts one itself.
+#[cfg(not(any(target_os = "macos", windows)))]
+const XDG_OPEN_SECS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The exit status of the process `reaper` waits for, as a message.
+#[cfg(any(not(any(target_os = "macos", windows)), all(test, unix)))]
+fn reaper_status(reaper: Reaper) -> std::sync::mpsc::Receiver<bool> {
+    let (send, ended) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("browser opener".into()).spawn(move || {
+        let _ = send.send(matches!(reaper.join(), Ok(Ok(status)) if status.success()));
+    });
+    ended
+}
+
+/// Whether a failure comes within `most`. A process that still runs has not failed.
+#[cfg(any(not(any(target_os = "macos", windows)), all(test, unix)))]
+fn fails_within(ended: &std::sync::mpsc::Receiver<bool>, most: std::time::Duration) -> bool {
+    ended.recv_timeout(most) == Ok(false)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_browser_opener_fails_by_its_exit_status_and_not_by_staying() {
+    let run = |script: &str, input: std::process::Stdio| {
+        let mut c = std::process::Command::new("sh");
+        reaper_status(spawn_detached(c.arg("-c").arg(script).stdin(input)).unwrap().expect("a reaper"))
+    };
+    let long = std::time::Duration::from_secs(60);
+    assert!(fails_within(&run("exit 3", std::process::Stdio::null()), long));
+    assert!(!fails_within(&run("exit 0", std::process::Stdio::null()), long));
+    // It waits for its input, which ends when `keep` is dropped.
+    let (input, keep) = std::io::pipe().unwrap();
+    let staying = run("read line; exit 3", input.into());
+    assert!(!fails_within(&staying, std::time::Duration::ZERO));
+    drop(keep);
+    assert!(fails_within(&staying, long));
 }
 
 /// Windows passes `path` to Explorer inside quotes it adds itself, so a path holding a quote (which
