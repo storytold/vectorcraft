@@ -13623,13 +13623,14 @@ Crop marks listed before a Transform effect that makes copies are drawn around e
 it, and those listed after that effect once around all the copies. Marks do not count in the bounds that the copies,
 later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
 raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
-copies together with the marks they carry. An object with a linked opacity mask, Vector Halftone, a perspective, a
-live-effect plug-in that paints what it returns, a fill or stroke with geometry effects of its own, or a Rasterize or SVG
-filter effect before its copies has one set of marks: around the object without its copies when Crop Marks is listed
-before the Transform effect, and around all the copies when it is listed after it. An object with a 3D effect has them
-around the object itself. In the copies that a Repeat or another live object makes, later effects treat the marks as part
-of the art. SVG and PDF export keep type as type when its copies carry only Crop Marks and the marks of the copies do not
-overlap. These are VectorCraft's own rules.
+copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
+Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
+it returns, a fill or stroke with geometry effects of its own, or a Rasterize or SVG filter effect before its copies has
+one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
+all the copies when it is listed after it. An object with a 3D effect has them around the object itself. In the copies
+that a Repeat or another live object makes, later effects and color adjustments can treat the marks as part of the art.
+SVG and PDF export keep type as type when its copies carry only Crop Marks and the marks of the copies do not overlap.
+These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"japaneseCropMarks","value":true}}}

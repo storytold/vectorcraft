@@ -2390,6 +2390,39 @@ fn a_color_adjustment_leaves_each_copy_its_crop_marks() {
     }
 }
 
+/// An adjustment that inverts colors recolors the copies of a red square and leaves the marks they
+/// carry in Registration, those around copies that hold marked copies themselves included.
+#[test]
+fn a_color_adjustment_keeps_the_crop_marks_on_copies_in_registration() {
+    let invert = || fx("adjust.curves", json!({"points": [[0, 255], [255, 0]]}));
+    let copies = |by: &str| transform(json!({by: 200, "copies": 1}));
+    // Two copies with marks; then those two in marks of their own, copied once.
+    let cases =
+        [(vec![crop_marks(), invert(), copies("moveH")], 2, 2), (vec![crop_marks(), invert(), copies("moveH"), crop_marks(), copies("moveV")], 6, 4)];
+    for (effects, sets, squares) in cases {
+        for n in [square(386, effects.clone()), group(386, vec![square(387, vec![])], effects)] {
+            let art = crate::adjust(&evaluated(&n), None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+            let (mut marks, mut lines, mut fills) = (0, 0, vec![]);
+            art.walk(&mut |c| {
+                if c.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                    marks += 1;
+                }
+                for item in c.appearance.items.iter().filter(|i| !i.paint().is_none()) {
+                    match item {
+                        AppearanceItem::Stroke(st) => {
+                            assert_eq!(st.paint, Paint::registration(), "a mark");
+                            lines += 1;
+                        }
+                        AppearanceItem::Fill(f) => fills.push(f.paint.color().unwrap().to_hex()),
+                    }
+                }
+            });
+            assert_eq!((marks, lines), (sets, sets * 8));
+            assert_eq!(fills, vec!["#00ffff"; squares], "the squares are inverted");
+        }
+    }
+}
+
 /// The crop marks on copies of area type go around its frame, as they do without copies.
 #[test]
 fn crop_marks_on_copies_of_area_type_go_around_its_frame() {

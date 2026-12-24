@@ -352,21 +352,27 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
 /// path and of a group, and those listed after it once around all the copies, with a shadow on each
 /// copy: Expand Appearance keeps them where the canvas draws them. The square (40..60 across and
 /// down) has a copy 80 pt below it (120..140 down). The marks beside the square's lower edge and the
-/// copy's upper edge (60 and 120 down, 13..31 across) are drawn only when each copy has marks. No
-/// effects are left, and each object has an id of its own.
+/// copy's upper edge (60 and 120 down, 13..31 across) are drawn only when each copy has marks. An
+/// adjustment that inverts colors recolors the squares and not their marks, which it would turn
+/// white. No effects are left, and each object has an id of its own.
 #[test]
 fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
     let shadow = ("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
     let copies = ("distort.transform", json!({"moveV": 80, "copies": 1}));
     let marks = ("cropMarks", json!({}));
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let (red, cyan) = ([255, 0, 0, 255], [0, 255, 255, 255]);
     let orders = [
-        (vec![marks.clone(), shadow.clone(), copies.clone()], true),
-        (vec![marks.clone(), copies.clone()], true),
-        (vec![shadow, copies, marks], false),
+        (vec![marks.clone(), shadow.clone(), copies.clone()], true, red),
+        (vec![marks.clone(), copies.clone()], true, red),
+        (vec![shadow, copies.clone(), marks.clone()], false, red),
+        (vec![marks.clone(), invert.clone(), copies.clone()], true, cyan),
+        (vec![invert, copies, marks], false, cyan),
     ];
-    for (effects, on_each) in orders {
+    for (effects, on_each, color) in orders {
         for grouped in [false, true] {
-            let what = format!("{} effects, marks on each copy {on_each}, grouped {grouped}", effects.len());
+            let ids: Vec<&str> = effects.iter().map(|(id, _)| *id).collect();
+            let what = format!("{ids:?}, marks on each copy {on_each}, grouped {grouped}");
             let mut s = session();
             run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20}));
             run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
@@ -383,7 +389,7 @@ fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
             for (state, image) in [("drawn", &before), ("expanded", &after)] {
                 // A mark is a line 0.3 pt wide on a pixel edge: it tints the pixels on both sides.
                 let drawn = |x: u32, y: u32| (y - 1..=y).any(|y| image.pixel(x, y) != [255, 255, 255, 255]);
-                assert_eq!(image.pixel(50, 130), [255, 0, 0, 255], "{what}, {state}: the copy");
+                assert_eq!(image.pixel(50, 130), color, "{what}, {state}: the copy");
                 assert!(drawn(20, 40), "{what}, {state}: the mark beside the square's upper edge");
                 assert!(drawn(20, 140), "{what}, {state}: the mark beside the copy's lower edge");
                 assert_eq!(drawn(20, 120), on_each, "{what}, {state}: the mark beside the copy's upper edge");

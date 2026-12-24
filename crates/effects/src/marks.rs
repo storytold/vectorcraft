@@ -129,6 +129,11 @@ pub fn is_marked_copy(n: &Node) -> bool {
     marked_copy(n).is_some()
 }
 
+/// Is `n` a marked copy ([`is_marked_copy`]), or does it hold one?
+fn holds_marked_copy(n: &Node) -> bool {
+    is_marked_copy(n) || n.children().into_iter().flatten().any(|c| holds_marked_copy(c))
+}
+
 /// Which paths of `art` are lines of the marks that copies carry: their places among its paths and
 /// compound paths in paint order, without guides. Only Transform effects change those lines.
 pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
@@ -158,25 +163,56 @@ pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
 /// [`with_marks`] made of a copy is that copy alone. Effects place art about its bounds without
 /// those marks, and so are a group's own fills and strokes, clicks and outlines.
 pub fn without_carried_marks(n: &Node) -> Cow<'_, Node> {
-    fn holds(n: &Node) -> bool {
-        marked_copy(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
-    }
     fn strip(n: &mut Node) {
         while let Some(piece) = marked_copy(n).map(|(piece, _)| Node::clone(piece)) {
             *n = piece;
         }
         for c in n.children_mut().into_iter().flatten() {
-            if holds(c) {
+            if holds_marked_copy(c) {
                 strip(Arc::make_mut(c));
             }
         }
     }
-    if !holds(n) {
+    if !holds_marked_copy(n) {
         return Cow::Borrowed(n);
     }
     let mut out = n.clone();
     strip(&mut out);
     Cow::Owned(out)
+}
+
+/// Recolor evaluated art `n` with `recolor`, which changes paints alone, except the marks that
+/// copies in it carry, at every depth: they stay in Registration, as the marks around a whole
+/// object do.
+pub(crate) fn keeping_marks(n: &mut Node, recolor: impl FnOnce(&mut Node)) {
+    fn find(n: &Node, out: &mut Vec<Arc<Node>>) {
+        if let Some((piece, marks)) = marked_copy(n) {
+            find(piece, out);
+            out.push(marks.clone());
+            return;
+        }
+        for c in n.children().into_iter().flatten() {
+            find(c, out);
+        }
+    }
+    fn put_back(n: &mut Node, kept: &mut impl Iterator<Item = Arc<Node>>) {
+        let marked = is_marked_copy(n);
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+            if marked && i == 1 {
+                if let Some(marks) = kept.next() {
+                    *c = marks;
+                }
+            } else if holds_marked_copy(c) {
+                put_back(Arc::make_mut(c), kept);
+            }
+        }
+    }
+    let mut kept = vec![];
+    find(n, &mut kept);
+    recolor(n);
+    if !kept.is_empty() {
+        put_back(n, &mut kept.into_iter());
+    }
 }
 
 /// Is a visible raster effect listed among the effects of `n` before the one at `t`?

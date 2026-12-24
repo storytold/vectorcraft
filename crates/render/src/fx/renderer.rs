@@ -940,7 +940,8 @@ impl Renderer {
     /// The art [`Self::draw_object_fx`] draws for `a` (cached by `Arc` identity when `cache`):
     /// reshaped by its geometry effects, else type, images and paths as themselves and the others
     /// as their evaluated art (groups and layers: [`effects::evaluate_container`], keeping their
-    /// knockout setting), recoloured by the colour adjustments in it ([`Self::adjusted_art`]);
+    /// knockout setting), recoloured by the colour adjustments in it ([`Self::adjusted_art`]),
+    /// which an object inside crop marks of its own ([`effects::crop_marks_art`]) keeps instead;
     /// without the object's transparency and effects (a path keeps its geometry effects). Art that
     /// is made from live objects it evaluated ([`evaluates_live`]), or from type, symbol art or
     /// colors shaded through the color settings ([`reads_outside`]), is kept only while what it
@@ -1085,7 +1086,9 @@ impl Renderer {
             _ => None,
         };
         let container = is_container(a);
-        let art = match effects::crop_marks_art(Some(doc), a)
+        let marked = effects::crop_marks_art(Some(doc), a);
+        let marks_around = marked.is_some();
+        let art = match marked
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
                 let art = if self.three_d_draft {
@@ -1114,9 +1117,15 @@ impl Renderer {
                 item.effects_mut().retain(|e| !effects::is_three_d(&e.id));
             }
         }
-        // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-        let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
-        let mut art = self.adjusted_art(doc, art, outer.as_ref());
+        // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
+        // drawn; the marks keep their paint.
+        let mut art = if marks_around {
+            art
+        } else {
+            // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
+            let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
+            self.adjusted_art(doc, art, outer.as_ref())
+        };
         // A path's geometry effects still apply when it is drawn.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
