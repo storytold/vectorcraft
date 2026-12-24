@@ -230,6 +230,7 @@ fn outline_view_cuts_the_path_drawn_by_a_live_effect() {
         view,
         visible,
         px: 1.0 / ZOOM,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: crate::ink::Ink::Display,
