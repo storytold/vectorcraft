@@ -56,6 +56,9 @@ impl<'a> Reader<'a> {
     }
 
     fn add_object_entry(&mut self) {
+        // The `/Binary` dictionary that closed last can only be the value of the entry added now.
+        let binary = self.profile.binary.take();
+        let mut profile = None;
         if let Some(Frame { kind: Kind::Obj(o), base, .. }) = self.frames.last_mut() {
             obj::add_entry(o, &mut self.stack, *base);
             // Binary data in ASCII85 follows, up to its `~>`: a `/Binary` dictionary's
@@ -73,8 +76,17 @@ impl<'a> Reader<'a> {
                 let data = self.lex.skip_past(end);
                 if o.ty == "ForeignObject" {
                     self.foreign_data = Some(data.to_vec());
+                } else if o.ty == "Binary" {
+                    self.profile.binary = Some(data);
                 }
+            } else if key == Some(super::profile::DATA) {
+                profile = binary;
             }
+        }
+        if let Some(data) = profile
+            && self.frames.iter().any(|f| matches!(&f.kind, Kind::Obj(o) if o.ty == "Document"))
+        {
+            self.profile.data.get_or_insert(data);
         }
     }
 
