@@ -759,6 +759,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -1155,6 +1156,7 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.

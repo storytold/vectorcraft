@@ -44,6 +44,7 @@ fn the_inspector_shows_the_selected_anchor_and_its_buttons_edit() {
     // Make Smooth gives the anchor handles, which the readout then shows.
     app.run("addon.pathtools.smooth", json!({})).unwrap();
     let a = readout(&app).anchor.unwrap();
+    // test-lint: allow all-unguarded the readout always holds two handle lengths and two angles
     assert!(a.lengths.iter().all(|l| *l > 0.0) && a.angles.iter().all(|d| d.is_some()), "{:?} {:?}", a.lengths, a.angles);
 }
 
@@ -70,6 +71,7 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
     panel.focus("Make Smooth");
     panel.click("Make Smooth");
     let anchor = readout(&panel.app()).anchor.unwrap();
+    // test-lint: allow all-unguarded the readout always holds two handle lengths
     assert!(anchor.lengths.iter().all(|length| *length > 0.0));
 }
 

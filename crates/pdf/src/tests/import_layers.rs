@@ -113,6 +113,64 @@ fn groups_marked_inside_forms_and_clips_reach_their_layers() {
     assert_eq!(colors(&d.layers[1]), [Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// The fill colours of the art of `nodes`, in painting order, each with whether it shows.
+fn colors_by_visibility(nodes: &[std::sync::Arc<Node>], visible: bool, out: &mut Vec<(Color, bool)>) {
+    for n in nodes {
+        let visible = visible && n.visible;
+        out.extend(n.appearance.fill().and_then(|f| f.paint.color()).map(|c| (c, visible)));
+        colors_by_visibility(n.children().map_or(&[], |c| c.as_slice()), visible, out);
+    }
+}
+
+/// Art outside every group stays visible when a form or clip round it holds a hidden layer's art
+/// too, whichever comes first, in nested forms and when the clip ends inside the layer's content.
+/// When the layer is on, the art keeps its place among the layer's (#14497).
+#[test]
+fn art_outside_the_groups_in_a_form_with_a_hidden_layer_stays_visible() {
+    let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let layer = "/OC /MC1 BDC 0 0 1 rg 50 50 30 30 re f EMC";
+    let (one, two) = ("1 0 0 rg 40 40 30 30 re f", "0 1 0 rg 60 60 30 30 re f");
+    // The clip cuts its art, and `Q` comes before the end of the layer's content.
+    let straddling = "q 45 45 40 40 re W n 1 0 0 rg 40 40 30 30 re f /OC /MC1 BDC Q 0 0 1 rg 50 50 30 30 re f EMC";
+    // The page, its form, the form in that one, and the colours of the art as painted.
+    let cases = [
+        ("/X0 Do", format!("{layer} {one}"), "", vec![blue, red]),
+        ("/X0 Do", format!("{one} {layer} {two}"), "", vec![red, blue, green]),
+        ("/X0 Do", format!("{one} /X1 Do {two}"), layer, vec![red, blue, green]),
+        ("/X0 Do", format!("{layer} /X1 Do"), one, vec![blue, red]),
+        (straddling, String::new(), "", vec![red, blue]),
+        // A clip larger than the artboard of a `.ai`.
+        ("q -5 -5 110 110 re W n 1 0 0 rg 40 40 30 30 re f /OC /MC1 BDC Q 0 0 1 rg 50 50 30 30 re f EMC", String::new(), AI, vec![red, blue]),
+    ];
+    for (content, form, inner, painted) in cases {
+        let (inner, entries) = if inner == AI { ("", AI) } else { (inner, "") };
+        for off in [true, false] {
+            let (objs, catalog, ids) = groups(1, if off { "/OFF [{B}]" } else { "" });
+            let first = first_extra(1) + 2;
+            let resources = format!("/Properties << /MC1 {} 0 R >> /XObject << /X0 {first} 0 R /X1 {} 0 R >>", ids[1], first + 1);
+            let xobject = |data: &str| {
+                stream(
+                    &format!(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Properties << /MC1 {} 0 R >> /XObject << /X1 {} 0 R >> >>",
+                        ids[1],
+                        first + 1
+                    ),
+                    data,
+                )
+            };
+            let page = PdfPage { resources, entries: entries.into(), ..PdfPage::new(100.0, 100.0, content) };
+            let d = import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &xobject(&form), &xobject(inner)], &catalog, None)).unwrap();
+            let mut art = vec![];
+            colors_by_visibility(&d.layers, true, &mut art);
+            let shown: Vec<Color> = art.iter().filter(|(_, visible)| *visible).map(|(c, _)| *c).collect();
+            let expected: Vec<Color> = painted.iter().copied().filter(|c| !off || *c != blue).collect();
+            assert_eq!(shown, expected, "{content} | {form} | {inner}, off: {off}");
+            // The clip that cuts its art is read with the layer off, which leaves its art out.
+            assert_eq!(art.contains(&(blue, false)), off && content != straddling, "{content} | {form} | {inner}, off: {off}");
+        }
+    }
+}
+
 #[test]
 fn a_form_hidden_by_its_own_group_stays_hidden() {
     let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
@@ -1032,6 +1090,30 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
     assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
     let gap = d.artboards[1].rect.x0 - d.artboards[0].rect.x1;
     assert!(gap < 100.0, "{gap}");
+    // So does art in two clips to one open path.
+    let open = "-5 -5 m 305 -5 l 305 105 l -5 105 l W n";
+    let art = format!("q {open} {open} {art} Q");
+    let d = open_trimmed(&[ai_page(&art), ai_page(&format!("1 0 0 1 -200 0 cm {art}"))], &[], "");
+    let mut drawn = 0;
+    d.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
+}
+
+/// Two clips to one open path round the page hold an unpainted path only when nothing is drawn in
+/// them: text after the inner clip, before the outer one ends, is art of the outer one.
+#[test]
+fn text_after_the_inner_of_two_open_clips_to_the_page_leaves_no_unpainted_path() {
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let open = "0 0 m 100 0 l 100 100 l 0 100 l W n";
+    let unpainted = |drawn: &str| {
+        let page = PdfPage { resources: resources.into(), ..ai_page(&format!("q {open} q {open} Q {drawn} Q 1 0 0 rg 20 20 10 10 re f")) };
+        let d = open_trimmed(&[page], &[], "");
+        let mut found = 0;
+        d.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty()));
+        found
+    };
+    assert_eq!(unpainted(""), 1, "nothing drawn in the clips");
+    assert_eq!(unpainted("BT /F1 10 Tf 10 50 Td (Hi) Tj ET"), 0, "text drawn between the ends of the clips");
 }
 
 /// A shape past the artboard filled with a gradient keeps its size on each of several artboards:
@@ -1118,19 +1200,20 @@ fn a_wide_gradient_rectangle_in_a_mask_of_an_ai_file_keeps_its_size() {
     );
     let resources = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1));
     let page = PdfPage { resources, ..ai_page("/M gs 1 0 0 rg 20 20 60 60 re f") };
-    let mut widths = vec![];
+    let mut filled = vec![];
     open_trimmed(&[page], &[&mask], "").walk(|n| {
         if let Some(mask) = &n.extras().mask {
             mask.art.walk(&mut |m| {
                 if matches!(m.kind, NodeKind::Path { clipping: false, .. })
                     && m.appearance.fill().is_some_and(|f| matches!(f.paint, vectorcraft_color::Paint::Gradient(_)))
                 {
-                    widths.push(m.geometric_bounds().unwrap().width().round());
+                    let b = m.geometric_bounds().unwrap();
+                    filled.push([b.x0, b.y0, b.x1, b.y1].map(f64::round));
                 }
             });
         }
     });
-    assert_eq!(widths, [10100.0]);
+    assert_eq!(filled, [[-5000.0, 40.0, 5100.0, 60.0]]);
 }
 
 /// A line of type is cut by where the file draws its glyphs, which are wider here than its own
@@ -1169,9 +1252,16 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
 #[test]
 fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {
     let artboard = |content: &str| {
+        // The content as a group too.
+        let form = stream("/Type /XObject /Subtype /Form /BBox [-6000 -6000 6000 6000] /Group << /S /Transparency >>", content);
+        let resources = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >>", first_extra(1));
         let options = ImportOptions { crop: CropTo::Bounding, ..Default::default() };
-        let d = import_with_report(&pdf_with_catalog(&[ai_page(content)], &[], "", None), &options).unwrap().document;
-        d.artboards[0].rect
+        let [drawn, grouped] = [content, "/H gs /X0 Do"].map(|content| {
+            let page = PdfPage { resources: resources.clone(), ..ai_page(content) };
+            import_with_report(&pdf_with_catalog(&[page], &[&form], "", None), &options).unwrap().document.artboards[0].rect
+        });
+        assert_eq!(drawn, grouped, "{content}");
+        drawn
     };
     let cut = artboard("q -5 -5 5000 5000 re W n 1 0 0 rg -40 -40 180 180 re f Q");
     assert_eq!((cut.width().round(), cut.height().round()), (145.0, 145.0));

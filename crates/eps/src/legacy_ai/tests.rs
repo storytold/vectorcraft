@@ -647,6 +647,7 @@ fn a_rotated_image_keeps_its_place() {
         }
     });
     let back = found.unwrap();
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(back.as_coeffs().iter().zip(xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
 }
 
@@ -1337,6 +1338,7 @@ fn a_lab_fill_reads_back_as_the_same_color_in_a_wide_gamut_working_space() {
     };
     for (got, w, what) in [(got, lab.to_rgb(), "Lab fill"), (avg, average, "freeform gradient's average")] {
         let g = got.to_rgb();
+        // test-lint: allow all-unguarded g and w are [f32; 3]
         assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {w:?}");
     }
 }
@@ -2231,6 +2233,17 @@ fn type_in_an_unavailable_font_names_that_font() {
         // The bundled fallback font is TrueType; the font that isn't available takes the file's encoding.
         assert_eq!(text.contains(&format!("\n[/_{name}/{name} 0 0 1 TZ\n")), name != drawn, "{family}: {text}");
     }
+}
+
+/// Accented Latin type in a font with a Chinese font's name that isn't installed is written in the
+/// file's encoding (`useDefault` 1), and reopens as the same characters, not as GBK.
+#[test]
+fn latin_type_in_an_unavailable_chinese_font_reopens_unchanged() {
+    let text = String::from_utf8(write(&typed_in("SimSun Unavailable Probe", "ÖÐÎÄ", |_| ())).bytes).unwrap();
+    assert!(text.contains("/_SimSunUnavailableProbe") && text.contains(" 0 0 1 TZ\n"), "{text}");
+    assert!(text.contains("(\\326\\320\\316\\304) Tx\n"), "{text}");
+    let back = crate::import(text.as_bytes()).unwrap().document;
+    assert_eq!(texts(&back).iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), ["ÖÐÎÄ"]);
 }
 
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
