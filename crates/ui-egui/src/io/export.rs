@@ -48,6 +48,7 @@ pub fn cancel_exports(app: &mut VectorcraftApp) -> Value {
     let n = app.background.cancel_exports();
     if n > 0 {
         app.status(EXPORT_CANCELLED);
+        app.background.export_cancel_line = Some(app.ui.status_sets);
     }
     json!({ "cancelled": n })
 }
@@ -79,7 +80,6 @@ fn export_with_crop(
     params: &Value,
     crop: impl FnOnce(&vectorcraft_engine::DocState, &str, bool) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
 ) -> Result<Value, String> {
-    forget_stopped_notes(app);
     let retry = app.saves.export_retry.take();
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
@@ -304,6 +304,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // before the edits that follow it, from the document it wrote.
     let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
     let failed = target.clone();
+    forget_stopped_notes(app);
     // The status bar's count before the export's own "Exporting…" line.
     let sets = app.ui.status_sets;
     // The step an action records once the files are written: the engine command with the options
@@ -590,7 +591,6 @@ pub(crate) fn write_output(
     preview: Option<&vectorcraft_engine::cmd::print::PreviewArtwork>,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    forget_stopped_notes(app);
     let params = if matches!(id, "document.export" | "document.exportSelection" | "document.exportForOffice") {
         fileio::with_black_output(&app.session, id, &params).map_err(|e| e.to_string())?
     } else {
@@ -622,6 +622,7 @@ pub(crate) fn write_output(
     let written_format = format.unwrap_or(ext).to_string();
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -658,7 +659,6 @@ pub(crate) fn write_output(
 /// out, asks first, for a given path and for one the save panel picked, and runs
 /// `file.export.pdf` again on OK.
 pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, String> {
-    forget_stopped_notes(app);
     let retry = app.saves.export_retry.take();
     let before = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     if let Some(path) = params.get("path").and_then(Value::as_str)
@@ -682,6 +682,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let bytes = take_output(&mut v)?;
     let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -1196,10 +1197,10 @@ pub(crate) fn stop_after_meshes(app: &mut VectorcraftApp, status: String, mut no
 }
 
 /// Shows that an export was cancelled, as [`stop_after_meshes`] does with `notes`, while the bar has
-/// the Cancel's own line or the export's `started` line, set after the count was `sets`. A line set
-/// since by something else stays, with its notes.
+/// the Cancel's own line, the line of another export it reached, or this export's `started` line, set
+/// after the count was `sets`. A line set since by something else stays, with its notes.
 fn show_cancelled(app: &mut VectorcraftApp, sets: u64, started: &str, notes: Vec<String>) {
-    if app.ui.status == EXPORT_CANCELLED || background::status_unchanged(app, sets, started) {
+    if app.background.export_cancel_line == Some(app.ui.status_sets) || background::status_unchanged(app, sets, started) {
         stop_after_meshes(app, EXPORT_CANCELLED.into(), notes);
     }
 }
