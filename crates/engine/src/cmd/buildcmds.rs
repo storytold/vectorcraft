@@ -50,7 +50,7 @@ use trace::{
 };
 
 /// Name of an Image Trace group.
-pub const TRACE_NAME: &str = "Image Trace";
+pub use vectorcraft_doc::TRACE_NAME;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

@@ -517,6 +517,8 @@ impl<'a> Reader<'a> {
                     self.blend_record = Some((len as usize, vec![]));
                 } else if name == crate::import::ai::envelope::PLUGIN {
                     self.end_envelope();
+                } else if name == super::trace::PLUGIN {
+                    self.end_trace();
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -1082,7 +1084,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        look.name = object.name.clone().or(look.name.take());
+        look.name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);

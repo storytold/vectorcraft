@@ -9139,6 +9139,7 @@ dependencies = [
  "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]
