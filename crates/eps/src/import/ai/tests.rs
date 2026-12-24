@@ -5934,8 +5934,8 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
-/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding, so
-/// a re-encoded font with a longer name is still the font it was made from, with its own encoding.
+/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
+/// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]
 fn legacy_font_names_are_read_up_to_256_bytes() {
     let (new, old) = (format!("_{}", "n".repeat(1000)), "x".repeat(1000));
@@ -5951,6 +5951,23 @@ fn legacy_font_names_are_read_up_to_256_bytes() {
             assert_eq!((texts[0].plain_text().as_str(), &texts[0].runs[0].style.font_family), ("é", &family));
         }
     }
+}
+
+/// Two re-encoded fonts whose names differ only past the 256 bytes read of a font's name keep an
+/// encoding and an original font each.
+#[test]
+fn re_encoded_fonts_with_long_names_alike_keep_their_own_encodings() {
+    let names = ["a", "b"].map(|end| format!("_{}{end}", "n".repeat(300)));
+    let [a, b] = &names;
+    let setup = format!(
+        "%AI3_BeginEncoding: {a} Courier\n[ 65/eacute\n/{a}/Courier 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n\
+         %AI3_BeginEncoding: {b} Orig\n[ 65/ntilde\n/{b}/Orig 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n"
+    );
+    let art: String = names.iter().map(|n| point_type("", "A").replace("_Helvetica", n)).collect();
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    let got: Vec<_> = texts.iter().map(|t| (t.plain_text(), t.runs[0].style.font_family.clone())).collect();
+    assert_eq!(got, [("é".to_string(), "Courier".to_string()), ("ñ".to_string(), "Orig".to_string())]);
 }
 
 /// The reader does not use the pairs of a `TZ` whose font names aren't the last two operands, or
