@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -29,7 +30,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "styling",
         ty: "string",
         default: "\"presentation\"",
-        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes)",
+        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes, with the fill, stroke, opacity and display also as attributes)",
     },
     FormatOption {
         name: "outlineText",
@@ -103,7 +104,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "embedFonts",
         ty: "boolean",
         default: "false",
-        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses",
+        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding, or when a font used from a document's own Fonts folder can only be embedded whole and its file is outside the automation read roots); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses",
     },
     FormatOption {
         name: "variableData",
@@ -159,7 +160,8 @@ pub(super) fn plan(doc: &Document, p: &Value) -> Result<(ExportOptions, Vec<Opti
     }
     let picks: Map<String, Value> = ARTBOARD_PARAMS.iter().chain(["useArtboards"].iter()).filter_map(|k| m.remove_entry(*k)).collect();
     let boards = Boards::deserialize(Value::Object(picks)).map_err(|e| format!("SVG options: {e}"))?;
-    let opts = ExportOptions::deserialize(Value::Object(m)).map_err(|e| format!("SVG options: {e}"))?;
+    let mut opts = ExportOptions::deserialize(Value::Object(m)).map_err(|e| format!("SVG options: {e}"))?;
+    opts.may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(crate::cmd::fontfiles::may_copy));
     opts.check().map_err(|e| format!("SVG options: {e}"))?;
     let n = doc.artboards.len();
     if n == 0 || boards.use_artboards == Some(false) {
@@ -206,17 +208,39 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
 /// effects included ([`super::export_art_bounds`]), and with `hidden` the hidden art the file keeps,
-/// measured as if it were shown. Type is measured in the document's own composite fonts, as the
-/// writer draws it. `None` when there is no such art.
+/// measured as if it were shown. The hidden members of compound shapes and Pathfinder effects do not
+/// count: the file holds the results, which are made without them. Type is measured in the
+/// document's own composite fonts, as the writer draws it. `None` when there is no such art.
 pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom::Rect> {
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let page = super::export_art_bounds(doc, "svg");
     let is_hidden = |n: &Node| !n.visible;
-    if hidden && doc.any_node(is_hidden) {
-        let mut shown = doc.clone();
-        shown.edit_nodes_where(is_hidden, |n| n.visible = true);
-        return super::export_art_bounds(&shown, "svg");
+    if !hidden || !doc.any_node(is_hidden) {
+        return page;
     }
-    super::export_art_bounds(doc, "svg")
+    let mut shown = doc.clone();
+    let mut clips = HashSet::new();
+    shown.edit_nodes_where(crate::cmd::pathops::cuts_members, |n| drop_hidden_members(n, &mut clips));
+    shown.edit_nodes_where(|n| is_hidden(n) && !clips.contains(&n.id), |n| n.visible = true);
+    craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"))
+}
+
+/// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
+/// layer keeps a hidden clipping path, its first member, so that no other member clips in its place.
+/// The ids of those clipping paths go to `clips`: they stay hidden, as the operation leaves them out.
+fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
+    let mut clip_path = n.clips();
+    let Some(children) = n.children_mut() else { return };
+    children.retain(|c| {
+        let clips_others = std::mem::take(&mut clip_path);
+        if clips_others && !c.visible {
+            clips.insert(c.id);
+        }
+        clips_others || c.visible
+    });
+    for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })) {
+        drop_hidden_members(Arc::make_mut(c), clips);
+    }
 }
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
@@ -235,6 +259,7 @@ fn encode_flattening(
     base: LinkBase<'_>,
     flatten: impl Fn(&Document, bool) -> Option<Document>,
 ) -> Result<Encoded, String> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
@@ -251,6 +276,8 @@ fn encode_flattening(
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let art = filled.without_template_sublayers();
+    // The art draws no fill in an open path when Document Setup says so; the editing data keeps it.
+    let art = art.with_open_fills_hidden();
     let doc = &*art;
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
     let regions: Option<Vec<craft_geom::Rect>> =
@@ -317,7 +344,8 @@ fn encode_flattening(
             crate::cmd::fonts::substitution_warning(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
         })
         .flatten();
-    let doc = flat.as_ref().unwrap_or(doc);
+    let source = doc;
+    let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
     let observe = |source: &Document, key: &str, image: vectorcraft_svg::ImageSource<'_>| match image {
@@ -330,10 +358,17 @@ fn encode_flattening(
         }
     };
     let observer = links.then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
+    // SVG Tiny leaves out the raster effects that are not images by now, so its page has no room for them.
+    let unfiltered = (!filters && boards.contains(&None)).then(|| {
+        let mut d = doc.clone();
+        d.edit_nodes_where(|n| !crate::cmd::rasterfx::raster_fx(n).is_empty(), |n| crate::cmd::rasterfx::strip_raster(n, false));
+        d
+    });
+    let measured = unfiltered.as_ref().unwrap_or(doc);
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
-        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(doc, opts.hidden_layers)) } else { None };
+        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
         let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
@@ -362,7 +397,32 @@ fn encode_flattening(
             enc.warnings.push(warning);
         }
     }
+    let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
+    enc.warnings.extend(uncut.map(str::to_owned));
     Ok(enc)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `doc` over `regions` that an SVG with options `opts` writes ([`warning_art`]). Preparing the
+/// effects makes the dots of the whole document: other artboards, hidden objects and unused symbols
+/// too. An empty region list means the whole document. SVG Tiny 1.2 has no masks, but the images and
+/// halftones that preparation makes hold the masked art inside their objects.
+fn written_strokes_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, before: u64) -> Option<&'static str> {
+    use vectorcraft_render::effects::stroke::without_lobe_fallback;
+
+    crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    let written = |over: &Document| {
+        if opts.profile == vectorcraft_svg::Profile::Tiny12 {
+            art_written_as(over, |art| crate::cmd::links::svg_tiny_source_art(art, opts.hidden_layers))
+        } else {
+            warning_art(over, &[], opts)
+        }
+    };
+    // Placed files are drawn again to look at their art, which reports nothing of its own.
+    let artwork =
+        without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| written(&super::export::raster_art_over_any(doc, regions))));
+    // The hidden objects still in that art are the ones the file keeps.
+    super::export::uncut_strokes_warning_over(&artwork, &[], super::export::HiddenArtwork::Included, before)
 }
 
 #[cfg(test)]
@@ -664,13 +724,16 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 /// sources that reach `regions` only through raster padding are checked by
 /// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
-    use std::sync::Arc;
-
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
-    let mut artwork = over.with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
-    let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
-    artwork.layers = written.nodes.into_iter().map(Arc::new).collect();
+    art_written_as(&over, |art| crate::cmd::links::svg_written_art(art, opts.hidden_layers, tiny))
+}
+
+/// `doc` with its placed files mounted, holding only the art and resources that `written` returns.
+fn art_written_as(doc: &Document, written: impl FnOnce(&Document) -> crate::cmd::clipboard::Clipboard) -> Document {
+    let mut artwork = doc.with_placed_art().into_owned();
+    let written = written(&artwork);
+    artwork.layers = written.nodes.into_iter().map(std::sync::Arc::new).collect();
     artwork.symbols = written.symbols;
     artwork.patterns = written.patterns;
     artwork.graph_designs = written.graph_designs;

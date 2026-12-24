@@ -646,6 +646,24 @@ fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
     }
 }
 
+/// The bounds with brush art of a filled open path leave out the shadow of its fill while Don't Fill
+/// Open Paths is on, and hold it while it is off.
+#[test]
+fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
+    for (on, right) in [(false, 150.0), (true, 60.0)] {
+        let mut d = nib_doc();
+        d.setup.dont_fill_open_paths = on;
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let fill = line.appearance.fill_mut().unwrap();
+        fill.paint = Paint::solid(Color::BLACK);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let b = crate::drawn_bounds_with_brush_art(&d, &line).unwrap();
+        assert!((b.x0 - 40.0).abs() < 0.5, "setting on: {on}, the brush art starts at x 40: {b:?}");
+        assert!(if on { (b.x1 - right).abs() < 0.5 } else { b.x1 >= right }, "setting on: {on}, the right edge: {b:?}");
+    }
+}
+
 /// A clipping path with a brush and no paint in symbol art draws its brush art only in the dynamic
 /// instance whose override paints its stroke.
 #[test]
@@ -687,6 +705,24 @@ fn output_bounds_hold_brush_art_of_inline_type() {
     let plain = art_bounds(&d).unwrap();
     let b = output_bounds(&d).unwrap();
     assert!(b.x1 > plain.x1 && b.y0 < plain.y0, "the inline's brush art: {b:?}, plain: {plain:?}");
+}
+
+/// The nib in an inline graphic is measured at the size of the type alone: art drawn at twice its
+/// size in symbol space fills the same room in the type, with a nib half as wide.
+#[test]
+fn inline_brush_art_is_measured_without_the_natural_size_of_its_symbol() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 60.0), "", style.clone());
+    t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style)];
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let width = |d: &Document| fx::brush_art_bounds(&d.symbol_boxes(), &n).unwrap().width();
+    let as_drawn = width(&d);
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [40.0, 40.0] }));
+    let twice = width(&d);
+    assert!((0.4..0.6).contains(&(twice / as_drawn)), "{twice} beside {as_drawn}");
 }
 
 /// A 100 pt nib paints past the estimated stroke reach of a live repeat.
@@ -839,6 +875,56 @@ fn output_bounds_hold_the_brush_art_of_transparent_blend_keys_after_the_placemen
         let group = Node::group(d.alloc_id(), children);
         let b = output_bounds(&holding(d, group)).unwrap();
         assert!(b.y0 <= -9.5, "{what}: the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    }
+}
+
+/// Past the first 4,096 placements, a blend between painted keys counts the brush art of the step
+/// that draws one key's brush at a weight between the keys': a 34 pt step of a 1 pt brushed key and a
+/// plain 100 pt key paints a nib 34 times as wide as its key's. The brushed path can be a key or a
+/// member of a group key, and the blend can be inside a symbol or a hidden key of another blend.
+#[test]
+fn output_bounds_hold_the_brush_art_of_the_steps_of_painted_blend_keys_after_the_placement_budget() {
+    for what in ["path keys", "group keys", "a blend in a symbol", "a blend in a hidden key"] {
+        let (grouped, in_symbol, nested) = (what == "group keys", what == "a blend in a symbol", what == "a blend in a hidden key");
+        let mut d = wide_nib_doc();
+        let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+        let mut brushed = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0);
+        let mut plain = Node::path(d.alloc_id(), shapes::line(Point::new(150.0, 40.0), Point::new(150.0, 60.0)), look);
+        if grouped {
+            brushed = Node::group(d.alloc_id(), vec![Arc::new(brushed)]);
+            plain = Node::group(d.alloc_id(), vec![Arc::new(plain)]);
+        }
+        let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(2), ..Default::default() };
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(brushed), Arc::new(plain)], spec: Box::new(spec.clone()) });
+        if in_symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blend".into(), art: Arc::new(blend) });
+            let xf = craft_geom::Affine::IDENTITY;
+            blend = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf });
+        }
+        if nested {
+            // A group and a clipping group don't pair, so the outer blend's first step copies the
+            // hidden group, which shows its blend.
+            let mut hidden = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+            hidden.visible = false;
+            let look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(140.0, 40.0, 160.0, 60.0)), look);
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+            let keys = vec![Arc::new(hidden), Arc::new(clipped)];
+            blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        }
+        // The instances take the placement budget, and their brush art starts 9990 points down.
+        let xf = craft_geom::Affine::translate((0.0, 10000.0));
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+        let mut children = vec![instance; 4096];
+        children.push(Arc::new(blend));
+        let group = Node::group(d.alloc_id(), children);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.y0 <= -1650.0, "{what}: the step's 3400 pt nib paints 1700 pt above y 40: {b:?}");
     }
 }
 

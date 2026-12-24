@@ -20,8 +20,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -159,12 +161,18 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
@@ -261,8 +269,9 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: what a file that writes template layers draws.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
@@ -274,8 +283,25 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
 /// measures it.
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(art_bounds_as_held(doc), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the
+/// brush art and effects an export draws ([`output_bounds`]) when Clip to Artboard is off. The canvas,
+/// `slice.list` and Save for Web share it, so a slice has the same number and rectangle in each.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout_with(|| slice_reach(doc))
+}
+
+/// What the auto slices of [`slice_layout`] hold besides the art by its stroke widths. Strokes met
+/// while measuring count for no export warning: what is written may not show them.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| output_bounds(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
@@ -328,6 +354,8 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {
