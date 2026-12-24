@@ -103,6 +103,7 @@ pub fn poll(app: &mut VectorcraftApp) {
         Err(e) => ended_with_error(app, startup, e.to_string()),
     }
     startup_failures(app);
+    app.note_clipboard_import();
     app.sync_views();
     show_artboards(app, &boards);
 }
