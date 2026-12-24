@@ -150,7 +150,7 @@ pub use node::{
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
-pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
+pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;
 pub use placed_document::{PageBox, PlacedDocument};
 pub use profiles::ColorProfiles;

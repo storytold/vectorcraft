@@ -13,14 +13,19 @@ pub const OUTSIDE_CLIP_INEXACT: &str = "an outside stroke may cover its fill, or
 
 /// Most steps taken to tell whether a shape overlaps itself.
 const MAX_STEPS: usize = 1 << 24;
+/// The steps each straight edge of a contour takes before it is compared: about 100 bytes are held
+/// for one, so the edges of a shape take at most about 200 MB.
+const EDGE_STEPS: usize = 8;
 /// Smallest longer side a shape is united at (points).
 const UNITED_SIZE: f64 = 1000.0;
 /// How closely a contour is followed by straight edges to find where it meets another or itself, as
 /// a share of its longer side.
 const EDGE_TOL: f64 = 1e-4;
-/// The farthest those edges may lie from a contour of any size (points). Two curves that overlap at
-/// their edges by less than about twice this, too little to see, may be missed.
+/// The farthest those edges may lie from a contour of any size (points where it is drawn). Two curves
+/// that overlap at their edges by less than about twice this, too little to see, may be missed.
 const MAX_EDGE_TOL: f64 = 0.01;
+/// The closest a contour is followed, however large it is drawn, as a share of its longer side.
+const MIN_EDGE_TOL: f64 = 1e-9;
 /// How far apart two points of a contour may lie to be one, as a share of the distance its edges
 /// follow it at.
 const ROUNDING: f64 = 1e-5;
@@ -29,10 +34,10 @@ const MAX_CELLS: usize = 1024;
 
 /// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
 /// `rule`: the frame plus [`even_odd_shape`]. The flag is false when the clip may not be exact
-/// ([`OUTSIDE_CLIP_INEXACT`]).
-pub fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
+/// ([`OUTSIDE_CLIP_INEXACT`]). `stretch` is how many times as large as here the clip is drawn.
+pub fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect, stretch: f64) -> (BezPath, bool) {
     let mut outside = frame.to_path(0.1);
-    let (shape, exact) = even_odd_shape(shape, rule);
+    let (shape, exact) = even_odd_shape(shape, rule, stretch);
     outside.extend(shape.iter());
     (outside, exact)
 }
@@ -41,12 +46,12 @@ pub fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, b
 /// overlaps itself (a strikethrough over a letter, a five-pointed star drawn in one line), even-odd
 /// would leave the overlap out, so such a shape is united; any other is returned as it is. The flag
 /// is false when the union could not be made or verified; the path is then the unverified union, or
-/// without one the shape as it is.
-pub fn even_odd_shape(shape: &BezPath, rule: FillRule) -> (Cow<'_, BezPath>, bool) {
-    if rule != FillRule::NonZero || !overlaps_itself(shape, MAX_STEPS) {
+/// without one the shape as it is. `stretch` is how many times as large as here the path is drawn.
+pub fn even_odd_shape(shape: &BezPath, rule: FillRule, stretch: f64) -> (Cow<'_, BezPath>, bool) {
+    if rule != FillRule::NonZero || !overlaps_itself(shape, stretch, MAX_STEPS) {
         return (Cow::Borrowed(shape), true);
     }
-    match united(shape) {
+    match united(shape, stretch) {
         Some((path, verified)) => (Cow::Owned(path), verified),
         None => (Cow::Borrowed(shape), false),
     }
@@ -54,10 +59,10 @@ pub fn even_odd_shape(shape: &BezPath, rule: FillRule) -> (Cow<'_, BezPath>, boo
 
 /// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
 /// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
-/// object) is united enlarged.
-fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
+/// object) is united enlarged, and one drawn `stretch` times as large at that size or larger.
+fn united(shape: &BezPath, stretch: f64) -> Option<(BezPath, bool)> {
     let b = shape.bounding_box();
-    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
+    let scale = (UNITED_SIZE / b.width().max(b.height())).max(stretch).max(1.0);
     if !scale.is_finite() {
         return None;
     }
@@ -71,39 +76,55 @@ fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
 }
 
 /// One contour of a shape.
-struct Contour {
+pub(super) struct Contour {
     path: BezPath,
     /// Signed: the sign tells the direction the contour runs in.
     area: f64,
     bounds: Rect,
     /// The corners of the straight edges that follow it, each apart from the one before.
-    points: Vec<Point>,
+    pub(super) points: Vec<Point>,
 }
 
 impl Contour {
-    /// `contour` closed by a straight line, as a fill closes it.
-    fn new(mut contour: SubPath) -> Contour {
+    /// `contour` closed by a straight line, as a fill closes it, and followed as closely as its size
+    /// asks for when it is drawn `stretch` times as large. Each edge takes [`EDGE_STEPS`] off `left`;
+    /// `None` when too few are left.
+    pub(super) fn new(mut contour: SubPath, stretch: f64, left: &Cell<usize>) -> Option<Contour> {
         contour.closed = true;
         let path = PathData::new(vec![contour]).to_bezpath();
         let bounds = path.bounding_box();
         let size = bounds.width().max(bounds.height());
-        let tol = (EDGE_TOL * size).min(MAX_EDGE_TOL);
+        let tol = (EDGE_TOL * size).min(MAX_EDGE_TOL / stretch.max(1.0)).max(MIN_EDGE_TOL * size);
         let mut points: Vec<Point> = Vec::new();
         // A contour without a size covers nothing.
         if size > 0.0 && size.is_finite() {
-            kurbo::flatten(&path, tol, |el| {
-                if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
-                    points.push(p);
+            // One element at a time: a shape of many large curves stops before all of its edges are held.
+            for el in path.elements() {
+                let before = points.len();
+                match (*el, points.last().copied()) {
+                    (PathEl::MoveTo(p) | PathEl::LineTo(p), _) => points.push(p),
+                    (PathEl::QuadTo(..) | PathEl::CurveTo(..), Some(from)) => kurbo::flatten([PathEl::MoveTo(from), *el], tol, |line| {
+                        if let PathEl::LineTo(p) = line {
+                            points.push(p);
+                        }
+                    }),
+                    _ => {}
                 }
-            });
-            // A curve can end a rounding error away from the point it closes at.
-            let same = |a: Point, b: Point| a.distance(b) <= ROUNDING * tol;
+                if !take(left, EDGE_STEPS * (points.len() - before)) {
+                    return None;
+                }
+            }
+            // A curve can end a rounding error away from the point it closes at. That grows with how
+            // far from the origin the contour lies.
+            let far = bounds.x0.abs().max(bounds.x1.abs()).max(bounds.y0.abs()).max(bounds.y1.abs());
+            let rounding = (ROUNDING * tol).max(8.0 * f64::EPSILON * far);
+            let same = |a: Point, b: Point| a.distance(b) <= rounding;
             points.dedup_by(|b, a| same(*a, *b));
             if points.len() > 1 && points.first().zip(points.last()).is_some_and(|(a, b)| same(*a, *b)) {
                 points.pop();
             }
         }
-        Contour { area: path.area(), bounds, points, path }
+        Some(Contour { area: path.area(), bounds, points, path })
     }
 
     /// May this contour and `other` cover a place twice? Those that run against each other, as a
@@ -129,11 +150,12 @@ struct Edge {
 
 /// Does `shape` cover a place twice: does a contour meet itself, or one that runs in the same
 /// direction, or lie inside such a one? A contour meets itself where it crosses, and where it comes
-/// back to one of its points, as a loop that begins and ends at an anchor does. Past `max_steps`
-/// steps of the search the shape is taken to overlap.
-pub(super) fn overlaps_itself(shape: &BezPath, max_steps: usize) -> bool {
+/// back to one of its points, as a loop that begins and ends at an anchor does. The shape is drawn
+/// `stretch` times as large as here. Past `max_steps` steps of the search it is taken to overlap.
+pub(super) fn overlaps_itself(shape: &BezPath, stretch: f64, max_steps: usize) -> bool {
     let left = Cell::new(max_steps);
-    let contours: Vec<Contour> = PathData::from_bezpath(shape).subpaths.into_iter().map(Contour::new).collect();
+    let contours = PathData::from_bezpath(shape).subpaths.into_iter().map(|c| Contour::new(c, stretch, &left));
+    let Some(contours) = contours.collect::<Option<Vec<Contour>>>() else { return true };
     let edges: Vec<Edge> = contours
         .iter()
         .enumerate()

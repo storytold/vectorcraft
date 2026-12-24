@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use vectorcraft_doc::image_quad::max_stretch;
+
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
@@ -318,6 +320,8 @@ impl Writer<'_> {
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let around = self.around_stretch;
+        self.around_stretch *= max_stretch(m);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The tile takes no part in a knockout group around the object.
@@ -341,6 +345,7 @@ impl Writer<'_> {
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
+        self.around_stretch = around;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -596,7 +601,8 @@ impl Writer<'_> {
             }
             StrokeAlign::Outside if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
-                let (shape, exact) = stroke::even_odd_shape(shape, rule);
+                let stretch = self.around_stretch * max_stretch(self.xf);
+                let (shape, exact) = stroke::even_odd_shape(shape, rule, stretch);
                 if !exact {
                     self.warn(stroke::OUTSIDE_CLIP_INEXACT);
                 }

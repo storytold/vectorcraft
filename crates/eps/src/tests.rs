@@ -9,6 +9,9 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, Ima
 
 use crate::*;
 
+mod nested_patterns;
+mod scaled_patterns;
+
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
 fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -720,6 +723,28 @@ fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide(
     assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
 }
 
+/// A fill or stroke whose pattern is missing is mid-gray on a composite page and is left out of a
+/// plate, where gray is the plate's own ink. The art around it is drawn on both.
+#[test]
+fn a_missing_pattern_puts_no_ink_on_a_plate() {
+    let missing = || Paint::Pattern { pattern: "gone".into(), xf: Affine::IDENTITY };
+    for (fill, stroke) in [(missing(), Paint::None), (Paint::None, missing())] {
+        let d = doc_with(|d| {
+            let below = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Paint::solid(Color::rgb(0.25, 0.25, 0.25)), Paint::None, 0.0);
+            vec![below, path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        for plate in [false, true] {
+            let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+            assert!(out.body.contains("0.25 0.25 0.25 rg"), "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("0.5 g\n"), !plate, "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("rectfill"), !plate, "{plate}: {}", out.body);
+            let left_out = out.warnings.iter().any(|w| w == crate::scene::MISSING_PATTERN_OFF_PLATE);
+            let gray = out.warnings.iter().any(|w| w.contains("mid-grey"));
+            assert_eq!((left_out, gray), (plate, !plate), "{:?}", out.warnings);
+        }
+    }
+}
+
 /// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
 /// tiles, not as a stroke.
 #[test]
@@ -732,6 +757,118 @@ fn a_pattern_stroke_is_written_as_its_filled_outline() {
     let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
     assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
     assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
+}
+
+/// A pattern fill or stroke that needs more tiles than a fill places is written in its art's color,
+/// with a warning, instead of as nothing; one the limit allows keeps its tiles without a warning.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let page = |scale: f64, stroked: bool| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(scale) };
+            let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).run();
+        (out.body, out.warnings)
+    };
+    for stroked in [false, true] {
+        let (body, warnings) = page(1e-3, stroked);
+        assert!(body.contains("0 0 1 rg") && body.contains("rectfill"), "{stroked}: {body}");
+        assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+        let (body, warnings) = page(1.0, stroked);
+        assert!(body.contains("0 0 1 rg") && !body.contains("rectfill"), "{stroked}: {body}");
+        assert!(!warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+    }
+}
+
+/// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
+/// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
+/// and art that paints nothing leaves both blank.
+#[test]
+fn a_pattern_of_too_many_tiles_inks_a_plate_only_with_its_own_color() {
+    let run = |art: Node, overprint: bool, plate: bool| {
+        let mut d = doc_with(|_| vec![]);
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(art)]) };
+        d.patterns.push(def);
+        let mut n = red_rect(&mut d);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        fill.overprint = overprint;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+        (out.body.contains("rectfill"), out.warnings.iter().any(|w| w.contains("more tiles")))
+    };
+    let square = |paint: Paint| {
+        let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(vectorcraft_doc::NodeId(900), r, Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let symbol = || Node::new(vectorcraft_doc::NodeId(900), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    assert_eq!(run(symbol(), false, false), (true, true));
+    assert_eq!(run(symbol(), false, true), (false, true));
+    let ink = || square(Paint::solid(Color::gray(0.25)));
+    assert_eq!(run(ink(), true, true), (true, true));
+    let white = || square(Paint::solid(Color::WHITE));
+    assert_eq!(run(white(), true, true), (false, true));
+    assert_eq!(run(white(), false, true), (true, true), "white that knocks out is drawn");
+    let brushed = || {
+        let mut n = square(Paint::None);
+        let stroke =
+            vectorcraft_doc::StrokeLayer { brush: Some("Missing".into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::gray(0.25)), 1.0) };
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(run(brushed(), false, true), (true, true), "a stroke whose brush the document lacks is a plain line");
+    for plate in [false, true] {
+        assert_eq!(run(square(Paint::None), false, plate), (false, false));
+    }
+}
+
+/// The color that stands in for a pattern overprints when the art it comes from does, though the
+/// pattern fill itself does not.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_overprints_as_its_art_does() {
+    for overprint in [false, true] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        dot.appearance.fill_mut().unwrap().overprint = overprint;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        let (on, filled) = (line_at(&body, |l| l == "true op"), line_at(&body, |l| l.ends_with("rectfill")));
+        assert!(filled.is_some(), "{body}");
+        assert_eq!(on.is_some_and(|on| on < filled.unwrap()), overprint, "{body}");
+    }
+}
+
+/// The color that stands in for a pattern is written opaque, with the warning, where the art it
+/// comes from is see-through or blends.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_warns_of_its_arts_transparency() {
+    use vectorcraft_doc::color::BlendMode;
+    for (opacity, blend, warned) in [(1.0, BlendMode::Normal, false), (0.5, BlendMode::Normal, true), (1.0, BlendMode::Multiply, true)] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+        let fill = dot.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = (opacity, blend);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let (eps, ai) = (export(&d, &opts(&d), None, None).unwrap(), export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap());
+        for (name, warnings) in [("EPS", eps.warnings), ("legacy", ai.warnings)] {
+            assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{name}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("written opaque")), warned, "{name}: {warnings:?}");
+        }
+    }
 }
 
 #[test]

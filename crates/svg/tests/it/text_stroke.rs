@@ -167,6 +167,54 @@ fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
     }
 }
 
+/// The clip outside parts too thin to unite at their own size is exact in SVG Tiny when a pattern or
+/// the type's transform enlarges them.
+#[test]
+fn a_tiny_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
+    use craft_geom::{Rect, shapes};
+    let inexact = |d: &Document, outline_text: bool| {
+        let opts = ExportOptions { profile: Profile::Tiny12, outline_text, artboard: Some(0), ..Default::default() };
+        let out = vectorcraft_svg::export_full(d, &opts, None);
+        assert!(out.svg.contains("clip-rule=\"evenodd\""), "a clip outside the shape");
+        out.warnings.iter().any(|w| w == vectorcraft_doc::stroke_geometry::OUTSIDE_CLIP_INEXACT)
+    };
+    for (scale, want) in [(1.0, true), (100.0, false)] {
+        // Bars that cross in the middle of a 100 pt tile.
+        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let art = Node::path(vectorcraft_doc::NodeId(0), cross, look);
+        let mut d = Document::new(80.0, 80.0);
+        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+        tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.patterns.push(tile);
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+        let fill = vectorcraft_doc::Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), fill);
+        d.insert(d.default_layer(), 0, square).unwrap();
+        assert_eq!(inexact(&d, false), want, "a tile drawn {scale} times as large");
+    }
+    for (scale, want) in [(1.0, true), (200.0, false)] {
+        // A strikethrough 0.0005 pt thick crosses two letters 100 pt apart.
+        let style = CharStyle {
+            size: 0.01,
+            tracking: 1e7,
+            strikethrough: true,
+            stroke: Paint::solid(Color::BLACK),
+            stroke_width: 0.001,
+            stroke_align: StrokeAlign::Outside,
+            ..Default::default()
+        };
+        let mut t = TextObject::point(Point::new(60.0, 150.0), "II", style);
+        t.xf *= Affine::scale(scale);
+        let d = text_doc(t, vec![]);
+        for outline_text in [false, true] {
+            assert_eq!(inexact(&d, outline_text), want, "type drawn {scale} times as large, outlined: {outline_text}");
+        }
+    }
+}
+
 /// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type is
 /// drawn around it there, and leaves its fill clear.
 #[test]

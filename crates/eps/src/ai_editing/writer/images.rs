@@ -479,10 +479,11 @@ impl Writer<'_> {
     /// art (outside a pattern's tile in it), a matrix in the canvas's space turned y up about art
     /// space's origin there, as an instance's matrix in it is. In a pattern's tile it is in the
     /// canvas's space turned y up about art space's origin as well, reached from the tile's own y-down
-    /// space ([`Self::tile_grad_space`]), as the reader takes it.
+    /// space ([`Self::tile_grad_space`], followed by the placement of the tiles of patterns nested in
+    /// it), as the reader takes it.
     fn raster(&mut self, s: &Samples, xf: Affine) {
         let space = if !self.defining.is_empty() {
-            self.tile_grad_space
+            self.grad_space
         } else if self.in_symbol {
             self.instance_space
         } else {

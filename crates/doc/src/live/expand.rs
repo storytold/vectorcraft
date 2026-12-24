@@ -26,7 +26,8 @@ impl<'a> DepthOutliner<'a> {
 }
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
-/// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
+/// `region` (see [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for
+/// a fill that needs too many tiles, which stays a pattern fill.
 pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
@@ -74,6 +75,9 @@ pub struct Hooks<'a> {
     pub mark_repeater_copies: bool,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// How finely distorted images are cut (`None`: [`crate::image_quad::Density::PAGE`]), for art
+    /// that is drawn larger or smaller than it is.
+    pub density: Option<crate::image_quad::Density>,
 }
 
 impl Hooks<'_> {
@@ -554,7 +558,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
+/// without a pattern fill that `tiles` gives tiles for.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
@@ -766,7 +770,8 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         }
         NodeKind::Intertwine { children } => crate::intertwine::expand_budgeted(children, hooks.reserve),
         NodeKind::Image(_) if n.is_distorted_image() => {
-            crate::image_quad::distorted_art_budgeted(n, crate::image_quad::Density::PAGE, hooks.reserve).into_iter().collect()
+            let density = hooks.density.unwrap_or(crate::image_quad::Density::PAGE);
+            crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
     }
@@ -1016,6 +1021,17 @@ std::thread_local! {
 /// whether the art is complete.
 pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
+}
+
+/// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
+pub fn generation_left() -> Option<usize> {
+    GENERATED_LEFT.get()
+}
+
+/// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
+/// again. Every use must be followed by at most one more evaluation of that art.
+pub fn restore_generation(left: Option<usize>) {
+    GENERATED_LEFT.set(left);
 }
 
 std::thread_local! {

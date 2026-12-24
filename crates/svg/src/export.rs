@@ -201,6 +201,7 @@ fn write(
         observe_image,
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
+        around_stretch: 1.0,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
@@ -458,6 +459,9 @@ struct Writer<'a> {
     instance_xf: Affine,
     /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
+    /// How much the patterns and the groups of scaled type around the current art enlarge it, which
+    /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
+    around_stretch: f64,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// What each symbol's instances can share, by name, appearance and applicable depth.
