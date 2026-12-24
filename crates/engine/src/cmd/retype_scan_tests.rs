@@ -246,8 +246,33 @@ fn bad_params_are_errors() {
     assert!(s.execute("type.retypeScan", &json!({})).is_err(), "nothing to scan");
 }
 
-/// Light lettering on a dark ground: a scan of the whole image takes the ground for ink, and an
-/// area is read at a threshold of its own.
+/// White lettering on black is read as `type.retype` reads it, and an area of it too.
+#[test]
+fn a_scan_of_a_whole_image_reads_light_lettering() {
+    let mut s = session();
+    let dark = lettering(&mut s);
+    let whole = scan(&mut s, &[dark.0], json!({"installed": false}));
+    let png = {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(img) = &d.node(dark).unwrap().kind else { panic!("an image") };
+        let r = vectorcraft_trace::Raster::decode_to_fit(&d.image_blob(img).unwrap().bytes).unwrap();
+        vectorcraft_trace::Raster::from_fn(r.width, r.height, |x, y| {
+            let v = 255 - r.pixel(x, y)[0];
+            [v, v, v, 255]
+        })
+        .encode_png()
+    };
+    s.execute("file.place", &json!({"name": "light.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    let id = s.doc().unwrap().selection.objects[0];
+    let light = scan(&mut s, &[id.0], json!({"installed": false}));
+    assert_eq!(light["shapes"], json!(9), "Mini, jig and 42: {light}");
+    assert_eq!(firsts(&light), firsts(&whole), "the words of the dark lettering");
+    let bounds = image_bounds(&s, id);
+    assert_eq!(scan_area(&mut s, id, bounds)["shapes"], json!(9));
+}
+
+/// Light gray lettering on a dark gray ground: a scan of the whole image takes the ground for ink,
+/// since both tones are below its threshold, and an area is read at a threshold of its own.
 #[test]
 fn an_area_of_an_image_reads_light_lettering_on_a_dark_ground() {
     let mut s = session();
