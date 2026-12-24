@@ -949,6 +949,22 @@ fn an_inserted_repeat_release_step_holds_the_select_only_the_shapes_setting() {
     }
 }
 
+/// An inserted Convert to Artboards step holds `offset` as Convert to Artboards Offset sets it at insertion, and plays
+/// with it whatever the preference is at playback.
+#[test]
+fn an_inserted_convert_to_artboards_step_holds_the_offset_setting() {
+    let (mut app, _, _) = app_with_two_rectangles();
+    clear_steps(&mut app, 0, 0);
+    app.run("prefs.set", json!({"key": "convertToArtboardsOffset", "value": 9})).unwrap();
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "artboard.convertToArtboards"})).unwrap();
+    assert_eq!(steps(&app, 0, 0), [("artboard.convertToArtboards".to_string(), json!({"offset": 9.0}))]);
+    app.run("prefs.set", json!({"key": "convertToArtboardsOffset", "value": 0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    play(&mut app, 0, 0).unwrap();
+    let board = app.session.active().unwrap().doc.artboards.last().unwrap().rect;
+    assert_eq!((board.width(), board.height()), (218.0, 118.0));
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]
