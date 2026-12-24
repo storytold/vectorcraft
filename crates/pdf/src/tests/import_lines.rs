@@ -516,10 +516,11 @@ fn lines_filled_with_a_tiling_pattern_stay_lines() {
         "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
         "1 0 0 rg 0 0 5 5 re f",
     );
-    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (H) Tj 0 -12 Td (H) Tj ET";
+    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HHH) Tj 0 -12 Td (HHH) Tj ET";
     let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
     let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
-    assert_eq!(plain(&t), ["H", "H"]);
+    // The pattern's cell, read for each glyph, doesn't end the line.
+    assert_eq!(plain(&t), ["HHH", "HHH"]);
     assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
 }
 

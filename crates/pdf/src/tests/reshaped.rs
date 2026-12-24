@@ -504,6 +504,11 @@ fn opaque_glyphs_opened_as_outlines_are_knocked_out_by_see_through_ones_of_their
 /// `clip`, and the page's font. The form's box is smaller than the page. Object
 /// `first_extra(1) + 5` is a soft mask's form, dark on the left.
 fn knockout_form(state: &str, clip: &str, ops: impl Fn(&dyn Fn(char) -> String) -> String) -> Document {
+    open(&knockout_form_page(state, clip, ops)).document
+}
+
+/// The file of [`knockout_form`].
+fn knockout_form_page(state: &str, clip: &str, ops: impl Fn(&dyn Fn(char) -> String) -> String) -> Vec<u8> {
     let font = TestFont::matra();
     FontDb::global().add_font(font.program.clone());
     let id = |c| format!("<{:04X}>", font.glyph(c).0);
@@ -521,7 +526,7 @@ fn knockout_form(state: &str, clip: &str, ops: impl Fn(&dyn Fn(char) -> String) 
         "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>",
         "0.2 g 0 0 50 200 re f 0.9 g 50 0 250 200 re f",
     );
-    open(&page_with(|_| "ET /X0 Do BT".to_string(), &format!("/XObject << /X0 {} 0 R >>", n + 4), &[form, mask], None)).document
+    page_with(|_| "ET /X0 Do BT".to_string(), &format!("/XObject << /X0 {} 0 R >>", n + 4), &[form, mask], None)
 }
 
 /// How many pixels of `d` are blue drawn on white at the opacity that leaves `rest` of the red and
@@ -558,6 +563,62 @@ fn outlined_glyphs_filled_and_stroked_in_a_knockout_group_replace_the_art_below_
     let d = knockout_form(&mask, "", ops);
     assert_eq!((outlines(&d), masked_outlines(&d)), (2, 2));
     assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 3)]);
+}
+
+/// How many objects `d` holds, the art of its soft masks included.
+fn objects_with_masks(d: &Document) -> usize {
+    let mut n = 0;
+    d.walk(|node| n += 1 + node.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()));
+    n
+}
+
+/// Masked fills and strokes that become elements of the file's knockout group each take a copy of the
+/// mask's art, as long as the import's objects have room for all the copies. One object short of that,
+/// the group of the two keeps its one mask, and nothing is left out.
+#[test]
+fn the_mask_copies_of_glyph_outlines_in_a_knockout_group_stay_within_the_objects() {
+    let ops = |id: &dyn Fn(char) -> String| format!("0 1 0 rg 0 0 1 RG 4 w 2 Tr [{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    let state = format!("/ca 0.5 /CA 0.25 /SMask << /S /Luminosity /G {} 0 R >>", first_extra(1) + 5);
+    let bytes = knockout_form_page(&state, "", ops);
+    let within = |limit: usize| {
+        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() });
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        r.unwrap()
+    };
+    // The box and the mask's two rectangles take three objects.
+    let enough = (4..100).find(|&limit| masked_outlines(&within(limit).document) == 2).expect("room for a mask on each");
+    let d = within(enough).document;
+    assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![(BlendMode::Normal, false, 3)]));
+    assert!(objects_with_masks(&d) <= enough, "{} objects within {enough}", objects_with_masks(&d));
+    let short = within(enough - 1);
+    assert_eq!((outlines(&short.document), masked_outlines(&short.document)), (2, 0));
+    assert_eq!(knockout_groups(&short.document), [(BlendMode::Normal, false, 2), (BlendMode::Normal, true, 2)]);
+    assert!(!short.warnings.iter().any(|w| w.contains("left out")), "{:?}", short.warnings);
+}
+
+/// See-through glyphs filled or stroked with a tiling pattern, whose cell is read for each glyph, are
+/// one element as those in a plain color are: the fills share a path, and the strokes of an operator go
+/// in the group of the glyphs it filled. With text knockout off each fill and stroke stays apart.
+#[test]
+fn outlined_translucent_glyphs_painted_with_a_tiling_pattern_are_one_element() {
+    let cell = stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 0 1 rg 0 0 10 10 re f");
+    let filled = ("/Pattern cs /P0 scn", 1, vec![], 3);
+    let stroked = ("1 0 0 rg /Pattern CS /P0 SCN 4 w 2 Tr", 2, vec![(BlendMode::Normal, false, 2)], 6);
+    for (set, paths, groups, apart) in [filled, stroked] {
+        let ops = |id: &dyn Fn(char) -> String| format!("ET {set} /G gs {BEGIN} [{} 300 {}{}] TJ", id(KA), id(KA), id(SIGN_I));
+        let page = |tk: &str| {
+            let extra = format!("/Pattern << /P0 {} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.5 {tk} >> >>", first_extra(1) + 4);
+            page_with(ops, &extra, std::slice::from_ref(&cell), None)
+        };
+        for d in both_ways(&page("")) {
+            assert_eq!(texts(&d), [""; 0], "{set}");
+            assert_eq!((outlines(&d), knockout_groups(&d)), (paths, groups.clone()), "{set}");
+        }
+        for d in both_ways(&page("/TK false")) {
+            assert_eq!((outlines(&d), knockout_groups(&d)), (apart, vec![]), "{set}");
+        }
+    }
 }
 
 /// The knockout group of a text object counts as an object of the import, as its paths do. Without

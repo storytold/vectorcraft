@@ -1110,13 +1110,43 @@ impl<'p> Builder<'p> {
         }
         let composites = self.composites(g.opacity);
         if self.glyphs.continues(&g) || self.glyphs.same_object(&g) {
-            self.glyphs.join(g, composites);
+            self.join_glyphs(g, composites);
         } else if let Some(at) = self.glyphs.filled(&g).filter(|_| composites) {
             self.glyphs.merge_from(at);
+            self.join_glyphs(g, composites);
+        } else {
+            self.write_glyphs();
+            self.start_glyphs(g, false);
+        }
+    }
+
+    /// Glyph `g`, of a `line` of type or not, starts an element of the glyphs kept as outlines. Those
+    /// kept so far are written first when there is no room for it with them ([`KeptGlyphs::has_room`]),
+    /// and it is left out once the import's objects are spent.
+    fn start_glyphs(&mut self, g: GlyphRun, line: bool) {
+        if !self.glyphs.has_room(&g, true, self.objects_left) {
+            self.write_glyphs();
+        }
+        if self.objects_left == 0 {
+            self.warn(TOO_MANY_OBJECTS);
+            return;
+        }
+        self.glyphs.start(g, line);
+    }
+
+    /// Glyph `g` goes into the last element of the glyphs kept as outlines ([`KeptGlyphs::join`]), or
+    /// starts one ([`Self::start_glyphs`]) when there is no room for it with them.
+    fn join_glyphs(&mut self, g: GlyphRun, composites: bool) {
+        let Some(line) = self.glyphs.elements.last().map(|e| e.line) else {
+            self.start_glyphs(g, true);
+            return;
+        };
+        let apart = !self.glyphs.shares_path(&g, composites);
+        if self.glyphs.has_room(&g, apart, self.objects_left) {
             self.glyphs.join(g, composites);
         } else {
             self.write_glyphs();
-            self.glyphs.start(g, false);
+            self.start_glyphs(g, line);
         }
     }
 
@@ -1134,12 +1164,12 @@ impl<'p> Builder<'p> {
             let composites = self.composites(g.opacity);
             if !std::mem::replace(&mut started, true) {
                 let Some(at) = self.glyphs.filled(&g).filter(|_| composites) else {
-                    self.glyphs.start(g, true);
+                    self.start_glyphs(g, true);
                     continue;
                 };
                 self.glyphs.merge_from(at);
             }
-            self.glyphs.join(g, composites);
+            self.join_glyphs(g, composites);
         }
         self.warn(note);
     }
@@ -1243,7 +1273,8 @@ impl<'p> Builder<'p> {
     }
 
     /// Read a soft mask, pattern cell or type 3 glyph (`read`) on its own: its art, in the
-    /// coordinates `page` has. `None` when nested too deeply.
+    /// coordinates `page` has. `None` when nested too deeply. The open type and the glyphs kept as
+    /// outlines go on after it: a cell is read for the paint of each glyph drawn in its pattern.
     pub(super) fn nested(
         &mut self,
         page: Rect,
@@ -1255,7 +1286,8 @@ impl<'p> Builder<'p> {
             return None;
         }
         let outer_type3 = self.type3_run.take();
-        self.flush();
+        let open_type = self.take_type();
+        self.flush_masked();
         let saved = Saved {
             stack: std::mem::replace(&mut self.stack, vec![Frame::new(FrameKind::Root)]),
             root_groups: std::mem::take(&mut self.root_groups),
@@ -1268,6 +1300,7 @@ impl<'p> Builder<'p> {
         self.nested += 1;
         read(self);
         let art = self.close_frames();
+        self.give_back_type(open_type);
         self.nested -= 1;
         self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
@@ -2120,4 +2153,127 @@ fn children_overprint(children: &[Arc<Node>]) -> bool {
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
                 || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::entry::TEST_MAX_KEPT_LENGTH;
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
+    /// path elements of glyph outlines kept.
+    fn with_builder<T>(objects: usize, length: usize, f: impl FnOnce(&mut Builder<'_>) -> T) -> T {
+        let file = pdf_with(&[PdfPage::new(100.0, 100.0, "")], &[], None);
+        let pdf = craft::pdf::syntax::Pdf::new(Arc::new(file)).unwrap();
+        let mut b = Builder::new(1, Colors::new(&pdf, vec![]), TextAs::Outlines, false);
+        b.begin_page(Scan::default());
+        b.objects_left = objects;
+        let old = TEST_MAX_KEPT_LENGTH.replace(length);
+        let out = f(&mut b);
+        TEST_MAX_KEPT_LENGTH.set(old);
+        out
+    }
+
+    /// The half-opaque square glyph number `i`, apart from the others and of their text object, in
+    /// red or blue, filled or stroked.
+    fn glyph(i: u32, red: bool, stroke: bool) -> GlyphRun {
+        let x = f64::from(i) * 20.0;
+        GlyphRun {
+            path: Rect::new(x, 0.0, x + 10.0, 10.0).to_path(0.1),
+            paint: Paint::solid(if red { Color::rgb(1.0, 0.0, 0.0) } else { Color::rgb(0.0, 0.0, 1.0) }),
+            opacity: 0.5,
+            stroke: stroke.then(StrokeProps::default),
+            scale: 1.0,
+            overprint: false,
+            text: GlyphText { object: Some(0), fill_stroke: true, ..GlyphText::default() },
+        }
+    }
+
+    /// How many paths each element kept holds, how many objects are written, and whether the import
+    /// says it left some out.
+    fn state(b: &Builder<'_>) -> (Vec<usize>, usize, bool) {
+        let kept = b.glyphs.elements.iter().map(|e| e.runs.len()).collect();
+        (kept, b.stack.first().map_or(0, |f| f.children.len()), b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS))
+    }
+
+    /// The paths of glyphs kept are at most the import's objects left. The glyph past them, which
+    /// needs a path of its own, has those kept written, and it and all after it are left out.
+    #[test]
+    fn the_paths_of_glyphs_kept_stay_within_the_objects_left() {
+        with_builder(4, usize::MAX, |b| {
+            for i in 0..4 {
+                b.outline_glyph(glyph(i, i % 2 == 0, false));
+            }
+            assert_eq!(state(b), (vec![4], 0, false), "as many paths as objects");
+            b.outline_glyph(glyph(4, false, false));
+            assert_eq!(state(b), (vec![4], 0, false), "drawn as the last: in its path");
+            for i in 5..20 {
+                b.outline_glyph(glyph(i, i % 2 == 1, false));
+                assert_eq!(state(b), (vec![], 4, true), "glyph {i}");
+            }
+        });
+        // Lines of type, an element each.
+        with_builder(4, usize::MAX, |b| {
+            for i in 0..4 {
+                b.outline_line(vec![glyph(i, true, false)], RESHAPED_TEXT_NOTE);
+            }
+            assert_eq!(state(b), (vec![1; 4], 0, false));
+            for i in 4..20 {
+                b.outline_line(vec![glyph(i, true, false), glyph(i, false, false)], RESHAPED_TEXT_NOTE);
+                assert_eq!(state(b), (vec![], 4, true), "line {i}");
+            }
+        });
+    }
+
+    /// The strokes of an operator make one element of the lines it filled, whose paths still count: the
+    /// path of the strokes needs an object too.
+    #[test]
+    fn the_strokes_of_glyphs_kept_count_with_the_lines_they_join() {
+        let filled_and_stroked = |objects: usize| {
+            with_builder(objects, usize::MAX, |b| {
+                for stroke in [false, true] {
+                    for i in 0..3 {
+                        b.outline_line(vec![glyph(i, true, stroke)], RESHAPED_TEXT_NOTE);
+                    }
+                }
+                state(b)
+            })
+        };
+        assert_eq!(filled_and_stroked(4), (vec![4], 0, false), "the fills of three lines, and the strokes");
+        assert_eq!(filled_and_stroked(3), (vec![], 3, true));
+    }
+
+    /// Glyphs kept go on after a nested reading, which has only the objects their paths leave.
+    #[test]
+    fn a_nested_reading_leaves_the_glyphs_kept_their_objects() {
+        with_builder(4, usize::MAX, |b| {
+            let alternate = |b: &mut Builder<'_>, glyphs: std::ops::Range<u32>| glyphs.for_each(|i| b.outline_glyph(glyph(i, i % 2 == 0, false)));
+            alternate(b, 0..3);
+            let art = b.nested(Rect::ZERO, BlendMode::Normal, None, |b| alternate(b, 0..5)).unwrap();
+            assert_eq!(art.len(), 1);
+            assert_eq!(state(b), (vec![3], 0, true));
+            b.flush();
+            assert_eq!(state(b), (vec![], 3, true));
+        });
+    }
+
+    /// Glyphs drawn alike share a path only up to the length of outlines kept: past it they go on in
+    /// another one, and none is left out.
+    #[test]
+    fn the_outlines_of_glyphs_kept_stay_within_their_length() {
+        let one = glyph(0, true, false).path.elements().len();
+        let drawn = |length: usize, glyphs: u32| {
+            with_builder(100, length, |b| {
+                for i in 0..glyphs {
+                    b.outline_glyph(glyph(i, true, false));
+                }
+                state(b)
+            })
+        };
+        assert_eq!(drawn(3 * one, 3), (vec![1], 0, false));
+        assert_eq!(drawn(3 * one, 4), (vec![1], 1, false));
+        assert_eq!(drawn(3 * one - 1, 3), (vec![1], 1, false));
+        assert_eq!(drawn(1, 2), (vec![1], 1, false), "a glyph longer than that alone");
+    }
 }

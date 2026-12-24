@@ -67,6 +67,27 @@ pub(super) fn max_objects() -> usize {
     TEST_MAX_OBJECTS.with(std::cell::Cell::get)
 }
 
+/// The longest the outlines of the glyphs kept until they are written are together, in path elements
+/// (about 230 MB): past it they are written, and the glyphs after them are kept anew. A glyph of
+/// type has about 30, so this is some 140,000 glyphs with nothing else drawn between them.
+const MAX_KEPT_LENGTH: usize = 1 << 22;
+
+/// [`MAX_KEPT_LENGTH`], lowered by tests that need glyphs past it.
+#[cfg(not(test))]
+pub(super) fn max_kept_length() -> usize {
+    MAX_KEPT_LENGTH
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_MAX_KEPT_LENGTH: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_KEPT_LENGTH) };
+}
+
+#[cfg(test)]
+pub(super) fn max_kept_length() -> usize {
+    TEST_MAX_KEPT_LENGTH.with(std::cell::Cell::get)
+}
+
 /// The step name an import of more than one page reports through
 /// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`, before the visibility scan,
 /// before each remaining page, and after the last page.

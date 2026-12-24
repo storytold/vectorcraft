@@ -1,4 +1,5 @@
 use super::cid::{CidText, FontInfo};
+use super::entry::max_kept_length;
 use super::{
     Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
     LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
@@ -124,9 +125,27 @@ pub(super) struct KeptGlyphs {
     stroked: usize,
     /// Type was drawn since the last glyph.
     closed: bool,
+    /// How many paths the elements hold.
+    paths: usize,
+    /// How long the outlines of all the glyphs are, in path elements.
+    length: usize,
 }
 
 impl KeptGlyphs {
+    /// Can `g` be kept too, in the last path or (`apart`) in one of its own? The paths are at most
+    /// `objects`, what is left of the import's objects, as each comes in as one. The outlines, and
+    /// so the glyphs, are at most [`max_kept_length`] long, but for a first glyph longer than that.
+    pub(super) fn has_room(&self, g: &GlyphRun, apart: bool, objects: usize) -> bool {
+        (!apart || self.paths < objects) && (self.length == 0 || self.length.saturating_add(g.path.elements().len()) <= max_kept_length())
+    }
+
+    /// Does [`Self::join`] put `g` in the last path?
+    pub(super) fn shares_path(&self, g: &GlyphRun, composites: bool) -> bool {
+        self.elements
+            .last()
+            .is_some_and(|e| e.runs.last().is_some_and(|r| r.draws_as(g)) && (!composites || e.turns == (kurbo::Shape::area(&g.path) > 0.0)))
+    }
+
     /// Glyph `g` starts an element, of a `line` of type or not.
     pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
         self.elements.push(TextElement { id: self.started, runs: vec![], turns: false, line });
@@ -139,17 +158,22 @@ impl KeptGlyphs {
     /// would have a hole where they overlap.
     pub(super) fn join(&mut self, g: GlyphRun, composites: bool) {
         let at = self.elements.len().saturating_sub(1);
+        let shares = self.shares_path(&g, composites);
         let Some(e) = self.elements.last_mut() else { return };
         self.closed = false;
+        self.length = self.length.saturating_add(g.path.elements().len());
         if g.stroke.is_none() {
             self.fills.insert(outline_key(&g.path), e.id);
         } else {
             self.stroked = at;
         }
-        let before = std::mem::replace(&mut e.turns, kurbo::Shape::area(&g.path) > 0.0);
+        e.turns = kurbo::Shape::area(&g.path) > 0.0;
         match e.runs.last_mut() {
-            Some(r) if r.draws_as(&g) && (before == e.turns || !composites) => r.path.extend(g.path.iter()),
-            _ => e.runs.push(g),
+            Some(r) if shares => r.path.extend(g.path.iter()),
+            _ => {
+                self.paths += 1;
+                e.runs.push(g);
+            }
         }
     }
 
@@ -254,6 +278,42 @@ pub(super) type PatternReadings = (u32, Vec<(Vec<Paint>, String)>);
 pub(super) struct Type3Run {
     pub(super) nodes: Vec<Arc<Node>>,
     pub(super) group: Option<usize>,
+}
+
+/// The type and the glyphs kept as outlines that are still open ([`Builder::take_type`]).
+pub(super) struct OpenType {
+    glyphs: KeptGlyphs,
+    text: Option<TextLine>,
+    text_glyphs: Vec<GlyphRun>,
+    parked: Vec<(TextLine, Vec<GlyphRun>)>,
+    held: Vec<HeldStroke>,
+    lost: Option<crate::import_text::LostFills>,
+    /// How many of the import's objects are set aside for the paths of `glyphs`.
+    objects: usize,
+}
+
+impl Builder<'_> {
+    /// Take the open type aside, with none open in its place ([`Self::give_back_type`]). What is drawn
+    /// until then has only the objects that the paths of the glyphs kept leave.
+    pub(super) fn take_type(&mut self) -> OpenType {
+        let objects = self.glyphs.paths.min(self.objects_left);
+        self.objects_left -= objects;
+        OpenType {
+            objects,
+            glyphs: std::mem::take(&mut self.glyphs),
+            text: self.text.take(),
+            text_glyphs: std::mem::take(&mut self.text_glyphs),
+            parked: std::mem::take(&mut self.parked),
+            held: std::mem::take(&mut self.held),
+            lost: self.lost.take(),
+        }
+    }
+
+    /// Go on with the type `t` taken aside ([`Self::take_type`]).
+    pub(super) fn give_back_type(&mut self, t: OpenType) {
+        self.objects_left += t.objects;
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost) = (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost);
+    }
 }
 
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
