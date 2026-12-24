@@ -4,13 +4,15 @@
 //! `Document.getPageItemFromUuid`, as <https://ai-scripting.docsforadobe.dev/jsobjref/Document/>
 //! lists it.
 //!
-//! Assigning the value a member reads runs no command and does not throw. `uuid` cannot be assigned.
+//! Assigning the value a member reads runs no command and does not throw, except as the
+//! `artworkKnockout` rule below says. `uuid` cannot be assigned.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - `artworkKnockout` is the Transparency panel's Knockout Group. It takes
 //!   `KnockoutState.ENABLED`, `DISABLED` and `INHERITED`. On a graph's series group whose graph
-//!   keeps another state for it, the state the group has is a change, as with `opacity` and
-//!   `blendingMode`.
+//!   keeps another Knockout Group state, opacity, blend mode, isolated blending or knockout shape
+//!   for it than the group has, the state the group has is a change, as with `opacity` and
+//!   `blendingMode`: it replaces what the graph keeps with what the group has.
 //! - `isIsolated` is true for the object that isolation mode is on. Assigning `true` isolates the
 //!   object as `object.isolate` does, and `false` leaves isolation mode as `object.exitIsolation`
 //!   does. Neither is an edit of the object, and both change the selection as those commands do.
@@ -25,6 +27,7 @@
 //! - `uuid` is the object's id in its document, the `id` that commands take, as decimal text.
 //!   `getPageItemFromUuid` throws `Not found` for text that is no page item's `uuid` there,
 //!   except the `uuid` a tracing had before the same run traced it again, which gives the tracing.
+//!   After an undo, a new object can get the id, and so the `uuid`, of an object that was undone.
 //! - `wrapped` is whether the object is a wrap object (Object › Text Wrap), and `wrapOffset` and
 //!   `wrapInside` are its Offset and Invert Wrap. An object that is not a wrap object reads the
 //!   options that Make gives, 6 and `false`, and assigning another value makes it a wrap object
@@ -57,7 +60,8 @@ fn knockout(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `artworkKnockout = KnockoutState.<STATE>`: the object's Knockout Group state. A series group of a
-/// graph that keeps another state for the group takes the state it has as a change.
+/// graph that keeps another state or other transparency for the group takes the state it has as a
+/// change.
 fn set_knockout(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let state = match arg(a, 1) {

@@ -2,7 +2,7 @@
 //! `Document.getPageItemFromUuid`.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Knockout, Node, TextWrap};
+use vectorcraft_doc::{Knockout, Node, SeriesPaint, TextWrap};
 
 use crate::*;
 
@@ -96,6 +96,37 @@ fn artwork_knockout_of_a_series_group_replaces_the_state_the_graph_keeps() {
     assert_eq!(undo_steps(&s), steps + 1, "the graph takes the state");
     assert_eq!(log(&mut s, &source), vec![json!("KnockoutState.ENABLED")]);
     assert_eq!(undo_steps(&s), steps + 1, "the graph keeps the state already");
+}
+
+/// A file's graph can keep an opacity above 100% for a series group, which reads as 100%. Assigning
+/// the Knockout Group state the group has replaces what the graph keeps, so it is refused in a hidden
+/// or locked layer and adds one undo step elsewhere.
+#[test]
+fn artwork_knockout_of_a_series_group_replaces_an_opacity_the_graph_keeps() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let graph = id_of(&s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap());
+    let group = node(&s, graph).children().unwrap().iter().find(|c| c.extras().series_index == Some(0)).unwrap().id;
+    let st = s.doc_mut().unwrap();
+    let spec = std::sync::Arc::make_mut(&mut st.doc).node_mut(graph).unwrap().extras_if_any().unwrap().graph.as_deref_mut().unwrap();
+    spec.series_paints = vec![SeriesPaint { group_opacity: Some(2.0), ..SeriesPaint::default() }];
+    let kept = |s: &Session| node(s, graph).extras().graph.as_deref().unwrap().series_paints[0].group_opacity;
+    let item = format!("var g = app.activeDocument.getPageItemFromUuid('{}');", group.0);
+    let source = format!("{item} g.artworkKnockout = g.artworkKnockout; vc.log([g.artworkKnockout, g.opacity]);");
+    for (on, off) in closed_layer(&s) {
+        s.execute("object.setProps", &on).unwrap();
+        let steps = undo_steps(&s);
+        let e = failure(&mut s, &source);
+        assert!(e.contains("Cannot edit"), "{on}: {e}");
+        assert_eq!((kept(&s), undo_steps(&s)), (Some(2.0), steps), "{on}");
+        s.execute("object.setProps", &off).unwrap();
+    }
+    let steps = undo_steps(&s);
+    for run in ["the graph takes the opacity the group has", "the graph keeps that opacity already"] {
+        assert_eq!(log(&mut s, &source), vec![json!(["KnockoutState.INHERITED", 100])], "{run}");
+        assert_eq!((kept(&s), undo_steps(&s)), (None, steps + 1), "{run}");
+    }
 }
 
 #[test]
