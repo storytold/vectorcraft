@@ -425,13 +425,13 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Ink Contour",
-            vec![F(fill("#d9e2df")), S(stroke("#26323b", 1.0))],
-            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 24.0, "lightIntensity": 8.0}))],
+            vec![F(fill("#d9e2df")), S(stroke("#26323b", 2.0))],
+            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 0.0, "lightIntensity": 0.0}))],
         ),
         style(
             "Wet Ink",
-            vec![F(fill("#637b85"))],
-            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 20.0}))],
+            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
+            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
         ),
         style(
             "Fine Pen",
