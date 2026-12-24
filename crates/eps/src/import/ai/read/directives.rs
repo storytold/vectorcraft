@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use super::super::brush;
 use super::art::{four, sane, two};
 use super::containers::{depth, drop_commented_copies};
-use super::ops::{Dictionaries, show_members};
+use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use crate::import::ai::envelope::show_members;
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 

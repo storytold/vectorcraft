@@ -10,7 +10,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::VariedStroke;
+use crate::import::ai::envelope::{VariedStroke, show_members};
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -949,8 +949,8 @@ impl<'a> Reader<'a> {
         // widths between its points are VectorCraft's own, takes one of the same checks, where the
         // comparison is fine enough to show its widths ([`varied_stroke`]). An object other than type
         // whose Transform makes copies is checked the same way, within
-        // [`crate::import::ai::CopyChecks`]: its dashes are compared with it, and one with such widths
-        // takes a check of each kind ([`take_checks`]).
+        // [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind for its
+        // one comparison.
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
@@ -964,9 +964,10 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if copied(object, &ap) || centered || aligns_dashes(&ap) => {
+            Some(ap) if centered || aligns_dashes(&ap) || makes_copies(object, &ap) => {
                 let varied = if centered { varied_stroke(object, &ap) } else { None };
-                let checked = varied.is_some() == centered && take_checks(object, &ap, centered, &mut self.dash_checks, &mut self.copy_checks);
+                let checked = varied.is_some() == centered
+                    && take_checks(object, &ap, centered || aligns_dashes(&ap), &mut self.dash_checks, &mut self.copy_checks);
                 let alike = checked && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
@@ -1470,42 +1471,40 @@ fn look_alike(
     }
     match crate::import::ai::transform_copies(appearance) {
         0 => crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent),
-        copies => crate::import::ai::envelope::copied_alike(&live, &plain, varied, copies, layer, shared),
+        copies => crate::import::ai::envelope::copied_alike(&live, &plain, copies, varied, layer, shared),
     }
 }
 
-/// Does `appearance` stroke with dashes aligned to corners and path ends?
-fn aligns_dashes(appearance: &Appearance) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
-}
-
-/// Is `object` one other than type to which a Transform of `appearance` adds copies?
-fn copied(object: &Node, appearance: &Appearance) -> bool {
+/// Is `object` with `appearance` an object other than type whose Transform makes copies?
+fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
     slot_of(object.name.as_deref()).is_none() && crate::import::ai::transform_copies(appearance) > 0
 }
 
-/// Take what checking `object` with `appearance` against its drawn look needs: one of `dash_checks`
-/// for a stroke with one centered width array (`centered`) or, on an object that isn't [`copied`],
-/// with dashes aligned to corners, and what the copies need of `copy_checks`. Returns whether all of
-/// it was left; when it wasn't, nothing is taken.
+/// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
+/// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
+/// and one of `copy_checks` when its Transform makes copies. Returns whether they were left; when
+/// they weren't, none is taken.
 fn take_checks(
     object: &Node,
     appearance: &Appearance,
-    centered: bool,
+    stroked: bool,
     dash_checks: &mut usize,
     copy_checks: &mut crate::import::ai::CopyChecks,
 ) -> bool {
-    let copied = copied(object, appearance);
-    let stroke = centered || !copied;
-    if (stroke && *dash_checks == 0) || (copied && !copy_checks.take(object, appearance)) {
+    if stroked && *dash_checks == 0 || makes_copies(object, appearance) && !copy_checks.take(object, appearance) {
         return false;
     }
-    if stroke {
+    if stroked {
         *dash_checks -= 1;
         #[cfg(test)]
         crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
     }
     true
+}
+
+/// Does `appearance` stroke with dashes aligned to corners and path ends?
+fn aligns_dashes(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
 }
 
 /// Does style `st` on `object`, other than type, have a stroke with one centered width array, and
@@ -1556,15 +1555,6 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<VariedStroke>
     };
     let scale = crate::import::native::compare::compare_scale(stroke.with.visual_bounds()?);
     stroke.shows_at(scale).then_some(stroke)
-}
-
-/// Show every object in container `n`, at any depth.
-pub(super) fn show_members(n: &mut Node) {
-    for c in n.children_mut().into_iter().flatten() {
-        let c = Arc::make_mut(c);
-        c.visible = true;
-        show_members(c);
-    }
 }
 
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
