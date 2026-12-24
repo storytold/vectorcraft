@@ -14348,8 +14348,11 @@ fills: closing the path or turning the setting off shows them again. These rules
   change; a placed document follows the setting of its own file. A symbol instance in a compound shape or such a group
   shows its symbol's art without the fills.
 - An open path left with nothing to paint stays in the files that can hold it. SVG, PDF, EPS, `.ai` and CMX files have it
-  as a path with no fill and no stroke. DXF, DWG and HP-GL files draw it as thin black lines. EMF, WMF and PICT files
-  leave it out, with a warning. Pixel formats and paper show nothing for it.
+  as a path with no fill and no stroke. PDF and EPS have no unpainted objects, so those files hold the path as two clips
+  to it with nothing drawn in them: VectorCraft reads them back as the path, and other apps may not. DXF, DWG and HP-GL
+  files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
+  nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
+  stroke of its own, which PDF and EPS files leave out.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
   setting. The other files hold the art as drawn, without them.
 - The Shape Builder and the Eraser take a filled open path as a line. The pieces the Eraser leaves stay open and keep the

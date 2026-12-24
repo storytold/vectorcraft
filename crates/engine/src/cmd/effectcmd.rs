@@ -1438,7 +1438,7 @@ fn bakes(e: &Effect) -> bool {
 /// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
 fn can_close(e: &Effect) -> bool {
     // Crop Marks adds art around the path.
-    bakes(e) && !open_fills::keeps_subpaths(&e.id) && e.id != effects::CROP_MARKS
+    bakes(e) && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
 }
 
 /// [`can_close`], without the effects that leave a path of open subpaths open: they only open closed

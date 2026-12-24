@@ -452,8 +452,13 @@ fn holds_open(n: &Node) -> bool {
     }
 }
 
+/// Is `item` a fill that paints only closed subpaths ([`CLOSED_PARTS`])?
+pub fn fills_only_closed(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.id == CLOSED_PARTS))
+}
+
 fn fills_closed_parts(ap: &Appearance) -> bool {
-    ap.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.id == CLOSED_PARTS)))
+    ap.items.iter().any(fills_only_closed)
 }
 
 fn part_effect(id: &str) -> Effect {
@@ -469,8 +474,8 @@ fn close_parts(ap: &mut Appearance) {
     }
 }
 
-/// Does the geometry effect `id` leave each open subpath open and each closed one closed?
-pub fn keeps_subpaths(id: &str) -> bool {
+/// Does the geometry effect `id` leave open subpaths open and closed ones closed?
+pub fn keeps_ends(id: &str) -> bool {
     id.starts_with("distort.")
         || id.starts_with("warp.")
         || is_part_effect(id)
@@ -490,7 +495,7 @@ pub fn keeps_subpaths(id: &str) -> bool {
 /// Does the geometry effect `id` leave each open subpath open, as one or as several (Dashes to
 /// Geometry, Split at Anchors)? It can open a closed one.
 pub fn keeps_open(id: &str) -> bool {
-    keeps_subpaths(id) || matches!(id, "addon.path.dashes" | "addon.path.split")
+    keeps_ends(id) || matches!(id, "addon.path.dashes" | "addon.path.split")
 }
 
 /// Is `n` a path or compound path of open subpaths alone with a fill that would paint them?
@@ -516,7 +521,7 @@ pub fn has_closed_part(n: &Node) -> bool {
 
 /// Is `item` a fill that goes by the closed subpaths of `n`, which has none?
 pub fn fills_nothing(n: &Node, item: &AppearanceItem) -> bool {
-    matches!(item, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.visible && e.id == CLOSED_PARTS)) && !has_closed_part(n)
+    fills_only_closed(item) && !has_closed_part(n)
 }
 
 /// Move the effects of the object itself that reshape it, from the first that can close an open
@@ -525,7 +530,7 @@ pub fn fills_nothing(n: &Node, item: &AppearanceItem) -> bool {
 /// the subpaths as the object has them. Returns the effects moved.
 fn take_closing_effects(ap: &mut Appearance) -> Vec<Effect> {
     let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id);
-    let Some(first) = ap.effects.iter().position(|e| reshapes(e) && !keeps_subpaths(&e.id)) else { return vec![] };
+    let Some(first) = ap.effects.iter().position(|e| reshapes(e) && !keeps_ends(&e.id)) else { return vec![] };
     let (own, rest): (Vec<Effect>, Vec<Effect>) = ap.effects.split_off(first).into_iter().partition(reshapes);
     ap.effects.extend(rest);
     for i in &mut ap.items {
