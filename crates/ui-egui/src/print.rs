@@ -257,10 +257,12 @@ const MAX_PAPER_LABEL: usize = 128;
 /// The smallest and largest paper side the print settings take (`media: custom`), in points.
 const PAPER_SIDE: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
-/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt.
+/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt. Saved sizes have their own room, so
+/// a driver's long list leaves none out.
 fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
-    if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
+    let full = papers.iter().filter(|p| p.saved == paper.saved).count() >= MAX_PAPERS;
+    if fits && !full && papers.iter().all(|p| p.key != paper.key) {
         papers.push(Paper { label: paper.label.chars().take(MAX_PAPER_LABEL).collect(), ..paper });
     }
 }

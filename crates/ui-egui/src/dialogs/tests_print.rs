@@ -1014,6 +1014,16 @@ fn a_saved_size_removed_in_macos_becomes_custom_not_another_of_its_size() {
 }
 
 #[test]
+fn a_driver_with_a_full_list_leaves_saved_sizes_their_room() {
+    let ppd: String = (0..450).map(|i| format!("*PaperDimension P{i}: \"{} 243\"\n", 100 + i)).collect();
+    let mut papers = crate::print::ppd_papers(&ppd);
+    assert_eq!(papers.len(), 400);
+    crate::print::add_saved_papers(&mut papers, (0..450).map(|i| (format!("Jar {i}"), 144.5, 72.0)));
+    assert_eq!(papers.iter().filter(|p| p.saved).count(), 400);
+    assert_eq!(papers[400].label, "Jar 0");
+}
+
+#[test]
 fn a_windows_form_named_like_a_custom_size_is_no_saved_size() {
     let papers = crate::print::windows_papers("300\tCustom.8\t850\t1100\n301\tCustom.8\t827\t1169\n");
     assert_eq!(papers.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["Custom.8\t850x1100", "Custom.8\t827x1169"]);
