@@ -700,6 +700,20 @@ fn convert_to_cmyk_leaves_a_masked_image_as_it_is() {
     }
 }
 
+/// Convert to CMY recolors the mask's colors with the image: black becomes the lighter mix of the
+/// three inks, and the mask, which hides nothing, stays with the CMYK image.
+#[test]
+fn convert_to_cmy_recolors_the_key_color_with_the_image() {
+    let (mut s, id) = open(&png(on_color([255, 255, 255])));
+    s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#000000", "tolerance": 0, "softness": 0})).unwrap();
+    s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    let d = doc(&s);
+    let (key, mask) = (image_of(d, id).key, mask_of(d, id).unwrap());
+    assert!(d.images[&key].is_cmyk());
+    assert_ne!(mask.colors, [[0, 0, 0]], "the key color is recolored");
+    assert_eq!((mask.from, mask.key), (key.clone(), key), "the mask hides nothing");
+}
+
 /// The key color is a color of the image's file, so it is recolored through the profile the file
 /// embeds, as the image's pixels are.
 #[test]

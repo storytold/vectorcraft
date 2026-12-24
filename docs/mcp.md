@@ -26351,8 +26351,8 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   its own as well. They are used only when the
   mask is made again for new pixels or the command is run again, and can then match other pixels than before the
   recolor: choose the colors again when they do. An image with hidden pixels stays RGB when the new colors are CMYK,
-  because a CMYK image can't be masked. A mask on a CMYK image, which hides nothing, is made again when a recolor or
-  Crop Image makes the image RGB.
+  because a CMYK image can't be masked, and Convert to CMY and Convert to CMYK leave such an image as it is. A mask
+  on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB.
 - Crop Image and a recolor make the mask again from its settings, which can hide other pixels, in two cases: when the
   saved masked pixels are missing or can't be read, and when the image's file has an EXIF orientation, because earlier
   versions turned the pixels of such a mask.

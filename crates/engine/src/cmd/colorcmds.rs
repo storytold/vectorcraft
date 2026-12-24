@@ -539,7 +539,7 @@ impl<'a> Recolor<'a> {
     }
 
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
-    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which would show them again.
+    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which can't be masked.
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
@@ -576,9 +576,10 @@ impl<'a> Recolor<'a> {
     }
 
     /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). An
-    /// image that isn't stored as CMYK shows its new inks in RGB.
+    /// image that isn't stored as CMYK shows its new inks in RGB. A pass with `ink_images` converts
+    /// whole images there ([`InkImages::convert`]), and only the key colors of color masks here.
     fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> Option<ImageBlob> {
-        let f = self.ink_images.map_or(self.f, |i| i.pixel);
+        let f = self.ink_images.map_or(self.f, |images| images.pixel);
         if let Some(remake) = self.remake {
             remake(blob)
         } else if self.gray_images {
