@@ -85,7 +85,8 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in, with any stroke lobe fallback.
+/// was last drawn in, with any stroke lobe fallback. Or one with raster effects after those
+/// Transform effects: the node, its [`effects::placed_image_group`] and no maps.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
 /// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
@@ -240,9 +241,12 @@ pub struct Renderer {
     /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
     /// identity like `fx_geom` ([`FxStage`]).
     fx_stages: PtrMap<usize, FxStage>,
-    /// While one of several placements of a path's Rasterize image is drawn: the first cache slot
-    /// of that placement's rasters and where the image is kept for all of them ([`fx::Kept`]).
-    fx_placement: Option<(usize, std::rc::Rc<fx::Kept>)>,
+    /// While one of several placements of a path's Rasterize image is drawn: where the image is
+    /// kept for all of them ([`fx::Kept`]).
+    fx_placement: Option<std::rc::Rc<fx::Kept>>,
+    /// While a placement of a path's Rasterize image is drawn: which one it is, counted through
+    /// the placements it is inside of, so that each keeps its rasters in its own cache slots.
+    fx_place: usize,
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,

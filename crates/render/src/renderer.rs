@@ -135,6 +135,7 @@ impl Renderer {
             fx_geom: PtrMap::default(),
             fx_stages: PtrMap::default(),
             fx_placement: None,
+            fx_place: 0,
             stamp: 0,
             alpha: 1.0,
             band: None,

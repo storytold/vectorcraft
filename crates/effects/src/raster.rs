@@ -7,7 +7,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, Point, Rect, Vec2};
 
 use crate::drawn::BrushArt;
 use crate::merged_params;
@@ -727,41 +727,198 @@ fn transform_step(e: &Effect) -> Option<Affine> {
 /// place is drawn, and exported as an image object, on its own.
 const MAX_IMAGE_PLACES: usize = 1001;
 
-/// The Transform effects of `effects` that move the image of its last visible Rasterize effect
-/// instead of the art it is made from: the indices of the visible Transform effects listed after
-/// it that move or copy the art, when from the first visible Transform effect after it on every
-/// visible effect is a Transform effect that does not move at random, and together they ask for no
-/// more than [`MAX_IMAGE_PLACES`]. Effects apply in the order they are listed, so the image is made
-/// of the art before those Transform effects and moves with them, its pixel grid and room around the
-/// art included; each copy, and each copy of a copy, carries the same image ([`stage_maps`]). `None`
-/// when there is no such Transform effect, when the effects after the Rasterize effect hold anything
-/// else from there on, or when their copies pass that limit.
-pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
-    let r = effects.iter().rposition(|e| e.visible && e.id == RASTERIZE)?;
-    let first = r + 1 + effects.get(r + 1..)?.iter().position(|e| e.visible && e.id == "distort.transform")?;
-    let mut at = vec![];
-    let mut places = 1usize;
-    for (i, e) in effects.iter().enumerate().skip(first).filter(|(_, e)| e.visible) {
+/// Most times the image of a Rasterize effect is drawn for the Transform and raster effects after
+/// it: once in each of its places ([`MAX_IMAGE_PLACES`]) for the art, and once more for each raster
+/// effect listed after a run of those Transform effects, which paints around all the places
+/// ([`placed_image_end`]). A later run draws all of that again. Also the most times the images of
+/// earlier Rasterize effects are drawn again for the raster effects after a later one.
+const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
+
+/// What a visible effect listed after a Rasterize effect does to its image ([`last_image_run`]).
+enum ImageStep {
+    /// A Transform effect that moves or copies the image, and how many places it makes of one.
+    Move(usize),
+    /// A Transform effect that moves at random: the image does not follow it.
+    Random,
+    /// A raster effect, which paints around the image.
+    Paint,
+    /// A Rasterize effect, which makes one image of all it takes, and paints around it as the other
+    /// raster effects do.
+    Image,
+    /// An effect that reshapes or replaces the art the image is made of.
+    Other,
+}
+
+/// How often the image of a Rasterize effect is drawn for the effects after it.
+struct ImageDraws {
+    /// The places the Transform effects put it in.
+    places: usize,
+    /// Its draws for the runs of Transform effects.
+    draws: usize,
+    /// How often the raster effects between those runs have the image made.
+    made: usize,
+    /// The raster effects after the last of those runs.
+    paints: usize,
+    /// Whether a Transform effect puts it anywhere.
+    moved: bool,
+    /// Draws of the images of earlier Rasterize effects each time this image is made, at most
+    /// [`MAX_IMAGE_DRAWS`].
+    earlier: usize,
+}
+
+impl ImageDraws {
+    fn new() -> Self {
+        ImageDraws { places: 1, draws: 1, made: 1, paints: 0, moved: false, earlier: 0 }
+    }
+
+    /// The draws of the image, and those of the images of earlier Rasterize effects, for the raster
+    /// effects after the last run too.
+    fn drawn(&self) -> (usize, usize) {
+        let again = self.paints.saturating_add(1);
+        (self.draws.saturating_mul(again), self.earlier.saturating_mul(self.made).saturating_mul(again))
+    }
+
+    /// Whether these stay within [`MAX_IMAGE_PLACES`] and [`MAX_IMAGE_DRAWS`].
+    fn fit(&self) -> bool {
+        let (draws, earlier) = self.drawn();
+        self.places <= MAX_IMAGE_PLACES && draws <= MAX_IMAGE_DRAWS && earlier <= MAX_IMAGE_DRAWS
+    }
+
+    /// The draws of the image that a later Rasterize effect makes of all this one draws. Past the
+    /// limits that image is made of the moved art instead.
+    fn imaged(&self) -> Self {
+        let (draws, earlier) = self.drawn();
+        let earlier = if self.fit() { draws.saturating_add(earlier).min(MAX_IMAGE_DRAWS) } else { 1 };
+        ImageDraws { earlier, ..Self::new() }
+    }
+
+    /// A Transform effect puts the image in `n` places for each of its own.
+    fn place(&mut self, n: usize) {
+        // Each raster effect after an earlier run draws all that run places.
+        let again = 1 + std::mem::take(&mut self.paints);
+        self.places = self.places.saturating_mul(n);
+        self.draws = self.draws.saturating_mul(again).saturating_mul(n);
+        self.made = self.made.saturating_mul(again);
+        self.moved = true;
+    }
+
+    /// A raster effect paints around the places of the image. Before any Transform effect it paints
+    /// around the image itself, which draws no place again.
+    fn paint(&mut self) {
+        self.paints += usize::from(self.moved);
+    }
+}
+
+/// The visible effects of `effects` after its first visible Rasterize effect, without the Transform
+/// effects that leave the art where it is (Transform Objects off, or no move and no copies).
+fn image_steps(effects: &[Effect]) -> Option<Vec<(usize, ImageStep)>> {
+    let first = effects.iter().position(|e| e.visible && e.id == RASTERIZE)?;
+    let step = |e: &Effect| {
+        if e.id == RASTERIZE {
+            return Some(ImageStep::Image);
+        }
         if e.id != "distort.transform" {
-            return None;
+            return Some(if crate::is_raster(&e.id) { ImageStep::Paint } else { ImageStep::Other });
         }
         let p = merged_params(&e.id, &e.params);
         if !flag(&p, "objects", true) {
-            continue;
+            return None;
         }
         if flag(&p, "random", false) {
-            return None;
+            return Some(ImageStep::Random);
         }
         let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
-        places = places.saturating_mul(copies + 1);
-        if places > MAX_IMAGE_PLACES {
-            return None;
-        }
-        if copies > 0 || map != Affine::IDENTITY {
-            at.push(i);
+        (copies > 0 || map != Affine::IDENTITY).then_some(ImageStep::Move(copies + 1))
+    };
+    Some(effects.iter().enumerate().skip(first + 1).filter(|(_, e)| e.visible).filter_map(|(i, e)| Some((i, step(e)?))).collect())
+}
+
+/// The last run of Transform effects of `effects` that moves the image of the Rasterize effects
+/// before it instead of the art they are made from: the indices of those Transform effects, which no
+/// other visible effect is listed between, and the visible effects after them. `None` when there is
+/// no such run, when one of its Transform effects moves at random, and when it takes more places or
+/// draws than [`ImageDraws::fit`] allows.
+fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
+    let mut steps = image_steps(effects)?;
+    let is_run = |s: &ImageStep| matches!(s, ImageStep::Move(_) | ImageStep::Random);
+    let end = 1 + steps.iter().rposition(|(_, s)| is_run(s))?;
+    let mut draws = ImageDraws::new();
+    for (i, (_, s)) in steps.iter().enumerate() {
+        match s {
+            ImageStep::Move(n) => draws.place(*n),
+            // What the last run moves is one image from the last Rasterize effect before it on, and
+            // an image of the art from an effect that reshapes the art on.
+            ImageStep::Image if i < end => draws = draws.imaged(),
+            ImageStep::Other if i < end => draws = ImageDraws::new(),
+            ImageStep::Paint | ImageStep::Image => draws.paint(),
+            ImageStep::Random | ImageStep::Other => {}
         }
     }
-    (!at.is_empty()).then_some(at)
+    if !draws.fit() {
+        return None;
+    }
+    let tail = steps.split_off(end).into_iter().map(|(_, s)| s).collect();
+    let start = steps.iter().rposition(|(_, s)| !is_run(s)).map_or(0, |before| before + 1);
+    let run = steps.split_off(start);
+    let at = run.iter().map(|(i, s)| matches!(s, ImageStep::Move(_)).then_some(*i)).collect::<Option<Vec<usize>>>()?;
+    Some((at, tail))
+}
+
+/// The Transform effects of `effects` that move the image of its Rasterize effect instead of the
+/// art it is made from: the indices of the visible Transform effects at the end of the list that
+/// move or copy the art, when a visible Rasterize effect is listed before them, none of them moves
+/// at random, and the Transform effects after the last Rasterize effect before them together ask for
+/// no more than [`MAX_IMAGE_PLACES`]. Effects apply in the order they are listed, so the image is
+/// made of the art before those Transform effects and moves with them, its pixel grid and room
+/// around the art included, with what the raster effects between the two paint; each copy, and each copy of a
+/// copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform effect, when
+/// another visible effect is listed after them ([`placed_image_end`]), or when their copies pass
+/// that limit.
+pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
+    last_image_run(effects).and_then(|(at, tail)| tail.is_empty().then_some(at))
+}
+
+/// Where `effects` split when raster effects are listed after the Transform effects that move the
+/// image of a Rasterize effect ([`rasterize_stage`]): the index after the last of those Transform
+/// effects. The effects before it place the image, and the raster effects from it on paint around
+/// what they place ([`crate::placed_image_group`]). `None` when no raster effect is listed after
+/// them, and past [`MAX_IMAGE_DRAWS`]. Also `None` when any other effect is: a geometry effect
+/// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
+/// no Transform effect is listed between the Rasterize effect and that one.
+pub(crate) fn placed_image_end(effects: &[Effect]) -> Option<usize> {
+    let (at, tail) = last_image_run(effects)?;
+    (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
+}
+
+/// The box of the image that the last Rasterize effect of `effects` on white, without Create
+/// Clipping Mask, makes of art with the bounds `bounds`, as a path: Feather, Inner Glow and
+/// Rasterize with Create Clipping Mask after it clip to that box, whatever other raster effects
+/// are listed in between. `before`, the same path for the art, when `effects` holds no such
+/// Rasterize effect. `ppi` is the document's raster effects resolution.
+pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, before: Option<BezPath>) -> Option<BezPath> {
+    let (mut area, mut outline) = (bounds, before);
+    for fx in raster_effects(effects) {
+        area = area.map(|b| fx.at_document_ppi(ppi).spread(b, 72.0 / ppi));
+        if matches!(fx, RasterFx::Rasterize(Rasterize { white: true, clipping_mask: false, .. })) {
+            outline = area.map(|b| craft_geom::shapes::rectangle(b).to_bezpath());
+        }
+    }
+    outline
+}
+
+/// `outline` in each place `maps` put it ([`stage_maps`]), without those that flatten it, as one
+/// path to fill with the nonzero rule: a reflected place runs the other way round, so that places
+/// that overlap do not cancel out.
+pub fn placed_outline(outline: &BezPath, maps: &[Affine]) -> BezPath {
+    let mut out = BezPath::new();
+    for map in maps {
+        let det = map.determinant();
+        if det.is_finite() && det.abs() > 1e-12 {
+            let place = *map * outline.clone();
+            out.extend(if det < 0.0 { place.reverse_subpaths() } else { place });
+        }
+    }
+    out
 }
 
 /// `effects` with the Transform effects at `at` hidden ([`rasterize_stage`]): what the image of

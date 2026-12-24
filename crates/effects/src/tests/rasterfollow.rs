@@ -517,9 +517,9 @@ fn rasterize_before_a_transform_keeps_its_options() {
     assert_eq!(crate::rasterize_stage(&effects), Some(vec![1]));
 }
 
-/// The Transform effects after the last Rasterize effect move or copy its image when, from the
-/// first of them on, every visible effect is a Transform effect that does not move at random and
-/// they ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
+/// The Transform effects at the end of the list move or copy the image of a Rasterize effect listed
+/// before them when none of them moves at random and the Transform effects after the last Rasterize
+/// effect ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
 /// Transform Objects off, leave the image where it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
@@ -536,8 +536,8 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![rasterize(), off.clone()], None),
         (vec![rasterize(), hidden, off, scale()], Some(vec![3])),
         (vec![rasterize(), transform(json!({"moveH": 10})), scale()], Some(vec![1, 2])),
-        // Effects before the first Transform effect go into the image; anything after it holds
-        // the image back.
+        // Effects before the Transform effects go into the image. With another effect after them,
+        // the list has no such Transform effects at its end.
         (vec![rasterize(), roughen.clone(), shadow.clone(), scale()], Some(vec![3])),
         (vec![rasterize(), scale(), roughen], None),
         (vec![rasterize(), scale(), shadow.clone()], None),
@@ -555,7 +555,9 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![rasterize(), copies(10), copies(91)], None),
         (vec![rasterize(), copies(1000), copies(1)], None),
         (vec![rasterize(), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000)], None),
-        (vec![rasterize(), copies(2), shadow.clone(), copies(2)], None),
+        // The second one copies the placed images with the shadow around them.
+        (vec![rasterize(), copies(2), shadow.clone(), copies(2)], Some(vec![3])),
+        (vec![rasterize(), copies(1000), shadow.clone(), copies(1)], None),
         (vec![rasterize(), copies(2), transform(json!({"moveH": 10, "copies": 2, "random": true}))], None),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), shadow], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "random": true}))], None),
@@ -563,6 +565,11 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         // The Transform effect before the Rasterize effect moves the art.
         (vec![scale(), rasterize()], None),
         (vec![scale(), rasterize(), rasterize(), scale()], Some(vec![3])),
+        // A later Rasterize effect makes one image of all the copies before it.
+        (vec![rasterize(), copies(1000), rasterize(), scale()], Some(vec![3])),
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], Some(vec![3])),
+        (vec![rasterize(), copies(1000), copies(1), rasterize(), copies(1)], Some(vec![4])),
+        (vec![rasterize(), copies(1000), fx("distort.roughen", json!({})), rasterize(), copies(1000)], Some(vec![4])),
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
@@ -572,6 +579,91 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
     let effects = [rasterize(), scale()];
     let staged = crate::staged_effects(&effects, &[1]);
     assert_eq!((staged[0].visible, staged[1].visible), (true, false));
+}
+
+/// Raster effects listed after the Transform effects that move a Rasterize effect's image paint
+/// around it: the list splits after the last of those Transform effects. A geometry effect after
+/// them keeps the list whole, and so do Transform effects that place the image more than 1001 times
+/// or, counting what each raster effect after them paints around, draw it more than 4004 times.
+#[test]
+fn raster_effects_after_the_transform_split_the_list() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let scale = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let copies = |n: u32| transform(json!({"moveH": 10, "copies": n}));
+    let shadow = || shadow(5.0, 5.0, 2.0);
+    let roughen = || fx("distort.roughen", json!({}));
+    let mut hidden = scale();
+    hidden.visible = false;
+    let off = transform(json!({"scaleH": 200, "objects": false}));
+    let cases: Vec<(Vec<Effect>, Option<usize>)> = vec![
+        (vec![rasterize(), scale(), shadow()], Some(2)),
+        (vec![rasterize(), scale(), fx("blur.gaussian", json!({})), rasterize()], Some(2)),
+        (vec![rasterize(), roughen(), shadow(), scale(), copies(2), shadow()], Some(5)),
+        (vec![rasterize(), scale(), off.clone(), shadow()], Some(2)),
+        (vec![rasterize(), copies(2), shadow(), scale(), shadow()], Some(4)),
+        // Nothing moves the image, or nothing paints around it.
+        (vec![rasterize(), shadow()], None),
+        (vec![rasterize(), hidden, off, shadow()], None),
+        (vec![scale(), rasterize(), shadow()], None),
+        (vec![rasterize(), scale()], None),
+        (vec![rasterize(), scale(), shadow(), scale()], None),
+        // A geometry effect reshapes the art before the image is made.
+        (vec![rasterize(), scale(), roughen()], None),
+        (vec![rasterize(), scale(), roughen(), shadow()], None),
+        (vec![rasterize(), scale(), shadow(), roughen()], None),
+        (vec![rasterize(), transform(json!({"scaleH": 200, "random": true})), shadow()], None),
+        // 1001 places, drawn by themselves and for each of three shadows: 4004 draws.
+        (vec![rasterize(), copies(1000), shadow(), shadow(), shadow()], Some(2)),
+        (vec![rasterize(), copies(1000), shadow(), shadow(), shadow(), shadow()], None),
+        (vec![rasterize(), copies(1000), copies(1), shadow()], None),
+        // 11 places drawn twice, in 91 places, drawn twice.
+        (vec![rasterize(), copies(10), shadow(), copies(90), shadow()], Some(4)),
+        (vec![rasterize(), copies(10), shadow(), copies(90), shadow(), shadow()], None),
+        // The image of an earlier Rasterize effect is drawn in its 1001 places again for each of
+        // the shadows around the later one.
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow()], Some(4)),
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow(), shadow()], None),
+    ];
+    for (effects, want) in cases {
+        let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(crate::raster::placed_image_end(&effects), want, "{ids:?}");
+    }
+}
+
+/// A path whose Rasterize image raster effects paint around after a Transform effect placed it is
+/// drawn as a group with those effects, its transparency and its name, around the path with the
+/// effects before them. An object drawn through other art, a guide and a clipping path are not.
+#[test]
+fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
+    let effects = || {
+        vec![
+            fx(crate::RASTERIZE, json!({})),
+            transform(json!({"rotate": 30})),
+            transform(json!({"objects": false, "strokes": true, "scaleH": 200, "scaleV": 200})),
+            shadow(5.0, 5.0, 2.0),
+        ]
+    };
+    let mut n = square(7, effects());
+    (n.opacity, n.name, n.locked) = (0.5, Some("Label".into()), true);
+    let group = crate::placed_image_group(&n).unwrap();
+    assert_eq!((group.id, group.opacity, group.name.as_deref(), group.locked), (n.id, 0.5, Some("Label"), true));
+    assert_eq!(group.appearance.effects, effects()[3..].to_vec());
+    assert!(group.appearance.items.is_empty());
+    let [placed] = &group.children().unwrap()[..] else { panic!("one member") };
+    assert_eq!((placed.id, placed.opacity, placed.name.as_deref(), placed.locked), (n.id, 1.0, None, false));
+    // The Transform effect with Transform Objects off scales the strokes of the art.
+    assert_eq!(placed.appearance.effects, effects()[..3].to_vec());
+    assert_eq!(placed.appearance.items, n.appearance.items);
+    // The member's image moves by itself, and a group is not split again.
+    assert_eq!(crate::rasterize_stage(&placed.appearance.effects), Some(vec![1]));
+    assert!(crate::placed_image_group(&group).is_none());
+
+    n.appearance.effects.insert(0, fx(crate::CROP_MARKS, json!({})));
+    assert!(crate::placed_image_group(&n).is_none(), "Crop Marks");
+    let mut n = square(7, effects());
+    let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+    *guide = true;
+    assert!(crate::placed_image_group(&n).is_none(), "a guide");
 }
 
 /// The map that moves the image is each Transform effect's map about its reference point on the

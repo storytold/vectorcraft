@@ -722,6 +722,135 @@ fn rasterize_then_shadow_then_copying_transform_makes_the_image_once() {
     assert!(r.pixels.chunks(4).any(|p| p[2] > 200 && p[0] < 50 && p[3] > 200), "the shadow is drawn");
 }
 
+/// [`doc`] of the [`triangle`] with the effects `fx` in a group with the effects `around`, at
+/// 72 ppi.
+fn in_group(fx: &[(&str, Value)], around: &[(&str, Value)]) -> Document {
+    let mut d = doc(triangle(), fx, 72.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let member = d.children_mut(Some(l)).unwrap().remove(0);
+    let mut group = Node::group(id, vec![member]);
+    group.appearance.effects = around.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+    d.insert(Some(l), 0, group).unwrap();
+    d
+}
+
+/// Raster effects listed after the Transform effects that place a Rasterize effect's image paint
+/// around the placed images, each on its own turned, reflected or scaled pixel grid, as they do on
+/// a group of the object without them. The bounds, with Use Preview Bounds too, are the group's.
+#[test]
+fn raster_effects_after_the_transform_paint_around_the_placed_images() {
+    let raster = |more: Value| ("rasterize", hard(more));
+    let white = || raster(json!({"background": "white", "addAround": 1}));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 3, "y": 2, "blur": 0, "color": "#0000ff"}));
+    let transform = |params: Value| ("distort.transform", params);
+    let cases = [
+        (vec![white(), transform(json!({"rotate": 30}))], vec![shadow()]),
+        (vec![raster(json!({})), transform(json!({"scaleH": 200, "scaleV": 200, "strokes": true}))], vec![shadow()]),
+        (vec![white(), transform(json!({"rotate": 20, "moveH": 30, "copies": 2}))], vec![shadow()]),
+        (vec![white(), transform(json!({"rotate": 30})), transform(json!({"moveH": 25, "copies": 1}))], vec![shadow(), shadow()]),
+        (vec![white(), transform(json!({"rotate": 30}))], vec![("blur.gaussian", json!({"radius": 1})), shadow()]),
+        (vec![white(), transform(json!({"rotate": 30}))], vec![raster(json!({"addAround": 2}))]),
+    ];
+    for (placed, around) in cases {
+        let listed: Vec<_> = placed.iter().chain(&around).cloned().collect();
+        let (listed, want) = (doc(triangle(), &listed, 72.0), in_group(&placed, &around));
+        let (r, w) = (draw(&listed, 4.0, 400), draw(&want, 4.0, 400));
+        assert_eq!(r.pixels.len(), w.pixels.len());
+        let off = r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{placed:?} {around:?}");
+        if around.iter().all(|(id, _)| *id == "stylize.dropShadow") {
+            assert!(r.pixels.chunks(4).any(|p| p[2] > 200 && p[0] < 50 && p[3] > 200), "{placed:?} {around:?}: the shadow is drawn");
+        }
+        // The next frame, drawn from what the renderer kept, is the same.
+        let mut renderer = Renderer::new();
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let first = renderer.render(&listed, 400, 400, Affine::scale(4.0), &opts);
+        let again = renderer.render(&listed, 400, 400, Affine::scale(4.0), &opts);
+        assert!(first.pixels == r.pixels && again.pixels == r.pixels, "{placed:?} {around:?}");
+        let object = |d: &Document| d.layers[0].children().unwrap()[0].clone();
+        let (n, g) = (object(&listed), object(&want));
+        let near = |a: Rect, b: Rect, what: &str| {
+            let sides = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1];
+            assert!(sides.iter().all(|d| d.abs() < 1e-6), "{what} {placed:?} {around:?}: {a:?} {b:?}");
+        };
+        near(crate::drawn_bounds(&listed, &n).unwrap(), crate::drawn_bounds(&want, &g).unwrap(), "drawn");
+        near(crate::painted_bounds(&listed, &n).unwrap(), crate::painted_bounds(&want, &g).unwrap(), "painted");
+        let preview = |d: &Document, n: &Node| crate::effects::preview::bounds_of(d, &[n.id], true).unwrap();
+        near(preview(&listed, &n), preview(&want, &g), "preview");
+    }
+}
+
+/// A Transform effect after those raster effects moves and copies the placed image together with
+/// what they paint around it: the image pixels, 2 pt wide after the first Transform effect, stay 2 pt
+/// squares in each copy.
+#[test]
+fn a_transform_after_the_shadow_copies_the_placed_image_with_it() {
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 0, "color": "#0000ff"}));
+    let scaled = |last: Option<Value>| {
+        let mut fx =
+            vec![("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"scaleH": 200, "scaleV": 200})), shadow.clone()];
+        fx.extend(last.map(|p| ("distort.transform", p)));
+        fx
+    };
+    let copied = doc(triangle(), &scaled(Some(json!({"moveH": 50, "copies": 1}))), 72.0);
+    let r = draw(&copied, 4.0, 400);
+    let w = draw(&stacked(&[scaled(Some(json!({"moveH": 50}))), scaled(None)]), 4.0, 400);
+    assert_eq!(r.pixels.len(), w.pixels.len());
+    assert_eq!(r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0);
+    // The white image over 0..40 pt, on its 2 pt pixels, and its shadow 2 pt past it. The copy's
+    // are 50 pt to the right.
+    assert!(squares_are_flat(&r, 0, 8, 20));
+    assert_eq!((pixel(&r, 150, 150), pixel(&r, 164, 80)), ([255; 4], [0, 0, 255, 255]));
+    assert_eq!((pixel(&r, 180, 80)[3], pixel(&r, 350, 150), pixel(&r, 364, 80)), (0, [255; 4], [0, 0, 255, 255]));
+}
+
+/// A Feather after the Transform effect works on the edge of the image on white that it places,
+/// not on the outline of the path.
+#[test]
+fn a_feather_after_the_transform_follows_the_placed_image_on_white() {
+    let feather = ("stylize.feather", json!({"radius": 1}));
+    // Two points in one of the image's 2 pt pixels, on either side of the triangle's long edge: on
+    // pixels 1 pt wide one of them would be red and the other white.
+    let cases = [
+        (json!({"scaleH": 200, "scaleV": 200}), [(185, 205), (195, 215)]),
+        (json!({"scaleH": 200, "scaleV": 200, "reflectX": true}), [(205, 215), (215, 205)]),
+    ];
+    for (params, [a, b]) in cases {
+        let with = |raster: Value, last| doc(triangle(), &[("rasterize", hard(raster)), ("distort.transform", params.clone()), last], 72.0);
+        let r = draw(&with(json!({"background": "white"}), feather.clone()), 10.0, 400);
+        // Inside the image over 0..40 pt, on both sides of the long edge.
+        for (x, y) in [(100, 100), (300, 100), (100, 300), (300, 300)] {
+            assert!(pixel(&r, x, y)[3] >= 250, "{params}: {:?} at {x}, {y}", pixel(&r, x, y));
+        }
+        assert!(pixel(&r, a.0, a.1)[1].abs_diff(pixel(&r, b.0, b.1)[1]) <= 8, "{params}");
+        // The image's own edge fades.
+        assert!(pixel(&r, 1, 200)[3] < 250, "{params}");
+        // Create Clipping Mask clips to that image too, also with Use Preview Bounds: the image
+        // reaches past the path by the room around the art, 2 pt scaled to 4 pt.
+        let d = with(json!({"background": "white", "addAround": 2}), ("rasterize", hard(json!({"clippingMask": true}))));
+        let n = d.layers[0].children().unwrap()[0].id;
+        let b = crate::effects::preview::bounds_of(&d, &[n], true).unwrap();
+        assert!(b.x0 < -2.0 && b.y0 < -2.0 && b.x1 > 42.0 && b.y1 > 42.0, "{params}: {b:?}");
+    }
+}
+
+/// A geometry effect listed after the Transform effect reshapes the art, so Rasterize makes its
+/// image of the reshaped art, and the raster effects after it paint around that image: the canvas
+/// draws the same as with Rasterize listed after the geometry effect.
+#[test]
+fn a_geometry_effect_after_the_transform_goes_into_the_image() {
+    let raster = ("rasterize", hard(json!({"background": "white"})));
+    let scale = ("distort.transform", json!({"scaleH": 150, "scaleV": 150}));
+    let roughen = ("distort.roughen", json!({"size": 4, "relative": false, "detail": 10, "points": "corner"}));
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 3, "y": 2, "blur": 0, "color": "#0000ff"}));
+    let before = doc(triangle(), &[raster.clone(), scale.clone(), roughen.clone(), shadow.clone()], 72.0);
+    let after = doc(triangle(), &[scale, roughen, raster, shadow], 72.0);
+    let r = draw(&before, 4.0, 400);
+    assert!(r.pixels == draw(&after, 4.0, 400).pixels);
+    assert!(r.pixels.chunks(4).any(|p| p[3] > 0));
+}
+
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
 /// measure; the original, which the effect leaves where it is, is still drawn and measured.
 #[test]

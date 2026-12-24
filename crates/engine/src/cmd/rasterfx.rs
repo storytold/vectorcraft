@@ -1156,9 +1156,11 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// group of that image's placements when they copy it ([`vectorcraft_render::rasterize_stage`]):
 /// the image is made of the art before those Transform effects and placed by them, as the canvas
 /// draws it, which baking the geometry effects first would lose. Maps that flatten every placement
-/// leave an empty group, as the canvas draws nothing. Inside groups, layers and opacity masks, the
-/// members are looked at the same way. `None` when nothing in `n` changes; hidden objects and
-/// template layers stay as they are.
+/// leave an empty group, as the canvas draws nothing. With shadows and outer glows after those
+/// Transform effects, it is a group of that with them as its effects
+/// ([`effects::placed_image_group`]), and with other raster effects there, one image. Inside groups,
+/// layers and opacity masks, the members are looked at the same way. `None` when nothing in `n`
+/// changes; hidden objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     if let Some(group) = separate_raster_type_clip(n, report.which) {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
@@ -1181,6 +1183,13 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
+    }
+    if let Some(group) = effects::placed_image_group(n) {
+        // Shadows and outer glows stay effects of the group, around the images in it.
+        if below_only(&group) {
+            return staged(out, &group, report);
+        }
+        return staged_whole(out, n, report);
     }
     if let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
         let mut v = n.clone();
@@ -1222,6 +1231,26 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     changed.then_some(m)
 }
 
+/// `n`, an object with an [`effects::placed_image_group`], as one image of all it draws: what
+/// changes the art of the group, such as a blur, changes all the placements of the image in it.
+/// `None` when the image cannot be made.
+fn staged_whole(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    let undecoded = vectorcraft_render::decode_failures();
+    let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+    report.record_lost(n, undecoded);
+    report.record(n, &image);
+    if let NodeKind::Image(im) = &image.kind
+        && let Some(blob) = out.image_blob(im)
+    {
+        report.staged_images.push(blob.clone());
+    }
+    let mut v = n.clone();
+    strip_raster(&mut v, false);
+    let mut m = replace_with_image(v, image);
+    staged_mask(out, &mut m, report);
+    Some(m)
+}
+
 /// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed. A disabled mask
 /// keeps its art as it is.
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
@@ -1236,9 +1265,11 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 }
 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
-/// image the Transform effects after it move ([`effects::rasterize_stage`])?
+/// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
+/// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(&n.appearance.effects).is_some()
+        || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))

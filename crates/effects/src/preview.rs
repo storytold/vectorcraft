@@ -57,8 +57,8 @@ use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
     has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, raster_effects,
+    rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -952,6 +952,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects(&n.appearance.effects)) {
             return Painted::default();
         }
+        // Raster effects after the Transform effects that place a Rasterize image paint around it.
+        if leaf && let Some(group) = placed_image_group(n) {
+            let measure = |c: &Node| self.bounds_in(c, a);
+            return self.paint(&group, a, &mut || measure(&group), &measure, true);
+        }
         let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container {
@@ -1241,6 +1246,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
         }
+        if let Some(group) = placed_image_group(n) {
+            return self.member_extent(&group);
+        }
         if let Some((stage, maps)) = self.raster_stage(n) {
             let b = self.member_extent(&stage)?;
             return maps.iter().map(|m| m.transform_rect_bbox(b)).reduce(|x, y| x.union(y));
@@ -1310,8 +1318,29 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
+        // Images on white that a [`placed_image_group`], which has its member's id, places are the
+        // outline of the group.
+        if let Some(image) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.white_image_outline(c)) {
+            return Some(image);
+        }
         let art = self.drawn_art(n);
         crate::clip_outline(art.as_ref().unwrap_or(n)).map(|(g, _)| g)
+    }
+
+    /// The outline that raster effects on `n`, a path or compound path, clip to when a Rasterize
+    /// effect on white drew it as an image: the box of the image in every place the Transform
+    /// effects after it put it. `None` when no such Rasterize effect is listed.
+    fn white_image_outline(&self, n: &Node) -> Option<BezPath> {
+        let ppi = self.symbols.document().raster_ppi();
+        let drawn = |n: &Node, before: Option<BezPath>| crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, before);
+        if let Some(group) = placed_image_group(n) {
+            let before = group.children().and_then(|c| c.first()).and_then(|image| self.white_image_outline(image));
+            return drawn(&group, before);
+        }
+        if let Some((stage, maps)) = self.raster_stage(n) {
+            return self.white_image_outline(&stage).map(|outline| crate::placed_outline(&outline, &maps));
+        }
+        drawn(n, None)
     }
 
     /// The paint of a staged Rasterize in each later Transform placement.
@@ -1337,7 +1366,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let at = rasterize_stage(&n.appearance.effects)?;
         let mut stage = n.clone();
         stage.appearance.effects = staged_effects(&n.appearance.effects, &at);
-        if self.projects(&stage) || has_transform_art(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
+        if self.projects(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
+            return None;
+        }
+        if has_transform_art(&stage) && placed_image_group(&stage).is_none() {
             return None;
         }
         let (path, _) = leaf_geometry(&stage)?;

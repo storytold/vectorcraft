@@ -17255,6 +17255,12 @@ size limits above. The group leaves out a copy that a Transform flattens to a li
 `scaleH: 0`; when one place is left, the result is the image itself, without a group. A path whose Transform
 effects can't make all the copies they ask for stays as it is
 ([Expand Appearance](#expand-appearance)).
+When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
+paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
+in each place, and again in each place for every raster effect after the Transform effects. PDF and SVG export keep
+the placed images and put shadows and outer glows under them, and make one image of the object when any other raster
+effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a geometry effect such
+as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels

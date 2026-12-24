@@ -126,8 +126,8 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
 /// the maps they place the image by, the lowest first ([`effects::stage_maps`]): the image is made
 /// of that node's art on its own pixel grid, then drawn through each map. `None` for any other
 /// object, when the node without those Transform effects is drawn through its art
-/// ([`has_object_fx`]: Crop Marks, a 3D effect…), and when the art before the Transform effects is
-/// empty.
+/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], and
+/// when the art before the Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
     if !has_fx(n) {
         return None;
@@ -135,12 +135,30 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     let at = effects::rasterize_stage(&n.appearance.effects)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at);
-    if has_object_fx(&stage) {
+    if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
     let g = effected_path(doc, &stage, &node_bezpath(n)?);
     let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g))?;
     Some((stage, maps))
+}
+
+/// The outline that raster effects on `n`, a path or compound path, clip to when a Rasterize effect
+/// on white drew it as an image: the box of the image in every place the Transform effects after it
+/// put it. `None` when no such Rasterize effect is listed, so that they clip to the path.
+pub(super) fn white_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<BezPath> {
+    let doc = symbols.document();
+    let drawn = |n: &Node, before: Option<BezPath>| {
+        effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc), before)
+    };
+    if let Some(group) = effects::placed_image_group(n) {
+        let before = group.children().and_then(|c| c.first()).and_then(|image| white_image_outline(symbols, image));
+        return drawn(&group, before);
+    }
+    if let Some((stage, maps)) = rasterize_stage(doc, n) {
+        return white_image_outline(symbols, &stage).map(|outline| effects::placed_outline(&outline, &maps));
+    }
+    drawn(n, None)
 }
 
 /// Does `map` ([`rasterize_stage`]) place an image? Not when it flattens it to a line or a point,
@@ -172,6 +190,11 @@ pub(super) fn item_raster<'a>(n: &Node, item: &'a AppearanceItem) -> std::borrow
 /// Visual bounds including geometry effects, stroke outsets and shadows/glows (symbol instances
 /// measured by their art from `symbols`).
 pub(crate) fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // Raster effects after the Transform effects that place a Rasterize image reach past what is
+    // placed.
+    if let Some(group) = effects::placed_image_group(n) {
+        return cull_bounds(symbols, &group);
+    }
     if let Some(art) = painted_art(symbols, n) {
         return art.visual_bounds_with(symbols).map(|r| with_raster_reach(symbols, n, r));
     }
@@ -654,6 +677,9 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
 pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_bounds(symbols, &art);
+    }
+    if let Some(group) = effects::placed_image_group(n) {
+        return painted_reach(symbols, &group);
     }
     if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
         return staged_reach(&maps, painted_reach(symbols, &stage)?);
