@@ -347,6 +347,21 @@ fn presets_import_replaces_the_exact_name_first() {
     assert_eq!(saved(&s), [("étage".into(), 20.0), ("Étage".into(), 10.0)]);
 }
 
+/// With `replace`, the last of several imported presets of one name stays: the last in the file, or
+/// with `names` the last in the order `names` first lists them. A name in `names` imports only the
+/// first preset that has it.
+#[test]
+fn presets_import_keeps_the_last_of_one_name() {
+    let presets = json!([{"name": "Street", "gridline": 10}, {"name": "STREET", "gridline": 20}, {"name": "Street", "gridline": 30}]);
+    let text = json!({"format": "vcperspective", "presets": presets}).to_string();
+    let cases = [(json!(null), 30.0), (json!(["Street"]), 10.0), (json!(["STREET", "Street"]), 10.0), (json!(["Street", "STREET", "Street"]), 20.0)];
+    for (names, gridline) in cases {
+        let mut s = session();
+        run(&mut s, "perspective.presets.import", json!({"data": text, "names": names, "replace": true}));
+        assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.gridline).collect::<Vec<_>>(), [gridline], "{names}");
+    }
+}
+
 /// An export writes only files an import takes: a preset's name is at most 4,000 bytes, with the
 /// number a taken name gets, and a file has at most 1,000 presets.
 #[test]
