@@ -11,7 +11,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Point, Rect, Shape};
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::gradient::GradientGeom;
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, Freeform, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::stroke_geometry::{Slice, gradient_slices};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
@@ -56,7 +56,7 @@ impl Writer<'_> {
         }
         let b = painted_box(bounds)?;
         let freeform = g.freeform_on(b).into_owned();
-        if self.v14 && freeform.points.iter().any(|p| p.opacity < 1.0) {
+        if self.v14 && see_through(&freeform) {
             return None;
         }
         let geom = GradientGeom { start: b.origin(), end: Point::new(b.x1, b.y1), aspect: 1.0, focal: None };
@@ -216,12 +216,22 @@ impl Writer<'_> {
 }
 
 /// Is `n` painted with a freeform gradient or a gradient along or across its stroke, which this
-/// module may write as a group of its own?
-pub(super) fn holds_gradient_art(n: &Node) -> bool {
+/// module may write as a group of its own? A freeform gradient that overprints, and in version 14
+/// data (`v14`) one with a see-through point, is always its average color ([`Writer::freeform_kept`]).
+/// One without points of its own gets them on the box it paints, so it may be art there whatever its
+/// stops' opacities.
+pub(super) fn holds_gradient_art(n: &Node, v14: bool) -> bool {
     super::visible_items(n).iter().any(|i| {
-        let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform);
+        let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform
+            && !i.overprint()
+            && !(v14 && g.freeform.as_ref().is_some_and(see_through)));
         freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
     })
+}
+
+/// Has freeform gradient `f` a point that isn't opaque, which version 14's meshes can't hold?
+fn see_through(f: &Freeform) -> bool {
+    f.points.iter().any(|p| p.opacity < 1.0)
 }
 
 /// The paths `pieces` of a stroke are written as ([`piece_node`]) and how many gradient stops they
@@ -325,7 +335,7 @@ fn one_color(g: &Gradient, t: f32) -> (Paint, f32) {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, shapes};
-    use vectorcraft_color::{Freeform, FreeformPoint, GradientStop};
+    use vectorcraft_color::{FreeformPoint, GradientStop};
     use vectorcraft_doc::{Document, OpacityMask, StrokeGradientMode, Symbol};
 
     use super::*;
@@ -421,5 +431,20 @@ mod tests {
         assert!(defined.define_symbol("Gradients"));
         defined.give_back(before, "");
         assert_eq!(budgets(&defined), left);
+        assert!(defined.gradient_symbols.contains("Gradients") && defined.freeform_symbols.contains("Gradients"));
+
+        // A definition taken out leaves no note of its gradients: written again when they are their
+        // average colors, it holds none. Without piece stops the stroke is its outline, which comes
+        // after the mesh and doesn't fit.
+        let no_stops = || Writer { piece_stops: 0, ..Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)) };
+        let mut whole = no_stops();
+        assert!(whole.define_symbol("Gradients") && whole.freeform_symbols.contains("Gradients"));
+        let mut again = no_stops();
+        again.max_objects = whole.objects - 1;
+        assert!(!again.define_symbol("Gradients"));
+        assert!(again.warnings.iter().any(|w| w == GRADIENT_ART), "{:?}", again.warnings);
+        (again.max_objects, again.freeform_patches) = (usize::MAX, 0);
+        assert!(again.define_symbol("Gradients"));
+        assert!(again.gradient_symbols.is_empty() && again.freeform_symbols.is_empty());
     }
 }

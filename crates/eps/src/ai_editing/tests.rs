@@ -5645,7 +5645,7 @@ fn a_masked_clipping_path_with_a_freeform_gradient_keeps_its_mask() {
     let g = group(&mut doc, vec![clip, inside], true);
     doc.insert(Some(layer), usize::MAX, g).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::CLIP_PAINT_MASKS || w == writer::GRADIENT_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{:?}", out.warnings);
     let back = read_back(&doc);
     let NodeKind::Group { children, clip: true } = &back.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
     assert!(children[0].extras().mask.is_some());
@@ -5774,6 +5774,59 @@ fn envelopes_and_changed_instances_of_symbols_with_freeform_gradients_are_writte
     let back = read_back(&doc);
     let first = &back.layers[0].children().unwrap()[0];
     assert!(!matches!(first.kind, NodeKind::SymbolInstance { .. }), "{first:?}");
+}
+
+/// The freeform fill of a clipping path is a group below the art it clips, so an instance that
+/// changes a clipped square is written as drawn, and so is one with a change past the freeform
+/// square itself. Under an opacity mask, or where the gradient overprints, the fill is one color on
+/// the path, and the instance stays live.
+#[test]
+fn a_changed_instance_is_live_where_a_freeform_gradient_leaves_its_parts_in_place() {
+    let blue = || Some(solid(Color::rgb(0.0, 0.0, 1.0)));
+    let at = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let clipped = |masked: bool| {
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], fill: blue(), ..Default::default() };
+        dynamic_instance_doc(
+            |doc| {
+                let mut clip = clipping(doc, shapes::rectangle(at));
+                clip.appearance = freeform_square(doc, at).appearance;
+                if masked {
+                    let art = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::gray(0.5));
+                    clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                let [a, b] = [0.0, 20.0].map(|x| square(doc, Rect::new(x, 0.0, x + 10.0, 10.0), LEAF));
+                group(doc, vec![clip, a, b], true)
+            },
+            vec![change],
+        )
+    };
+    let past = dynamic_instance_doc(
+        |doc| {
+            let parts = vec![freeform_square(doc, at), square(doc, at, LEAF)];
+            group(doc, parts, false)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0, 0], opacity: Some(0.5), ..Default::default() }],
+    );
+    let overprints = dynamic_instance_doc(
+        |doc| {
+            let mut n = freeform_square(doc, at);
+            let mut appearance = (*n.appearance).clone();
+            *appearance.items[0].overprint_mut() = true;
+            n.appearance = appearance.into();
+            n
+        },
+        vec![vectorcraft_doc::SymbolOverride { fill: blue(), ..Default::default() }],
+    );
+    for (what, doc, live) in
+        [("clipping", clipped(false), false), ("masked", clipped(true), true), ("past", past, false), ("overprints", overprints, true)]
+    {
+        let back = read_back(&doc);
+        let first = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(first.kind, NodeKind::SymbolInstance { .. }), live, "{what}: {first:?}");
+        if live {
+            assert_eq!(first.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides, "{what}");
+        }
+    }
 }
 
 /// A gradient along or across a brushed stroke is its average color, with the warning.

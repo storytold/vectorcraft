@@ -110,8 +110,9 @@ impl OmissionFacts {
 
 /// Has `n` a shown stroke that is written as its filled outline or its brush's art: one that a plain
 /// line can't draw, and in version 14 data (`v14`) one with a gradient ([`Writer::direct_stroke`])?
-/// A gradient along or across the stroke and one the data can't hold are written as their average
-/// color ([`Writer::items`]), which a plain line draws.
+/// A gradient the data can't hold is written as its average color ([`Writer::items`]), which a plain
+/// line draws. One along or across the stroke doesn't count here either: [`holds_gradient_art`]
+/// tells of it.
 fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
     super::visible_items(n).into_iter().any(|i| {
         let AppearanceItem::Stroke(s) = i else { return false };
@@ -127,9 +128,11 @@ fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
 /// or paint as the group is written ([`Writer::clipped`])? They all do when the art is cut to an
 /// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
 /// of their own: its fills come before the other children and move them, and its strokes come after
-/// them. The clipping path itself is then unpainted.
+/// them. The clipping path itself is then unpainted. A gradient written as art is one it can't
+/// paint, but under an opacity mask it is the average color, which the path can.
 fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
-    let apart = super::splits(first) || outlines_a_stroke(first, v14);
+    let gradient_art = first.extras().mask.is_none() && holds_gradient_art(first, v14);
+    let apart = gradient_art || super::splits(first) || outlines_a_stroke(first, v14);
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
@@ -184,8 +187,11 @@ fn changes_kept(
             }
         }
         // A part painted with such a gradient is a group in the definition, which a new fill or
-        // stroke would paint over.
-        if (o.fill.is_some() || o.stroke.is_some()) && holds_gradient_art(n) {
+        // stroke would paint over, and a path past the part names an object in the group.
+        if !o.is_empty()
+            && holds_gradient_art(n, v14)
+            && (o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none())
+        {
             return None;
         }
     }
@@ -480,21 +486,8 @@ impl Writer<'_> {
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
-        if self.wrote_pattern {
-            self.pattern_written.insert(name.to_string());
-        }
-        if self.wrote_fixed {
-            self.fixed_symbols.insert(name.to_string());
-        }
-        if self.wrote_gradient_art {
-            self.gradient_symbols.insert(name.to_string());
-        }
-        if self.wrote_freeform {
-            self.freeform_symbols.insert(name.to_string());
-        }
-        if self.inner_scale > 1.0 {
-            self.symbol_scales.insert(name.to_string(), self.inner_scale);
-        }
+        let (pattern, fixed, gradient_art, freeform) = (self.wrote_pattern, self.wrote_fixed, self.wrote_gradient_art, self.wrote_freeform);
+        let scale = self.inner_scale;
         let art;
         (
             art,
@@ -527,6 +520,21 @@ impl Writer<'_> {
             return false;
         }
         self.keep_since(before);
+        // What the definition holds, noted only now that it stays: one taken out may be written
+        // again later without it.
+        for (holds, symbols) in [
+            (pattern, &mut self.pattern_written),
+            (fixed, &mut self.fixed_symbols),
+            (gradient_art, &mut self.gradient_symbols),
+            (freeform, &mut self.freeform_symbols),
+        ] {
+            if holds {
+                symbols.insert(name.to_string());
+            }
+        }
+        if scale > 1.0 {
+            self.symbol_scales.insert(name.to_string(), scale);
+        }
         let ae = if self.v14 { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
