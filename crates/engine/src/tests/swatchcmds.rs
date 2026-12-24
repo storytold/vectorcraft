@@ -670,6 +670,45 @@ fn edit_color_group_with_its_own_color_keys_keeps_the_colors() {
     assert_eq!(colors(&s)[0], nudged);
 }
 
+/// `swatch.edit` with the swatch's own name, color, mode and flags, or with the paint a gradient swatch has, records no
+/// undo step; another name, color, mode or flag is one.
+#[test]
+fn editing_a_swatch_to_what_it_is_records_no_step() {
+    let mut s = session();
+    let color = json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.7, "k": 0.4});
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": color, "global": true}));
+    let r = rect_filled(&mut s, json!({"swatch": "Ink"}));
+    let Paint::Gradient(sunset) = doc(&s).swatch("Sunset").unwrap().paint.clone() else { panic!("a gradient swatch") };
+    let gradient = json!({"name": "Sunset", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&sunset), "keepModel": true}});
+    run(&mut s, "swatch.edit", gradient.clone());
+    let undo = undo_len(&s);
+    run(&mut s, "swatch.edit", gradient);
+    let own = json!({"name": "Ink", "newName": "Ink", "color": color, "mode": "cmyk", "global": true, "spot": false});
+    assert_eq!(run(&mut s, "swatch.edit", own.clone()), json!({"name": "Ink", "relinked": 0}));
+    assert_eq!(undo_len(&s), undo);
+    for (key, value) in [("mode", json!("rgb")), ("color", json!("#00ff00")), ("spot", json!(true)), ("newName", json!("Deep Ink"))] {
+        let mut p = own.clone();
+        p[key] = value;
+        run(&mut s, "swatch.edit", p);
+        assert_eq!(undo_len(&s), undo + 1, "{key} is a step");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let linked = fill(&s, r);
+    assert!(matches!(&linked, Paint::Solid { swatch: Some(name), .. } if name == "Ink"), "the art stays linked");
+    // Linked art that shows another color than its swatch takes the swatch's color, as a step.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.map_solid_paints(&mut |c, link, _| {
+        let ink = link.as_deref() == Some("Ink");
+        if ink {
+            *c = Color::cmyk(0.0, 0.5, 0.0, 0.0);
+        }
+        ink
+    });
+    assert_ne!(fill(&s, r), linked);
+    assert_eq!(run(&mut s, "swatch.edit", own)["relinked"], 1);
+    assert_eq!((fill(&s, r), undo_len(&s)), (linked, undo + 1));
+}
+
 #[test]
 fn edit_color_group_with_a_null_removes_that_swatch() {
     let mut s = session();

@@ -1143,6 +1143,10 @@ pub struct UiState {
     /// ([`crate::panels::color::deserialize_popup_view`]).
     #[serde(default, deserialize_with = "crate::panels::color::deserialize_popup_view")]
     pub color_popup: crate::panels::color::PopupView,
+    /// The color the Color panel's mode was picked for, which shows in that mode ([`crate::panels::color::ModeView`]).
+    /// Not saved.
+    #[serde(skip)]
+    pub(crate) color_mode_view: Option<crate::panels::color::ModeView>,
     /// The Color Wheel panel's session state. Not saved.
     #[serde(skip)]
     pub color_wheel_panel: crate::panels::color_wheel::WheelUi,
@@ -1945,6 +1949,7 @@ impl Default for UiState {
             align_spacing: 0.0,
             color_panel: Default::default(),
             color_popup: Default::default(),
+            color_mode_view: None,
             color_wheel_panel: Default::default(),
             color_themes_panel: Default::default(),
             color_guide_panel: Default::default(),

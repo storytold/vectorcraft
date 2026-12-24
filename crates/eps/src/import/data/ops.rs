@@ -1500,7 +1500,7 @@ impl Interp<'_> {
         let bytes = paint_bytes(&paint);
         self.keep(bytes)?;
         let mut node = self.image_node(blob, w, h, xf, pixelated);
-        node.extras_mut().colorize =Some(Box::new(paint));
+        node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
         if self.out.push(node, &clips).is_none() {
