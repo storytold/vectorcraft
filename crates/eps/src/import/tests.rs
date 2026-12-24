@@ -704,6 +704,57 @@ fn type_becomes_point_type_in_the_font_named() {
     assert_eq!(crate::family_style("Times-Roman"), ("Times".into(), "Regular".into()));
 }
 
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does: shown whole, tracked, moved ahead by its first code, and character by character.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::Affine;
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> matrix makepattern"
+        )
+    };
+    let tiles = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+                 /PaintProc { pop 1 0 0 setrgbcolor 0 0 5 5 rectfill } >> [1 0 0 1 3 4] makepattern";
+    for paint in [&shading(2, "0 20 30 90"), &shading(3, "40 50 5 50 60 45"), tiles] {
+        for show in [
+            "5 60 moveto (Hi) show",
+            "5 60 moveto 2 0 (Hi) ashow",
+            "5 60 moveto (\\001Hi) [9 12 9] xshow",
+            "5 60 moveto (Hi) [12 3 9 3] xyshow",
+            "30 20 translate 30 rotate 1.5 0.5 scale 0 0 moveto (Hi) show",
+        ] {
+            let r = read(&format!("{paint} setpattern 0 0 100 100 rectfill /Helvetica findfont 18 scalefont setfont {show}"));
+            let o = objects(&r.document);
+            let page = fill(&o[0]).expect("the rectangle");
+            let texts: Vec<_> = o.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+            assert!(!texts.is_empty(), "{show}: {o:?}");
+            for t in texts {
+                for run in &t.runs {
+                    match (page, &run.style.fill) {
+                        (Paint::Gradient(a), Paint::Gradient(b)) => {
+                            for p in [Point::new(0.0, 0.0), Point::new(90.0, 10.0), Point::new(30.0, 80.0)] {
+                                let level = |g: &vectorcraft_color::GradientPaint, p| g.geom.unwrap().param_at(a.gradient.kind, p);
+                                let (want, got) = (level(a, p), level(b, t.xf.inverse() * p));
+                                assert!((want - got).abs() < 1e-6, "{show}: {got} for {want} at {p:?}");
+                            }
+                        }
+                        (Paint::Pattern { pattern: a, xf: page }, Paint::Pattern { pattern: b, xf: own }) => {
+                            let own: Affine = t.xf * *own;
+                            assert_eq!(a, b);
+                            for (a, b) in page.as_coeffs().into_iter().zip(own.as_coeffs()) {
+                                assert!((a - b).abs() < 1e-6, "{show}: {own:?} for {page:?}");
+                            }
+                        }
+                        (page, own) => panic!("{show}: {page:?} and {own:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_writers_own_output_reads_back() {
     use craft_geom::shapes;
@@ -1906,6 +1957,25 @@ fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
     };
     let geom = g.geom.unwrap();
     (g.gradient.stops.iter().map(|s| (s.offset, level(&s.color))).collect(), geom.start, geom.end)
+}
+
+/// A diagonal gradient written in a unit square and stretched to its box, for `shfill` and as a
+/// pattern: each point has the color the file gives it.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    let axial = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    for body in [
+        format!("10 40 translate 80 20 scale 0 0 1 1 rectclip {axial} shfill"),
+        format!("<< /PatternType 2 /Shading {axial} >> [80 0 0 20 10 40] makepattern setpattern 10 40 80 20 rectfill"),
+    ] {
+        let o = objects(&read(&body).document);
+        let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!("{:?}", o[0]) };
+        let geom = g.geom.unwrap();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+            let at = geom.param_at(GradientKind::Linear, Point::new(10.0 + 80.0 * x, 60.0 - 20.0 * y));
+            assert!((at - (x + y) / 2.0).abs() < 1e-6, "{body}: {at} at {x}, {y} of the square");
+        }
+    }
 }
 
 #[test]

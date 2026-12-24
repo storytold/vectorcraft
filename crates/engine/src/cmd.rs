@@ -34,6 +34,7 @@ pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
+pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
@@ -434,6 +435,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
+        v.extend(documentfonts::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
         v.extend(threads::specs());
@@ -1056,7 +1058,7 @@ pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::painting_tool_of;
+pub(crate) use paint::{colorized_images, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;

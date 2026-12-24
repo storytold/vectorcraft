@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use craft_font_catalog::{Catalog, FontEnv, Source};
 pub use craft_font_store::Caller;
-use craft_font_store::{Error, FontStore, InstalledFamily, OwnFontError, OwnInstallError, own_source, sha256_hex};
+use craft_font_store::{Error, FontStore, InstalledFamily, InstalledFile, OwnFontError, OwnInstallError, own_source, sha256_hex};
 use serde_json::{Value, json};
 
 use crate::cmd::{CommandSpec, always, bad, cmd, has_doc};
@@ -66,11 +66,21 @@ fn fingerprint(font: &[u8]) -> Option<String> {
 
 /// What a build may be written over.
 #[derive(Clone, Copy)]
-enum Over<'a> {
+pub enum Over<'a> {
     /// Any build of the style, or none.
     Anything,
-    /// The installed build of the style with this [`Build::fingerprint`].
+    /// The installed build of the style with this [`Build::fingerprint`], for an update that nobody asked for: a font
+    /// removed meanwhile, also by another app, stays removed, and another build is left alone.
     Installed(&'a str),
+}
+
+/// The installed style of a family, read at one moment ([`OwnFonts::compare`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// The installed font is the build, at whatever time either was made.
+    pub same: bool,
+    /// The [`OwnFonts::checksums`] of the files that were compared.
+    pub checksums: Vec<String>,
 }
 
 /// The format an installed font has.
@@ -87,7 +97,7 @@ pub enum Installed {
     Unchanged,
     /// The build was canceled before anything was written.
     Canceled,
-    /// [`OwnFonts::update`] found no installed font, or another build of it, and left the store as it is.
+    /// There was no installed font for [`Over::Installed`], or another build of it, and the store is left as it is.
     Gone,
 }
 
@@ -169,10 +179,43 @@ impl OwnFonts {
         own_family(store, family).ok().flatten().is_some_and(|installed| !files_of(&installed, family, style).is_empty())
     }
 
-    /// Whether the installed style of the family is `build`, at whatever time either was made. Reads the installed file.
-    pub fn holds(&self, build: &Build) -> bool {
+    /// The checksums of the files that hold the installed `style` of the family, which change with each new build of it,
+    /// also one that another process installs. Reads the store's list.
+    pub fn checksums(&self, family: &str, style: Style) -> Vec<String> {
+        let Ok(store) = self.store(Caller::User) else { return vec![] };
+        let Ok(Some(mut installed)) = own_family(store, family) else { return vec![] };
+        let names = files_of(&installed, family, style);
+        installed.files.retain(|file| names.contains(&file.name));
+        installed.files.into_iter().map(|file| file.sha256).collect()
+    }
+
+    /// Compares the installed style of the family with `build`. Reads the store's list and the installed file.
+    pub fn compare(&self, build: &Build) -> Compared {
+        self.compare_with(build, |path| std::fs::read(path).ok())
+    }
+
+    /// [`Self::compare`] with `read` for the files. Another process can replace the font between the read of the list and
+    /// that of the file, so a file counts only with the checksum that the list gives, and otherwise both are read again. A
+    /// file that still differs after [`READS`] was changed outside the store, and is no build.
+    fn compare_with(&self, build: &Build, mut read: impl FnMut(&Path) -> Option<Vec<u8>>) -> Compared {
         let built = build.fingerprint();
-        built.is_some() && self.read(&build.family, build.style).iter().any(|bytes| fingerprint(bytes) == built)
+        let mut compared = Compared::default();
+        let Ok(store) = self.store(Caller::User) else { return compared };
+        for _ in 0..READS {
+            let Ok(Some(mut installed)) = own_family(store, &build.family) else { return Compared::default() };
+            let names = files_of(&installed, &build.family, build.style);
+            installed.files.retain(|file| names.contains(&file.name));
+            let folder = store.dir().join(&installed.dir);
+            let listed = |file: &InstalledFile| read(&folder.join(&file.name)).filter(|bytes| sha256_hex(bytes) == file.sha256);
+            let fonts: Vec<Vec<u8>> = installed.files.iter().filter_map(listed).collect();
+            let all_read = fonts.len() == installed.files.len();
+            let same = built.is_some() && fonts.iter().any(|bytes| fingerprint(bytes) == built);
+            compared = Compared { same, checksums: installed.files.into_iter().map(|file| file.sha256).collect() };
+            if all_read {
+                break;
+            }
+        }
+        compared
     }
 
     /// The names of the styles that the installed `style` of the family gives: its own, and those of the named instances
@@ -200,13 +243,15 @@ impl OwnFonts {
     /// Installs `build`, or replaces the installed build of the same family and style. `canceled` is asked right before
     /// the store is written. It blocks, so windows call it on another thread.
     pub fn install(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
-        self.put(caller, build, canceled, Over::Anything)
+        self.put(caller, build, canceled, Over::Anything).0
     }
 
-    /// [`Self::install`] for an update that nobody asked for: a font removed meanwhile, also by another app, stays
-    /// removed, and only the build with the [`Build::fingerprint`] `last` is replaced.
-    pub fn update(&self, caller: Caller, build: &Build, last: &str, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
-        self.put(caller, build, canceled, Over::Installed(last))
+    /// [`Self::install`] that writes only over what `over` says. → what it did, and the [`Self::generation`] right after
+    /// it: a later install or removal by this process has another one.
+    pub fn put(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> (Result<Installed, String>, u64) {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let installed = self.write(caller, build, canceled, over);
+        (installed, self.generation())
     }
 
     /// Whether the family's copies for other programs are older than its installed files. Only a person's install
@@ -216,9 +261,9 @@ impl OwnFonts {
         self.store(Caller::User).is_ok_and(pending)
     }
 
-    fn put(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> Result<Installed, String> {
+    /// [`Self::put`] in its turn.
+    fn write(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> Result<Installed, String> {
         let store = self.store(caller)?;
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let _lock = lock(store.dir()).map_err(|error| format!("The font could not be installed.\n{error}"))?;
         let before = own_family(store, &build.family)?;
         if matches!(over, Over::Installed(_)) && before.as_ref().is_none_or(|family| files_of(family, &build.family, build.style).is_empty()) {
@@ -295,6 +340,9 @@ impl OwnFonts {
         })
     }
 }
+
+/// How often [`OwnFonts::compare`] reads the store until its list and its files agree.
+const READS: usize = 3;
 
 /// The file in the store folder that this app locks while it installs or removes a font of its own.
 const LOCK: &str = ".vectorcraft.lock";
@@ -526,5 +574,49 @@ mod tests {
         assert_eq!(fonts.install(Caller::User, &build, &|| false), Ok(Installed::Changed));
         assert!(fonts.styles("Instance Proof", Style::Regular).contains(&"Black".to_owned()));
         assert_eq!(fonts.styles("Instance Proof", Style::Bold), ["Bold"], "a style that is not installed");
+    }
+
+    /// A build of the letter A, `width` wide.
+    fn proof(style: Style, width: f64) -> Build {
+        let letters = Letters::from([('A', (Rect::new(20., 0., width, 650.).to_path(0.1), 600))]);
+        Build::new(&letters, "Store Proof", "", style, None).unwrap()
+    }
+
+    /// Each write comes with the generation it left, so its caller can tell a later write from its own.
+    #[test]
+    fn a_write_gives_its_own_generation() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-generation");
+        let fonts = OwnFonts::in_dir(dir.to_path_buf());
+        let start = fonts.generation();
+        let put = |build: &Build, canceled: bool, over: Over<'_>| fonts.put(Caller::User, build, &|| canceled, over);
+        let regular = proof(Style::Regular, 180.);
+        assert_eq!(put(&regular, false, Over::Anything), (Ok(Installed::Changed), start + 1));
+        assert_eq!(put(&proof(Style::Bold, 340.), false, Over::Anything), (Ok(Installed::Changed), start + 2));
+        assert_eq!(put(&regular, false, Over::Anything), (Ok(Installed::Unchanged), start + 2));
+        assert_eq!(put(&proof(Style::Regular, 200.), true, Over::Anything), (Ok(Installed::Canceled), start + 2));
+        assert_eq!(put(&regular, false, Over::Installed("another build")), (Ok(Installed::Gone), start + 2));
+    }
+
+    /// Another app replaces the installed font and puts it back while a comparison reads the store: the checksums of one
+    /// build do not go with the bytes of the other.
+    #[test]
+    fn a_font_replaced_during_a_comparison_is_read_again() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-compare");
+        let fonts = OwnFonts::in_dir(dir.to_path_buf());
+        let (installed, other) = (proof(Style::Regular, 180.), proof(Style::Regular, 340.));
+        assert_eq!(fonts.install(Caller::User, &installed, &|| false), Ok(Installed::Changed));
+        let checksums = fonts.checksums("Store Proof", Style::Regular);
+        assert_eq!(checksums.len(), 1);
+        // The first read finds the other build, and the later ones the installed font.
+        let during = |build: &Build| {
+            let mut replaced = Some(other.bytes.clone());
+            fonts.compare_with(build, |path| replaced.take().or_else(|| std::fs::read(path).ok()))
+        };
+        assert_eq!(during(&other), Compared { same: false, checksums: checksums.clone() });
+        assert_eq!(during(&installed), Compared { same: true, checksums: checksums.clone() });
+        // A file that was changed outside the store is not read forever.
+        let changed = fonts.compare_with(&other, |_| Some(other.bytes.clone()));
+        assert_eq!(changed, Compared { same: false, checksums });
+        assert_eq!(fonts.compare(&proof(Style::Bold, 340.)), Compared::default(), "a style that is not installed");
     }
 }
