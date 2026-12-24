@@ -1825,6 +1825,7 @@ proptest::proptest! {
                 let kind = s.script_report.as_ref().map(|r| r["kind"].clone());
                 proptest::prop_assert!(kind.as_ref().is_some_and(|k| k != "internal"), "{:?}: {}", kind, e);
                 proptest::prop_assert_eq!(saved(&s), before);
+                proptest::prop_assert_eq!((next_ids(&s).len(), ids.len()), (2, 2));
                 proptest::prop_assert!(next_ids(&s).iter().zip(&ids).all(|(after, was)| after >= was), "{:?} after {:?}", next_ids(&s), ids);
             }
         }

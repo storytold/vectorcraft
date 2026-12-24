@@ -48,6 +48,7 @@ fn the_console_footer_stays_inside_the_panel_at_minimum_width() {
         let panel = floated(app, "scriptConsole", lang, Place::Floating(PANEL_MIN_WIDTH), &names);
         for name in names {
             let bounds = panel.rects(name);
+            assert!(!bounds.is_empty(), "{lang}: {name} shows");
             assert!(
                 bounds.iter().all(|rect| panel.body.expand(0.5).contains_rect(*rect)),
                 "{lang}: {name} at {bounds:?} is outside {:?}",
@@ -57,7 +58,9 @@ fn the_console_footer_stays_inside_the_panel_at_minimum_width() {
     }
 
     let wide = floated(app(), "scriptConsole", "en", Place::Floating(380.0), &names);
-    assert!(wide.middles(&names).windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1.0), "the wide footer uses one row");
+    let middles = wide.middles(&names);
+    assert!(middles.len() >= 3, "{middles:?}");
+    assert!(middles.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1.0), "the wide footer uses one row");
 }
 
 #[test]
