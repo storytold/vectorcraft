@@ -24,6 +24,7 @@ pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 pub mod font_install;
 mod font_metadata;
 mod font_opentype;
+pub mod font_sample;
 mod font_spacing;
 pub mod font_specimen;
 pub mod guard;

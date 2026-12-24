@@ -33,6 +33,7 @@ use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZ
 mod install;
 mod live_preview;
 mod master_view;
+mod preview_well;
 mod window;
 
 pub(crate) use window::View;
@@ -220,7 +221,7 @@ pub(crate) struct Studio {
     outline_error: Option<String>,
     /// The picture of the settings shown; `None` while they have not been drawn.
     #[serde(skip)]
-    preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
+    preview: Option<std::sync::Arc<vectorcraft_engine::font_sample::SampleArt>>,
     /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
@@ -856,11 +857,8 @@ impl Studio {
     /// The font of `letters` as TTF bytes and the picture of the sample set in it.
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
         let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
-        let image = vectorcraft_engine::font_export::proof_sample(&bytes, self.sample_text(), letters, &self.features)?;
-        let width = image.width() as usize;
-        let rows = image.data().chunks(width * 180 * 4).map(|row| egui::ColorImage::from_rgba_premultiplied([width, 180], row).into()).collect();
-        let lines = self.sample_text().split('\n').map(|line| line.trim_end_matches('\r').chars().take(80).collect()).collect();
-        Ok((bytes, live_preview::Picture { rows, lines }))
+        let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
+        Ok((bytes, live_preview::Picture::new(art)))
     }
 
     /// Checks the outlines, then whether the font builds as TTF. The outline report shows also when the font does not
@@ -1148,7 +1146,7 @@ impl Studio {
                 self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
                 self.show_results = Some(Results::SpacingProof);
             }
-            self.preview = Some(picture.rows.clone());
+            self.preview = Some(picture.art.clone());
             self.live.settle(Ok(picture));
             return Ok(());
         }

@@ -957,6 +957,9 @@ pub(crate) fn proof_instance(
 /// its color.
 pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, vectorcraft_color::Paint);
 
+/// A glyph [`shape_glyphs`] places: a [`Placed`] glyph with a color only where the font gives it one.
+pub(crate) type Shaped = (ttf_parser::GlyphId, f32, f32, Option<vectorcraft_color::Paint>);
+
 type ProofLayers<'a> = BTreeMap<u16, (char, &'a [(char, [u8; 3])])>;
 
 /// The font-wide data shared by the shapers for a face's instances.
@@ -982,10 +985,8 @@ impl<'a> ShapeData<'a> {
     }
 }
 
-/// The glyphs in `line` shaped by `shaper`, in visual order, with each
-/// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
-/// `bidi` holds the paragraph analysis of the text that contains the line.
-/// An error names the part of the text the font has no glyph for.
+/// The glyphs [`shape_glyphs`] places, with the glyphs the font gives no color in black, and the line's advance in font
+/// units.
 pub(crate) fn shape_line(
     face: &ttf_parser::Face<'_>,
     shaper: &harfrust::Shaper<'_>,
@@ -995,6 +996,24 @@ pub(crate) fn shape_line(
     letters: &Letters,
     features: &Features,
 ) -> Result<(Vec<Placed>, f32), String> {
+    let (glyphs, advance) = shape_glyphs(face, shaper, data, bidi, line, letters, features)?;
+    let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    Ok((glyphs.into_iter().map(|(glyph, x, y, paint)| (glyph, x, y, paint.unwrap_or_else(black))).collect(), advance))
+}
+
+/// The glyphs in `line` shaped by `shaper`, in visual order, with each
+/// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
+/// `bidi` holds the paragraph analysis of the text that contains the line.
+/// An error names the part of the text the font has no glyph for.
+pub(crate) fn shape_glyphs(
+    face: &ttf_parser::Face<'_>,
+    shaper: &harfrust::Shaper<'_>,
+    data: &ShapeData<'_>,
+    bidi: &unicode_bidi::BidiInfo<'_>,
+    line: std::ops::Range<usize>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<(Vec<Shaped>, f32), String> {
     let mut positions = Vec::new();
     let x = shape_runs(face, shaper, bidi, line, features, |placement| {
         let origin = placement.x as f32;
@@ -1002,10 +1021,10 @@ pub(crate) fn shape_line(
         if let Some((base, colors)) = data.layers.get(&placement.glyph.0) {
             for (index, &(layer, color)) in colors.iter().enumerate() {
                 let paint = crate::font_gradients::proof_paint(letters, features.preview_palette, *base, index, layer, color);
-                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, paint));
+                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
             }
         } else {
-            positions.push((placement.glyph, origin, offset, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)));
+            positions.push((placement.glyph, origin, offset, None));
         }
         Ok(())
     })?;
@@ -1314,7 +1333,7 @@ pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
     output.into_bytes()
 }
 
-fn proof_lines(sample: &str, truncate_single_line: bool) -> Result<Vec<&str>, String> {
+pub(crate) fn proof_lines(sample: &str, truncate_single_line: bool) -> Result<Vec<&str>, String> {
     let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
     if truncate_single_line && lines.len() == 1 {
         return Ok(lines);
