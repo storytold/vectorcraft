@@ -48,8 +48,8 @@ pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
-    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS,
-    SAMPLES_KEPT,
+    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, LINKS_EMBEDDED_14, SAMPLE_LIMITS,
+    SAMPLE_READS, SAMPLES_KEPT,
 };
 #[cfg(test)]
 pub(super) use paints::{
@@ -69,7 +69,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`]. [`Writer::warp_pieces`] checks it for the groups it adds.
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), and type with inline graphics, ruby, gradient or pattern paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, and type with inline graphics, ruby or gradient paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -180,6 +180,8 @@ pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
+    /// The data is version 14's ([`super::AiVersion::V14`]).
+    pub(super) v14: bool,
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
@@ -422,6 +424,7 @@ impl<'a> Writer<'a> {
             template_settings: false,
             doc,
             to_art,
+            v14: false,
             mask_canvas_scale: 1.0,
             expanded_mask_art: false,
             pattern_mask_art: false,
@@ -667,6 +670,13 @@ impl<'a> Writer<'a> {
     fn line(&mut self, s: &str) {
         self.body.push_str(s);
         self.body.push('\n');
+    }
+
+    /// The `0 Ae` line before a blend's parts, which version 14 data doesn't have.
+    fn blend_state(&mut self) {
+        if !self.v14 {
+            self.line("0 Ae");
+        }
     }
 
     // ---------- layers and objects ----------
@@ -1079,7 +1089,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Envelope { .. } if self.envelope(n, xy) => {}
             NodeKind::Envelope { .. } => self.drawn_art(n, xy, Some(envelopes::ENVELOPES), true),
-            NodeKind::Mesh(_) => self.drawn_art(n, xy, Some(meshes::MESHES), true),
+            NodeKind::Mesh(m) => self.drawn_art(n, xy, Some(self.mesh_drawn_why(m)), true),
             NodeKind::Blend { .. } if self.blend(n, xy) => {}
             NodeKind::Blend { .. } => self.drawn_art(n, xy, Some(blends::BLENDS), true),
             NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
@@ -1940,19 +1950,34 @@ impl<'a> Writer<'a> {
         if !self.take_objects(stub) {
             return;
         }
-        // The art styles that hold the swatch links of its colors, its thread's too.
-        let members: Vec<&vectorcraft_doc::TextObject> = match thread {
-            Some(thread) => thread
-                .iter()
-                .filter_map(|id| match &doc.node(*id)?.kind {
-                    NodeKind::Text(t) => Some(t.as_ref()),
-                    _ => None,
-                })
-                .collect(),
-            None => vec![t],
-        };
-        self.link_type_colors(&members);
-        let placed = if let Some(thread) = thread {
+        // The art styles that hold the swatch links of its colors and its patterns, those of a whole
+        // thread with the first of its frames written. A pattern's style places it in the document,
+        // which a symbol's definition and an envelope's contents aren't drawn in: patterned type there is
+        // written as its outlines, as is type with a pattern that no style holds.
+        let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
+            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
+                Some(thread) => thread
+                    .iter()
+                    .filter_map(|id| match &doc.node(*id)?.kind {
+                        NodeKind::Text(t) => Some(t.as_ref()),
+                        _ => None,
+                    })
+                    .collect(),
+                None => vec![t],
+            };
+            let in_document = !self.in_symbol && contents.is_none();
+            let held = (in_document || !members.iter().any(|t| texts::patterned(t))) && {
+                self.link_type_paints(&members);
+                self.texts.patterns_held(&members)
+            };
+            if let Some(thread) = thread {
+                self.texts.set_thread_held(thread, held);
+            }
+            held
+        });
+        let placed = if !held {
+            None
+        } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
@@ -1977,7 +2002,7 @@ impl<'a> Writer<'a> {
         // The stub takes the transparency set before it, as a path does. Its isolation and knockout
         // are read only from a state block after it, as a group's are.
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, story, frame, t, self.to_art);
+        texts::stub(&mut self.body, story, frame, t, self.to_art, !self.v14);
         if xy.isolate || xy.knockout != Knockout::Neutral {
             self.state_block(xy);
         }
