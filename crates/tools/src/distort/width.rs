@@ -2347,7 +2347,7 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
         t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 201.0));
         let mut lib = vectorcraft_brush::library(&d);
-        let mut added = lib[0].clone();
+        let mut added = vectorcraft_brush::find(&d, "3 pt. Round").unwrap();
         added.name = "Added Later".into();
         lib.push(added);
         vectorcraft_brush::store(&mut d, &lib);
