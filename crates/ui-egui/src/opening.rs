@@ -420,8 +420,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     {
         return false;
     }
-    let s = &app.session;
-    !(s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    !crate::canvas::edit_in_progress(app)
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.

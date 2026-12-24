@@ -77,6 +77,19 @@ pub(super) fn edit_group(app: &mut VectorcraftApp, group: &str) {
     app.run("ui.recolorDialog", json!({ "group": group })).ok();
 }
 
+/// Add to Library: color group `group` as a color theme of the current library. A group the library
+/// cannot hold (no color, or more than 5) is refused in the status bar, which also names the theme
+/// the library already keeps these colors as.
+pub(super) fn add_to_library(app: &mut VectorcraftApp, group: &str) {
+    match app.run("library.add", json!({ "kind": "colorTheme", "colorGroup": group })) {
+        Ok(r) if r["existing"] == true => {
+            app.status(format!("The library already has these colors as `{}`", r["name"].as_str().unwrap_or_default()));
+        }
+        Ok(_) => {}
+        Err(e) => app.status(e),
+    }
+}
+
 /// Delete `names` (swatches and colour groups) after asking, or at once with `now` (Alt-click).
 pub(super) fn delete(app: &mut VectorcraftApp, names: Vec<String>, now: bool) {
     let params = json!({"names": names});
@@ -176,6 +189,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         cmd("editGroup"),
         cmd("ungroup"),
         cmd("groupOptions"),
+        cmd("addToLibrary"),
         cmd("selectUnused"),
         cmd("addUsedColors"),
         cmd("addSelectedColors"),
@@ -222,6 +236,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("editGroup", group.is_some()),
         ("ungroup", group.is_some()),
         ("groupOptions", sole_group(app, &sel).is_some()),
+        ("addToLibrary", sole_group(app, &sel).is_some()),
         ("addSelectedColors", art_selected),
         ("options", opts.is_some()),
         ("spotColors", doc),
@@ -252,6 +267,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("editGroup", "Edit or Apply Color Group…"),
         ("ungroup", "Ungroup Color Group"),
         ("groupOptions", "Color Group Options…"),
+        ("addToLibrary", "Add to Library"),
         ("selectUnused", "Select All Unused"),
         ("addUsedColors", "Add Used Colors"),
         ("addSelectedColors", "Add Selected Colors"),
@@ -309,6 +325,12 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
             Some(g) => app.run("ui.colorGroupOptions", json!({ "group": g })),
             None => done,
         },
+        "addToLibrary" => {
+            if let Some(g) = sole_group(app, &sel) {
+                add_to_library(app, &g);
+            }
+            done
+        }
         "selectUnused" => app.run("swatch.unused", json!({})).map(|r| {
             let names = r["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
             app.ui.swatches_panel.set_swatches(names);
