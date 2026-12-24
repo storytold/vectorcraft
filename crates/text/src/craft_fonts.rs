@@ -193,6 +193,28 @@ mod tests {
         assert!(has_tab_title_face_in(&[latin, tab]), "the tab-role face");
     }
 
+    /// The commands of an outline, each with its points.
+    #[derive(Debug, Default, PartialEq)]
+    struct Commands(Vec<(&'static str, Vec<f32>)>);
+
+    impl skrifa::outline::OutlinePen for Commands {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.push(("move", vec![x, y]));
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.push(("line", vec![x, y]));
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            self.0.push(("quad", vec![cx0, cy0, x, y]));
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            self.0.push(("curve", vec![cx0, cy0, cx1, cy1, x, y]));
+        }
+        fn close(&mut self) {
+            self.0.push(("close", vec![]));
+        }
+    }
+
     /// A font cut to a few characters keeps their outlines and widths and its license record, and
     /// maps nothing else. A character the font lacks, or a file that is no font, is an error.
     #[test]
@@ -211,8 +233,10 @@ mod tests {
             let measure = |font: &skrifa::FontRef<'_>| {
                 let glyph = font.charmap().map(c).unwrap();
                 let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-                assert!(font.outline_glyphs().get(glyph).is_some(), "{c} has an outline");
-                (metrics.advance_width(glyph), metrics.bounds(glyph))
+                let mut outline = Commands::default();
+                font.outline_glyphs().get(glyph).unwrap().draw((Size::unscaled(), LocationRef::default()), &mut outline).unwrap();
+                assert!(outline.0.len() > 4, "{c} has an outline");
+                (metrics.advance_width(glyph), metrics.bounds(glyph), outline)
             };
             assert_eq!(measure(&cut), measure(&whole), "{c}");
         }
