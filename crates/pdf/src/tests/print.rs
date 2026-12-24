@@ -1631,6 +1631,7 @@ fn golden_page_one() {
         (x - 12, y, [0, 0, 0]),
     ] {
         let c = img.over_white(px, py);
+        // test-lint: allow all-unguarded c and want are [u8; 3]
         assert!(c.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 40), "({px}, {py}): {c:?} vs {want:?}");
     }
 }
