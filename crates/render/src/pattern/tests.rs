@@ -1035,7 +1035,8 @@ fn tiles_leave_out_the_templates_and_guides_the_frame_does() {
 #[test]
 fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
     use vectorcraft_doc::{LayerColor, Symbol};
-    let doc = |template: bool| {
+    // `repeated`: the color a Repeater gives a symbol instance paints the inner pattern.
+    let doc = |template: bool, repeated: bool| {
         let mut d = doc_with_pattern(TileType::Grid);
         let mut layer = Node::layer(NodeId(950), "Art", LayerColor::Preset(1));
         if let NodeKind::Layer { template: is, children, .. } = &mut layer.kind {
@@ -1045,8 +1046,13 @@ fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
         d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(Node::group(NodeId(951), vec![Arc::new(layer)])), dynamic: false });
         let shown = Node::new(NodeId(952), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
         d.patterns[0].art = vec![Arc::new(shown)];
-        let checks = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0);
-        let cover = Node::path(NodeId(953), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), checks);
+        let fill = if repeated { Paint::solid(Color::BLACK) } else { pattern_paint("Checks") };
+        let mut cover = Node::path(NodeId(953), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(fill, Paint::None, 0.0));
+        if repeated {
+            d.symbols.push(Symbol { name: "Cover".into(), art: Arc::new(cover), dynamic: false });
+            cover = Node::new(NodeId(954), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
+            cover.extras_mut().repeater_color = Some(Box::new(pattern_paint("Checks")));
+        }
         d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
         let filled = d.layers[0].children().unwrap()[0].id;
         d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
@@ -1059,8 +1065,8 @@ fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
         RenderOptions { hide_templates: true, ..screen.clone() },
         RenderOptions { hide_guides: true, ..screen },
     ];
-    for template in [false, true] {
-        let (d, mut r) = (doc(template), Renderer::new());
+    for (template, repeated) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (d, mut r) = (doc(template, repeated), Renderer::new());
         let mut draws = || {
             views.each_ref().map(|opts| {
                 let drawn = DRAWN.get();
@@ -1070,11 +1076,12 @@ fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
         };
         let first = draws();
         let shown = first.map(|(red, _)| red);
-        assert_eq!(shown, if template { [true, false, false, true] } else { [true; 4] }, "template {template}");
+        let case = format!("template {template}, by a Repeater's color {repeated}");
+        assert_eq!(shown, if template { [true, false, false, true] } else { [true; 4] }, "{case}");
         let drawn = first.map(|(_, drawn)| drawn);
-        assert_eq!(drawn, if template { [2; 4] } else { [2, 0, 0, 0] }, "template {template}: the outer and the inner tile");
+        assert_eq!(drawn, if template { [2; 4] } else { [2, 0, 0, 0] }, "{case}: the outer and the inner tile");
         let again = draws();
-        assert_eq!(again, shown.map(|red| (red, 0)), "template {template}: every tile is kept");
+        assert_eq!(again, shown.map(|red| (red, 0)), "{case}: every tile is kept");
     }
 }
 

@@ -690,8 +690,8 @@ impl PaintArt<'_> {
 
 /// What the walk of a resource's art depends on besides the art: whether it paints, whether it
 /// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
-/// and which images draw their pixels.
-type WalkState = (bool, bool, bool, bool, ImagePixels);
+/// whether it only shapes a clipping region, and which images draw their pixels.
+type WalkState = (bool, bool, bool, bool, bool, ImagePixels);
 
 /// The walk of [`printed_art`].
 struct Printed<'a> {
@@ -735,6 +735,9 @@ struct Printed<'a> {
     painting: bool,
     knockout: bool,
     mask_only: bool,
+    /// Whether the walk is in a live object that only shapes a clipping region, which leaves out
+    /// opacity masks and the art of paints and brushes.
+    region_only: bool,
     /// The current placement depth when checking artwork rendered as pixels for SVG.
     raster_depth: Option<usize>,
     raster_inputs: Option<BTreeSet<String>>,
@@ -916,6 +919,7 @@ impl<'a> Printed<'a> {
             painting: true,
             knockout: d.page_knockout,
             mask_only: false,
+            region_only: false,
             raster_depth: None,
             raster_inputs: None,
             owner: None,
@@ -924,7 +928,7 @@ impl<'a> Printed<'a> {
     }
 
     fn state(&self) -> WalkState {
-        (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.pixels)
+        (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.region_only, self.pixels)
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
@@ -1077,7 +1081,8 @@ impl<'a> Printed<'a> {
         let paint = PaintArt { patterns: printed_patterns(n, &runs), graphics: vectorcraft_render::effects::shown_graphic_symbols(self.d, n) };
         let frame = PaintArt { patterns: type_path_patterns(n), graphics: type_path_graphic_symbols(self.d, n) };
         let brushed = vectorcraft_brush::has_brush(n);
-        if (mask.is_some() || !paint.is_empty() || !frame.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
+        let draws_art = !self.region_only && (mask.is_some() || !paint.is_empty() || !frame.is_empty() || brushed);
+        if draws_art && areas.is_none_or(|a| !open || self.meets(n, a)) {
             self.drawn_art(n, mask.map(|m| &*m.art), &paint, &frame, brushed);
         }
         match &n.kind {
@@ -1390,7 +1395,9 @@ impl<'a> Printed<'a> {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
                 let own = std::mem::replace(&mut self.own, false);
                 let pixels = std::mem::replace(&mut self.pixels, ImagePixels::None);
+                let region_only = std::mem::replace(&mut self.region_only, true);
                 self.node_contents(n, None, true);
+                self.region_only = region_only;
                 self.pixels = pixels;
                 self.own = own;
             }
@@ -1404,8 +1411,10 @@ impl<'a> Printed<'a> {
     /// holds `n`. A clip group outside those layers adds the fonts of its own clipping path.
     fn template_clip_fonts(&mut self, n: &Node, template: bool, areas: Option<&PrintAreas<'_>>) {
         let template = template || n.is_template();
-        // The effects of a group or layer can move its members.
-        let areas = areas.filter(|_| !vectorcraft_render::effects::has_container_appearance(n));
+        // The effects of a group or layer can move its members. Its fills and strokes don't change the region.
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let moves = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_render::effects::is_pathfinder(&e.id);
+        let areas = areas.filter(|_| !container || !n.appearance.effects.iter().any(moves));
         match &n.kind {
             NodeKind::Group { children, clip: true } => {
                 if let Some(c) = children.first().filter(|_| template) {
@@ -2234,12 +2243,50 @@ mod tests {
         }
     }
 
-    /// Type of a clipping path counts only where the page shows it, on a template layer too.
+    /// A live object in a clipping path shapes its region without its opacity mask, so the type in
+    /// the mask is not drawn.
+    #[test]
+    fn drawn_fonts_leave_out_the_masks_of_live_objects_that_shape_a_region() {
+        let mut doc = Document::new(100.0, 80.0);
+        let mut text = |font: &str| {
+            let style = CharStyle { font_family: font.into(), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+        };
+        let (shape, mask) = (text("Region Font"), text("Mask Font"));
+        let repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(shape)], 5.0, 5.0);
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(repeat));
+        repeat.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        repeat.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let mut layer = Node::layer(doc.alloc_id(), "Type", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+            children.push(Arc::new(repeat));
+            *template = true;
+        }
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 720.0, 10.0, 730.0));
+        let square = Node::path(doc.alloc_id(), square, Default::default());
+        let clip = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(layer)]);
+        let set = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+
+        let families = |areas: Option<&PrintAreas<'_>>| -> Vec<String> {
+            let mut walk = Printed::new(&doc);
+            walk.children(&[Arc::new(set.clone())], areas);
+            walk.fonts.into_iter().map(|(family, ..)| family).collect()
+        };
+        assert_eq!(families(None), ["Region Font"]);
+        // The square keeps the region on this page, which the Repeat with its shadow is off.
+        let page = [Rect::new(0.0, 700.0, 100.0, 780.0)];
+        assert!(families(Some(&PrintAreas::Sheet(&page))).is_empty());
+    }
+
+    /// Type of a clipping path counts only where the page shows it, on a template layer too, also
+    /// when the layer has a fill of its own. An effect of the layer can move the type onto the page.
     #[test]
     fn type_of_a_clipping_path_off_the_page_is_not_drawn() {
         let page = [Rect::new(0.0, 0.0, 100.0, 80.0)];
-        for in_template in [true, false] {
-            for (x, drawn) in [(40.0, true), (400.0, false)] {
+        let shift = || vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": -360}), visible: true };
+        for (in_template, filled, moved) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true)] {
+            for (x, drawn) in [(40.0, true), (400.0, moved)] {
                 let mut doc = Document::new(100.0, 80.0);
                 let style = CharStyle { font_family: "Region Font".into(), ..Default::default() };
                 let text = TextObject::point(craft_geom::Point::new(x, 40.0), "x", style);
@@ -2249,6 +2296,12 @@ mod tests {
                     children.push(Arc::new(text));
                     *template = in_template;
                 }
+                if filled {
+                    layer.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+                }
+                if moved {
+                    layer.appearance.effects.push(shift());
+                }
                 // The square keeps the region on the page.
                 let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
                 let square = Node::path(doc.alloc_id(), square, Default::default());
@@ -2257,7 +2310,7 @@ mod tests {
 
                 let mut walk = Printed::new(&doc);
                 walk.children(&[Arc::new(set)], Some(&PrintAreas::Sheet(&page)));
-                assert_eq!(!walk.fonts.is_empty(), drawn, "on a template layer: {in_template}, type at x {x}");
+                assert_eq!(!walk.fonts.is_empty(), drawn, "on a template layer: {in_template}, filled: {filled}, moved: {moved}, type at x {x}");
             }
         }
     }
