@@ -729,7 +729,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 counted = Some(blend);
             }
             let placing = PlacementBudget::active().then_some(PlacementBudget::reserve as fn(usize) -> bool);
-            crate::blend::blend_expand_with(children, spec, counted, placing).unwrap_or_default()
+            crate::blend::blend_expand_with(children, spec, counted, placing, false).unwrap_or_default()
         }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => {

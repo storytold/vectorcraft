@@ -135,7 +135,8 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     if let Some(k) = scale {
         let s = &mut *structure;
-        ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, k, own_size, &mut s.warnings);
+        let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
+        ready_blends(&mut s.doc, &mut s.typed_blends, steps, k, own_size, &mut s.warnings);
     }
     let (mut doc, mut notes) =
         build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
@@ -172,7 +173,8 @@ pub(super) fn build_without_page(
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let s = &mut *structure;
-    ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, scale, own_size, &mut s.warnings);
+    let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
+    ready_blends(&mut s.doc, &mut s.typed_blends, steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
         |(mut doc, mut notes)| {
             if scale != 1.0 {
@@ -497,9 +499,9 @@ pub(super) fn build_weighing(
         type_clips,
         restyled,
         placeholders,
-        placed_elsewhere,
-        placed_pages,
-        placed_eps,
+        mut placed_elsewhere,
+        mut placed_pages,
+        mut placed_eps,
         envelopes_drawn,
         styles_read,
         text_paints,
@@ -534,7 +536,8 @@ pub(super) fn build_weighing(
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
-    ready_blends(&mut doc, &mut typed_blends, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
+    let steps = StepsRead { drawn: &drawn_steps, pages: &mut placed_pages, eps: &mut placed_eps, elsewhere: &mut placed_elsewhere };
+    ready_blends(&mut doc, &mut typed_blends, steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
@@ -911,29 +914,131 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
+/// What the reader keeps beside the document that the steps of its blends need.
+pub(crate) struct StepsRead<'a> {
+    /// The steps as the file draws them ([`ai::Structure::drawn_steps`]).
+    pub(crate) drawn: &'a ai::DrawnSteps,
+    /// The placed files, by the id of the image of each: a step made from one shows the same file.
+    pub(crate) pages: &'a mut Vec<ai::PlacedPage>,
+    pub(crate) eps: &'a mut Vec<ai::PlacedEps>,
+    /// See [`ai::Structure::placed_elsewhere`].
+    pub(crate) elsewhere: &'a mut Vec<(NodeId, Affine)>,
+}
+
+impl StepsRead<'_> {
+    /// Where the images of the included EPS files are in `doc` and in the drawn steps.
+    fn eps_places(&self, doc: &Document) -> std::collections::HashMap<NodeId, Affine> {
+        image_places(doc.layers.iter().chain(self.drawn.objects()), &self.eps.iter().map(|eps| eps.id).collect())
+    }
+
+    /// The copies `copies` in `doc` ([`ai::StepRoom::copies`]) of the images of placed files are of those
+    /// files too. An included EPS file is where its image is: `before` has where the images were
+    /// ([`Self::eps_places`]), and Align to Path can have turned a key about its center. A copy whose image
+    /// has no size stays a linked image. An image variable binds one object, the key's: the copies of a
+    /// bound image are placed documents all the same.
+    fn follow(&mut self, doc: &Document, before: &std::collections::HashMap<NodeId, Affine>, copies: &[(NodeId, NodeId)]) {
+        let pages = ai::for_copies(copies, &self.pages.iter().map(|page| (page.id, *page)).collect());
+        self.pages.extend(pages.into_iter().map(|(id, page)| ai::PlacedPage { id, ..page }));
+        let moves = ai::for_copies(copies, &self.elsewhere.iter().copied().collect());
+        if self.elsewhere.len().saturating_add(moves.len()) <= ai::MAX_PLACED_ELSEWHERE {
+            self.elsewhere.extend(moves);
+        } else {
+            // Without room for every step, no image of a blend with such steps has another place: a blend
+            // with only some of its images there would be drawn in both.
+            let in_blends = beside_copies(&doc.layers, copies);
+            self.elsewhere.retain(|(id, _)| !in_blends.contains(id));
+        }
+        if before.is_empty() {
+            return;
+        }
+        let copied = ai::for_copies(copies, &self.eps.iter().enumerate().map(|(i, eps)| (eps.id, i)).collect());
+        let now = image_places(doc.layers.iter(), &before.keys().copied().chain(copied.iter().map(|(id, _)| *id)).collect());
+        let place = |eps: &ai::PlacedEps, id: NodeId| {
+            let (was, is) = (before.get(&eps.id)?, now.get(&id)?);
+            let xf = if was == is { eps.placed.xf } else { *is * was.inverse() * eps.placed.xf };
+            (xf.is_finite() && xf.determinant() != 0.0).then_some(xf)
+        };
+        let mut steps = vec![];
+        for (id, i) in copied {
+            if let Some(eps) = self.eps.get(i)
+                && let Some(xf) = place(eps, id)
+            {
+                steps.push(ai::PlacedEps { id, placed: PlacedDocument { xf, ..eps.placed.clone() }, blob: eps.blob.clone() });
+            }
+        }
+        for eps in self.eps.iter_mut() {
+            eps.placed.xf = place(eps, eps.id).unwrap_or(eps.placed.xf);
+        }
+        self.eps.extend(steps);
+    }
+}
+
+/// The objects of `art` in a group that has one of the copies `copies` ([`ai::StepRoom::copies`]) as a
+/// member: the keys and steps of the blends that make steps of their own, with all that is in them.
+fn beside_copies(art: &[Arc<Node>], copies: &[(NodeId, NodeId)]) -> std::collections::HashSet<NodeId> {
+    let copies: std::collections::HashSet<NodeId> = copies.iter().map(|(_, id)| *id).collect();
+    let mut beside = std::collections::HashSet::new();
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if !beside.contains(&n.id) && n.children().into_iter().flatten().any(|c| copies.contains(&c.id)) {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    beside.insert(n.id);
+                });
+            }
+        });
+    }
+    beside
+}
+
+/// The transforms of the images `ids` in `art`, opacity masks included.
+fn image_places<'a>(art: impl Iterator<Item = &'a Arc<Node>>, ids: &std::collections::HashSet<NodeId>) -> std::collections::HashMap<NodeId, Affine> {
+    let mut places = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return places;
+    }
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && ids.contains(&n.id)
+            {
+                places.insert(n.id, im.xf);
+            }
+        });
+    }
+    places
+}
+
 /// Ready the blends of `doc`'s layers, and unless `own_size` of its symbols, which are to be drawn
 /// `k` times as large once they are built ([`scale_read_document`]): the live ones that would then
-/// make another number of steps are their drawn steps `drawn` again, with a note, and those that wait
-/// for their type are held to the same.
+/// make another number of steps are their drawn steps ([`StepsRead::drawn`]) again, with a note, and
+/// those that wait for their type are held to the same. The steps a blend makes itself in their place
+/// have the graphic styles and the placed files that its keys have.
 /// The reader brings a document with symbols within the depth caps before it is compared with the
 /// page, and steps that come back can nest deeper than the key objects they replace and hold
 /// instances those don't, so such a document is brought within them again
 /// ([`Document::limit_depth_noting`]). `own_size` is as in [`scale_read_document`].
-pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, drawn: &ai::DrawnSteps, k: f64, own_size: bool, notes: &mut Vec<String>) {
+pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, mut steps: StepsRead, k: f64, own_size: bool, notes: &mut Vec<String>) {
     if k == 1.0 {
         return;
     }
     typed.drawn_at(k);
-    let mut left = ai::MAX_RESCALED_OBJECTS;
+    if steps.drawn.is_empty() {
+        return;
+    }
+    // A blend in a key can leave with its own keys, so what the keys have is looked up first.
+    let (linked, places) = (ai::linked_styles(doc, steps.drawn.objects()), steps.eps_places(doc));
+    let mut room = ai::StepRoom::default();
     let mut layers = std::mem::take(&mut doc.layers);
-    let mut back = drawn.put_back(&mut layers, k, own_size, &mut left, &mut |n| reid_page_art(doc, n));
+    let mut back = steps.drawn.put_back(&mut layers, k, own_size, &mut room, &mut |n| reid_page_art(doc, n));
     doc.layers = layers;
     if !own_size {
-        back |= put_back_in_symbols(doc, drawn, k, &mut left);
+        back |= put_back_in_symbols(doc, steps.drawn, k, &mut room);
     }
     if !back {
         return;
     }
+    ai::link_copies(doc, room.copies(), &linked);
+    steps.follow(doc, &places, room.copies());
     doc.drop_lookup_cache();
     if !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
         notes.push(ai::BLEND_DRAWN.to_string());
@@ -947,10 +1052,11 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
 }
 
 /// The blends of `doc`'s symbols that would make another number of steps `k` times as large are their
-/// steps `drawn` again ([`ai::DrawnSteps::put_back`], laying out at most `left` objects). Is there one?
-pub(crate) fn put_back_in_symbols(doc: &mut Document, drawn: &ai::DrawnSteps, k: f64, left: &mut usize) -> bool {
+/// steps `drawn` again ([`ai::DrawnSteps::put_back`], laying out as many objects as there is `room` for). Is
+/// there one?
+pub(crate) fn put_back_in_symbols(doc: &mut Document, drawn: &ai::DrawnSteps, k: f64, room: &mut ai::StepRoom) -> bool {
     let mut symbols = std::mem::take(&mut doc.symbols);
-    let back = drawn.put_back(symbols.iter_mut().map(|s| &mut s.art), k, false, left, &mut |n| reid_page_art(doc, n));
+    let back = drawn.put_back(symbols.iter_mut().map(|s| &mut s.art), k, false, room, &mut |n| reid_page_art(doc, n));
     doc.symbols = symbols;
     back
 }
@@ -2839,24 +2945,36 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
             transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
     }
-    if !own_size && scale_read_symbols(doc, k) && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
-        notes.push(ai::BLEND_DRAWN.to_string());
+    if !own_size && !doc.symbols.is_empty() {
+        let (linked, mut room) = (ai::linked_styles(doc, std::iter::empty()), ai::StepRoom::default());
+        if scale_read_symbols(doc, k, &mut room) && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+            notes.push(ai::BLEND_DRAWN.to_string());
+        }
+        // Once the symbols are drawn in the units the styles are.
+        ai::link_copies(doc, room.copies(), &linked);
     }
     relayout_wrapped(doc);
 }
 
-/// [`scale_symbols`] of a document read from a file: a live blend in a symbol that would then make
-/// another number of steps is the steps it makes now ([`ai::keep_rescaled_steps`]). Whether one is.
+/// [`scale_symbols`] of a document read from a file, with the blends that would then make another number
+/// of steps as [`keep_steps_in_symbols`] leaves them. Whether one is its steps.
 /// The blends whose drawn steps the reader kept are those steps by then ([`ready_blends`]).
-pub(crate) fn scale_read_symbols(doc: &mut Document, k: f64) -> bool {
+pub(crate) fn scale_read_symbols(doc: &mut Document, k: f64, room: &mut ai::StepRoom) -> bool {
+    let kept = keep_steps_in_symbols(doc, k, room);
+    scale_symbols(doc, k);
+    kept
+}
+
+/// A live blend in a symbol of `doc` that would make another number of steps `k` times as large is the
+/// steps it makes now ([`ai::keep_rescaled_steps`], while there is `room`). Whether one is.
+pub(crate) fn keep_steps_in_symbols(doc: &mut Document, k: f64, room: &mut ai::StepRoom) -> bool {
     let mut symbols = std::mem::take(&mut doc.symbols);
-    let (mut drawn, mut left) = (false, ai::MAX_RESCALED_OBJECTS);
+    let mut kept = false;
     for symbol in &mut symbols {
-        drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut left, &mut |n| reid_page_art(doc, n));
+        kept |= ai::keep_rescaled_steps(&mut symbol.art, k, room, &mut |n| reid_page_art(doc, n));
     }
     doc.symbols = symbols;
-    scale_symbols(doc, k);
-    drawn
+    kept
 }
 
 /// Draw the art of `doc`'s symbols `k` times as large ([`scale_symbol_art`]), with every instance

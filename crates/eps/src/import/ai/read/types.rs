@@ -39,7 +39,7 @@ pub(super) const MAX_POINTS: usize = 4_000_000;
 /// Largest placed file's preview read (pixels).
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// Most placed files whose other placement ([`super::Structure::placed_elsewhere`]) is kept.
-pub(super) const MAX_PLACED_ELSEWHERE: usize = 4096;
+pub(crate) const MAX_PLACED_ELSEWHERE: usize = 4096;
 
 /// The note for an image past the hard limits ([`super::raster::Limits`]) in a file without page
 /// art to replace it.

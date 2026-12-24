@@ -7819,16 +7819,25 @@ pub(crate) fn single_strokes() -> bool {
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
-    blend_expand_with(keys, spec, None, None).unwrap_or_default()
+    blend_expand_with(keys, spec, None, None, false).unwrap_or_default()
+}
+
+/// [`blend_expand`], with the objects of each step under the ids of the keys' objects they are made
+/// from, of the nearer key where two are paired, for a caller that gives the steps ids of their own. An
+/// object the blend makes itself, such as a subpath of a compound path, can have the id 0.
+pub fn blend_expand_keeping_ids(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
+    blend_expand_with(keys, spec, None, None, true).unwrap_or_default()
 }
 
 /// Evaluate with an optional placement budget, charging each key and step before copying it.
-/// `counted`: the steps of this blend, when they are already counted and its keys charged.
+/// `counted`: the steps of this blend, when they are already counted and its keys charged. `keep_ids`:
+/// the steps' objects have the ids of the keys' objects they are made from ([`Lerp::step`]).
 pub(crate) fn blend_expand_with(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
     counted: Option<CountedBlend>,
     reserve: Option<fn(usize) -> bool>,
+    keep_ids: bool,
 ) -> Option<Vec<Node>> {
     if let Some(reserve) = reserve.filter(|_| counted.is_none())
         && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(k.count_with_masks())))
@@ -7871,7 +7880,7 @@ pub(crate) fn blend_expand_with(
             }
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
-            let mut s = lerp.at_eased(t, tc);
+            let mut s = lerp.step(t, tc, keep_ids);
             if let Some(r) = &rail {
                 r.place(&mut s, i, t);
             }
@@ -7992,6 +8001,23 @@ mod tests {
             ids.dedup();
             assert_eq!(ids, if n == 1 { vec![(3, 4)] } else { vec![(1, 2), (3, 4)] }, "{n} steps");
         }
+    }
+
+    /// [`blend_expand_keeping_ids`] lays out what [`blend_expand`] does, with each object of a step under
+    /// the id of the nearer key's object that it is made from.
+    #[test]
+    fn steps_can_keep_the_ids_of_the_keys_objects() {
+        let key = |id, x: f64| {
+            let art = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
+            Arc::new(Node::group(NodeId(id), vec![Arc::new(art)]))
+        };
+        let keys = [key(1, 0.0), key(3, 50.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let mut laid = blend_expand_keeping_ids(&keys, &spec);
+        let ids: Vec<_> = laid.iter().map(|s| (s.id.0, s.children().unwrap()[0].id.0)).collect();
+        assert_eq!(ids, [(1, 2), (1, 2), (3, 4), (3, 4), (3, 4)]);
+        laid[1..4].iter_mut().for_each(zero_ids);
+        assert_eq!(laid, blend_expand(&keys, &spec));
     }
 
     /// Hidden area type gives every step: a frame that grows taller and narrower can fit a run only
@@ -8995,10 +9021,10 @@ mod tests {
         let spec = BlendSpec { spacing: BlendSpacing::Steps(3), rings: true, ..Default::default() };
 
         MEASURED_RING_KEYS.with(|keys| keys.set(0));
-        assert!(blend_expand_with(&keys, &spec, None, Some(|n| n != 1)).is_none());
+        assert!(blend_expand_with(&keys, &spec, None, Some(|n| n != 1), false).is_none());
         MEASURED_RING_KEYS.with(|keys| assert_eq!(keys.get(), 0));
 
-        let expanded = blend_expand_with(&keys, &spec, None, Some(|_| true)).unwrap();
+        let expanded = blend_expand_with(&keys, &spec, None, Some(|_| true), false).unwrap();
         assert_eq!(expanded.len(), 5);
         assert!(expanded[2].appearance.fill_paint().is_none());
         assert_eq!(expanded[2].appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));

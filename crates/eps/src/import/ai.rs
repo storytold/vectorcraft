@@ -38,7 +38,7 @@ use crate::ps;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{
-    DRAWN as BLEND_DRAWN, DrawnSteps, MAX_KEY_SLOTS, MAX_RESCALED_OBJECTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, keep_rescaled_steps, texts_in,
+    DRAWN as BLEND_DRAWN, DrawnSteps, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, StepRoom, TypedBlends, for_copies, holds_type, keep_rescaled_steps, texts_in,
     type_as_read, wrapped_around,
 };
 pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads, same_steps_scaled, scaled_distance};
@@ -68,9 +68,9 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
-    join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
-    read_style_list, slot_frame, slot_of, symbol_art_member,
+    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_PLACED_ELSEWHERE,
+    MAX_SYMBOLS, ParsedStyle, join_and, link_copies, linked_styles, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern,
+    read_over_page, read_parsed_style, read_program, read_style_list, slot_frame, slot_of, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,

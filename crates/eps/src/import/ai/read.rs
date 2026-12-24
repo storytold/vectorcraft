@@ -172,7 +172,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{slot_frame, slot_of};
+pub(crate) use document::{link_copies, linked_styles, slot_frame, slot_of};
 use graph::Graph;
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
@@ -185,6 +185,7 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
+pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead,
@@ -693,6 +694,9 @@ struct Reader<'a> {
     typed_blends: Vec<super::blend::TypedBlend>,
     /// [`Structure::drawn_steps`].
     drawn_steps: super::blend::DrawnSteps,
+    /// The objects copied for the steps the blends of the symbols make themselves
+    /// ([`super::blend::StepRoom::copies`]).
+    step_copies: Vec<(NodeId, NodeId)>,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
@@ -1056,6 +1060,7 @@ impl<'a> Reader<'a> {
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
+            step_copies: vec![],
             symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,

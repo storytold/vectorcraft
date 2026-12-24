@@ -117,7 +117,8 @@ pub use native::{
     layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(crate) use native::{
-    MAX_TEXT, MAX_WRAP_WORK, place_instances_by, put_back_in_symbols, scale_art, scale_blend_distances, scale_document, scale_read_symbols,
+    MAX_TEXT, MAX_WRAP_WORK, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_art, scale_blend_distances, scale_document,
+    scale_read_symbols,
 };
 pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::{document_font, document_font_kept, postscript_face, postscript_form, postscript_word};
