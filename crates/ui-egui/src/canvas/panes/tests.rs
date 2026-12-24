@@ -791,6 +791,151 @@ fn other_panes_draw_their_guides_and_selected_objects() {
     assert!(!crate::canvas::selection::outlines(&app, st).is_empty(), "the selected rectangle is outlined in its pane");
 }
 
+/// Frames of the document area and the floating windows until the views and the windows' fades rest → the shapes the
+/// last one drew.
+fn rested(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
+    (0..30).map(|_| frame_with_floats(app, ctx)).last().unwrap()
+}
+
+/// [`frame`], with the floating windows drawn after the document area.
+fn frame_with_floats(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+        max_texture_side: Some(8192),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.canvas_area(ui);
+        crate::doc_windows::show(app, ui);
+    });
+    out.textures_delta.clear();
+    crate::tests_labels::flat_painted_shapes(&out.shapes)
+}
+
+/// Whether `shapes` hold a closed line round the document's rectangle `art` as window `w` shows it.
+fn outlined(app: &VectorcraftApp, shapes: &[Shape], w: Win, art: Rect) -> bool {
+    let view = pane_view(app, w);
+    let at = egui::Rect::from_two_pos(view.to_screen(Point::new(art.x0, art.y0)), view.to_screen(Point::new(art.x1, art.y1)));
+    shapes.iter().any(|shape| {
+        let Shape::Path(path) = shape else { return false };
+        let drawn = egui::Rect::from_points(&path.points);
+        path.closed && (drawn.min - at.min).length() < 0.5 && (drawn.max - at.max).length() < 0.5
+    })
+}
+
+/// A window outlines the selection of its own document whichever document is current, in the panes of Tile and with one
+/// document floated. Frames that change nothing build no marks, and the other window's view does not restart the wait
+/// for the view under the pointer to rest.
+#[test]
+fn each_window_outlines_the_selection_of_its_own_document() {
+    let art = [Rect::new(50.0, 50.0, 150.0, 130.0), Rect::new(220.0, 180.0, 360.0, 240.0)];
+    let mut app = app_with(2);
+    for (i, r) in art.iter().enumerate() {
+        app.run("document.activate", json!({"index": i})).unwrap();
+        let made = app.run("shape.rectangle", json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()})).unwrap();
+        app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for arrange in ["window.arrange.tile", "window.arrange.floatInWindow"] {
+        app.run(arrange, json!({})).unwrap();
+        for current in 0..2 {
+            app.run("document.activate", json!({"index": current})).unwrap();
+            let shapes = rested(&mut app, &ctx);
+            for window in 0..2 {
+                let shown = art.map(|r| outlined(&app, &shapes, (window, 1), r));
+                assert_eq!(shown, [window == 0, window == 1], "{arrange}, document {current} current: the outlines in window {window}");
+            }
+            let built = || crate::canvas::selection::tests::MARKS_BUILT.with(std::cell::Cell::get);
+            let moved = |app: &VectorcraftApp| app.canvas.view_moved.map(|(_, at)| at);
+            let before = (built(), moved(&app));
+            rested(&mut app, &ctx);
+            assert_eq!((built(), moved(&app)), before, "{arrange}, document {current} current: frames that change nothing");
+        }
+    }
+    assert_eq!(app.canvas.pane_memos.len(), 1, "the document that is not current keeps its pane's marks");
+    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
+    rested(&mut app, &ctx);
+    assert!(app.canvas.pane_memos.is_empty(), "no window shows a pane");
+}
+
+/// Two windows of one document at different zooms each keep their selection's marks and the mesh drawn from them: frames
+/// that change nothing build neither, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_each_draws() {
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let made = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap();
+    app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    app.select_tool("directSelection");
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    rested(&mut app, &ctx);
+    crate::doc_windows::view_mut(&mut app, (0, 1)).unwrap().zoom *= 2.0;
+    let built = || {
+        use crate::canvas::selection::tests::{MARKS_BUILT, MESHES_BUILT};
+        (MARKS_BUILT.with(std::cell::Cell::get), MESHES_BUILT.with(std::cell::Cell::get))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let start = built();
+        rested(&mut app, &ctx);
+        let before = built();
+        if current == 1 {
+            assert!(before.1 > start.1, "the windows draw meshes of the selection's marks");
+        }
+        rested(&mut app, &ctx);
+        assert_eq!(built(), before, "document {current} current: frames that change nothing");
+    }
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    rested(&mut app, &ctx);
+    assert_eq!((app.canvas.pane_memos.len(), app.canvas.window_memos.len()), (1, 2), "one set for the document, one for each of its windows");
+}
+
+/// A pane draws its document through its own view's Outline or Preview: the white pasteboard and the registration points
+/// of symbol instances show in the window whose view is in Outline, and only there.
+#[test]
+fn outline_view_marks_only_the_window_it_is_on_in() {
+    let mut app = app_with(2);
+    for i in 0..2 {
+        app.run("document.activate", json!({"index": i})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+    }
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for outline in 0..2 {
+        app.run("document.activate", json!({"index": outline})).unwrap();
+        app.run("view.outline", json!({})).unwrap();
+        for current in 0..2 {
+            app.run("document.activate", json!({"index": current})).unwrap();
+            let shapes = rested(&mut app, &ctx);
+            for window in 0..2 {
+                let view = pane_view(&app, (window, 1));
+                let (point, corner) = (view.to_screen(Point::new(100.0, 50.0)), view.rect.min + vec2(2.0, 2.0));
+                let arms = shapes.iter().filter(|shape| match shape {
+                    Shape::LineSegment { points: [a, b], .. } => (*a + (*b - *a) / 2.0 - point).length() < 0.1 && (*b - *a).length() < 5.0,
+                    _ => false,
+                });
+                let white = shapes.iter().any(|shape| {
+                    let fill = match shape {
+                        Shape::Path(p) => p.fill,
+                        Shape::Rect(r) => r.fill,
+                        Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => m.vertices.first().map_or(Color32::TRANSPARENT, |v| v.color),
+                        _ => return false,
+                    };
+                    fill == Color32::WHITE && shape.visual_bounding_rect().contains(corner)
+                });
+                let expected = if window == outline { (2, true) } else { (0, false) };
+                assert_eq!((arms.count(), white), expected, "Outline in window {outline}, document {current} current: window {window}");
+            }
+        }
+        app.run("document.activate", json!({"index": outline})).unwrap();
+        app.run("view.outline", json!({})).unwrap();
+    }
+}
+
 /// Another pane crosses a selected linked image from corner to corner, as the current pane does, and outlines a
 /// selected embedded image alone (#9080).
 #[test]

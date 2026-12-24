@@ -409,7 +409,7 @@ pub(crate) fn catch_waiting(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Window `w`'s [`Slot`].
-fn slot(app: &VectorcraftApp, (i, n): Win) -> Option<Slot> {
+pub(super) fn slot(app: &VectorcraftApp, (i, n): Win) -> Option<Slot> {
     app.session.documents().get(i).map(|d| (d.uid, n))
 }
 
@@ -529,6 +529,20 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, w: Win, cell: egui::Rect, ki
     fit_window(app, ui, w, cell);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
     super::show_document(app, &mut child, w, kind)
+}
+
+/// Whether a pane shows the window of `slot`, which is open and not the current one: a pane of Tile, a floating window,
+/// or the main window behind a floating current one.
+pub(super) fn shows_pane_of(app: &VectorcraftApp, slot: Slot) -> bool {
+    let Some(open) = app.session.documents().iter().position(|st| st.uid == slot.0) else { return false };
+    let win = (open, slot.1);
+    if crate::doc_windows::current(app) == Some(win) {
+        return false;
+    }
+    let tiled = &app.canvas.panes.last_slots;
+    app.ui.floating.iter().any(|w| (w.uid, w.view) == slot)
+        || tiled.contains(&Some(slot))
+        || (tiled.is_empty() && crate::doc_windows::tab_window(app) == Some(win))
 }
 
 /// The pane of window `w` (document `i`'s view `n`), not the current one, in `cell`: its picture

@@ -174,6 +174,8 @@ impl VectorcraftApp {
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
+                pane_memos: Default::default(),
+                window_memos: Default::default(),
                 content_bounds: Vec::new(),
                 content_bounds_sources: Default::default(),
                 variable_rows: None,
