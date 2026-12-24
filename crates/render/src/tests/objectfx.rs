@@ -497,6 +497,7 @@ fn a_transform_effect_moves_and_scales_the_gradients_of_type_with_its_outlines()
             changed.push(differing(&render(&effect), &render(&own)));
         }
     }
+    assert_eq!(changed.len(), 6, "two angles, three transforms each");
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
@@ -551,6 +552,7 @@ fn a_transform_effect_on_a_group_symbol_or_envelope_moves_and_scales_the_gradien
             changed.push(differing(&render(&effect), &reference));
         }
     }
+    assert_eq!(changed.len(), 9, "three transforms on three holders");
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
@@ -571,6 +573,7 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
             changed.push(differing(&render(&envelope_doc(t.clone(), distort)), &reference));
         }
     }
+    assert_eq!(changed.len(), 6, "three transforms, Distort Appearance off and on");
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
@@ -1255,6 +1258,7 @@ fn darkness_subtracts_from_rgb_before_shadow_opacity() {
         for threads in [0, 2] {
             let p = render_threads(&d, threads).pixel(60, 20);
             let expected = if opacity == 100.0 { [140u8, 38, 0, 255] } else { [198, 147, 127, 255] };
+            // test-lint: allow all-unguarded a pixel is always four channels
             assert!(p.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2), "{p:?}, expected {expected:?}");
         }
     }
@@ -1276,6 +1280,7 @@ fn darkness_adds_black_without_changing_cmy_inks() {
     let want = Color::cmyk(0.15, 0.3, 0.4, 0.45).to_rgba8(1.0);
     for threads in [0, 2] {
         let got = render_threads(&d, threads).pixel(60, 20);
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "{got:?}, expected {want:?}");
     }
 }
@@ -1302,6 +1307,7 @@ fn darkness_uses_the_source_color_model_before_document_conversion() {
         for threads in [0, 2] {
             let got = render_threads(&actual, threads).pixel(60, 20);
             let want = render_threads(&expected, threads).pixel(60, 20);
+            // test-lint: allow all-unguarded a pixel is always four channels
             assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "{mode:?}, {source:?}: {got:?} vs {want:?}");
         }
     }
@@ -1335,6 +1341,7 @@ fn darkness_adjusts_gradient_stop_colors_before_interpolation() {
             let expected = doc_with(Document::new(100.0, 100.0), control);
             let (got, want) = (render(&actual), render(&expected));
             for x in 52..68 {
+                // test-lint: allow all-unguarded a pixel is always four channels
                 assert!(
                     got.pixel(x, 20).iter().zip(want.pixel(x, 20)).all(|(a, b)| a.abs_diff(b) <= if dither { 8 } else { 3 }),
                     "{method:?} dither={dither} x={x}: {:?} vs {:?}",

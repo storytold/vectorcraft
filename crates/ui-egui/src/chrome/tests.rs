@@ -508,6 +508,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             }
         }
         let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
+        assert_eq!(on.len(), 3);
         assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
         assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
         if let Some(before) = &before {
@@ -1832,6 +1833,7 @@ fn the_artboard_navigator_lists_the_artboards_by_number_and_name() {
     assert!(bar.find("1  Front").is_none(), "the list is closed: {:?}", bar.names());
     bar.click("Artboard");
     let rows: Vec<Target> = entries.iter().map(|e| bar.find(e).unwrap_or_else(|| panic!("the list shows {e:?}: {:?}", bar.names()))).collect();
+    assert_eq!(rows.len(), 3);
     assert!(rows.windows(2).all(|w| w[0].rect.bottom() <= w[1].rect.top()), "the rows in the artboards' order: {rows:?}");
     bar.click_on(&rows[0]);
     bar.canvas_pass();
@@ -4600,6 +4602,7 @@ fn the_control_bar_shows_the_distribute_buttons_for_two_or_more_objects() {
         DISTRIBUTE.map(|name| bar.find(name))
     };
     bar.app().run("select.set", json!({"ids": [a]})).unwrap();
+    // test-lint: allow all-unguarded the closure looks up the six names of DISTRIBUTE
     assert!(buttons(&mut bar).iter().all(Option::is_none), "one object: no distribute buttons");
     bar.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
     let shown = buttons(&mut bar);

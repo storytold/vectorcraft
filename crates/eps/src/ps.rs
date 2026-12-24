@@ -157,7 +157,8 @@ mod tests {
     fn huge_finite_numbers_are_valid_postscript() {
         for v in [1.5e305, -1.5e305, f64::MAX, f64::MIN] {
             let s = num(v);
-            assert!(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.'), "{v}: got {s:?}");
+            assert!(!s.is_empty(), "{v}");
+            assert!(s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.'), "{v}: got {s:?}");
         }
     }
 

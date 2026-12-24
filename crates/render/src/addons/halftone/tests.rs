@@ -54,6 +54,7 @@ fn the_effect_draws_the_grey_as_black_dots_on_white() {
     let mut plain = d.clone();
     let id = d.layers[0].children().unwrap()[0].id;
     plain.node_mut(id).unwrap().appearance.effects.clear();
+    assert_eq!(square_pixels(&plain, 10.0, 60.0).len(), 60 * 60);
     assert!(square_pixels(&plain, 10.0, 60.0).iter().all(|p| (100..=160).contains(&p[0])));
 }
 
@@ -154,6 +155,7 @@ fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
     assert!(art(&d, &n).is_none());
     // Drawn without dots, and without a panic.
+    assert_eq!(square_pixels(&d, 40.0, 100.0).len(), 100 * 100);
     assert!(square_pixels(&d, 40.0, 100.0).iter().all(|p| (100..=160).contains(&p[0])));
     let (d, n) = doc(40.0, 0.0, json!({}));
     assert!(art(&d, &n).is_none(), "no area");
