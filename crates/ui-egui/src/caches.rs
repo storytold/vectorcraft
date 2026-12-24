@@ -227,6 +227,9 @@ pub struct CanvasCache {
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,
+    /// Where in the document the pointer came to rest during a press of a tool that works on while the button is held
+    /// (Twirl, Pucker, Bloat), and for how long it has rested there, in seconds.
+    pub brush_rest: Option<(Point, f64)>,
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,

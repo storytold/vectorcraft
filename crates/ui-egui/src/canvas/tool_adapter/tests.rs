@@ -297,6 +297,113 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
     assert!(!ring(&mut app), "release outside the canvas restores no hover");
 }
 
+/// What a press of a Liquify tool on a rectangle's edge did.
+struct HeldPress {
+    /// The points of the stroke the release committed.
+    points: Vec<serde_json::Value>,
+    undo_steps: usize,
+    /// Whether the canvas asked for another pass while the button was down, and after the release.
+    asks_held: bool,
+    asks_released: bool,
+}
+
+/// [`press_brush`] with the pointer still for a pass after each of the `waits` (seconds on the pass clock).
+fn hold_still(tool: &str, waits: &[f64]) -> HeldPress {
+    press_brush(tool, &waits.iter().map(|&wait| (wait, 0.0)).collect::<Vec<_>>(), 0.0)
+}
+
+/// Presses `tool` on a rectangle's edge, runs a pass for each of the `steps` (the seconds since the pass before it on
+/// the pass clock, and how far down the pointer moves in it), and releases in a pass `release_after` seconds later.
+fn press_brush(tool: &str, steps: &[(f64, f32)], release_after: f64) -> HeldPress {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.select_tool(tool);
+    let ctx = crate::testing::ui_context();
+    let mut time = 1.0;
+    let mut pass = |app: &mut VectorcraftApp, wait: f64, events| {
+        time += wait;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut asked = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            // The repaints the pass before this one asked for.
+            asked |= ui.ctx().repaint_causes().iter().any(|cause| std::path::Path::new(cause.file).ends_with("tool_adapter.rs"));
+            crate::canvas::show(app, ui);
+        });
+        out.textures_delta.clear();
+        asked
+    };
+    for _ in 0..3 {
+        pass(&mut app, 1.0, vec![]);
+    }
+    let mut at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let before = undo(&app);
+    pass(&mut app, 1.0, vec![egui::Event::PointerMoved(at)]);
+    pass(&mut app, 1.0, vec![button(at, true)]);
+    for &(wait, down) in steps {
+        at.y += down;
+        pass(&mut app, wait, if down == 0.0 { vec![] } else { vec![egui::Event::PointerMoved(at)] });
+    }
+    let asks_held = pass(&mut app, release_after, vec![button(at, false)]);
+    let (command, params) = app.session.journal.last().unwrap().clone();
+    assert_eq!(command, "object.liquify", "{tool}: the release commits the stroke");
+    let points = params["points"].as_array().unwrap().clone();
+    let revision = app.session.active().unwrap().revision;
+    pass(&mut app, 1.0, vec![]);
+    let asks_released = pass(&mut app, 1.0, vec![]);
+    assert_eq!(app.session.active().unwrap().revision, revision, "{tool}: time after the release changes nothing");
+    HeldPress { points, undo_steps: undo(&app) - before, asks_held, asks_released }
+}
+
+/// Twirl, Pucker and Bloat keep working on the canvas while the button is held and the pointer rests, for as long as it
+/// is held and in one undo step. The canvas asks for the passes that takes only while the button is down. The other
+/// Liquify tools do nothing more until the pointer moves.
+#[test]
+fn a_held_press_keeps_twirl_pucker_and_bloat_working() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        let click = hold_still(tool, &[]);
+        let held = hold_still(tool, &[0.2, 0.2]);
+        assert!(held.points.len() > click.points.len(), "{tool}: the time held adds to the stroke: {:?}", held.points);
+        assert!(held.points.iter().all(|p| *p == held.points[0]), "{tool}: where the pointer rests: {:?}", held.points);
+        assert_eq!(hold_still(tool, &[0.1; 4]).points, held.points, "{tool}: the same time in more passes gives the same stroke");
+        assert!(hold_still(tool, &[0.2; 4]).points.len() > held.points.len(), "{tool}: a longer hold adds more");
+        assert_eq!(hold_still(tool, &[60.0]).points, hold_still(tool, &[MAX_HELD_SECS]).points, "{tool}: a stalled frame counts for little");
+        assert_eq!(held.undo_steps, 1, "{tool}: one undo step");
+        assert!(held.asks_held && !held.asks_released, "{tool}: passes are asked for only while the button is down");
+    }
+    for tool in ["warp", "scallop", "crystallize", "wrinkle"] {
+        let held = hold_still(tool, &[0.2, 0.2]);
+        assert_eq!(held.points.len(), 1, "{tool} waits for the pointer to move");
+        assert!(!held.asks_held, "{tool} asks for no passes");
+    }
+}
+
+/// The time of a slow frame does not count as held when the pointer moved or let go in it: a click is one application
+/// of the brush, and a drag makes the same stroke as in fast frames.
+#[test]
+fn slow_frames_add_nothing_to_a_click_or_a_drag() {
+    for tool in ["twirl", "pucker", "bloat"] {
+        assert_eq!(press_brush(tool, &[], 0.2).points.len(), 1, "{tool}: a click whose release comes in a slow frame");
+        let drag = |frame: f64| press_brush(tool, &[(frame, 12.0), (frame, 12.0), (frame, 12.0)], frame).points;
+        let fast = drag(0.01);
+        assert_eq!(drag(0.2), fast, "{tool}: a drag in slow frames");
+        let rested = press_brush(tool, &[(0.01, 12.0), (0.01, 12.0), (0.2, 0.0), (0.01, 12.0)], 0.01).points;
+        assert!(rested.len() > fast.len(), "{tool}: a rest during the drag counts: {rested:?}");
+        let click = press_brush(tool, &[(0.01, 4.0), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
+        assert_eq!(click.len(), 1, "{tool}: a click whose pointer slips: {click:?}");
+        // A slip after the press too short for a drag: the brush works where the pointer came to rest.
+        let slipped = press_brush(tool, &[(0.01, 4.0), (0.2, 0.0), (0.2, 0.0)], 0.01).points;
+        assert!(slipped.len() > 2 && slipped.last() != slipped.first(), "{tool}: a rest after a slip counts: {slipped:?}");
+    }
+}
+
 /// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
 fn shows_tip(app: &mut VectorcraftApp) -> bool {
     let view = app.view_info();
