@@ -2306,9 +2306,9 @@ fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
 /// A merge with a fill that can't be converted into the file's profile is made in sRGB and carries
 /// no profile, whichever layer the fill is and whether it is clipped, blended, adjusted, a knockout
 /// or in a faded group. A merge without such a fill, or with one that is hidden (at 0 opacity, in a
-/// pass-through group at 0 opacity or hidden by its mask, or clipped to a layer it doesn't overlap),
-/// keeps the file's numbers and its profile. The profile shows (128, 40, 90) as lightness 50.2, sRGB
-/// gray 119.
+/// group at 0 opacity or whose mask hides the fill, though the mask shows other pixels, or clipped to
+/// a layer it doesn't overlap), keeps the file's numbers and its profile. The profile shows
+/// (128, 40, 90) as lightness 50.2, sRGB gray 119.
 #[test]
 fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
     use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
@@ -2325,6 +2325,13 @@ fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
     let invert = || adjustment("Invert", b"nvrt", &[]);
     let (kept, shown, inverted) = ([128, 40, 90, 255], [119, 119, 119, 255], [127, 215, 165, 255]);
     let in_group = |head: L| vec![pixels(), group_end(), gray(), head, invert()];
+    // A layer of the right pixel alone, and the fill clipped to it without a mask of its own.
+    let offset = || layer("Offset", [0, 1, 1, 2], [10, 0, 0, 255]);
+    let whole = || L { clipped: true, mask: None, ..gray() };
+    // The fill beside that layer in a group that isn't Pass Through, with these mask values.
+    let isolated = |mask: Vec<u8>| {
+        vec![pixels(), group_end(), gray(), offset(), L { mask: Some(([0, 0, 1, 2], 0, 0, mask)), ..group("Group", b"norm") }, invert()]
+    };
     // The right pixel alone, where the fill doesn't show.
     let right = L { alpha: Some(vec![0, 255]), ..pixels() };
     let dodge = L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 2], [10, 0, 0, 255]) };
@@ -2356,6 +2363,21 @@ fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
             in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }),
             false,
             [[127, 127, 127, 255], [136, 136, 136, 255]],
+        ),
+        (
+            "in a group whose mask hides the fill alone",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 255])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        ("in an isolated group whose mask hides the fill alone", isolated(vec![0, 255]), true, [inverted, [245, 255, 255, 255]]),
+        ("in an isolated group whose mask shows the fill", isolated(vec![255, 0]), false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("clipped to a layer at an offset", vec![pixels(), offset(), whole(), invert()], false, [[136, 136, 136, 255], [127, 127, 127, 255]]),
+        (
+            "clipped where only its group's mask hides it",
+            vec![pixels(), group_end(), offset(), whole(), L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }, invert()],
+            true,
+            [inverted, inverted],
         ),
     ];
     for (what, layers, tagged, want) in cases {

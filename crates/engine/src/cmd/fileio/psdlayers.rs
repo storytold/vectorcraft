@@ -94,6 +94,7 @@
 //! image, and the images past that are converted to sRGB instead.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::Affine;
@@ -1007,6 +1008,9 @@ enum Inks {
     Rgb(Option<Vec<u8>>, bool),
 }
 
+/// A layer mask as [`Builder::mask`] reads it: its place, its gray values and the value outside it.
+type Mask = (i64, i64, image::GrayImage, u8);
+
 struct Builder<'a, F> {
     h: &'a Header<'a>,
     records: &'a [Record<'a>],
@@ -1015,8 +1019,12 @@ struct Builder<'a, F> {
     /// Hidden layers come in, hidden.
     hidden: bool,
     max_alloc: u64,
-    /// Bytes held by the copies of what is below the pass-through groups being merged.
+    /// Bytes held by the copies of what is below the pass-through groups being merged, and by the
+    /// masks in [`Self::veils`] of the groups being drawn alone.
     held: u64,
+    /// The opacity and layer mask of each group whose layers are being drawn, outermost first: what
+    /// a layer draws where one of them is 0 doesn't show.
+    veils: Vec<(f32, Option<Mask>)>,
     cmyk: F,
     /// The file's CMYK ICC profile, which the images kept as inks carry.
     icc: Option<&'a [u8]>,
@@ -1743,8 +1751,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 if (20 * c.px.len() as u64).saturating_add(layer_bytes) > room {
                     return Ok(false);
                 }
-                // A layer that shows nowhere in the shape leaves the colors of the base as they are.
-                if shows_in(c, shape, &layer) {
+                // A layer in other colors that shows nowhere in the shape leaves the base's as they are.
+                if c.srgb == layer.srgb || self.shows_in(c, shape, &layer) {
                     self.same_colors(c, &mut layer, opacity);
                     clip_onto(c, &layer, blend, opacity, i);
                 }
@@ -2525,7 +2533,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             self.spend(bytes)?;
             let mut below = acc.clone();
             self.held = self.held.saturating_add(bytes);
+            self.veils.push((u.opacity, mask));
             let laid = self.lay(acc, items, Level::Pass);
+            let mask = self.veils.pop().and_then(|(_, m)| m);
             self.held = self.held.saturating_sub(bytes);
             if !laid? {
                 return Ok(false);
@@ -2535,11 +2545,6 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
             if let Some(after) = acc.as_mut() {
                 if let Some(under) = below.as_mut() {
-                    // A group that shows nowhere leaves what is below it as it was, its colors too.
-                    if !fade_shows(after, under, u.opacity, mask.as_ref()) {
-                        *acc = below;
-                        return Ok(true);
-                    }
                     self.same_colors(after, under, 1.0);
                 }
                 fade(after, below.as_ref(), u.opacity, mask.as_ref());
@@ -2626,7 +2631,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     None => {
                         let painted = self.painted.get();
                         let mut acc: Option<Canvas> = None;
-                        if !self.lay(&mut acc, items, Level::Group)? {
+                        let veil = mask_of.map_or(Ok(None), |i| self.veil(i, items))?;
+                        let bytes = veil.as_ref().map_or(0, |(_, _, m, _)| m.len() as u64);
+                        self.held = self.held.saturating_add(bytes);
+                        self.veils.push((1.0, veil));
+                        let laid = self.lay(&mut acc, items, Level::Group);
+                        self.veils.pop();
+                        self.held = self.held.saturating_sub(bytes);
+                        if !laid? {
                             return Ok(Drawn::TooLarge);
                         }
                         let d = acc.map_or(Drawn::Nothing, Drawn::Canvas);
@@ -2648,6 +2660,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if let Some(i) = mask_of {
             self.apply_mask(&mut c, i)?;
         }
+        // sRGB colors that no pixel shows don't change the colors of what they are drawn onto.
+        c.srgb = c.srgb && self.shows(&c);
         Ok(Drawn::Canvas(c))
     }
 
@@ -2688,6 +2702,54 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             self.same_colors(acc, src, opacity);
         }
         Ok(true)
+    }
+
+    /// Do the groups being drawn all show what they draw at `x`, `y` of the canvas ([`Self::veils`])?
+    fn unveiled(&self, x: i64, y: i64) -> bool {
+        self.veils.iter().all(|(opacity, mask)| *opacity > 0.0 && mask_at(mask.as_ref(), x, y) > 0)
+    }
+
+    /// Does `c` have a painted pixel that the groups being drawn show?
+    fn shows(&self, c: &Canvas) -> bool {
+        let width = c.width.max(1);
+        c.px.iter().enumerate().any(|(k, p)| p[3] > 0.0 && self.unveiled(c.left + (k % width) as i64, c.top + (k / width) as i64))
+    }
+
+    /// Does `layer` have a painted pixel that the groups being drawn show and that lies where
+    /// `shape`, the transparency of each pixel of `base`, shows `base`? Only the pixels both cover
+    /// are read.
+    fn shows_in(&self, base: &Canvas, shape: &[f32], layer: &Canvas) -> bool {
+        let (columns, rows) = overlap(base, layer);
+        rows.flat_map(|y| columns.clone().map(move |x| (x, y))).any(|(x, y)| {
+            let k = (y - base.top) as usize * base.width + (x - base.left) as usize;
+            shape.get(k).is_some_and(|&a| a > 0.0) && layer.get(x, y).is_some_and(|p| p[3] > 0.0) && self.unveiled(x, y)
+        })
+    }
+
+    /// Record `i`'s layer mask, for [`Self::veils`] while `items`, the layers of its group, are drawn
+    /// alone. `None` when none of them is a fill in sRGB numbers ([`Self::srgb_fill`]), when the
+    /// group has no mask, or when the mask is damaged or can't be read within the memory allowed
+    /// (applying it to the group says so).
+    fn veil(&self, i: usize, items: &[Item]) -> Result<Option<Mask>, String> {
+        if self.rgb.is_none() || self.in_profile([1.0; 3]).is_some() || !self.holds_srgb_fill(items)? || !self.mask_fits(i, 0)? {
+            return Ok(None);
+        }
+        Ok(self.mask(i, false).unwrap_or(None))
+    }
+
+    /// Is one of `items`, or of the layers of the groups among them, a fill in sRGB numbers
+    /// ([`Self::srgb_fill`])?
+    fn holds_srgb_fill(&self, items: &[Item]) -> Result<bool, String> {
+        for item in items {
+            let found = match item {
+                Item::Layer(i) => self.srgb_fill(*i)?,
+                Item::Group(_, children) => self.holds_srgb_fill(children)?,
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Canvases `a` and `b`, about to be composited with `b` at `opacity`, in the same colors: when
@@ -2868,13 +2930,20 @@ fn coverage(blend: Blend, alpha: f32, x: i64, y: i64, record: usize) -> f32 {
     if r < alpha { 1.0 } else { 0.0 }
 }
 
+/// The columns and rows of the canvas that both `a` and `b` cover.
+fn overlap(a: &Canvas, b: &Canvas) -> (Range<i64>, Range<i64>) {
+    (
+        a.left.max(b.left)..(a.left + a.width as i64).min(b.left + b.width as i64),
+        a.top.max(b.top)..(a.top + a.height as i64).min(b.top + b.height as i64),
+    )
+}
+
 /// `layer` (of record `record`) composited onto `base`, the canvas of the layer it is clipped to,
 /// in `blend` at `opacity`, where the two overlap.
 fn clip_onto(base: &mut Canvas, layer: &Canvas, blend: Blend, opacity: f32, record: usize) {
-    let (x0, x1) = (base.left.max(layer.left), (base.left + base.width as i64).min(layer.left + layer.width as i64));
-    let (y0, y1) = (base.top.max(layer.top), (base.top + base.height as i64).min(layer.top + layer.height as i64));
-    for y in y0..y1 {
-        for x in x0..x1 {
+    let (columns, rows) = overlap(base, layer);
+    for y in rows {
+        for x in columns.clone() {
             let Some(mut s) = layer.get(x, y) else { continue };
             let k = (y - base.top) as usize * base.width + (x - base.left) as usize;
             let Some(b) = base.px.get_mut(k) else { continue };
@@ -2884,16 +2953,6 @@ fn clip_onto(base: &mut Canvas, layer: &Canvas, blend: Blend, opacity: f32, reco
     }
 }
 
-/// Does `layer` have a painted pixel where `shape`, the transparency of each pixel of `base`, shows
-/// `base`?
-fn shows_in(base: &Canvas, shape: &[f32], layer: &Canvas) -> bool {
-    let width = base.width.max(1);
-    shape.iter().enumerate().any(|(k, &a)| {
-        let (x, y) = (base.left + (k % width) as i64, base.top + (k / width) as i64);
-        a > 0.0 && layer.get(x, y).is_some_and(|p| p[3] > 0.0)
-    })
-}
-
 /// The value of `mask` (its place, its gray values and the value outside it) at `x`, `y` of the
 /// canvas; 255 without one.
 fn mask_at(mask: Option<&(i64, i64, image::GrayImage, u8)>, x: i64, y: i64) -> u8 {
@@ -2901,16 +2960,6 @@ fn mask_at(mask: Option<&(i64, i64, image::GrayImage, u8)>, x: i64, y: i64) -> u
         let inside = (*left..*left + i64::from(m.width())).contains(&x) && (*top..*top + i64::from(m.height())).contains(&y);
         if inside { m.get_pixel((x - left) as u32, (y - top) as u32).0[0] } else { *default }
     })
-}
-
-/// Does [`fade`] with the same arguments leave any of `after` where it or `before` has paint?
-fn fade_shows(after: &Canvas, before: &Canvas, opacity: f32, mask: Option<&(i64, i64, image::GrayImage, u8)>) -> bool {
-    let width = after.width.max(1);
-    opacity > 0.0
-        && after.px.iter().enumerate().any(|(k, p)| {
-            let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
-            (p[3] > 0.0 || before.get(x, y).is_some_and(|b| b[3] > 0.0)) && mask_at(mask, x, y) > 0
-        })
 }
 
 /// `after` faded back toward `before` (transparent where it has no pixels) by `opacity` times the
@@ -3101,6 +3150,7 @@ pub(super) fn import_comp(
         hidden,
         max_alloc,
         held: 0,
+        veils: vec![],
         cmyk,
         icc: cmyk_profile(&h),
         rgb: rgb_profile(&h),

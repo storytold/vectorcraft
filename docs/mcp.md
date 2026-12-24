@@ -19544,7 +19544,7 @@ are VectorCraft's own rules:
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
   image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
-  hides, one in a Pass Through group that is at 0 opacity or hidden by its mask, and one clipped to a layer it doesn't
+  hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
   overlap.
 - The copies of the profile the layers of one file carry take at most the memory allowed for one image. The layers past
   that are converted to sRGB and carry none.
