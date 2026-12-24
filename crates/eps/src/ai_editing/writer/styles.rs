@@ -260,34 +260,39 @@ fn brushed(n: &Node) -> bool {
 }
 
 /// Are the fills and strokes of path or compound path `n` a stack that an art style holds and the
-/// reader reads placed on the outline ([`crate::import::read_parsed_style`]'s `stacked`): without
-/// brushes or effects of their own, either several solid fills or strokes on an object without live
-/// effects, or fills and strokes some of which have an opacity or a blending mode of their own? A
-/// gradient fill among the latter is shown, as the reader places it where the drawn look has it.
+/// reader reads placed on the outline ([`crate::import::read_parsed_style`]'s `stacked`), with or
+/// without live effects on the object: several fills or strokes, or some with an opacity or a
+/// blending mode of their own, all solid colors but for one gradient fill at most, without brushes
+/// or effects of their own? The gradient fill is shown, as the reader places it where the drawn look
+/// has it.
 fn paint_stack(n: &Node) -> bool {
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return false;
     }
-    let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| !i.paint().is_none()).collect();
-    let own = items.iter().any(|i| super::translucent(i));
-    let held = |i: &AppearanceItem| {
-        let paint = match i.paint() {
-            Paint::Solid { .. } => true,
-            Paint::Gradient(_) => own && i.is_fill() && i.visible(),
-            Paint::Pattern { .. } | Paint::None => false,
-        };
-        paint && i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())
-    };
-    let fills = items.iter().filter(|i| i.is_fill()).count();
-    let several = fills > 1 || items.len() - fills > 1;
-    (own || several && n.appearance.effects.is_empty()) && items.iter().all(|i| held(i))
+    let (mut fills, mut strokes, mut gradients, mut own) = (0usize, 0usize, 0usize, false);
+    for i in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
+        match i.paint() {
+            Paint::Solid { .. } => {}
+            Paint::Gradient(_) if i.is_fill() && i.visible() => gradients += 1,
+            Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None => return false,
+        }
+        if !i.effects().is_empty() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) {
+            return false;
+        }
+        own |= super::translucent(i);
+        if i.is_fill() {
+            fills += 1;
+        } else {
+            strokes += 1;
+        }
+    }
+    gradients <= 1 && (own || fills > 1 || strokes > 1)
 }
 
-/// Has `n`, one of the [`styled_objects`], an art style only for the opacity or blending mode of its
-/// fills and strokes: without live effects, a graphic style or a brush?
-pub(super) fn only_translucent(n: &Node) -> bool {
-    let own = n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
-    own && n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
+/// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
+/// ([`paint_stack`]): without live effects, a graphic style or a brush?
+pub(super) fn only_stacked(n: &Node) -> bool {
+    n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -351,6 +356,8 @@ pub(super) struct Parsed {
 thread_local! {
     /// While set on this thread, [`Parsed`] keeps nothing: every check parses its style text again.
     pub(in crate::ai_editing) static REPARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many outlines [`bezpath_closure`] has read on this thread.
+    pub(in crate::ai_editing) static OUTLINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times [`Writer::with_style`] has written a story to look for a type object's art
     /// style on this thread.
     pub(in crate::ai_editing) static TYPE_STYLES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -644,15 +651,16 @@ impl Writer<'_> {
     }
 
     /// An appearance item's filter: its basic filter, or a chain of it, its effects and its
-    /// transparency.
-    fn item_filter(&mut self, s: &mut String, item: &AppearanceItem, on: Option<(&BezPath, FillRule)>) -> Option<()> {
+    /// transparency. `closed`: the closure of the outline `on` ([`bezpath_closure`]), for a stroke
+    /// whose width profile starts along it.
+    fn item_filter(&mut self, s: &mut String, item: &AppearanceItem, on: Option<(&BezPath, FillRule)>, closed: Option<bool>) -> Option<()> {
         let plain = item.opacity() >= 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty();
         let mut basic_text = String::new();
         // In a chain, the chain holds the item's visibility.
         let visible = item.visible() || !plain;
         match item {
             AppearanceItem::Fill(f) => self.fill_filter(&mut basic_text, f, visible, on)?,
-            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible, on.and_then(|(bp, _)| bezpath_closure(bp)))?,
+            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible, closed)?,
         }
         if plain {
             s.push_str(&basic_text);
@@ -681,12 +689,15 @@ impl Writer<'_> {
         let ci = ap.contents_index.unwrap_or(0).min(ap.items.len());
         let painting: Vec<(usize, &AppearanceItem)> = ap.items.iter().enumerate().filter(|(_, i)| !i.paint().is_none()).collect();
         let below = painting.iter().filter(|(at, _)| *at < ci).count();
+        // Found once for the stack, and only for a stroke that needs it: it reads the whole outline.
+        let slid = painting.iter().any(|(_, i)| matches!(i, AppearanceItem::Stroke(st) if st.profile.is_some() && st.profile_start_norm() != 0.0));
+        let closed = on.filter(|_| slid).and_then(|(bp, _)| bezpath_closure(bp));
         // Listed top first: the contents go above the `below` fills and strokes under them.
         for (written, (_, item)) in painting.iter().rev().enumerate() {
             if painting.len() - written == below {
                 s.push_str(CONDUIT);
             }
-            self.item_filter(&mut s, item, on)?;
+            self.item_filter(&mut s, item, on, closed)?;
         }
         if below == 0 {
             s.push_str(CONDUIT);
@@ -971,8 +982,10 @@ impl Writer<'_> {
     /// to when it has that style's appearance and transparency, the panel's style is written and
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
-    /// either. A gradient fill is placed on `n`'s outline, as the object draws it. A style of its own
-    /// that isn't written leaves no gradient definition or warning behind.
+    /// either. A gradient fill is placed on `n`'s outline, as the object draws it; one in a stack
+    /// ([`paint_stack`]) on an outline that the object's effects leave empty has no place in the
+    /// drawn look for the reader to take. A style of its own that isn't written leaves no gradient
+    /// definition or warning behind.
     pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
@@ -998,9 +1011,17 @@ impl Writer<'_> {
         if !styled || !held {
             return None;
         }
-        let graded = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
-        let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
+        let gradients = || orig.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_)));
+        // One gradient fill is read as the object's own; several aren't read.
+        if gradients().filter(|i| i.is_fill()).count() > 1 {
+            return None;
+        }
+        let graded = gradients().next().is_some();
         let path = drawn_outline(n, orig);
+        if graded && paint_stack(orig) && path.as_ref().is_none_or(BezPath::is_empty) {
+            return None;
+        }
+        let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
         let rule = object_rule(orig);
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
@@ -1412,6 +1433,8 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
 /// Whether every subpath of `bp` is closed (`Some(true)`), every subpath is open (`Some(false)`),
 /// or the path is empty or mixes open and closed subpaths (`None`).
 fn bezpath_closure(bp: &BezPath) -> Option<bool> {
+    #[cfg(test)]
+    OUTLINES_READ.set(OUTLINES_READ.get() + 1);
     let subs = subpaths(bp);
     if subs.is_empty() {
         return None;

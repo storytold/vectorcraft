@@ -232,6 +232,22 @@ impl AreaOptions {
     pub const DEFAULT_WORD_GAP: f64 = 100.0;
     /// Block's line gap range in points.
     pub const LINE_GAP: (f64, f64) = (-1296.0, 1296.0);
+    /// Multiplies the lengths of the options by the scale of their type: the gutter between columns,
+    /// which are apart along the lines, by `along`, and the one between rows and the first
+    /// baseline's minimum by `between`. A frame of one cell keeps its unused gutters.
+    ///
+    /// The inset, one value for all four sides, takes `between`: an uneven scale has none for it.
+    /// [`Self::line_gap`] is in document points already.
+    pub(super) fn scale_lengths(&mut self, along: f64, between: f64) {
+        let near = super::round_drawn_length;
+        if self.rows > 1 || self.columns > 1 {
+            let rows = near(self.row_gutter.unwrap_or(self.gutter) * between);
+            self.gutter = near(self.gutter * along);
+            self.row_gutter = (rows != self.gutter).then_some(rows);
+        }
+        self.inset = near(self.inset * between);
+        self.first_baseline_min = near(self.first_baseline_min * between);
+    }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP
     }

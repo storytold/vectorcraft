@@ -23,6 +23,131 @@ fn program(doc: &Document) -> String {
     String::from_utf8(export_ai_editing(doc, &opts()).unwrap().program).unwrap().replace("\r\n", "\n")
 }
 
+/// `doc` written carrying its assigned profile: the program as [`program`] gives it, the profile's
+/// bytes when it holds one (checked against the size it states), and what was left out. An image's
+/// samples are raw bytes, which the text doesn't keep.
+fn with_profile(doc: &Document) -> (String, Option<Vec<u8>>, Vec<String>) {
+    let out = export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+    let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+    let bytes = text.split_once("%_/Binary : /ASCII85Decode ,\n").map(|(_, rest)| {
+        let (encoded, rest) = rest.split_once("%_; (AI12 Document Profile Data) ,\n").unwrap();
+        assert!(encoded.ends_with("~>\n") && !encoded.lines().any(|line| line.starts_with("%_")), "a `%_` line is content");
+        let encoded: String = encoded.lines().map(|line| line.strip_prefix('%').unwrap()).collect();
+        let bytes = crate::ps::ascii85_decode(&encoded).unwrap();
+        assert!(rest.starts_with(&format!("%_{} /Int (AI12 Document Profile Size) ,\n", bytes.len())), "{:?}", rest.lines().next());
+        bytes
+    });
+    assert_eq!(bytes.is_some(), text.contains("(AI12 Document Profile Size)"));
+    assert_eq!(bytes.is_some(), text.contains("%_1 /Int (kAIParametersEmbedProfileKey) ,\n"));
+    (text, bytes, out.warnings)
+}
+
+/// The profile assigned to the document for its color mode is written byte for byte, and the art as
+/// it is without it.
+#[test]
+fn assigned_icc_is_embedded_without_changing_art() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, GENERIC_CMYK};
+    use vectorcraft_doc::ColorMode;
+
+    let mut doc = sample();
+    doc.color_profiles.rgb = Some(DISPLAY_P3.into());
+    doc.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    for (mode, name, which) in [(ColorMode::Rgb, DISPLAY_P3, 1), (ColorMode::Cmyk, GENERIC_CMYK, 2)] {
+        doc.color_mode = mode;
+        let (text, bytes, _) = with_profile(&doc);
+        assert_eq!(bytes.as_deref(), Some(&*cms::icc_bytes(name).unwrap()), "{name}");
+        assert!(text.contains(&format!("%_{which} /Int (kAIParametersWhichProfileKey) ,\n")), "{name}");
+        let without = program(&doc);
+        assert!(!without.contains("AI12 Document Profile") && !without.contains("ProfileKey)"), "{name}");
+        assert_eq!(text.split("%%EndSetup").nth(1), without.split("%%EndSetup").nth(1), "{name}");
+    }
+    doc.color_profiles.cmyk = None;
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None, "the profile of the other color mode isn't the document's");
+    assert!(!warnings.iter().any(|w| w.contains("color profile")), "{warnings:?}");
+    doc.color_profiles.cmyk = Some("Missing ICC probe".into());
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None);
+    assert!(warnings.iter().any(|w| w.contains("Missing ICC probe") && w.contains("left out of the editing data")), "{warnings:?}");
+    assert!(!export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w.contains("Missing ICC probe")), "not asked for");
+}
+
+/// A loaded profile replaced under the same name by one of another color space is left out with a
+/// warning, and so is a gray profile.
+#[test]
+fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
+    use vectorcraft_color::cms::{self, GENERIC_CMYK, GRAY, ProfileKind, SRGB};
+    use vectorcraft_doc::ColorMode;
+
+    for (mode, original, replacement, kind) in
+        [(ColorMode::Rgb, SRGB, GENERIC_CMYK, ProfileKind::Cmyk), (ColorMode::Cmyk, GENERIC_CMYK, SRGB, ProfileKind::Rgb)]
+    {
+        let name = format!("AI editing ICC replacement probe {mode:?}");
+        let original_bytes = cms::icc_bytes(original).unwrap();
+        cms::register_icc(&original_bytes, Some(name.clone())).unwrap();
+        let mut doc = sample();
+        doc.color_mode = mode;
+        match mode {
+            ColorMode::Rgb => doc.color_profiles.rgb = Some(name.clone()),
+            ColorMode::Cmyk => doc.color_profiles.cmyk = Some(name.clone()),
+        }
+        let (before, bytes, _) = with_profile(&doc);
+        assert_eq!(bytes.as_deref(), Some(&*original_bytes));
+        let replacement_bytes = cms::icc_bytes(replacement).unwrap();
+        assert_eq!(cms::register_icc(&replacement_bytes, Some(name.clone())).unwrap().kind, kind);
+        let (after, bytes, warnings) = with_profile(&doc);
+        cms::unregister_icc(&name);
+        assert_eq!(bytes, None, "{name}");
+        assert!(warnings.iter().any(|w| w.contains(&name) && w.contains("color space")), "{warnings:?}");
+        assert_eq!(before.split("%%EndSetup").nth(1), after.split("%%EndSetup").nth(1), "{name}");
+    }
+    let mut doc = sample();
+    doc.color_profiles.cmyk = Some(GRAY.into());
+    doc.color_mode = ColorMode::Cmyk;
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None);
+    assert!(warnings.iter().any(|w| w.contains(GRAY) && w.contains("color space")), "{warnings:?}");
+}
+
+/// An image's RGB samples are written as they are: in another space than the assigned profile's
+/// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
+/// samples and data without a profile aren't.
+#[test]
+fn rgb_images_beside_another_rgb_profile_are_warned_about() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
+
+    let tagged = |name: &str| {
+        let pixels = [200u8, 60, 40].repeat(6);
+        let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
+        let img = img.with_icc(Some(cms::icc_bytes(name).unwrap().to_vec()));
+        let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
+    };
+    let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
+    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("keep their own numbers"));
+    for (png, profile, want) in [
+        (rgb_png(), DISPLAY_P3, true),
+        (rgb_png(), SRGB, false),
+        (tagged(DISPLAY_P3), DISPLAY_P3, false),
+        (tagged(SRGB), SRGB, false),
+        (tagged(WIDE_GAMUT_RGB), SRGB, true),
+        (tagged(WIDE_GAMUT_RGB), DISPLAY_P3, true),
+        (gray, DISPLAY_P3, false),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let im = image_node(&mut doc, ImageBlob::png(png), (3, 2), Affine::scale(10.0), None);
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        doc.color_profiles.rgb = Some(profile.into());
+        cms::with_active(cms::for_document(Some(profile), None), || {
+            let (_, bytes, warnings) = with_profile(&doc);
+            assert!(bytes.is_some());
+            assert_eq!(warned(&warnings), want, "{profile}: {warnings:?}");
+            assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
+        });
+    }
+}
+
 /// `doc` written, then read back from the private data alone.
 fn read_back(doc: &Document) -> Document {
     let (p, _) = private_data(doc, &opts()).unwrap();
@@ -3319,6 +3444,238 @@ fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
             assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "{what}:\n  got  {:?}\n  want {ap:?}", n.appearance);
         }
     }
+}
+
+/// Stacks of opaque fills and strokes, solid colors and at most one shown gradient fill, with and
+/// without live effects.
+fn opaque_stacks() -> Vec<(&'static str, Appearance)> {
+    let red = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 1.0, BlendMode::Normal);
+    let blue = || clear_fill(solid(Color::rgb(0.0, 0.0, 1.0)), 1.0, BlendMode::Normal);
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(Color::rgb(0.0, 1.0, 0.0))) });
+    let graded = || clear_fill(gradient_paint(sunset(), None, None), 1.0, BlendMode::Normal);
+    let wide = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 6.0));
+    let thin = || clear_stroke(solid(Color::WHITE), 1.0, BlendMode::Normal);
+    let round = || fx("stylize.roundCorners", serde_json::json!({"radius": 5.0}));
+    let offset = || fx("path.offsetPath", serde_json::json!({"offset": 4.0, "joins": "miter", "miterLimit": 6.0}));
+    let with = |items: Vec<AppearanceItem>, effects: Vec<vectorcraft_doc::Effect>| Appearance { items, effects, contents_index: None };
+    vec![
+        ("two fills under a shadow", with(vec![red(), blue()], vec![drop_shadow()])),
+        ("a fill and two strokes with round corners", with(vec![red(), wide(), thin()], vec![round()])),
+        ("a hidden fill over a fill, with a shadow", with(vec![red(), hidden()], vec![drop_shadow()])),
+        ("a gradient fill over a fill", with(vec![red(), graded()], vec![])),
+        ("a gradient fill under a hidden fill", with(vec![graded(), hidden()], vec![])),
+        ("a gradient fill under two strokes", with(vec![graded(), wide(), thin()], vec![])),
+        ("a gradient fill under a fill, with a shadow", with(vec![graded(), blue()], vec![drop_shadow()])),
+        ("a gradient fill over a fill, offset", with(vec![red(), graded()], vec![offset()])),
+        ("a gradient fill and two strokes with two effects", with(vec![graded(), wide(), thin()], vec![round(), drop_shadow()])),
+    ]
+}
+
+/// A path and a compound path with [`opaque_stacks`] reopen as one object of the same outline, with
+/// every row and live effect. The gradient fill of an offset path lies across the outline it is
+/// drawn on.
+#[test]
+fn opaque_stacks_keep_their_rows_and_live_effects() {
+    for (what, ap) in opaque_stacks() {
+        for compound in [false, true] {
+            let (n, warnings, p) = read_one(|doc| {
+                if !compound {
+                    return Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap.clone());
+                }
+                let mut n = ring(doc, ap.clone());
+                if let NodeKind::Compound { rule, .. } = &mut n.kind {
+                    *rule = FillRule::NonZero;
+                }
+                n
+            });
+            let what = format!("{what}, compound: {compound}");
+            assert_eq!(warnings, Vec::<String>::new(), "{what}");
+            assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {p}");
+            assert_eq!(matches!(n.kind, NodeKind::Compound { .. }), compound, "{what}: {n:?}");
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), !compound, "{what}: {n:?}");
+            assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "{what}:\n  got  {:?}\n  want {ap:?}", n.appearance);
+            let want = if compound { Rect::new(70.0, 10.0, 110.0, 50.0) } else { Rect::new(10.0, 10.0, 50.0, 40.0) };
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-2;
+            let box_is = |a: Rect, b: Rect| near(a.x0, b.x0) && near(a.y0, b.y0) && near(a.x1, b.x1) && near(a.y1, b.y1);
+            assert!(box_is(n.geometric_bounds().unwrap(), want), "{what}: {:?}", n.geometric_bounds());
+            if !compound && ap.effects.iter().any(|e| e.id == "path.offsetPath") {
+                let Paint::Gradient(got) = n.appearance.items[1].paint() else { panic!("{what}: {:?}", n.appearance) };
+                let got = got.geom.expect("a placed gradient");
+                let drawn = GradientPaint::new(sunset()).resolve(want.inset(4.0));
+                let same = near(got.start.x, drawn.start.x)
+                    && near(got.start.y, drawn.start.y)
+                    && near(got.end.x, drawn.end.x)
+                    && near(got.end.y, drawn.end.y);
+                assert!(same, "{what}: {got:?} for {drawn:?}");
+            }
+        }
+    }
+}
+
+/// A path linked to a graphic style of two opaque fills and a drop shadow is written with that style
+/// and stays linked.
+#[test]
+fn an_opaque_stack_with_effects_keeps_its_graphic_style() {
+    let (_, ap) = opaque_stacks().swap_remove(0);
+    let (n, warnings, p) = read_one(|doc| {
+        let mut style = vectorcraft_doc::GraphicStyle::new("Shaded Stack", ap.clone());
+        style.id = 7;
+        doc.graphic_styles.push(style);
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap.clone());
+        n.extras_mut().graphic_style = Some(7);
+        n
+    });
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STYLE_LINKS), "{warnings:?}");
+    assert!(p.contains("\n1 (Shaded Stack) XW\n"), "{p}");
+    assert!(n.extras().graphic_style.is_some(), "{n:?}");
+    assert!(writer::same_appearance(&n.appearance, &ap), "{:?}", n.appearance);
+}
+
+/// A stack of opaque fills and strokes that the reader doesn't read placed on the outline is its
+/// drawn look, without its drop shadow and with the warning: two gradient fills, a hidden gradient
+/// fill, a pattern fill, a gradient stroke, a fill with an effect of its own, a warp and more fills
+/// than the reader reads in a style.
+#[test]
+fn opaque_stacks_no_art_style_holds_are_their_drawn_look() {
+    let red = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 1.0, BlendMode::Normal);
+    let graded = || gradient_paint(sunset(), None, None);
+    let other = ramp(GradientKind::Linear, &[(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
+    let feather = fx("stylize.feather", serde_json::json!({"radius": 2.0}));
+    let squares = Paint::Pattern { pattern: "Squares".into(), xf: Affine::IDENTITY };
+    let warp = fx("warp.arc", serde_json::json!({"bend": 30.0}));
+    let fill = |p: Paint| AppearanceItem::Fill(FillLayer::new(p));
+    let cases = [
+        ("two gradient fills", vec![fill(graded()), fill(gradient_paint(other, None, None))], None),
+        ("a hidden gradient fill", vec![AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(graded()) }), red()], None),
+        ("a pattern fill", vec![red(), fill(squares)], None),
+        ("a gradient stroke", vec![red(), red(), AppearanceItem::Stroke(StrokeLayer::new(graded(), 2.0))], None),
+        (
+            "a fill with an effect",
+            vec![red(), AppearanceItem::Fill(FillLayer { effects: vec![feather], ..FillLayer::new(solid(Color::WHITE)) })],
+            None,
+        ),
+        ("a warp", vec![red(), red()], Some(warp)),
+        ("4,200 fills", vec![red(); 4200], None),
+    ];
+    for (what, items, effect) in cases {
+        let (n, warnings, p) = read_one(|doc| {
+            let tile = square(doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK);
+            let tile_box = Rect::new(0.0, 0.0, 10.0, 10.0);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile: tile_box, ..vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(tile)]) });
+            let effects = effect.into_iter().chain([drop_shadow()]).collect();
+            let mut n = ring(doc, Appearance { items, effects, contents_index: None });
+            if let NodeKind::Compound { rule, .. } = &mut n.kind {
+                *rule = FillRule::NonZero;
+            }
+            n
+        });
+        assert!(!p.contains("1 (Anon"), "{what}: {warnings:?}");
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert_eq!(n.appearance.effects.len(), 0, "{what}: {:?}", n.appearance);
+    }
+}
+
+/// A stack with a gradient fill whose effects leave no outline has no art style, as its drawn look
+/// has no gradient to place: nothing of it is written, with the warning. A gradient placed at a
+/// position of its own still has a length there, so the empty outline alone refuses its style; one
+/// fitted to the object has none.
+#[test]
+fn a_graded_stack_with_nothing_drawn_has_no_art_style() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let own = GradientGeom { start: (10.0, 25.0).into(), end: (50.0, 25.0).into(), aspect: 1.0, focal: None };
+    // The program and warnings of the stack inset by `inset` points.
+    let export = |geom: Option<GradientGeom>, inset: f64| {
+        let mut doc = Document::new(200.0, 100.0);
+        let graded = AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), geom, None)));
+        let items = vec![graded, clear_fill(solid(Color::WHITE), 1.0, BlendMode::Normal)];
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
+        n.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": -inset})), drop_shadow()];
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        (shown(&out.program), out.warnings)
+    };
+    for (what, geom) in [("a gradient at its own position", Some(own)), ("a fitted gradient", None)] {
+        // An inset that leaves an outline: the same stack has its style.
+        let (p, warnings) = export(geom, 5.0);
+        assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {warnings:?}");
+        let (p, warnings) = export(geom, 20.0);
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!p.contains("1 (Anon") && !p.contains("%AI9_BeginArtStyles"), "{what}: {p}");
+    }
+}
+
+/// Writing a stack reads its outline once, however many of its strokes have a width profile that
+/// starts along it, and not at all for strokes without one.
+#[test]
+fn a_stack_reads_its_outline_once() {
+    let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] };
+    let outlines = |strokes: usize, profile_start: f64| {
+        let mut doc = Document::new(200.0, 100.0);
+        let stroke = StrokeLayer { profile: Some(profile.clone()), profile_start, ..StrokeLayer::new(solid(Color::BLACK), 4.0) };
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), vec![AppearanceItem::Stroke(stroke); strokes]);
+        n.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, n);
+        writer::OUTLINES_READ.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(shown(&out.program).contains("\n1 (Anon 1) XW\n"), "{:?}", out.warnings);
+        writer::OUTLINES_READ.get()
+    };
+    assert_eq!(outlines(2, 0.25), 1);
+    assert_eq!(outlines(20, 0.25), 1);
+    assert_eq!(outlines(20, 0.0), 0);
+}
+
+/// A graded stack whose style isn't written puts back the gradient definitions that the style used and
+/// no others, however many the document has; the drawn look then uses its gradient's definition. The
+/// style is refused at the overprinting stroke, which is under the gradient fill and so is written
+/// after it.
+#[test]
+fn a_graded_stack_that_isnt_written_puts_back_only_its_own_gradient() {
+    let two = |a: Color| ramp(GradientKind::Linear, &[(0.0, a, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
+    let undone = |others: u8| {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 0..others {
+            let paint = gradient_paint(two(Color::gray(f32::from(i) / 255.0)), None, None);
+            let n = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+            put(&mut doc, n);
+        }
+        let items = vec![
+            AppearanceItem::Stroke(StrokeLayer { overprint: true, ..StrokeLayer::new(solid(Color::BLACK), 6.0) }),
+            clear_stroke(solid(Color::WHITE), 1.0, BlendMode::Normal),
+            AppearanceItem::Fill(FillLayer::new(gradient_paint(two(Color::rgb(1.0, 0.0, 0.0)), None, None))),
+        ];
+        let n = ring(&mut doc, Appearance { items, effects: vec![drop_shadow()], contents_index: None });
+        put(&mut doc, n);
+        writer::GRADIENTS_UNDONE.set(0);
+        let text = String::from_utf8(export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        assert!(!text.contains("1 (Anon"), "{others}");
+        (writer::GRADIENTS_UNDONE.get(), text.lines().filter(|l| l.starts_with("%AI5_BeginGradient: ")).count())
+    };
+    let ((few_undone, few), (many_undone, many)) = (undone(2), undone(200));
+    assert_eq!((few_undone, many_undone), (1, 1));
+    assert_eq!((many - few, few > 2), (198, true), "{few} and {many} definitions");
+}
+
+/// Objects with the same opaque stack share one art style, whose text a save parses once.
+#[test]
+fn opaque_stacks_alike_share_one_checked_style() {
+    let (_, ap) = opaque_stacks().swap_remove(0);
+    let parses = |count: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 0..count {
+            let x = 10.0 * i as f64;
+            let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 5.0, 20.0)), ap.clone());
+            put(&mut doc, n);
+        }
+        crate::import::ART_STYLE_PARSES.set(0);
+        let p = shown(&export_ai_editing(&doc, &opts()).unwrap().program);
+        assert_eq!(p.matches("\n1 (Anon 1) XW\n").count(), count, "{p}");
+        assert!(!p.contains("(Anon 2)"), "{p}");
+        crate::import::ART_STYLE_PARSES.get()
+    };
+    let one = parses(1);
+    assert!(one > 0);
+    assert_eq!(parses(12), one);
 }
 
 /// An object that no art style holds is written as a path for each fill and stroke, each with its
@@ -11002,10 +11359,14 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     let shadow = fx("stylize.dropShadow", serde_json::json!({}));
-    // Two opaque fills and an effect are written as the drawn look.
-    let mut two = styled_rect(&mut doc, "Two fills", Rect::new(10.0, 10.0, 40.0, 40.0), solid(Color::BLACK), Paint::None, vec![shadow.clone()]);
+    // Two gradient fills and an effect: the check reads an object's one gradient fill.
+    let shades = |c: Color| {
+        let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, Color::BLACK)];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops, ..Gradient::default() })))
+    };
+    let mut two = styled_rect(&mut doc, "Two fills", Rect::new(10.0, 10.0, 40.0, 40.0), shades(Color::WHITE), Paint::None, vec![shadow.clone()]);
     let mut ap = (*two.appearance).clone();
-    ap.items.push(AppearanceItem::Fill(FillLayer::new(solid(Color::WHITE))));
+    ap.items.push(AppearanceItem::Fill(FillLayer::new(shades(Color::rgb(1.0, 0.0, 0.0)))));
     two.appearance = ap.into();
     doc.insert(Some(layer), usize::MAX, two).unwrap();
     // A warp on a path: the reader keeps a path's drawn look for it.
@@ -11021,7 +11382,9 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
     let p = String::from_utf8(out.program).unwrap();
-    assert!(!p.contains("%AI9_BeginArtStyles") && !p.lines().any(|l| l.starts_with("1 (")), "{p}");
+    // A gradient's own line starts with `1 (` too.
+    let styled = |l: &str| l.starts_with("1 (") && l.ends_with(" XW");
+    assert!(!p.contains("%AI9_BeginArtStyles") && !p.lines().any(styled), "{p}");
     let back = read_back(&doc);
     assert!(back.layers[0].children().unwrap().iter().all(|n| n.appearance.effects.is_empty()));
     // A graphic style with a gradient: left out, the others listed.
@@ -11689,6 +12052,7 @@ fn an_even_odd_object_keeps_every_appearance_a_style_holds() {
             Appearance { effects: vec![fx("path.offsetPath", serde_json::json!({}))], ..Appearance::basic(black_fill(), Paint::None, 0.0) },
         ),
         ("a gradient", Appearance { effects: vec![drop_shadow()], ..Appearance::basic(graded, Paint::None, 0.0) }),
+        ("a stack with an effect", Appearance { items: stack.clone(), effects: vec![drop_shadow()], ..Appearance::default() }),
         ("a stack", Appearance { items: stack, ..Appearance::default() }),
         ("a brush", brushed),
     ];
@@ -18546,13 +18910,20 @@ fn graphs_are_written_with_their_records_and_open_live() {
     assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
 }
 
-/// A graph stays live when a legend swatch has a fill or stroke with an opacity of its own: a fill
-/// alone keeps it on its path, and a fill and a stroke are a group of two paths.
+/// A graph stays live when a legend swatch has a fill or stroke with an opacity of its own, or
+/// several opaque fills: a fill alone keeps it on its path, and two fills or a fill and a stroke are
+/// a group of two paths.
 #[test]
-fn a_graph_with_a_translucent_legend_swatch_opens_live() {
+fn a_graph_with_a_translucent_or_stacked_legend_swatch_opens_live() {
     use crate::ai_graph::sample;
     let half = || clear_fill(solid(LEAF), 0.5, BlendMode::Normal);
-    for items in [vec![half()], vec![half(), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)]] {
+    let full = |paint: Paint| clear_fill(paint, 1.0, BlendMode::Normal);
+    for (items, opacity) in [
+        (vec![half()], 0.5),
+        (vec![half(), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)], 0.5),
+        (vec![full(solid(LEAF)), full(solid(Color::WHITE))], 1.0),
+        (vec![full(gradient_paint(sunset(), None, None)), full(solid(Color::WHITE))], 1.0),
+    ] {
         let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
         let swatch = {
             let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
@@ -18573,7 +18944,33 @@ fn a_graph_with_a_translucent_legend_swatch_opens_live() {
             assert_eq!(parts.len(), 2, "{swatch:?}");
             swatch = &parts[0];
         }
-        assert!(matches!(swatch.kind, NodeKind::Path { .. }) && (swatch.opacity - 0.5).abs() < 1e-3, "{swatch:?}");
+        assert!(matches!(swatch.kind, NodeKind::Path { .. }) && (swatch.opacity - opacity).abs() < 1e-3, "{swatch:?}");
+    }
+}
+
+/// A graph is its art, with the warning, when a legend swatch with two opaque fills also has a drop
+/// shadow or is linked to a graphic style.
+#[test]
+fn a_graph_with_effects_or_a_graphic_style_on_a_legend_stack_is_its_art() {
+    use crate::ai_graph::sample;
+    let full = |c: Color| clear_fill(solid(c), 1.0, BlendMode::Normal);
+    for (what, effects, linked) in [("a drop shadow", vec![drop_shadow()], false), ("a graphic style", vec![], true)] {
+        let ap = Appearance { items: vec![full(LEAF), full(Color::WHITE)], effects, ..Appearance::default() };
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let swatch = {
+            let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            legend.children().unwrap()[0].id
+        };
+        if linked {
+            let mut style = vectorcraft_doc::GraphicStyle::new("Legend Stack", ap.clone());
+            style.id = 7;
+            doc.graphic_styles.push(style);
+            doc.node_mut(swatch).unwrap().extras_mut().graphic_style = Some(7);
+        }
+        doc.node_mut(swatch).unwrap().appearance = ap.into();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(sample::graphs(&read_back(&doc)).is_empty(), "{what}");
     }
 }
 
@@ -19486,7 +19883,7 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
@@ -19548,6 +19945,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
         ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
+        ("Blend Stroke Edges", Box::new(with_spec(|s| s.stroke_edges = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
