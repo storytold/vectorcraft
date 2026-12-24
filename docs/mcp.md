@@ -17768,15 +17768,37 @@ style (and the styles each is based on) and direct formatting; theme fonts are r
 justified with a low, medium or high kashida length (`w:jc` `lowKashida`, `mediumKashida` or `highKashida`) is
 justified with `kashida` `"short"`, `"medium"` or `"long"` (see [Insert Kashidas](#insert-kashidas)), and one
 justified with `both` has none. Table cells
-are separated by tabs and each row is a paragraph. Hidden and deleted text, field instructions, pictures, text boxes,
-headers, footers, notes and list numbers are left out. A package with more than 10,000 files, a part that unpacks to
-more than 16 MiB or nests elements more than 256 deep, and a document with more than 4 MiB of text or 100,000
-paragraphs or runs are refused.
-`file.place` answers `format: "docx"`.
+are separated by tabs and each row is a paragraph. A paragraph in a list, or in a style that puts it in one, takes the
+list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
+or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
+where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
+otherwise, and when the number is from 1 to 999,999,999; every other marker, such as `1)`, `2.1` or `0.`, and one
+followed by a space or by nothing, places as text at the start of the paragraph, without `list`, and so do all markers
+inside a table, where a list doesn't indent its row. An empty paragraph outside a table shows no marker, but its number
+is counted, so the next marker is one further on. A marker placed as text keeps the formatting its list level gives the
+number; a list draws its marker in the formatting of the paragraph's first character. A tab after a marker placed as
+text is a space in a table and in a right-aligned or right-to-left paragraph.
+The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
+by a tab, as a third level's often is, ends where the document starts the first line. With a hanging indent it starts at
+least 18 pt before the text, which is at the start indent; without one the text is at the next tab stop. A marker too
+wide for a first-line indent of -1296 pt ends further on. A right-aligned marker's width is measured for the first 1 MiB
+of such markers in the document, and is an em for each character of the ones after that. The text after a marker placed
+as text is at the frame's edge when the start indent is before it. A marker of spaces only is left out. A paragraph with
+a marker and no `w:bidi` is left to right. A paragraph that names a list without a level keeps the level of its style,
+or takes the first level of a list that doesn't have that one. Two changes are named in `warnings`: a number in any
+other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A paragraph
+whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
+middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
+level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
+table rows and cells deleted with Track Changes, field instructions, pictures, text boxes, headers, footers and notes
+are left out. A package with more than 10,000 files, a part that unpacks to more than 16 MiB or nests elements more than
+256 deep, and a document with more than 4 MiB of text or 100,000 paragraphs or runs are refused, except that a document
+whose numbering part is too large, nested too deep or damaged is placed without its lists, with a warning. List
+definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
-`.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
-font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
+`.doc` is placed as RTF) is placed the same way and keeps the same formatting except list numbers and
+bullets, taken from the style sheet's default font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
 text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,

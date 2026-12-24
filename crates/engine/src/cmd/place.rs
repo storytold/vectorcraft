@@ -255,7 +255,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
-        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+        let (story, warnings) = docx::import(bytes, cmd)?;
+        return Ok(Some((story, &docx::FORMAT, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
