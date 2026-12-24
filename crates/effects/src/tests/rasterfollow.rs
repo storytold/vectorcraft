@@ -2504,8 +2504,9 @@ fn crop_marks_above_all_the_copies_need_every_copy() {
 
 /// The marks on a group's copies are not drawn above all the copies when something in the group can
 /// paint past what the marks go around and reach another copy's marks: a member's shadow or 3D
-/// effect, the shadow of a fill or of a type path's fill, a brushed stroke, or a symbol with a shadow
-/// in its art, placed or inline in type. A hidden member's shadow paints nothing.
+/// effect, the shadow of a fill, of a type path or of its fill, a brushed stroke, or a symbol with a
+/// shadow in its art, placed or inline in type. The shadow of a hidden member, or of a type path
+/// whose fill is hidden, paints nothing.
 #[test]
 fn crop_marks_stay_with_copies_whose_members_can_paint_over_other_marks() {
     let far = || shadow(200.0, 0.0, 0.0);
@@ -2534,9 +2535,22 @@ fn crop_marks_stay_with_copies_whose_members_can_paint_over_other_marks() {
         }
         n
     };
+    // Type whose path has a shadow of its own.
+    let framed = |painted: bool| {
+        let mut n = area(false, None);
+        if let NodeKind::Text(t) = &mut n.kind {
+            let path = t.type_path_paint.as_deref_mut().unwrap();
+            path.effects.push(far());
+            let AppearanceItem::Fill(fill) = &mut path.items[0] else { panic!("a fill") };
+            fill.visible = painted;
+        }
+        n
+    };
     for (case, member, above) in [
         ("type with a painted path", area(false, None), true),
         ("the shadow of a type path's fill", area(true, None), false),
+        ("the shadow of a type path", framed(true), false),
+        ("the shadow of a type path that paints nothing", framed(false), true),
         ("a plain symbol inline in type", area(false, Some("plain")), true),
         ("a shadowed symbol inline in type", area(false, Some("shadowed")), false),
         ("a member's 3D effect", square(391, vec![fx(crate::EXTRUDE, json!({"depth": 300}))]), false),

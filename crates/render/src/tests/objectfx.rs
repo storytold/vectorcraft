@@ -1557,7 +1557,8 @@ fn each_copy_of_a_transform_effect_draws_its_own_crop_marks() {
 /// The bounds that Object › Rasterize and a Rasterize effect make their image over take in the crop
 /// marks on the copies of a path or compound path, as they do for a group: a square 40..50 across
 /// and down has a copy 60 pt below it, whose marks end 27 pt past it. A shadow 40 pt to the right
-/// listed before the copies counts once: 40 pt on every side of each copy.
+/// listed before the copies counts once: 40 pt on every side of each copy. Marks that are also listed
+/// after the copies leave those bounds as they are.
 #[test]
 fn rasterized_bounds_take_in_the_crop_marks_on_a_paths_copies() {
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -1571,12 +1572,17 @@ fn rasterized_bounds_take_in_the_crop_marks_on_a_paths_copies() {
         for (what, effects, reach) in [
             ("marks", vec![fx("cropMarks", json!({})), copies.clone()], 27.0),
             ("marks and a shadow", vec![fx("cropMarks", json!({})), shadow.clone(), copies.clone()], 40.0),
+            ("marks before and after", vec![fx("cropMarks", json!({})), copies.clone(), fx("cropMarks", json!({}))], 27.0),
         ] {
             n.appearance.effects = effects;
             let d = Document::new(300.0, 300.0);
             let held = crate::drawn_bounds(&d, &n).unwrap();
             n.appearance.effects.push(rasterize.clone());
-            let image = crate::fx::drawn_bounds(&d.symbol_boxes(), &n).unwrap();
+            // The marks after the copies go around the object that Rasterize makes its image of.
+            let marked = effects::crop_marks_art(Some(&d), &n);
+            let object = marked.as_ref().map_or(&n, |art| &*art.children().unwrap()[0]);
+            assert!(!effects::has_outer_crop_marks(object), "{kind}, {what}");
+            let image = crate::fx::drawn_bounds(&d.symbol_boxes(), object).unwrap();
             for b in [held, image] {
                 let (low, right, bottom) = (40.0 - reach, 50.0 + reach, 110.0 + reach);
                 assert!((b.x0 - low).abs() < 1.0 && (b.y0 - low).abs() < 1.0, "{kind}, {what}: {b:?}");
