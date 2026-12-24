@@ -2976,6 +2976,33 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
     }
 }
 
+/// Type left of the artboard whose character stroke's miter spike reaches onto it is written,
+/// alone and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = vectorcraft_doc::CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert_eq!(page.contains("1 0 0 rg"), mitered, "{what}: {page}");
+    }
+}
+
 #[test]
 fn symbol_art_effects_are_written_where_they_draw() {
     // The symbol's square at (10, 40), which a Transform effect moves 100 pt right, is drawn from

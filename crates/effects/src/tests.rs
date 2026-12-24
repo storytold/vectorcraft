@@ -13,6 +13,7 @@ mod rasterfollow;
 mod scale;
 mod solidcontext;
 mod transformfx;
+mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
