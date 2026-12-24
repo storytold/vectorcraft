@@ -168,6 +168,12 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// [`Writer::freeform_patches`] and [`Writer::piece_stops`], and those the definitions written
+    /// used.
+    freeform_patches: usize,
+    kept_freeform_patches: usize,
+    piece_stops: usize,
+    kept_piece_stops: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +243,10 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// The mesh patches and piece stops of the gradients in those definitions
+    /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
+    definition_freeform_patches: usize,
+    definition_piece_stops: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -532,6 +542,8 @@ impl<'a> Writer<'a> {
             definition_links: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
+            definition_freeform_patches: 0,
+            definition_piece_stops: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
@@ -608,6 +620,10 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            freeform_patches: self.freeform_patches,
+            kept_freeform_patches: self.definition_freeform_patches,
+            piece_stops: self.piece_stops,
+            kept_piece_stops: self.definition_piece_stops,
         }
     }
 
@@ -623,10 +639,13 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
+        self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// mesh patches and piece stops its gradients used, and
     /// the objects counted as written with their graphic style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices). An image whose whole copy is among them is no
@@ -637,6 +656,8 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
+        self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
         self.painted = c.painted;
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);

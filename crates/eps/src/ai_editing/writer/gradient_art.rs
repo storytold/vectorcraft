@@ -39,8 +39,8 @@ const PIECE_PAST: f64 = 0.005;
 /// is cut by a path operation. Past it the stroke is its outline in the gradient's average color.
 const MAX_PIECES: usize = 4096;
 const MAX_CUT_PIECES: usize = 256;
-/// The most gradient stops a stroke's pieces show between them, each piece the whole gradient's, and
-/// the most all the strokes' pieces in a file do.
+/// The most gradient stops a stroke's pieces show between them ([`piece_nodes`]), and the most all
+/// the strokes' pieces in a file do.
 const MAX_PIECE_STOPS: usize = 65_536;
 pub(super) const MAX_FILE_STOPS: usize = 1_048_576;
 
@@ -65,19 +65,20 @@ impl Writer<'_> {
 
     /// `path` painted with freeform gradient `g` ([`Self::freeform_kept`]) as a clipping group of a
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
-    /// back as it is.
+    /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
         let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_record(m).is_some())
         else {
             return false;
         };
         let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };
+        let Some(art) = self.fitted_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))]) else { return false };
         self.freeform_patches = left;
         (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
         self.warn(GRADIENT_ART);
         // This mesh scales with a symbol's art as the path it fills does.
         let fixed = self.wrote_fixed;
-        self.clipped_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))], xy);
+        self.clipped_art(&art, xy);
         self.wrote_fixed = fixed;
         true
     }
@@ -131,12 +132,14 @@ impl Writer<'_> {
         let grow = if ramp.stops.iter().all(|s| s.opacity >= 1.0) { PIECE_GROW } else { 0.0 };
         let pieces = gradient_slices(&path.to_bezpath(), rule, s, PIECE_TOL, PIECE_MARGIN, grow);
         let most = if self.clip.is_some() { MAX_CUT_PIECES } else { MAX_PIECES };
-        let shown = pieces.len().saturating_mul(ramp.stops.len());
-        if pieces.is_empty() || pieces.len() > most || shown > MAX_PIECE_STOPS {
+        if pieces.is_empty() || pieces.len() > most {
             return false;
         }
-        let Some(left) = self.piece_stops.checked_sub(shown) else { return false };
-        self.piece_stops = left;
+        // A stroke whose gradient is a swatch's keeps its pieces linked to it.
+        let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
+        let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else { return false };
+        let Some(art) = self.fitted_art(outline, FillRule::NonZero, art) else { return false };
+        self.piece_stops -= shown;
         self.wrote_gradient_art = true;
         // Reported as the gradient of a fill is: its curve is written as stops, its runs repeated.
         if !linear.method.is_classic() {
@@ -146,30 +149,62 @@ impl Writer<'_> {
             self.warn(SPREAD);
         }
         self.warn(GRADIENT_ART);
-        // A stroke whose gradient is a swatch's keeps its pieces linked to it.
-        let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
-        let art = pieces.iter().map(|piece| piece_node(piece, &whole, grow, s.overprint)).collect();
-        self.clipped_art(outline, FillRule::NonZero, art, xy);
+        self.clipped_art(&art, xy);
         true
     }
 
-    /// `art` clipped by `path` (filled by `rule`) as a clipping group of transparency `xy`
-    /// ([`Self::clip_group`]), or in art cut to a clipping object as a group of what it cuts out,
-    /// in the lock and hidden state set before it.
-    fn clipped_art(&mut self, path: &PathData, rule: FillRule, art: Vec<Node>, xy: Xy) {
-        let mut clip = Node::path(NodeId(0), path.clone(), Appearance::default());
-        if let NodeKind::Path { rule: r, .. } = &mut clip.kind {
-            *r = rule;
+    /// The members of the group that [`Self::clipped_art`] writes `art` in: the clipping path
+    /// `path` (filled by `rule`) and `art`, or in art cut to a clipping object what that object and
+    /// `path` cut out of the paths of `art`. `None`, with a warning, when the group and its members
+    /// don't all fit within the object limit ([`Self::take_objects`]): some of the pieces alone
+    /// would leave part of the shape unpainted, where its average color may still fit.
+    fn fitted_art(&mut self, path: &PathData, rule: FillRule, art: Vec<Node>) -> Option<Vec<Arc<Node>>> {
+        let members: Vec<Arc<Node>> = if self.clip.is_some() {
+            let region = self.cut(path, rule);
+            let outer = self.clip.replace(region);
+            let mut cut = Vec::with_capacity(art.len());
+            for mut n in art {
+                if let NodeKind::Path { path, rule, .. } = &mut n.kind {
+                    (*path, *rule) = (self.cut(path, *rule), FillRule::NonZero);
+                }
+                cut.push(Arc::new(n));
+            }
+            self.clip = outer;
+            cut
+        } else {
+            let mut clip = Node::path(NodeId(0), path.clone(), Appearance::default());
+            if let NodeKind::Path { rule: r, .. } = &mut clip.kind {
+                *r = rule;
+            }
+            std::iter::once(clip).chain(art).map(Arc::new).collect()
+        };
+        // The group is an object too.
+        let count = members.iter().fold(1_usize, |n, m| {
+            n.saturating_add(m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())))
+        });
+        if self.objects.saturating_add(count) > self.max_objects {
+            self.warn(super::OBJECT_LIMIT);
+            return None;
         }
-        let children: Vec<Arc<Node>> = std::iter::once(clip).chain(art).map(Arc::new).collect();
+        Some(members)
+    }
+
+    /// `members` ([`Self::fitted_art`]) as a clipping group of transparency `xy`
+    /// ([`Self::clip_group`]), or in art cut to a clipping object, which cut them already, as a
+    /// group, in the lock and hidden state set before it.
+    fn clipped_art(&mut self, members: &[Arc<Node>], xy: Xy) {
         let state = self.state;
         self.nest += 1;
         self.drawn += 1;
         if self.clip.is_none() {
-            self.clip_group(&children, xy);
+            self.clip_group(members, xy);
         } else if self.open_group("u") {
             // Nothing follows the group's state block, so the object's dictionary goes with it.
-            self.clip_contents(&children);
+            let clip = self.clip.take();
+            for m in members {
+                self.node(m);
+            }
+            self.clip = clip;
             if let Some((locked, hidden)) = state {
                 self.state(locked, hidden);
             }
@@ -189,21 +224,41 @@ pub(super) fn holds_gradient_art(n: &Node) -> bool {
     })
 }
 
+/// The paths `pieces` of a stroke are written as ([`piece_node`]) and how many gradient stops they
+/// show between them, a piece of one color counted as one stop. `None` past `most` stops, or when a
+/// piece can't be written.
+fn piece_nodes(pieces: &[Slice], whole: &GradientPaint, grow: f64, overprint: bool, most: usize) -> Option<(Vec<Node>, usize)> {
+    let (mut art, mut shown) = (Vec::with_capacity(pieces.len()), 0_usize);
+    for piece in pieces {
+        let n = piece_node(piece, whole, grow, overprint)?;
+        shown += match n.appearance.fill().map(|f| &f.paint) {
+            Some(Paint::Gradient(g)) => g.gradient.stops.len(),
+            _ => 1,
+        };
+        if shown > most {
+            return None;
+        }
+        art.push(n);
+    }
+    Some((art, shown))
+}
+
 /// Piece `piece` of a stroke painted with `whole`, its whole gradient: a path filled with it, placed
 /// so that the piece's part of the ramp runs from one end of the piece to the other, or with that
 /// part alone where the piece reaches past its ends ([`reaches_past`]). A piece of one color (the
-/// outside of a sharp corner, a cap) is filled with that color, its opacity the path's.
-fn piece_node(piece: &Slice, whole: &GradientPaint, grow: f64, overprint: bool) -> Node {
+/// outside of a sharp corner, a cap) is filled with that color, its opacity the path's. `None` when
+/// the piece needs its part alone and the data can't hold it: with stops at its ends and midpoints
+/// it can have more than the whole gradient, and more than the reader reads ([`writable_gradient`]).
+fn piece_node(piece: &Slice, whole: &GradientPaint, grow: f64, overprint: bool) -> Option<Node> {
     let (from, to) = piece.span;
     let run = (piece.to - piece.from) / (to - from);
     let (paint, opacity) = if (to - from).abs() > 1e-9 && run.is_finite() && run.hypot() > 1e-9 {
-        let part = reaches_past(piece, 1.5 * grow + PIECE_PAST * run.hypot())
-            .then(|| linked_span(&whole.gradient, from as f32, to as f32))
-            .filter(writable_gradient);
         let start = piece.from - run * from;
-        let (g, start, end) = match part {
-            Some(part) => (GradientPaint::new(part), piece.from, piece.to),
-            None => (whole.clone(), start, start + run),
+        let (g, start, end) = if reaches_past(piece, 1.5 * grow + PIECE_PAST * run.hypot()) {
+            let part = Some(linked_span(&whole.gradient, from as f32, to as f32)).filter(writable_gradient)?;
+            (GradientPaint::new(part), piece.from, piece.to)
+        } else {
+            (whole.clone(), start, start + run)
         };
         let geom = GradientGeom { start, end, aspect: 1.0, focal: None };
         (Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..g })), 1.0)
@@ -213,7 +268,7 @@ fn piece_node(piece: &Slice, whole: &GradientPaint, grow: f64, overprint: bool) 
     let items = vec![AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(paint) })];
     let mut n = Node::path(NodeId(0), PathData::from_bezpath(&piece.shape), Appearance { items, ..Default::default() });
     n.opacity = opacity;
-    n
+    Some(n)
 }
 
 /// Does `piece` reach more than `by` past an end where the ramp goes on, as on the outside of a
@@ -258,4 +313,95 @@ fn one_color(g: &Gradient, t: f32) -> (Paint, f32) {
     }
     let tint = if let (Color::Gray { k }, _) = tints.sample_keep_model(t) { k } else { 1.0 };
     (Paint::Solid { color, swatch: link.cloned(), tint }, opacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, shapes};
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientStop};
+    use vectorcraft_doc::{Document, OpacityMask, StrokeGradientMode, Symbol};
+
+    use super::*;
+
+    const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+    const BLUE: Color = Color::Rgb { r: 0.0, g: 0.0, b: 1.0 };
+
+    /// A two-stop gradient whose midpoint is at 80%.
+    fn late_midpoint() -> GradientPaint {
+        GradientPaint::new(Gradient::new(
+            GradientKind::Linear,
+            vec![GradientStop { midpoint: 0.8, ..GradientStop::new(0.0, RED) }, GradientStop::new(1.0, BLUE)],
+        ))
+    }
+
+    /// A stroke `width` wide with [`late_midpoint`] along it.
+    fn along(width: f64) -> StrokeLayer {
+        let mut st = StrokeLayer::new(Paint::Gradient(Box::new(late_midpoint())), width);
+        st.gradient_mode = StrokeGradientMode::Along;
+        st
+    }
+
+    /// Beside a bend a piece has its own part of the gradient, with the midpoint as a stop of its
+    /// own: its stops count, not the whole gradient's.
+    #[test]
+    fn the_stops_a_strokes_pieces_show_are_those_written() {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((10.0, 50.0));
+        path.line_to((60.0, 50.0));
+        path.line_to((85.0, 50.0 + 1875_f64.sqrt()));
+        let pieces = gradient_slices(&path, FillRule::NonZero, &along(20.0), PIECE_TOL, PIECE_MARGIN, PIECE_GROW);
+        let nodes = |most| piece_nodes(&pieces, &late_midpoint(), PIECE_GROW, false, most);
+        let Some((art, shown)) = nodes(usize::MAX) else { panic!("the pieces are written") };
+        let mut stops: Vec<usize> =
+            art.iter().filter_map(|n| if let Paint::Gradient(g) = n.appearance.fill_paint() { Some(g.gradient.stops.len()) } else { None }).collect();
+        let of_one_color = art.len() - stops.len();
+        stops.sort_unstable();
+        assert_eq!(stops, [2, 3], "the half before the bend and the half with the midpoint");
+        assert_eq!(shown, 5 + of_one_color);
+        assert!(nodes(shown).is_some() && nodes(shown - 1).is_none());
+    }
+
+    /// The mesh patches and piece stops of an opacity mask's art are free again when the mask is
+    /// left out at the object limit; those of a symbol's definition, which stays, are not.
+    #[test]
+    fn art_taken_back_gives_its_patches_and_stops_back() {
+        let mut freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        freeform.set_freeform(Freeform {
+            points: vec![FreeformPoint::new((30.0, 30.0).into(), RED), FreeformPoint::new((70.0, 50.0).into(), BLUE)],
+            ..Default::default()
+        });
+        let [fill, stroke, last] = [
+            AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(freeform)))),
+            AppearanceItem::Stroke(along(4.0)),
+            AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))),
+        ]
+        .map(|item| {
+            let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+            Arc::new(Node::path(NodeId(0), path, Appearance { items: vec![item], ..Default::default() }))
+        });
+        let gradients = Node::group(NodeId(0), vec![fill.clone(), stroke.clone()]);
+        let mask = OpacityMask::new(Node::group(NodeId(0), vec![fill, stroke, last]), true);
+        let mut doc = Document::new(200.0, 100.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Gradients".into(), art: Arc::new(gradients) });
+        let budgets = |w: &Writer| (w.freeform_patches, w.piece_stops);
+
+        let mut roomy = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let full = budgets(&roomy);
+        assert!(roomy.mask(&mask));
+        let left = budgets(&roomy);
+        assert!(left.0 < full.0 && left.1 < full.1, "{left:?} of {full:?}");
+
+        // Room for all but the last object, after both gradients.
+        let mut short = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        short.max_objects = roomy.objects - 1;
+        assert!(!short.mask(&mask));
+        assert!(short.warnings.iter().any(|w| w == GRADIENT_ART), "{:?}", short.warnings);
+        assert_eq!(budgets(&short), full);
+
+        let mut defined = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let before = defined.charges();
+        assert!(defined.define_symbol("Gradients"));
+        defined.give_back(before, "");
+        assert_eq!(budgets(&defined), left);
+    }
 }

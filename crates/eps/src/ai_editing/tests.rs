@@ -4693,6 +4693,78 @@ fn a_gradient_along_a_stroke_does_not_run_on_past_a_bend() {
     assert!(before.end.distance(bend) < 1e-2 && after.start.distance(bend) < 1e-2, "{ends:?}");
 }
 
+/// Beside a bend, half of a gradient of 256 stops with off-center midpoints has 257 stops with its
+/// ends and midpoints, more than the reader reads: the stroke is its average color, not pieces that
+/// run on past the bend.
+#[test]
+fn a_gradient_too_dense_for_a_piece_beside_a_bend_is_written_as_its_average_color() {
+    let color = |i: u8| if i.is_multiple_of(2) { Color::rgb(1.0, 0.0, 0.0) } else { Color::rgb(0.0, 0.0, 1.0) };
+    let stops: Vec<(f32, Color, f32, f32)> = (0..=255_u8).map(|i| (f32::from(i) / 255.0, color(i), 1.0, 0.3)).collect();
+    let mut st = StrokeLayer::new(gradient_paint(ramp(GradientKind::Linear, &stops), None, None), 20.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut path = kurbo::BezPath::new();
+    path.move_to((10.0, 50.0));
+    path.line_to((60.0, 50.0));
+    path.line_to((85.0, 50.0 + 1875f64.sqrt()));
+    let doc = one_object(PathData::from_bezpath(&path), vec![AppearanceItem::Stroke(st)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::STROKES, writer::GRADIENTS]);
+    let back = read_back(&doc);
+    let outline = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(outline.kind, NodeKind::Path { .. }) && matches!(outline.appearance.fill_paint(), Paint::Solid { .. }), "{outline:?}");
+}
+
+/// A freeform gradient's mesh and the pieces of a stroke are written only when all of them fit
+/// within the object limit, in art cut to a clipping object too: with less room, the shape or the
+/// stroke's outline is painted whole in the gradient's average color.
+#[test]
+fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
+    let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    let freeform = AppearanceItem::Fill(FillLayer::new(gradient_paint(ramp(GradientKind::Freeform, &red_to_blue), None, None)));
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let mut bent = kurbo::BezPath::new();
+    bent.move_to((20.0, 20.0));
+    bent.line_to((120.0, 20.0));
+    bent.line_to((120.0, 80.0));
+    let stroked = one_object(PathData::from_bezpath(&bent), vec![AppearanceItem::Stroke(st.clone())]);
+    // The clipping object is a group, so the art is cut to it.
+    let mut cut = Document::new(200.0, 100.0);
+    let frame = painted(&mut cut, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), vec![]);
+    let frame = group(&mut cut, vec![frame], false);
+    let line = painted(&mut cut, PathData::from_bezpath(&bent), vec![AppearanceItem::Stroke(st)]);
+    let cut_group = group(&mut cut, vec![frame, line], true);
+    let layer = cut.layers[0].id;
+    cut.insert(Some(layer), usize::MAX, cut_group).unwrap();
+    // Each document with the objects around the gradient's art and the paint.
+    let cases = [
+        ("a freeform gradient", one_object(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0)), vec![freeform]), 0),
+        ("a stroke", stroked, 0),
+        ("a cut stroke", cut, 1),
+    ];
+    for (what, doc, around) in cases {
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(all.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{what}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        assert!(read > around + 2, "{what}: {read} objects");
+        for max in around + 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            for w in [writer::OBJECT_LIMIT, writer::GRADIENTS] {
+                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {read}: {:?}", out.warnings);
+            }
+            let (back, mut paints) = (crate::ai_alone(&out.program).unwrap().0, vec![]);
+            for layer in &back.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Mesh(_)) {
+                        paints.push(n.appearance.fill_paint());
+                    }
+                });
+            }
+            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {read}: {paints:?}");
+        }
+    }
+}
+
 /// Where a gradient of tints of a spot color runs along a stroke, the corners stay tints of it.
 #[test]
 fn the_corners_of_a_spot_gradient_along_a_stroke_keep_the_spot_color() {
