@@ -852,7 +852,7 @@ pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Doc
 /// the art of the patterns that objects paint with counts too. Patterns that the tiles paint with
 /// stay fills, so their art does not, unless another such envelope around that one makes their tiles
 /// part of its art.
-fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(crate) fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
     /// Whether `around` is the first or the largest number given for `name`.
     fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
         let rises = most.get(name).is_none_or(|m| *m < around);

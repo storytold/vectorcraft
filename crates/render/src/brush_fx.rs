@@ -9,7 +9,7 @@
 //! geometry and the evaluations of live objects come from the renderer's caches too. Brush art
 //! leaves out the symbol instances and pattern paints whose art draws a brushed stroke, so when
 //! the art of a symbol or pattern changes, the pieces of brushes and strokes that can show one are
-//! made again.
+//! made again. The pieces made for the last two sets of symbols and patterns are kept.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -28,9 +28,14 @@ pub(crate) struct Entry {
     stroke: StrokeLayer,
     brush: Arc<Brush>,
     pieces: Arc<Vec<Arc<Node>>>,
-    /// Can the pieces show symbol or pattern art ([`shows_definitions`])?
-    definitions: bool,
+    /// The definitions the pieces were made with, when they can show symbol or pattern art
+    /// ([`shows_definitions`]).
+    definitions: Option<Arc<Definitions>>,
 }
+
+/// The names and art of a document's patterns and symbols ([`definitions`]), the art held weakly as
+/// the pattern tiles hold theirs.
+type Definitions = Vec<(String, Weak<Node>)>;
 
 /// Can the brush art of `brush` along a stroke `st` show symbol or pattern art: does the stroke
 /// paint with a pattern, or does the brush's own art show a symbol or a pattern?
@@ -82,9 +87,10 @@ pub(crate) struct BrushCache {
     /// Whether brush art or an opacity mask there holds a placed document, whose art can have
     /// plug-in effects.
     placed: bool,
-    /// The names and art of the document's patterns and symbols ([`definitions`]) when the library
-    /// was last validated, the art held weakly as the pattern tiles hold theirs.
-    definitions: Vec<(String, Weak<Node>)>,
+    /// The definitions of the document the library was last validated for, then those it was
+    /// validated for before them: one frame draws the document and its copy with the resources of
+    /// the placed files read ([`Renderer::with_placed_resources`]) by turns.
+    definitions: [Arc<Definitions>; 2],
     /// Brush art per (node id, stroke item index, [`path_key`] of the stroked path, coverage mode).
     pub(crate) entries: FrameCache<(u64, usize, u64, bool), Entry>,
     /// How many times [`Renderer::draw_brush`] made brush art.
@@ -104,7 +110,7 @@ impl Default for BrushCache {
             files: HashMap::new(),
             plugins: false,
             placed: false,
-            definitions: Vec::new(),
+            definitions: Default::default(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
             #[cfg(test)]
             made: 0,
@@ -128,9 +134,14 @@ impl BrushCache {
             return;
         }
         self.checked = key;
-        if !self.definitions.iter().map(|(n, a)| (n.as_str(), a.as_ptr())).eq(definitions(doc).map(|(n, a)| (n, Arc::as_ptr(a)))) {
-            self.definitions = definitions(doc).map(|(n, a)| (n.to_string(), Arc::downgrade(a))).collect();
-            self.entries.retain(|e| !e.definitions);
+        let current = |set: &Definitions| set.iter().map(|(n, a)| (n.as_str(), a.as_ptr())).eq(definitions(doc).map(|(n, a)| (n, Arc::as_ptr(a))));
+        if !current(&self.definitions[0]) {
+            self.definitions.swap(0, 1);
+            if !current(&self.definitions[0]) {
+                self.definitions[0] = Arc::new(definitions(doc).map(|(n, a)| (n.to_string(), Arc::downgrade(a))).collect());
+                let kept = &self.definitions;
+                self.entries.retain(|e| e.definitions.as_ref().is_none_or(|set| kept.iter().any(|k| Arc::ptr_eq(k, set))));
+            }
         }
         let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
         let mounted = doc.mounted_brush_identity();
@@ -188,8 +199,8 @@ impl BrushCache {
         brush
     }
 
-    /// End of frame `stamp`: sweep the brush art, and drop the brushes of the placed files that no
-    /// frame looked up for a few frames and no kept brush art was made with.
+    /// End of frame `stamp`, a pattern tile's included: sweep the brush art, and drop the brushes of
+    /// the placed files that no frame looked up for a few frames and no kept brush art was made with.
     pub(crate) fn sweep(&mut self, stamp: u64) {
         self.entries.sweep(stamp);
         self.files.retain(|_, kept| {
@@ -334,8 +345,16 @@ impl Renderer {
             let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
             (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
         } else {
+            let definitions = &self.brushes.definitions[0];
             match self.brushes.entries.get(&key, stamp) {
-                Some(e) if Arc::ptr_eq(&e.brush, &brush) && e.stroke == *st && e.path == *bp => (e.pieces.clone(), true, st.blend),
+                Some(e)
+                    if Arc::ptr_eq(&e.brush, &brush)
+                        && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
+                        && e.stroke == *st
+                        && e.path == *bp =>
+                {
+                    (e.pieces.clone(), true, st.blend)
+                }
                 _ => {
                     #[cfg(test)]
                     {
@@ -344,7 +363,7 @@ impl Renderer {
                     let pieces: Arc<Vec<Arc<Node>>> =
                         Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
                     let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-                    let definitions = shows_definitions(&brush, st);
+                    let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
                     let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
                     let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
                     (pieces, kept, st.blend)
@@ -529,6 +548,52 @@ mod tests {
         assert_eq!(cache.files.len(), 1, "kept for a few frames without the stroke");
         cache.sweep(10);
         assert!(cache.files.is_empty(), "dropped after them");
+
+        // The renderer of pattern tiles starts frames that it never ends.
+        let mut r = Renderer::new();
+        r.brushes.library(&doc, r.stamp);
+        assert!(r.brushes.stroke(&doc, &st).is_some());
+        crate::pattern::draw_blank_tile(&mut r, &doc);
+        assert_eq!(r.brushes.files.len(), 1);
+        for _ in 0..4 {
+            crate::pattern::draw_blank_tile(&mut r, &doc);
+        }
+        assert!(r.brushes.files.is_empty(), "tiles let go of brushes they do not draw with");
+    }
+
+    /// A frame that shows placed files draws a document and a copy of it with more symbols by turns.
+    #[test]
+    fn brush_art_that_shows_symbols_is_kept_while_two_documents_draw_by_turns() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::{NodeKind, Symbol};
+
+        let square = |half: f64| {
+            let shape = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Arc::new(Node::path(vectorcraft_doc::NodeId(0), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        let symbol = |name: &str, half| Symbol { dynamic: false, name: name.into(), art: square(half) };
+        let mut d = doc_with_line(Some("Stamp"), 1.0);
+        d.symbols.push(symbol("Square", 4.0));
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        // The copy draws a line of its own.
+        let mut copy = d.clone();
+        copy.symbols.push(symbol("Other", 4.0));
+        let line = copy.layers[0].children().unwrap()[0].id;
+        copy.node_mut(line).unwrap().transform(Affine::translate((0.0, 20.0)), false);
+
+        let mut r = Renderer::new();
+        let first = [render(&mut r, &d).pixels, render(&mut r, &copy).pixels];
+        assert_ne!(first[0], first[1]);
+        let made = r.brushes.made;
+        assert_eq!(made, 2, "one line in each");
+        assert!([render(&mut r, &d).pixels, render(&mut r, &copy).pixels] == first);
+        assert_eq!(r.brushes.made, made, "both lines keep their art");
+
+        d.symbols[0].art = square(8.0);
+        assert_ne!(render(&mut r, &d).pixels, first[0]);
+        assert_eq!(r.brushes.made, made + 1, "a symbol with other art makes the line's art again");
     }
 
     #[test]

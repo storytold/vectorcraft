@@ -182,7 +182,7 @@ impl PlacedDocument {
             Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
             None => (doc.and_then(|d| d.placed_reads.named.get(&self.key).cloned()).or_else(|| read_cached(self)), false),
         };
-        (read, scoped_brushes || BRUSH_OWNERS.with(Cell::get))
+        (read, scoped_brushes || names_brush_owners())
     }
 
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
@@ -649,9 +649,10 @@ pub struct ReadDocument {
 
 /// The resources of a read file under the names its placed art asks for ([`RESOURCE_PREFIX`]), made
 /// the first time they are needed ([`ReadDocument::named_resources`]). They are made from the read's
-/// other fields: two reads are equal whether or not they are made, and a clone makes its own.
+/// other fields: two reads are equal whether or not they are made, and a clone makes its own. The
+/// second are made while [`BrushOwners`] is alive: the brushed strokes in them name the file.
 #[derive(Default)]
-struct NamedResources(OnceLock<Arc<Document>>);
+struct NamedResources([OnceLock<Arc<Document>>; 2]);
 
 impl Clone for NamedResources {
     fn clone(&self) -> Self {
@@ -667,7 +668,7 @@ impl PartialEq for NamedResources {
 
 impl std::fmt::Debug for NamedResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("NamedResources").field(&self.0.get().is_some()).finish()
+        f.debug_tuple("NamedResources").field(&self.0.each_ref().map(|made| made.get().is_some())).finish()
     }
 }
 
@@ -684,7 +685,7 @@ impl ReadDocument {
             add_resources(&mut d, &self.doc, key, &prefix(key));
             Arc::new(d)
         };
-        if key == self.key { self.named.0.get_or_init(make).clone() } else { make() }
+        if key == self.key { self.named.0[usize::from(names_brush_owners())].get_or_init(make).clone() } else { make() }
     }
 
     /// The art to put in the document that shows the file, in place of the placed document.
@@ -1114,6 +1115,11 @@ thread_local! {
     /// Whether [`PlacedDocument::art`] names the file of each brushed stroke on this thread
     /// ([`BrushOwners`]).
     static BRUSH_OWNERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`BrushOwners`] is alive on this thread.
+pub(crate) fn names_brush_owners() -> bool {
+    BRUSH_OWNERS.with(Cell::get)
 }
 
 /// While alive, the brushed strokes in the art that [`PlacedDocument::art`] gives on this thread,
@@ -1575,11 +1581,12 @@ impl Document {
     }
 
     /// The document that holds the brushes of the art placed under `key`: that of the file mounted
-    /// here, or, when none was mounted under `key`, that of the file as read already.
+    /// here, or, when none was mounted under `key`, that of the read whose resources this document
+    /// holds, else that of the file as read already: the read [`PlacedDocument::art_read`] gives.
     pub fn placed_brush_owner(&self, key: &str) -> Option<Arc<Document>> {
         let read = match self.placed_reads.files.get(key) {
             Some(read) => read.clone(),
-            None => read_cached_key(key),
+            None => self.placed_reads.named.get(key).cloned().or_else(|| read_cached_key(key)),
         };
         Some(read?.doc.clone())
     }
@@ -1589,6 +1596,7 @@ impl Document {
     pub fn holds_placed_resources(&self, key: &str) -> bool {
         let prefix = prefix(key);
         self.prepared_placement(key)
+            || self.placed_reads.named.contains_key(key)
             || self.symbols.iter().any(|s| s.name.starts_with(&prefix))
             || self.patterns.iter().any(|p| p.name.starts_with(&prefix))
             || self.images.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
@@ -1692,7 +1700,7 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
 /// name `key` where those of the placed art do ([`PlacedDocument::art_read`]). With an empty `prefix`
 /// they keep their names and brushes, and the art of the symbols and patterns is shared with `src`.
 fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
-    let brush_owner = (d.placed_reads.brush_dependencies.is_some() || BRUSH_OWNERS.with(Cell::get)).then_some(key);
+    let brush_owner = (d.placed_reads.brush_dependencies.is_some() || names_brush_owners()).then_some(key);
     let rename = |n: &mut Arc<Node>| {
         if !prefix.is_empty() {
             rename_resources(Arc::make_mut(n), prefix, brush_owner);
@@ -2119,17 +2127,30 @@ mod tests {
             let badge = mounted.symbols.iter().find(|s| s.name == "placed:named-brush-owner/Badge").unwrap();
             badge.art.appearance.stroke().unwrap().brush_placement.clone()
         };
+        // The symbol in the copies that hold the resources of the files read, which are kept.
+        let boxes = host.symbol_boxes();
+        let resources_owners = || {
+            [host.with_read_resources().map(Arc::new), boxes.placed_resources()].map(|d| {
+                let d = d.unwrap();
+                let badge = d.symbols.iter().find(|s| s.name == "placed:named-brush-owner/Badge").unwrap();
+                badge.art.appearance.stroke().unwrap().brush_placement.as_deref().map(str::to_owned)
+            })
+        };
+        let named = Some(p.key.clone());
 
         assert_eq!(owner(), None);
         assert_eq!(mounted_owner(), None);
+        assert_eq!(resources_owners(), [None, None]);
         {
             let _outer = BrushOwners::name();
             drop(BrushOwners::name());
             assert_eq!(owner().as_deref(), Some(p.key.as_str()));
             assert_eq!(mounted_owner().as_deref(), Some(p.key.as_str()));
+            assert_eq!(resources_owners(), [named.clone(), named], "copies kept without the guard are not used");
         }
         assert_eq!(owner(), None, "once the guard is dropped");
         assert_eq!(mounted_owner(), None, "once the guard is dropped");
+        assert_eq!(resources_owners(), [None, None], "once the guard is dropped");
         let read = read_cached(&p).unwrap();
         assert!(host.placed_brush_owner(&p.key).is_some_and(|d| Arc::ptr_eq(&d, &read.doc)));
     }

@@ -911,8 +911,8 @@ fn a_reshaped_placed_document_draws_with_the_brushes_of_its_file() {
     let _serial = serial();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
     let dark = |img: &Rendered, x, y| img.pixel(x, y)[0] < 64;
-    let cases = [("effect", ""), ("group effect", ""), ("envelope", ""), ("new envelope", ""), ("effect", "-symbol"), ("group effect", "-symbol")];
-    for (made, holder) in cases {
+    let made = ["effect", "group effect", "envelope", "new envelope"];
+    for (made, holder) in made.map(|made| [(made, ""), (made, "-symbol")]).into_iter().flatten() {
         for own in [false, true] {
             let case = format!("{made}{holder}, a brush of that name in the document: {own}");
             let key = format!("reshaped-brush-{made}{holder}-{own}");
@@ -948,11 +948,12 @@ fn a_reshaped_placed_document_draws_with_the_brushes_of_its_file() {
     }
 }
 
-/// The art of the placed file's brush shows a symbol of the file. While the drawn document does not
-/// hold that symbol, the line along y 30 takes the document's own brush of that name, or a plain
-/// stroke without one.
+/// The art of the placed file's brush shows a symbol of the file, a square that the brush paints 16
+/// points wide along the line at y 30, first around x 44. A document that does not hold the file's
+/// symbols takes its own brush of that name, or none.
 #[test]
-fn a_placed_files_brush_without_its_symbols_does_not_leave_its_strokes_out() {
+fn a_reshaped_placed_document_draws_with_a_brush_that_shows_a_symbol_of_its_file() {
+    use vectorcraft_brush::{BrushKind, BrushLookup};
     let _serial = serial();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
     for own in [false, true] {
@@ -965,15 +966,28 @@ fn a_placed_files_brush_without_its_symbols_does_not_leave_its_strokes_out() {
             vectorcraft_brush::store(&mut d, &[nib(48.0)]);
         }
         d.with_placed_art();
-        if own {
-            // The placement doubles the 1 pt stroke, so the 48 pt nib paints 96 points wide: 48 points
-            // from y 30, past the edge of the placed page.
-            let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
-            assert!(bounds.y1 > 53.0, "{bounds:?}");
+        let mut r = Renderer::new();
+        let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(img.pixel(44, 36)[0] < 64, "own brush {own}: the file's symbol: {:?}", img.pixel(44, 36));
+        // The document's nib would paint 48 points to each side of the line.
+        assert!(img.pixel(44, 60)[0] > 192, "own brush {own}: the document's brush: {:?}", img.pixel(44, 60));
+        let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
+        assert!(bounds.y1 < 53.0, "own brush {own}: measured as drawn: {bounds:?}");
+        let made_once = r.brushes.made;
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == img.pixels, "own brush {own}: the next frame draws the same");
+        assert_eq!(r.brushes.made, made_once, "own brush {own}: the next frame keeps the brush art");
+
+        let mut line = nib_line(NodeId(70), 0.0, 10.0, 0.0);
+        let stroke = line.appearance.stroke_mut().unwrap();
+        stroke.brush_placement = Some(Arc::from(key.as_str()));
+        let brush = |d: &Document| BrushLookup::default().stroke(d, stroke);
+        match brush(&d).as_deref().map(|b| &b.kind) {
+            Some(BrushKind::Calligraphic(c)) => assert!(own && c.size == 48.0, "{}", c.size),
+            None => assert!(!own, "the document's own brush"),
+            Some(other) => panic!("a document without the file's symbols: {other:?}"),
         }
-        let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-        assert!(img.pixel(50, 30)[0] < 64, "own brush {own}: the line is drawn: {:?}", img.pixel(50, 30));
-        assert!(!own || img.pixel(50, 32)[0] < 64, "with the document's brush: {:?}", img.pixel(50, 32));
+        let resources = d.symbol_boxes().placed_resources().unwrap();
+        assert!(matches!(brush(&resources).unwrap().kind, BrushKind::Scatter(_)), "own brush {own}: a document that holds them");
     }
 }
 

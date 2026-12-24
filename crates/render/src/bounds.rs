@@ -323,10 +323,14 @@ pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
-/// [`Document::symbol_boxes`]).
+/// [`Document::symbol_boxes`]). Art that shows placed files is measured with the resources of the
+/// files read, as the canvas draws it.
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
-    fx::painted_reach(symbols, n)
+    // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
+    let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
+    let placed = placed.as_deref().map(Document::symbol_boxes);
+    fx::painted_reach(placed.as_ref().unwrap_or(symbols), n)
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
