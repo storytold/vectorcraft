@@ -4491,7 +4491,8 @@ fn without_guides(n: &mut Node) {
 /// Replace the members of `art` by groups of them: the original on top and `copies` more below it,
 /// each mapped once more by `m` than the last (with `scaling`), as a Transform effect copies a
 /// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget` or
-/// [`crate::distort::MAX_COPY_OBJECTS`] nodes in all, the art of opacity masks counted. Fewer copies
+/// [`crate::distort::MAX_COPY_OBJECTS`] nodes in all, the art of opacity masks counted, and where they
+/// have no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). Fewer copies
 /// than asked of art that has bounds fail an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget) -> Budget {
@@ -4503,6 +4504,7 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
     }
     let mut made = copy_cost(&original);
+    let mut copied = 0usize;
     let mut nodes = original.count_with_masks();
     if !vectorcraft_doc::live::reserve_placement_work(|| nodes) {
         crate::note_incomplete_effect();
@@ -4525,7 +4527,11 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
+        copied = copied.saturating_add(cost.anchors);
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !vectorcraft_doc::live::copies_fit(copied)
+        {
             break;
         }
         placements.push(Arc::new(copy));
@@ -4552,8 +4558,9 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
 /// copies an object. Each copy is an object of its own, so its gradients fit it (a placed gradient
 /// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
 /// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
-/// `budget` with what each copy's own geometry effects make ([`effects_cost`]), and before one's
-/// strokes would scale past [`MAX_STROKE_SCALE`]. The effects `kept` names keep their values on
+/// `budget` with what each copy's own geometry effects make ([`effects_cost`]), before one's strokes
+/// would scale past [`MAX_STROKE_SCALE`], and where they have no room for their anchors
+/// ([`vectorcraft_doc::live::with_copy_room`]). The effects `kept` names keep their values on
 /// each copy, before its cost is counted ([`keep_listed`]). Fewer copies than asked of a path that
 /// is not empty fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
 /// Returns what the copies cost, the original included.
@@ -4565,6 +4572,7 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
     }
     made = made.plus(effects_cost(leaf, path));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(leaf.clone())];
+    let mut copied = 0usize;
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
         xf *= m;
@@ -4583,7 +4591,11 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
         let mut cost = Budget::of(&moved).plus(effects_cost(&copy, &moved));
         // Each copy carries the art of its linked masks, moved with it.
         each_linked_mask(&copy, true, 0, &mut |_, m| cost = cost.plus(art_cost(m)));
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
+        copied = copied.saturating_add(cost.anchors);
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !vectorcraft_doc::live::copies_fit(copied)
+        {
             break;
         }
         placements.push(Arc::new(copy));
@@ -6164,9 +6176,12 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         // The copies become nodes of their own, under a group with the object's id, name and place
         // in the art (as the runs an outlined text gets).
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(placed(Affine::IDENTITY))];
+        // The art of its opacity mask is copied with it.
+        let held = vectorcraft_doc::live::drawn_anchors(&src, &HashSet::new());
         let mut xf = Affine::IDENTITY;
-        for _ in 0..copies.min(*room) {
-            if !vectorcraft_doc::live::reserve_placement_work(|| src.count_with_masks()) {
+        for k in 1..=copies.min(*room) {
+            if !vectorcraft_doc::live::reserve_placement_work(|| src.count_with_masks()) || !vectorcraft_doc::live::copies_fit(held.saturating_mul(k))
+            {
                 break;
             }
             xf *= m;

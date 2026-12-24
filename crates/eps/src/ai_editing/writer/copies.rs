@@ -5,16 +5,18 @@
 //! holds them, but a symbol instance written as its art, an inline graphic, a brushed stroke written
 //! as its brush's art and a pattern fill written as its tiles repeat the paths of one symbol, brush or
 //! pattern. The anchors of these copies have a limit of their own ([`MAX_COPIED_ANCHORS`]), which the
-//! document's own art doesn't count against. The copies a Transform effect, a Repeater or a blend
-//! makes of an object count as the document's own art, as does the art of a symbol instance in it
-//! where baking gives a copy an id of its own.
+//! document's own art doesn't count against. The copies that Transform effects, repeats and blends
+//! make count too, before any art is written when baking makes them
+//! ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object is written otherwise
+//! ([`Writer::expanded_in_room`]). An object whose own copies don't fit is written without them.
 
 use std::collections::HashSet;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
-use vectorcraft_doc::live::EnvelopeKind;
+use vectorcraft_doc::live::{EnvelopeKind, drawn_anchors, with_copy_room};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, TextKind};
+use vectorcraft_effects::BakedCopies;
 
 use super::{Charges, OBJECT_LIMIT, Writer};
 
@@ -43,7 +45,7 @@ thread_local! {
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
-pub(super) fn copied_anchor_limit() -> usize {
+pub(in crate::ai_editing) fn copied_anchor_limit() -> usize {
     #[cfg(test)]
     {
         COPIED_ANCHOR_LIMIT.with(std::cell::Cell::get)
@@ -390,6 +392,51 @@ impl Writer<'_> {
         let Some(anchors) = self.copy_in_room(art) else { return true };
         self.made_anchors = self.made_anchors.saturating_add(anchors);
         false
+    }
+
+    /// The copies that baking made count as copies written. Those it left out are left out here too,
+    /// without taking from what may still be tried: baking has a limit of its own on that.
+    pub(in crate::ai_editing) fn take_baked_copies(&mut self, copies: BakedCopies) {
+        self.copied_anchors = self.copied_anchors.saturating_add(copies.anchors);
+        self.made_anchors = self.made_anchors.saturating_add(copies.anchors);
+        if copies.left_out {
+            self.leave_out(true);
+        }
+    }
+
+    /// What `expand` makes of a live object, of which `art` is the art, and the anchors that the copies
+    /// in it hold, the art of symbol instances aside: the difference to the art it makes without
+    /// copies. When they don't fit, the art is that without copies, and the anchors made for nothing,
+    /// at most, are the error. In a copy of art, whose paths are charged as they are written
+    /// ([`Self::take_art`]), the copies need only stay in the room for what is made.
+    pub(super) fn expanded_in_room<T>(&self, expand: impl Fn() -> T, art: impl Fn(&T) -> &Node) -> (T, Result<usize, usize>) {
+        let room = if self.copied == 0 { self.copied_anchor_room() } else { self.last_room().unwrap_or(usize::MAX) };
+        let room = room.min(self.made_room());
+        let (whole, made) = with_copy_room(room, &expand);
+        if !made.copied && !made.cut {
+            return (whole, Ok(0));
+        }
+        // Without room, there are no copies in it.
+        if room == 0 {
+            return (whole, Err(0));
+        }
+        let (plain, _) = with_copy_room(0, &expand);
+        let copies = drawn_anchors(art(&whole), &self.instances).saturating_sub(drawn_anchors(art(&plain), &self.instances));
+        // One object counts as no more than the limit, as one path does ([`Self::take_art`]).
+        if made.cut || copies > room { (plain, Err(room.min(self.max_copied_anchors))) } else { (whole, Ok(copies)) }
+    }
+
+    /// The copies of a live object that is written as `made` tells ([`Self::expanded_in_room`]) are
+    /// charged, unless they are in a copy of art, or are left out with a warning.
+    pub(super) fn take_made_copies(&mut self, made: Result<usize, usize>) {
+        let (Ok(anchors) | Err(anchors)) = made;
+        self.made_anchors = self.made_anchors.saturating_add(anchors);
+        if made.is_err() {
+            self.refused_anchors = self.refused_anchors.saturating_add(anchors);
+            self.leave_out(true);
+        } else if self.copied == 0 {
+            self.copied_anchors = self.copied_anchors.saturating_add(anchors);
+        }
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that

@@ -174,7 +174,8 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
     let mut all = path.clone();
     for p in ps {
         let (v, copies) = transform_move(p)?;
-        let next = transform(&all, Rect::ZERO, p, 0);
+        // The copied paths are only counted.
+        let next = vectorcraft_doc::live::without_copy_room(|| transform(&all, Rect::ZERO, p, 0));
         if next.anchor_count() != all.anchor_count().saturating_mul(copies + 1) {
             return None;
         }
@@ -221,7 +222,8 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included, and stop
+/// where there is no room for them ([`vectorcraft_doc::live::with_copy_room`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -239,7 +241,7 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
             break;
         }
         cur = cur.transformed(m);
-        if !cur.bounds().is_some_and(within_reach) {
+        if !cur.bounds().is_some_and(within_reach) || !vectorcraft_doc::live::copies_fit(anchors - each) {
             break;
         }
         out.subpaths.extend(cur.subpaths.iter().cloned());

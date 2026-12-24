@@ -7631,7 +7631,8 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 }
 
 /// Evaluate with an optional placement budget, charging each key and step before copying it.
-/// `counted`: the steps of this blend, when they are already counted and its keys charged.
+/// `counted`: the steps of this blend, when they are already counted and its keys charged. Once a
+/// step has no room for its anchors ([`crate::live::with_copy_room`]), only the keys follow.
 pub(crate) fn blend_expand_with(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
@@ -7652,6 +7653,8 @@ pub(crate) fn blend_expand_with(
     let mut out = Vec::new();
     let pair_count = counts.iter().take(k - 1).filter(|&&n| n > 0).count().max(1);
     let share = RING_WORK / pair_count;
+    let limited = crate::live::copy_room_limited();
+    let mut room = true;
     for (i, a) in keys.iter().enumerate() {
         let mut key = (**a).clone();
         if let Some(r) = &rail {
@@ -7660,7 +7663,7 @@ pub(crate) fn blend_expand_with(
         out.push(key);
         let Some(b) = keys.get(i + 1) else { break };
         let n = counts.get(i).copied().unwrap_or(0);
-        if n == 0 {
+        if n == 0 || !room {
             continue;
         }
         let prepared = pairs.remove(&i);
@@ -7679,6 +7682,10 @@ pub(crate) fn blend_expand_with(
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
             let mut s = lerp.at_eased(t, tc);
+            room = !limited || crate::live::take_copy(crate::live::drawn_anchors(&s, &std::collections::HashSet::new()));
+            if !room {
+                break;
+            }
             if let Some(r) = &rail {
                 r.place(&mut s, i, t);
             }

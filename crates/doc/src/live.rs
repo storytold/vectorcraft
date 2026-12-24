@@ -46,6 +46,9 @@ pub use crate::blend::{
 mod blend_spec;
 mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
+mod copies;
+pub use copies::{CopiesMade, copies_fit, drawn_anchors, with_copy_room, without_copy_room};
+pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
 mod mesh;
 mod outline;

@@ -238,8 +238,8 @@
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
-//! (written for an instance, a brushed stroke or a fill that isn't written live) past 4,000,000
-//! anchors in all.
+//! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
+//! Transform effects, repeats and blends make past 4,000,000 anchors in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -460,8 +460,9 @@ fn export_held_inner(
     let own_meshes = writer::own_meshes(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
-    // Live geometry effects as their result, as the PDF part draws them.
-    let baked = baked(doc);
+    // Live geometry effects as their result, as the PDF part draws them. The copies they make have
+    // the room that the writer has for copies.
+    let (baked, copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || baked(doc));
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -502,6 +503,7 @@ fn export_held_inner(
     w.unbaked_blends = unbaked_blends;
     w.own_meshes = own_meshes;
     w.instances = instances;
+    w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
@@ -665,6 +667,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
 
 /// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
 fn baked_whole(doc: &Document) -> Option<Document> {
+    vectorcraft_effects::bake_copies_again();
     let art = baked_art(doc);
     baked_masks(art.as_ref().unwrap_or(doc)).or(art)
 }
