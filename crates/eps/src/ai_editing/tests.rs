@@ -11814,7 +11814,7 @@ fn speckled_photo(doc: &mut Document) -> Node {
 /// The sizes `%%BeginData:` gives the images' samples in the program written from `doc`.
 fn sample_sizes(doc: &Document) -> Vec<usize> {
     let program = export_ai_editing(doc, &opts()).unwrap().program;
-    String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%%BeginData: ")?.trim().parse().ok()).collect()
+    String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%%BeginData: ")).map(|n| n.trim().parse().unwrap()).collect()
 }
 
 /// The samples of a 64 × 64 RGB image, as `%%BeginData:` counts them (`XI` and CR LF too).
@@ -12008,7 +12008,7 @@ fn samples_within_each_limit(doc: &Document) -> Vec<(usize, bool, Vec<usize>, Ve
     (0..=read)
         .map(|max| {
             let text = String::from_utf8_lossy(&export_within(doc, &opts(), max).unwrap().program).replace("\r\n", "\n");
-            let size = |l: &str| l.strip_prefix("%%BeginData: ")?.trim().parse::<usize>().ok();
+            let size = |l: &str| l.strip_prefix("%%BeginData: ").map(|n| n.trim().parse::<usize>().unwrap());
             let hidden = text.lines().filter_map(|l| size(l.strip_prefix("%_")?)).collect();
             let shown = text.lines().filter_map(size).collect();
             (max, text.contains("(AI9_Mask)"), hidden, shown)
@@ -12066,7 +12066,7 @@ fn a_clipped_image_with_a_live_warp_keeps_all_of_its_pixels() {
     // The image itself, on `%_` lines.
     let program = export_ai_editing(&doc, &opts()).unwrap().program;
     let hidden: Vec<usize> =
-        String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")?.trim().parse().ok()).collect();
+        String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")).map(|n| n.trim().parse().unwrap()).collect();
     assert_eq!(hidden, [SPECKLED_WHOLE]);
     let back = read_back(&doc);
     let mut images = vec![];
