@@ -92,7 +92,10 @@ pub const AI_OPTIONS: &[FormatOption] = &[
     },
     SEPARATE_ARTBOARDS,
     INCLUDE_LINKED,
-    EMBED_PROFILES,
+    FormatOption {
+        description: "carry the ICC profiles the document is tagged with (Edit → Assign Profile): in the native document those that were loaded from files, so the document keeps them where they aren't installed, and in the editing copy for other apps (editingData) the one assigned for the document's color mode, with a warning when it can't be written",
+        ..EMBED_PROFILES
+    },
     FormatOption {
         name: "pdfCompatible",
         ty: "boolean",
