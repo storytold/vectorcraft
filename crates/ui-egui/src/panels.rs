@@ -326,9 +326,14 @@ pub(crate) fn apply_corner_kind(
 }
 
 /// Applies one event of a corner radius field in an undo scope ([`apply_corner_edit`]): `set` sets a
-/// radius on the field's corners and returns whether it did. A blank field sets nothing, and a
-/// negative radius typed in is 0, as the command takes 0 or more.
+/// radius on the field's corners and returns whether it did. A field left blank puts back the radii
+/// the edit began with, and a negative radius typed in is 0, as the command takes 0 or more.
 fn apply_corner_radius(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, mut set: impl FnMut(&mut VectorcraftApp, f64) -> bool) {
+    let blank = match event {
+        EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
+        _ => None,
+    };
+    let event = blank.as_ref().unwrap_or(event);
     apply_corner_edit(app, event, "radius", |app, v| v.map(|r| r.max(0.0)).filter(|r| set(app, *r)).map(|r| json!(r)));
 }
 
@@ -404,7 +409,8 @@ pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) 
 
 /// Before a press on the canvas that the Corner Tool takes, settles the corner field's gesture in
 /// progress ([`settle_other_preview`]): a typed field commits only after the press, which already
-/// cuts with the tool's values and can load a cut corner's. A blank field leaves the tool nothing.
+/// cuts with the tool's values and can load a cut corner's. A field blank at the press puts its
+/// corners' radii back when it ends, so it leaves the tool nothing.
 pub(crate) fn settle_corner_edit_before_press(app: &mut VectorcraftApp) {
     if !corner_tool_takes_over(app) {
         return;
@@ -637,11 +643,7 @@ pub(crate) fn set_picked_kind(app: &mut VectorcraftApp, picked: &PickedCorners, 
 /// edit began with. The Control bar's field, the Properties panel's and the Corners pop-up's share it.
 pub(crate) fn apply_picked_radius(app: &mut VectorcraftApp, picked: &PickedCorners, edit: &EditResponse<Option<f64>>) {
     for event in &edit.events {
-        let blank = match event {
-            EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
-            _ => None,
-        };
-        apply_corner_radius(app, blank.as_ref().unwrap_or(event), |app, r| set_picked_corners(app, picked, json!({"radius": r})));
+        apply_corner_radius(app, event, |app, r| set_picked_corners(app, picked, json!({"radius": r})));
     }
 }
 

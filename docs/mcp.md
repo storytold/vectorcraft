@@ -15367,8 +15367,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Task Bar or the Corners pop-up also becomes the tool's `radius` or `kind`, so its next click cuts with it, and a drag
   that sizes a corner leaves its final radius in the tool. A press on the canvas commits a value still being typed or
   picked first, so a click on a sharp corner already cuts with it; a press on a cut corner's marker loads that corner's
-  values instead. A radius of 0, a canceled edit and an edit the command
-  refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
+  values instead. A radius of 0, a canceled edit, a radius field left blank, which puts its corners back as they were,
+  and an edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners dialogs and
   `object.setLiveShape` run as a command. Setting the tool's values adds no undo step. Off, the tool's values change only
   through `tool.setOption`, the Anchor Inspector panel's Corners section, or a press on a cut corner's marker.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›

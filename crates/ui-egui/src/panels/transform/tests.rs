@@ -322,8 +322,8 @@ fn the_corner_tool_takes_over_a_radius_another_edit_settles() {
 
 /// A press on the canvas comes before the end of the field it takes the focus from, so it settles
 /// that field's edit: the press already uses the typed radius, a cut corner's radius that it loads
-/// outlasts the field's end, and the edit stays one undo step. A field cleared before the press
-/// leaves the tool nothing, and a canceled edit without a press leaves the tool's radius alone.
+/// outlasts the field's end, and the edit stays one undo step. A field left blank puts its corner back
+/// and leaves the tool nothing, with a press or without, as a canceled edit without a press does.
 #[test]
 fn a_canvas_press_settles_the_radius_still_being_typed() {
     use craft::behavior::{EditEvent, GestureId, Mixed};
@@ -351,26 +351,40 @@ fn a_canvas_press_settles_the_radius_still_being_typed() {
     let commit = |after| EditEvent::commit(typed, Mixed::Same(Some(0.0)), after);
     let cancel = || EditEvent::cancel(typed, CancelReason::Escape, None);
     let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
-    for (case, values, at, cmd, end, expected) in [
-        ("the cut corner", vec![Some(24.0)], 58.0, false, commit(Some(24.0)), 8.0),
-        ("the cut corner, then a cancel", vec![Some(24.0)], 58.0, false, cancel(), 8.0),
-        ("empty canvas with Cmd held", vec![Some(24.0)], 400.0, true, commit(Some(24.0)), 24.0),
-        ("empty canvas, then a cancel", vec![Some(24.0)], 400.0, false, cancel(), 24.0),
-        ("the cut corner after a cleared field", vec![Some(24.0), None], 58.0, false, commit(None), 8.0),
-        ("empty canvas after a cleared field", vec![Some(24.0), None], 400.0, false, commit(None), own),
+    // The radius of the corner the field is for.
+    let corner = |app: &VectorcraftApp| vectorcraft_doc::LiveCorners::of(&first_selected(app).unwrap()).unwrap().drawn_radius(2);
+    let base = steps(&typing(&[]));
+    for (case, values, at, cmd, end, expected, left) in [
+        ("the cut corner", vec![Some(24.0)], 58.0, false, commit(Some(24.0)), 8.0, 24.0),
+        ("the cut corner, then a cancel", vec![Some(24.0)], 58.0, false, cancel(), 8.0, 24.0),
+        ("empty canvas with Cmd held", vec![Some(24.0)], 400.0, true, commit(Some(24.0)), 24.0, 24.0),
+        ("empty canvas, then a cancel", vec![Some(24.0)], 400.0, false, cancel(), 24.0, 24.0),
+        ("the cut corner after a cleared field", vec![Some(24.0), None], 58.0, false, commit(None), 8.0, 0.0),
+        ("empty canvas after a cleared field", vec![Some(24.0), None], 400.0, false, commit(None), own, 0.0),
     ] {
         let mut app = typing(&values);
-        let before = steps(&app);
         let mut down = PointerEvent::new(PointerKind::Down, at, at);
         down.mods = Mods { cmd, ..Mods::default() };
         crate::canvas::dispatch(&mut app, &down, Default::default());
         send(&mut app, end);
-        assert_eq!((radius(&app), steps(&app)), (expected, before), "{case}");
+        // A field left blank puts its corner back, with no undo step.
+        let kept = usize::from(left > 0.0);
+        assert_eq!((radius(&app), corner(&app), steps(&app)), (expected, left, base + kept), "{case}");
     }
 
-    let mut app = typing(&[Some(24.0)]);
-    send(&mut app, cancel());
-    assert_eq!(radius(&app), own, "canceled without a press");
+    for (case, values, end) in
+        [("canceled without a press", vec![Some(24.0)], cancel()), ("left blank without a press", vec![Some(24.0), None], commit(None))]
+    {
+        let mut app = typing(&values);
+        send(&mut app, end);
+        assert_eq!((radius(&app), corner(&app), steps(&app)), (own, 0.0, base), "{case}");
+    }
+
+    // Another edit that settles a cleared field keeps the radius on the corner, so the tool takes it.
+    let mut app = typing(&[Some(24.0), None]);
+    crate::edits::settle_other_preview(&mut app, None);
+    send(&mut app, commit(None));
+    assert_eq!((radius(&app), corner(&app), steps(&app)), (24.0, 24.0, base + 1), "settled while blank");
 }
 
 /// A run of the wheel over a corner kind select is still open at the press, so the tool already
