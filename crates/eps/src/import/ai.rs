@@ -38,8 +38,8 @@ use crate::ps;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{
-    DRAWN as BLEND_DRAWN, DrawnSteps, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, keep_rescaled_steps, texts_in, type_as_read,
-    wrapped_around,
+    DRAWN as BLEND_DRAWN, DrawnSteps, MAX_KEY_SLOTS, MAX_RESCALED_OBJECTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, keep_rescaled_steps, texts_in,
+    type_as_read, wrapped_around,
 };
 pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads, same_steps_scaled, scaled_distance};
 pub(crate) use brush::{

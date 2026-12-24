@@ -2834,9 +2834,9 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
 /// always the one its art is drawn at.
 pub(crate) fn scale_read_symbols(doc: &mut Document, k: f64) -> bool {
     let mut symbols = std::mem::take(&mut doc.symbols);
-    let mut drawn = false;
+    let (mut drawn, mut left) = (false, ai::MAX_RESCALED_OBJECTS);
     for symbol in &mut symbols {
-        drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut |n| reid_page_art(doc, n));
+        drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut left, &mut |n| reid_page_art(doc, n));
     }
     doc.symbols = symbols;
     scale_symbols(doc, k);
