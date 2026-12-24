@@ -3,8 +3,9 @@
 
 use super::shared_process::{Scope, type_head};
 use super::{
-    File, angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_param_patterns, closure_params_end, for_binding,
-    is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, skip_turbofish, skip_ws, split_args, statement_end, words,
+    File, angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start, closure_param_patterns,
+    closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, skip_turbofish,
+    skip_ws, split_args, statement_end, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -232,6 +233,47 @@ pub(super) fn arguments(m: &[u8], at: usize) -> Vec<Span> {
     close.map_or(vec![], |close| split_args(m, open + 1, close))
 }
 
+/// The function or closure that the whole expression calls (`a::b(c)`), and where its name starts.
+/// `None` for a method, a macro and an expression around a call.
+pub(super) fn whole_call(m: &[u8], span: Span) -> Option<(usize, String)> {
+    let (from, to) = unborrowed(m, span);
+    let call = calls_at(m, from, to).into_iter().find(|(at, name, method)| !method && !name.ends_with('!') && path_start(m, *at) == from);
+    let (at, name, _) = call?;
+    let open = skip_turbofish(m, skip_ws(m, at + name.len()));
+    (matching(m, open) == Some(to - 1)).then_some((at, name))
+}
+
+/// The expression that the method at `at` is called on: `app.panels[0].rows()` in `app.panels[0].rows().len()`.
+pub(super) fn receiver(m: &[u8], at: usize) -> Span {
+    let end = m[..at].trim_ascii_end().strip_suffix(b".").map_or(at, |before| before.trim_ascii_end().len());
+    let mut from = end;
+    while let Some(&c) = m[..from].last() {
+        let before = m[..from].trim_ascii_end();
+        from = match c {
+            b')' | b']' => match enclosing_open(m, from - 1) {
+                // `vec![1]`: the `!` of a macro.
+                Some(open) if m[..open].strip_suffix(b"!").and_then(<[u8]>::last).is_some_and(|&c| is_ident(c)) => open - 1,
+                Some(open) => open,
+                None => break,
+            },
+            b'.' | b':' | b'?' => from - 1,
+            _ if is_ident(c) => from - 1,
+            // A chain over several lines.
+            _ if c.is_ascii_whitespace() && (before.ends_with(b".") || m[from..end].starts_with(b".")) => before.len(),
+            _ => break,
+        };
+    }
+    (from, end)
+}
+
+/// The value that the function or closure gives, when its body is one expression.
+pub(super) fn value_of(m: &[u8], callable: &Callable) -> Option<Span> {
+    let (open, close) = callable.body;
+    let from = if callable.scope.is_some() { closure_body_start(m, open, close + 1) } else { open };
+    let (from, to) = if m[from] == b'{' && matching(m, from) == Some(close) { (from + 1, close) } else { (from, close + 1) };
+    (!m[from..to].contains(&b';')).then_some((from, to))
+}
+
 /// Where the value of `name` at `pos` comes from. `None` for a name that a loop, a `match` arm, a
 /// pattern or a closure without a name binds, for one that gets another value before `pos`, and for one from outside the function.
 pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<Source> {
@@ -293,7 +335,7 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::super::{File, mask};
-    use super::{Source, arguments, callables, calls_of, holder, locals, source};
+    use super::{Source, arguments, callables, calls_of, holder, locals, receiver, source, value_of, whole_call};
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -408,6 +450,54 @@ mod tests {
         let m = b"file::<u8>(1, two) file :: < Vec<(u8, u8)> > (1) file::other(1) file!(1)";
         let given = |at: usize| arguments(m, at).len();
         assert_eq!([given(0), given(19), given(49), given(64)], [2, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_whole_call_is_one_function_and_nothing_around_it() {
+        for (text, name) in [
+            ("&a::b::read(c, d(1))", Some("read")),
+            (" read::<u8>( ) ", Some("read")),
+            ("read(1) + 1", None),
+            ("s.read(1)", None),
+            ("made().read(1)", None),
+            ("read!(1)", None),
+            ("read", None),
+        ] {
+            let found = whole_call(text.as_bytes(), (0, text.len()));
+            assert_eq!(found, name.map(|name| (text.find(name).unwrap(), name.to_owned())), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_receiver_is_the_whole_chain_before_the_method() {
+        for (text, from) in [
+            ("assert!(!one.contains()", "one"),
+            ("return a::b(c, d)[0]?.contains()", "a::b(c, d)[0]?"),
+            ("= app\n    .panel(1)\n    .contains()", "app\n    .panel(1)"),
+            ("!vec![a].contains()", "vec![a]"),
+            ("!(a).contains()", "(a)"),
+        ] {
+            let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
+            assert_eq!(&text[start..end], from, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_value_of_a_callable_is_its_only_expression() {
+        for (src, value) in [
+            ("fn t() {\n    let n = |s: &str| s.len() + 1;\n}\n", Some("s.len() + 1")),
+            ("fn t() {\n    let n = |s: &str| { s.len() };\n}\n", Some("s.len()")),
+            ("fn t() {\n    let n = |s: &str| -> usize { s.len() };\n}\n", Some("s.len()")),
+            ("fn t() {\n    let n = |s: &str| { s.show(); s.len() };\n}\n", None),
+        ] {
+            let m = mask(src);
+            let all = callables(&m);
+            let own = all.iter().find(|c| c.name == "n").unwrap();
+            assert_eq!(value_of(&m, own).map(|(from, to)| src[from..to].trim()), value, "{src}");
+        }
+        let src = "fn n(s: &str) -> usize {\n    s.len()\n}\n";
+        let m = mask(src);
+        assert_eq!(value_of(&m, &callables(&m)[0]).map(|(from, to)| src[from..to].trim()), Some("s.len()"));
     }
 
     #[test]

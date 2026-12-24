@@ -247,20 +247,24 @@ private editing data. VectorCraft:
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
   on a large canvas. Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
-  order. Meshes with a point in a Lab color, with
-  more than 128 rows or columns, folded meshes (patches whose corners turn different ways), meshes VectorCraft's reader
-  wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping object, and every mesh on a
-  large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in
-  the canvas's space with y down.
+  order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
+  Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the
+  mesh is written as its drawn look. A folded mesh (patches whose corners turn different ways) keeps its rows and
+  columns in order, so the same part of it lies on top. Meshes with a point in a Lab spot color or in a Lab
+  swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over,
+  meshes VectorCraft's reader wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping
+  object, and every mesh on a large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in the canvas's space with y down.
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning turned off (0) or optical, scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
+  kerning turned off (0) or optical, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
+  and paragraph attributes are left out with a warning. A pattern fill or stroke of type is written as black in the
+  text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
+  reader above reads. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader
@@ -271,7 +275,8 @@ private editing data. VectorCraft:
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby, gradient or pattern paint or an appearance or opacity mask of its own, other patterns, other clipping objects and other live
+  type with inline graphics, ruby or gradient paint or an appearance or opacity mask of its own, pattern-painted type in a
+  symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
@@ -291,6 +296,14 @@ private editing data. VectorCraft:
   end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to objects whose XML ids are
   longer than 255 characters, values past 200,000 text lines and values in all, and names and values past
   8,388,608 bytes in all ([variables](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/work-with-variables.html)).
+- **Writes** a PDF-compatible `.ai` whose editing copy has the form of version 14 (Save As › `ai` › Version:
+  PDF-compatible (version 14), `aiVersion: "14"`; scripts name it `Compatibility.ILLUSTRATOR14`, one of the versions the
+  [scripting constants](https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) list, and an older version
+  can lose data ([saving in a legacy version](https://helpx.adobe.com/illustrator/using/saving-artwork.html))):
+  compressed with zlib, with the artboards as crop areas, which VectorCraft's reader reads too. Artboard names are left
+  out and linked images are embedded; strokes with a gradient or a width profile are written as filled outlines, strokes
+  with an Art brush as the brush's art, and gradient meshes with see-through points as their drawn look. More than 100
+  artboards, or artboards that don't fit together in 16,381 pt by 16,381 pt, are refused.
 - **Writes** a legacy `.ai` of version 7 (Save As › `ai` › Version: Legacy (version 7), `aiVersion: "7"`): the
   PostScript form, from the published *Adobe Illustrator File Format Specification* version 7.0
   ([PRONOM fmt/423](https://www.nationalarchives.gov.uk/PRONOM/fmt/423)), which apps reading `.ai` open with its
@@ -399,7 +412,8 @@ private editing data. VectorCraft:
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
   the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)
-  when the number in ImageMask's place is 2.
+  when the number in ImageMask's place is 2. An image on `%_` lines, as in an opacity mask's art or a pattern's tile,
+  keeps its ink and its color space the same way (#13935).
   The editing data VectorCraft saves holds a black-and-white image colorized with a process or global color as such
   an image mask (`ImageMask` 1, which the published format specification, version 7.0, section 8.1,
   names transparent and colorized), so it stays see-through and colorized (#13934). Clear pixels count
@@ -426,7 +440,7 @@ An object in a pattern's art or in a brush's art takes the file's art styles in 
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables and data sets) are read as Windows-1252 unless `legacyNameEncoding` (`convert --legacy-name-encoding`) picks `macintosh`, `windows-949`, `shift_jis`, `gbk` or `big5`; the open result's warnings list the first three such names as read and count the rest. The text values of data sets are read in the same encoding.
 
-Gradient meshes in the editing data keep each point's own color where a patch's corners differ in color model. In a symbol's art, a gradient mesh's corners and an envelope's grid are read in the space an image's matrix is read in there, and an envelope's contents in its dictionary in the canvas's space with y down. In a file without a template box such a mesh or grid is not read, and its symbol's instances open as the page draws them, as with an image there. An envelope in a symbol's art whose grid and contents are in the symbol's own space, as earlier VectorCraft builds wrote them, opens as the art it draws.
+Gradient meshes in the editing data keep each point's own color where a patch's corners differ in color model. A mesh whose patches give a point they share different colors or opacities (more than half an 8-bit step apart, or in different color models) opens as a group of its patches, each with its own, with a warning; one of more than 16,384 patches is not read, as with patches that don't meet. In a symbol's art, a gradient mesh's corners and an envelope's grid are read in the space an image's matrix is read in there, and an envelope's contents in its dictionary in the canvas's space with y down. In a file without a template box such a mesh or grid is not read, and its symbol's instances open as the page draws them, as with an image there. An envelope in a symbol's art whose grid and contents are in the symbol's own space, as earlier VectorCraft builds wrote them, opens as the art it draws.
 
 ## Format by format
 
