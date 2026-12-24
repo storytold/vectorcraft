@@ -151,8 +151,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        // The framework draws the hand closed while the primary button is down.
-        Cursor::HandGrab => PaintedCursor::Hand.into(),
+        Cursor::HandGrab => PaintedCursor::Grabbing.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", HELD_TIP, None),
