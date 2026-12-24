@@ -367,19 +367,31 @@ impl OwnFonts {
 
     /// Removes the installed `style` of `family`; the family's other styles stay. It blocks.
     pub fn remove(&self, caller: Caller, family: &str, style: Style) -> Result<(), String> {
+        self.remove_with_cancel(caller, family, style, &Cancel::new()).map(|_| ())
+    }
+
+    /// [`Self::remove`] that `cancel` stops until the store is asked to take the font out: a wait for another app that
+    /// keeps the store locked is part of the removal then. → whether the font was removed.
+    pub fn remove_with_cancel(&self, caller: Caller, family: &str, style: Style, cancel: &Cancel) -> Result<bool, String> {
         let store = self.store(caller)?;
         let _turn = self.take_turn();
         if !store.dir().is_dir() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let _lock = lock(store.dir(), &Cancel::new()).map_err(|error| format!("The font could not be removed.\n{error}"))?;
+        let Some(_lock) = lock(store.dir(), cancel).map_err(|error| format!("The font could not be removed.\n{error}"))? else {
+            return Ok(false);
+        };
         let files = own_family(store, family)?.map(|installed| files_of(&installed, family, style)).unwrap_or_default();
         if files.is_empty() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let result = store.remove_files(&source()?, family.trim(), &files);
+        let source = source()?;
+        if !cancel.begin_commit() {
+            return Ok(false);
+        }
+        let result = store.remove_files(&source, family.trim(), &files);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        result.map_err(|error| match error {
+        result.map(|()| true).map_err(|error| match error {
             Error::NotInstalled(_) => NOT_INSTALLED.to_owned(),
             Error::NotAllowed => ONLY_THE_PERSON.to_owned(),
             error => format!("The font could not be removed.\n{error}"),
@@ -533,14 +545,18 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
     crate::font_export::check_font_option_syntax(&parse_font_options(p, None, INSTALL, false, false)?, INSTALL)
 }
 
+/// The active drawing `st` that a command installs or removes the font of. Not what a dialog previews or a discarded
+/// batch changed: that may still be canceled, and the store has no undo. A batch that is kept also holds an interaction
+/// open, and its earlier steps count.
+fn kept_drawing<'a>(session: &Session, st: &'a crate::DocState) -> &'a vectorcraft_doc::Document {
+    if session.batch_stash.is_some() && !session.previewing { &st.doc } else { st.history_document() }
+}
+
 fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     check_option_names(p)?;
     not_confined(INSTALL)?;
     let fonts = own_fonts(session, INSTALL)?;
-    // Not what a dialog previews: the preview may still be canceled. A batch also holds an interaction open, and its
-    // earlier steps count.
-    let st = session.doc()?;
-    let doc = if session.batch_stash.is_some() && !session.previewing { &st.doc } else { st.history_document() };
+    let doc = kept_drawing(session, session.doc()?);
     let FontOptions { family, sequence, pairs, baseline, auto_space, margin, features, .. } =
         parse_font_options(p, doc.unknown.get(KEY), INSTALL, false, false)?;
     let family = family.filter(|name| !name.trim().is_empty()).ok_or_else(|| bad(INSTALL, "Specify a font family."))?;
@@ -571,7 +587,7 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     not_confined(REMOVE)?;
     let fonts = own_fonts(session, REMOVE)?;
-    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(&st.doc));
+    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(kept_drawing(session, st)));
     let family = crate::cmd::text_param(p, "family", REMOVE)?.map(|name| name.trim().to_owned());
     let style = match p.get("style").filter(|style| !style.is_null()) {
         Some(style) => {

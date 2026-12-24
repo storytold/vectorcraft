@@ -531,10 +531,18 @@ More about installed fonts:
   that matched the drawing when the two were compared. When another drawing or app has replaced or removed the font
   since, also while the update waited for the store, the setting turns off and the store stays as it is. For a font
   that differs from the drawing and that Create Font has not installed for it, the status asks you to click **Update**
-  first.
+  first. Builds are compared by their contents, apart from the times in the file, so a font that another drawing or app
+  removed and installed again unchanged still counts as this drawing's.
+- The updates follow every change of the drawing, also one that a script or automation makes, with automation roots
+  too. After you turned the setting on, they install the font as your own click on **Update** does, the copies for
+  other programs included. Turn the setting off before you let automation change a drawing whose installed font must
+  stay as it is.
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
   uses it. When type in open documents is set in it, also by its full or PostScript name, a question names up to ten
   of those documents first.
+- Quit waits for an install or a removal that you asked for. **Quit Without Waiting** gives it 2 seconds. One that has
+  not begun to change the store by then is stopped, and the store stays as it is. The app waits up to 10 more seconds
+  for one that has begun.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
 - A change that a dialog previews is left out until you confirm it.

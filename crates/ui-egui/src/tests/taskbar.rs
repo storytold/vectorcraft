@@ -2055,6 +2055,8 @@ struct WindowsAndBar {
     visible: Rc<std::cell::Cell<bool>>,
     /// Whether the second window shows.
     second_open: Rc<std::cell::Cell<bool>>,
+    /// The names of the windows whose control was clicked, in order.
+    clicked: Rc<std::cell::RefCell<Vec<&'static str>>>,
 }
 
 /// [`windows_and_bar`] with the layer the bar's canvas is drawn in (none: the main window's).
@@ -2064,6 +2066,8 @@ fn windows_and_bar_in(host: Option<egui::LayerId>) -> WindowsAndBar {
     let show_bar = visible.clone();
     let second_open = Rc::new(std::cell::Cell::new(true));
     let show_second = second_open.clone();
+    let clicked = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let clicks = clicked.clone();
     let mut was_visible = false;
     let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
         if show_bar.get() {
@@ -2080,14 +2084,17 @@ fn windows_and_bar_in(host: Option<egui::LayerId>) -> WindowsAndBar {
                 continue;
             }
             egui::Window::new(name).id(layer.id).fixed_pos(at).fixed_size(vec2(250., 180.)).show(ui.ctx(), |ui| {
-                ui.label(format!("{name} body"));
+                // One control fills the window.
+                if ui.allocate_exact_size(vec2(240., 150.), egui::Sense::click()).1.clicked() {
+                    clicks.borrow_mut().push(name);
+                }
             });
         }
     });
     panel.room(CANVAS_ROOM).frame();
     panel.frame();
     assert_eq!(window_and_bar_order(&panel), vec![first, second]);
-    WindowsAndBar { panel, visible, second_open }
+    WindowsAndBar { panel, visible, second_open, clicked }
 }
 
 /// A newly visible bar stays below the floating windows in the order the user left them.
@@ -2140,7 +2147,7 @@ fn a_press_while_the_task_bar_appears_keeps_its_target_in_front() {
 #[test]
 fn a_press_where_the_task_bar_returns_goes_to_the_window() {
     let [first, second, bar] = window_and_bar_layers();
-    let (mut panel, visible) = windows_and_bar();
+    let WindowsAndBar { mut panel, visible, clicked, .. } = windows_and_bar_in(None);
     visible.set(true);
     panel.frame();
     panel.frame();
@@ -2151,11 +2158,13 @@ fn a_press_where_the_task_bar_returns_goes_to_the_window() {
     panel.frame();
     panel.frame();
     visible.set(true);
+    assert!(clicked.borrow().is_empty());
     // The second window and the returning bar both cover this point.
     panel.click_at_next_frame(egui::pos2(300., 240.));
     for _ in 0..3 {
         panel.frame();
     }
+    assert_eq!(*clicked.borrow(), ["Second"], "the window's control takes the click");
     assert_eq!(window_and_bar_order(&panel), vec![bar, first, second]);
 }
 
@@ -2221,7 +2230,7 @@ fn a_window_that_closes_while_the_task_bar_appears_stays_closed() {
     // Only the second window covers this point.
     let at = egui::pos2(380., 120.);
     for frames_before in [0, 1] {
-        let WindowsAndBar { mut panel, visible, second_open } = windows_and_bar_in(None);
+        let WindowsAndBar { mut panel, visible, second_open, .. } = windows_and_bar_in(None);
         assert_eq!(panel.ctx().layer_id_at(at), Some(second));
         visible.set(true);
         for _ in 0..frames_before {
