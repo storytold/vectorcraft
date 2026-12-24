@@ -121,7 +121,9 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
