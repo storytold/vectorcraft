@@ -2189,6 +2189,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             d.text_threads
                 .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
         }
+        super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
         }

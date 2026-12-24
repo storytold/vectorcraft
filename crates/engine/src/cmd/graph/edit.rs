@@ -261,6 +261,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         g.name = Some(format!("{} Graph", kind.label()));
         d.insert(parent, usize::MAX, g)?;
         regenerate(d, gid, spec)?;
+        crate::cmd::intertwine::check_placed(d, &[gid], C)?;
         sel.set([gid]);
         Ok(gid)
     })?;

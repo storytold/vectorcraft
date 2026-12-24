@@ -21,6 +21,7 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
@@ -28,7 +29,7 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_tools::intertwine::{
-    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,
+    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
 
 use super::edit::selected_roots;
@@ -192,6 +193,81 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
 /// ([`refused_member`]). Other containers take it as they did.
 pub(crate) fn refused_in(d: &Document, parent: Option<NodeId>, n: &Node) -> Option<&'static str> {
     parent.filter(|p| in_intertwine(d, *p)).and_then(|_| refused_member(n))
+}
+
+/// The Intertwine group that holds `id`, at any depth: the outermost when they are nested.
+fn holder(d: &Document, id: NodeId) -> Option<NodeId> {
+    d.ancestry(d.parent_of(id)?)?.into_iter().find(|a| d.node(*a).is_some_and(is_intertwine))
+}
+
+/// What the Intertwine groups around and under `roots` hold in `roots` that they can't take
+/// ([`refused_kind`]): each group with each kind of object.
+pub(crate) fn refused_under(d: &Document, roots: &[NodeId]) -> BTreeSet<(NodeId, &'static str)> {
+    fn collect(n: &Node, group: Option<NodeId>, found: &mut BTreeSet<(NodeId, &'static str)>) {
+        found.extend(group.zip(refused_kind(n)));
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut found = BTreeSet::new();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut found);
+    }
+    found
+}
+
+/// An error of command `cmd` when an Intertwine group holds a kind of object in `roots` that it can't
+/// take and that is not in `before` ([`refused_under`] before the command).
+pub(crate) fn check_refused_under(d: &Document, roots: &[NodeId], before: &BTreeSet<(NodeId, &'static str)>, cmd: &str) -> Result<()> {
+    match refused_under(d, roots).difference(before).next() {
+        Some((_, what)) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
+}
+
+/// The objects among `ids` that would join the Intertwine group around the last of them, where a
+/// command that puts `ids` in one group puts it ([`Document::wrap`]). The command collects them first,
+/// for [`check_placed`] to check: objects already in that group stay as they were.
+pub(crate) fn joining(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let Some(group) = ids.last().and_then(|id| holder(d, *id)) else { return vec![] };
+    ids.iter().copied().filter(|id| holder(d, *id) != Some(group)).collect()
+}
+
+/// [`refused_in`] for objects that command `cmd` has put in place: an error when one of `ids` is in an
+/// Intertwine group that can't hold it. An object outside the layer tree is looked up in the
+/// opacity-mask art and the art of the symbols, graph designs, patterns and brushes that `d` stores.
+/// The edit that placed the objects fails with the error, which leaves the document as it was.
+pub(crate) fn check_placed(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let refusal = |what: &str| bad(cmd, format!("{what} can't be intertwined"));
+    let paths = d.index_paths(ids.iter().copied());
+    // Whether each parent is or is in an Intertwine group: many of `ids` share one.
+    let mut held: HashMap<&[usize], bool> = HashMap::new();
+    for path in ids.iter().filter_map(|id| paths.get(id)) {
+        let Some((_, up)) = path.split_last() else { continue };
+        if *held.entry(up).or_insert_with(|| d.node_at(up).is_some_and(|p| in_intertwine(d, p.id)))
+            && let Some(what) = d.node_at(path).and_then(refused_member)
+        {
+            return Err(refusal(what));
+        }
+    }
+    let stored: HashSet<NodeId> = ids.iter().copied().filter(|id| !paths.contains_key(id)).collect();
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let mut why = None;
+    d.visit_stored(|n, _| {
+        if why.is_none() && is_intertwine(n) {
+            for member in n.children().into_iter().flatten() {
+                member.walk(&mut |c| {
+                    if why.is_none() && stored.contains(&c.id) {
+                        why = refused_member(c);
+                    }
+                });
+            }
+        }
+    });
+    why.map_or(Ok(()), |what| Err(refusal(what)))
 }
 
 /// The Intertwine groups that `ids` are members of, each once.

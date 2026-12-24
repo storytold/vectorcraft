@@ -366,6 +366,7 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
             mark_clipping_path(n);
         }
         let gid = d.alloc_id();
+        let joining = crate::cmd::intertwine::joining(d, &ids);
         // The topmost object, the clipping path, goes first, and the others follow in paint order.
         d.wrap(&ids, |mut children| {
             children.rotate_right(1);
@@ -373,6 +374,7 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
             g.extras_mut().clip_wrapper = true;
             g
         })?;
+        crate::cmd::intertwine::check_placed(d, &joining, "object.clippingMask.make")?;
         sel.set([gid]);
         Ok(gid)
     })?;

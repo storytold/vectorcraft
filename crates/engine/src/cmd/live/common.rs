@@ -92,12 +92,20 @@ pub(super) fn has_mesh(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// Wrap `roots` (paint order) into a new node built by `make`, placed where the topmost root was.
-pub(super) fn wrap(d: &mut Document, sel: &mut Selection, roots: &[NodeId], make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node) -> Result<NodeId> {
+pub(super) fn wrap(
+    d: &mut Document,
+    sel: &mut Selection,
+    roots: &[NodeId],
+    cmd: &str,
+    make: impl FnOnce(NodeId, Vec<Arc<Node>>) -> Node,
+) -> Result<NodeId> {
     if roots.is_empty() {
         return Err(EngineError::Other("nothing to wrap".into()));
     }
     let id = d.alloc_id();
+    let joining = crate::cmd::intertwine::joining(d, roots);
     d.wrap(roots, |nodes| make(id, nodes))?;
+    crate::cmd::intertwine::check_placed(d, &joining, cmd)?;
     sel.set([id]);
     Ok(id)
 }

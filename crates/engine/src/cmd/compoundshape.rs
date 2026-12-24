@@ -169,6 +169,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
         let gid = d.alloc_id();
+        let joining = super::intertwine::joining(d, &roots);
         let id = d.wrap(&roots, |children| {
             let children = children
                 .into_iter()
@@ -185,6 +186,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
             }
             g
         })?;
+        super::intertwine::check_placed(d, &joining, C)?;
         sel.set([id]);
         Ok(id)
     })?;
