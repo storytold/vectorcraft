@@ -363,6 +363,13 @@ pub(crate) fn filled_layer_with_sublayer(template: bool) -> vectorcraft_doc::Doc
     d
 }
 
+/// [`filled_layer_with_sublayer`] with an artboard of 10 × 10 pt, which the square lies past.
+pub(crate) fn filled_layer_past_the_artboard(template: bool) -> vectorcraft_doc::Document {
+    let mut d = filled_layer_with_sublayer(template);
+    d.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    d
+}
+
 /// A 100 × 100 pt document with a black square on the artboard and squares far below and to the right
 /// of it, one on a sublayer of the same layer and one on a layer above it: template layers when
 /// `template` is true.
