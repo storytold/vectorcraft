@@ -153,9 +153,28 @@ fn within(inner: &Rect, outer: &Rect) -> bool {
     inner.x0 >= outer.x0 && inner.x1 <= outer.x1 && inner.y0 >= outer.y0 && inner.y1 <= outer.y1
 }
 
-/// The outlines of the clipping masks [`unmasked`] has read, by the clipping group or clipped
-/// layer: None for one whose mask clips to nothing, which hides all it clips.
-type Masks = std::collections::HashMap<NodeId, Option<(PathData, FillRule)>>;
+/// The clipping masks [`unmasked`] has read, by the object each clips, so the mask of a clip is
+/// looked for among its members once, however many paths it clips. None for an object that does not
+/// clip.
+type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
+
+/// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
+type Mask = (NodeId, Option<(PathData, FillRule)>);
+
+/// The clipping mask of `clip`.
+fn mask_of(clip: &Node) -> Option<Mask> {
+    #[cfg(test)]
+    MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
+    let mask = clip.clipping_path()?;
+    let outline = vectorcraft_effects::clip_outline(mask).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).filter(|(p, _)| !p.is_empty());
+    Some((mask.id, outline))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has looked for a clip's mask ([`mask_of`]).
+    static MASK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A subpath of a clipped path that a clipping mask could not cut ([`clip_to`]), with its bounds
 /// and the outlines of every clipping mask around the path: only a part of it inside all of them
@@ -172,18 +191,14 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     let filled = leaf.appearance.has_drawn_fill();
     let (mut out, mut around, mut cut) = (Some(shape), vec![], vec![]);
     for a in line.iter().filter(|a| **a != leaf.id) {
-        let Some(n) = doc.node(*a).filter(|n| n.clips()) else { continue };
-        let Some(mask) = n.children().and_then(|c| c.first()) else { continue };
-        let outline = masks.entry(*a).or_insert_with(|| {
-            vectorcraft_effects::clip_outline(mask).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).filter(|(p, _)| !p.is_empty())
-        });
+        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
         // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
         // well.
         let (m, rule) = outline.as_ref()?;
-        if line.contains(&mask.id) {
+        if line.contains(mask) {
             // A mask's own stroke draws over what it clips ([`Node::clip_paint`]), all along its
             // outline.
-            if mask.id == leaf.id && leaf.appearance.has_drawn_stroke() {
+            if *mask == leaf.id && leaf.appearance.has_drawn_stroke() {
                 continue;
             }
             if let Some(s) = out.take() {
@@ -197,7 +212,7 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
         }
     }
     if !cut.is_empty() {
-        let around: Vec<(PathData, FillRule)> = around.iter().filter_map(|a| masks.get(a).cloned().flatten()).collect();
+        let around: Vec<(PathData, FillRule)> = around.iter().filter_map(|a| masks.get(a)?.as_ref()?.1.clone()).collect();
         unresolved.extend(cut.into_iter().filter_map(|path| path.bounds().map(|b| (path, b, around.clone()))));
     }
     out
@@ -955,6 +970,39 @@ mod mask_boundary_tests {
     use super::*;
     use crate::testutil::{cx, doc_with_stroke_lobe_clip, paint};
     use craft_geom::shapes;
+
+    /// The mask of a clip is looked for among its members once, not once for each path in it, with
+    /// the mask on top as well as at the bottom.
+    #[test]
+    fn a_clips_mask_is_looked_for_once_for_all_of_its_paths() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, NodeKind};
+
+        for on_top in [false, true] {
+            let mut doc = Document::new(400.0, 400.0);
+            let mut members: Vec<Arc<Node>> = (0..40)
+                .map(|i| {
+                    let x = 10.0 * f64::from(i);
+                    Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 20.0)), Appearance::default_art()))
+                })
+                .collect();
+            let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-10.0, 5.0, 410.0, 15.0)), Appearance::default());
+            mask.set_clipping_path(true);
+            let at = if on_top { members.len() } else { 0 };
+            members.insert(at, Arc::new(mask));
+            let clip = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+            let (layer, id) = (doc.default_layer(), clip.id);
+            doc.insert(layer, usize::MAX, clip).unwrap();
+            // The layer and the clip around the paths, each looked at once.
+            let before = MASK_LOOKUPS.with(std::cell::Cell::get);
+            let finder = AreaFinder::new(&doc, &[id], None, 0.0, false);
+            assert_eq!(MASK_LOOKUPS.with(std::cell::Cell::get) - before, 2, "mask on top: {on_top}");
+            // Each path is cut to the mask's height.
+            let bars = finder.inputs.iter().filter(|(_, b, _)| (b.width() - 8.0).abs() < 1e-6).collect::<Vec<_>>();
+            assert_eq!(bars.len(), 40, "mask on top: {on_top}");
+            assert!(bars.iter().all(|(_, b, _)| b.y0 >= 5.0 - 1e-6 && b.y1 <= 15.0 + 1e-6), "mask on top: {on_top}");
+        }
+    }
 
     /// Trimming a live mask invalidates the cached finder and any pending search of its old paths.
     #[test]

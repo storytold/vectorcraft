@@ -1031,7 +1031,7 @@ fn update_links_reads_files_again_inside_symbols_patterns_and_masks() {
     s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
         if let NodeKind::Group { children, clip: true } = &n.kind {
             clipped |=
-                matches!(&children[..], [c, im] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_)));
+                matches!(&children[..], [im, c] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_)));
         }
     });
     assert!(clipped, "{:?}", s.doc().unwrap().doc.symbols[0].art);
@@ -1444,6 +1444,41 @@ fn updating_an_image_in_stored_brush_art_makes_its_color_mask_again() {
     assert_eq!(masks, [(true, true)], "the mask is made for the new pixels");
 }
 
+/// An image that is the clipping path of a clip goes on clipping, in the clip group its Placement
+/// Options put it in when its file grows, in the layers and in a symbol's art.
+#[test]
+fn placement_options_clip_an_image_that_is_a_clipping_path_in_its_place() {
+    let dir = Folder::new("clip-a-mask");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(20, 10, RED));
+    let mut s = session();
+    let mut clips = vec![];
+    for _ in 0..2 {
+        let art = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+        let id = place(&mut s, &photo);
+        s.execute("links.placementOptions", &json!({"ids": [id.0], "preserve": "fill", "clip": true})).unwrap();
+        let g = s.execute("object.clippingMask.make", &json!({"ids": [art.0, id.0]})).unwrap()["id"].as_u64().unwrap();
+        clips.push((NodeId(g), art));
+    }
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [clips[1].0.0]})).unwrap();
+    write(&photo, &png(60, 20, BLUE));
+    s.execute("links.update", &json!({})).unwrap();
+    // The clip still clips by its last member, now a clip group of the image and its new clipping path.
+    let clips_by_image_group = |n: &vectorcraft_doc::Node| {
+        let [art, mask] = &n.children().unwrap()[..] else { panic!("the art and the clipping path: {n:?}") };
+        assert!(n.clips() && matches!(art.kind, NodeKind::Path { .. }));
+        assert_eq!(n.clipping_path().map(|c| c.id), Some(mask.id));
+        let [image, path] = &mask.children().unwrap()[..] else { panic!("the image and its clipping path: {mask:?}") };
+        assert!(mask.clips() && matches!(image.kind, NodeKind::Image(_)));
+        assert_eq!(mask.clipping_path().map(|c| c.id), Some(path.id));
+    };
+    let d = &s.doc().unwrap().doc;
+    clips_by_image_group(d.node(clips[0].0).unwrap());
+    let art = &d.symbols[0].art;
+    let clip = if art.clips() { art } else { &art.children().unwrap()[0] };
+    clips_by_image_group(clip);
+}
+
 /// An image that Placement Options clip, alone in a group the user made, goes into a new clip group
 /// inside that group when its file grows, in the layers and in a symbol's art; the user's group
 /// stays a plain group.
@@ -1467,7 +1502,7 @@ fn placement_options_clip_an_image_alone_in_a_group_inside_that_group() {
     // A plain group holding just a clip group of a clipping path and an image.
     let plain_of_clip = |n: &vectorcraft_doc::Node| match &n.kind {
         NodeKind::Group { children, clip: false } => matches!(&children[..], [c] if matches!(&c.kind,
-            NodeKind::Group { children, clip: true } if matches!(&children[..], [p, im]
+            NodeKind::Group { children, clip: true } if matches!(&children[..], [im, p]
                 if matches!(p.kind, NodeKind::Path { clipping: true, .. }) && matches!(im.kind, NodeKind::Image(_))))),
         _ => false,
     };

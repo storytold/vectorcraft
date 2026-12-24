@@ -630,7 +630,11 @@ fn triangle_resources() -> Vec<u8> {
 /// uses the even-odd rule, and the image it clips.
 fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {
     let Some(NodeKind::Group { children, clip: true }) = d.node(id).map(|n| &n.kind) else { panic!("not a clip group: {:?}", d.node(id)) };
-    let [path, image] = &children[..] else { panic!("{} children", children.len()) };
+    let (path, image) = match &children[..] {
+        [a, b] if a.is_clipping_path() => (a, b),
+        [a, b] => (b, a),
+        _ => panic!("{} children", children.len()),
+    };
     let NodeKind::Path { path: p, rule, clipping: true, .. } = &path.kind else { panic!("not a clipping path") };
     assert!(matches!(image.kind, NodeKind::Image(_)));
     let anchors = p.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect();
@@ -1123,8 +1127,7 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
         s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
         s.execute("object.clippingMask.release", &json!({})).unwrap();
     } else {
-        let Some(NodeKind::Group { children, .. }) = s.doc().unwrap().doc.node(group).map(|n| &n.kind) else { panic!("a clip group") };
-        let mask = children[0].id;
+        let mask = s.doc().unwrap().doc.node(group).and_then(|n| n.clipping_path()).expect("a clip group").id;
         s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
         s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     }
@@ -1152,13 +1155,14 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
         ("release", Some(NodeKind::Group { clip, .. }), _) => assert!(!clip, "folder: {folder}: the released mask came back"),
         ("release", _, _) => {}
         // Moved: the same clip group of the moved path holds just the image.
-        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { children: b, clip: true })) => {
+        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { clip: true, .. })) => {
             assert_eq!(a.len(), 2, "{edit}, folder: {folder}: a clip group was nested inside the edited mask");
-            let path = |c: &std::sync::Arc<vectorcraft_doc::Node>| match &c.kind {
-                NodeKind::Path { path, .. } => path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>(),
-                _ => vec![],
+            assert!(a.iter().any(|c| c.id == image), "{edit}, folder: {folder}: the clip group holds the image");
+            let path = |clip: Option<&vectorcraft_doc::Node>| match clip.and_then(|n| n.clipping_path()).map(|c| (c.id, &c.kind)) {
+                Some((id, NodeKind::Path { path, .. })) => (id, path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>()),
+                other => panic!("{edit}, folder: {folder}: the clipping mask: {other:?}"),
             };
-            assert_eq!((path(&a[0]), a[1].id), (path(&b[0]), image), "{edit}, folder: {folder}: the clipping mask");
+            assert_eq!(path(after), path(before.1.as_ref()), "{edit}, folder: {folder}: the clipping mask");
         }
         other => panic!("{edit}, folder: {folder}: {other:?}"),
     }
@@ -1196,10 +1200,7 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     assert_eq!(clip_group(d, group), (vec![[50.0, 0.0], [100.0, 50.0], [0.0, 50.0]], true, image));
     // The clipping path's fill rule changed in the document makes it the document's own mask: a
     // relink keeps it and puts the file's clip group inside it.
-    let clip = match d.node(group).map(|n| &n.kind) {
-        Some(NodeKind::Group { children, .. }) => children[0].id,
-        other => panic!("{other:?}"),
-    };
+    let clip = d.node(group).and_then(|n| n.clipping_path()).expect("a clipping path").id;
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     if let Some(vectorcraft_doc::Node { kind: NodeKind::Path { rule, .. }, .. }) = doc.node_mut(clip) {
         *rule = craft_geom::FillRule::NonZero;

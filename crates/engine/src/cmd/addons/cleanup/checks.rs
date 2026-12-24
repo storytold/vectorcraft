@@ -196,13 +196,14 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
     if !n.visible || n.locked || n.is_ruler_guide() || out.len() >= MAX_OBJECTS {
         return;
     }
-    let inner = |clip: bool, i: usize, top: bool| Place { clips: place.clips || clip && i == 0, top, in_compound: false };
+    let clip_at = n.clipping_path_index();
+    let inner = |i: usize, top: bool| Place { clips: place.clips || clip_at == Some(i), top, in_compound: false };
     match &n.kind {
         // A layer's objects are top-level ones.
-        NodeKind::Layer { children, clip, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, true), out)),
-        NodeKind::Group { children, clip } if !is_generated(n) => {
+        NodeKind::Layer { children, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(i, true), out)),
+        NodeKind::Group { children, .. } if !is_generated(n) => {
             out.push((n, place));
-            children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, false), out));
+            children.iter().enumerate().for_each(|(i, c)| visit(c, inner(i, false), out));
         }
         NodeKind::Compound { children, .. } => {
             out.push((n, place));
@@ -217,7 +218,7 @@ fn is_clipping_path(d: &Document, id: NodeId) -> bool {
     d.ancestry(id)
         .unwrap_or_default()
         .iter()
-        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
+        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).and_then(Node::clipping_path_index) == Some(i)))
 }
 
 /// A group that stands for live or generated art: its members aren't loose art to clean.
@@ -324,7 +325,7 @@ fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
     };
     if n.clips() || has_look(n) {
         let own = vectorcraft_render::drawn_bounds_with(&cx.symbols, n);
-        let clip = children.first().filter(|clip| n.clips() && moves_clip(clip));
+        let clip = n.clipping_path().filter(|clip| moves_clip(clip));
         let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
         let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
         let paint = clip.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
@@ -371,7 +372,7 @@ fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
         let Some(children) = n.children() else { return false };
         let moved = moved || is_live(n) || has_look(n);
         if n.clips() {
-            return moved && children.first().is_some_and(|clip| moves_clip(clip));
+            return moved && n.clipping_path().is_some_and(|clip| moves_clip(clip));
         }
         shown_members(n, children).any(|c| holds(cx, c, moved))
     }
@@ -422,7 +423,7 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     if !is_plain(n) {
         return None;
     }
-    let Some((clip, art)) = children.split_first() else { return Some(vec![]) };
+    let Some((clip, art)) = vectorcraft_doc::split_clipping_path(children) else { return Some(vec![]) };
     let paint = clip.clip_paint();
     if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
         return None;
@@ -437,14 +438,14 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         None => clip.clip_box(Some(&cx.symbols))?,
     };
     // Each object's own box, and that of what its live effects draw.
-    let boxes: Vec<Rect> = art.iter().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
+    let boxes: Vec<Rect> = art.clone().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
     let clear = |region: Rect| !boxes.iter().any(|b| meets(region, *b));
     let away = clear(clip_box) && (evaluated.is_some() || stray_boxes(clip).into_iter().all(clear));
     let whole = !away && evaluated.is_none() && is_rectangle(clip) && boxes.iter().all(|b| inside(*b, clip_box.inflate(1e-6, 1e-6)));
-    if !(away || whole) || art.iter().any(|a| holds_unmeasured_clip(cx, a)) {
+    if !(away || whole) || art.clone().any(|a| holds_unmeasured_clip(cx, a)) {
         return None;
     }
-    Some(if whole { art.iter().map(|a| (**a).clone()).collect() } else { vec![] })
+    Some(if whole { art.map(|a| (**a).clone()).collect() } else { vec![] })
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?

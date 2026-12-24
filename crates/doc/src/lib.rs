@@ -147,7 +147,8 @@ pub use node::Scaling;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+    ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind,
+    OpacityMask, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -185,6 +186,7 @@ use vectorcraft_color::{Swatch, SwatchGroup};
 
 mod artboard;
 mod canvas_range;
+mod clipping_paths;
 mod document;
 mod document_ext;
 mod materials;
@@ -203,6 +205,7 @@ pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
+pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::{AngledGuides, GuideTransform};
@@ -569,6 +572,11 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// During an edit, each clipping path a conversion replaced with the object that takes its
+    /// place, in the order they were replaced. The clips are settled by it at the end of the edit,
+    /// which empties it; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,

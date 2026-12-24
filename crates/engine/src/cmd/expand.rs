@@ -1143,8 +1143,9 @@ fn holds_transparent_image_patterns_within(
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
         }
         _ => n.children().is_some_and(|children| {
+            let clip = n.clipping_path_index();
             children.iter().enumerate().any(|(index, child)| {
-                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, clip == Some(index))
             })
         }),
     }

@@ -48,7 +48,7 @@ pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBoun
 fn counted_children(n: &Node, clips: bool) -> &[Arc<Node>] {
     match &n.kind {
         NodeKind::Repeat(r) => r.repeated(),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => children.get(..1).unwrap_or_default(),
+        _ if clips && n.clips() => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
         _ => n.children().map_or(&[][..], |c| c.as_slice()),
     }
 }
@@ -60,8 +60,12 @@ fn walk_counted(n: &Node, clips: bool, f: &mut impl FnMut(&Node)) {
 }
 
 /// Whether the object at `path` in symbol art `art` counts ([`counted_children`]).
-fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
-    path.iter().try_fold(art, |n, &i| counted_children(n, clips).get(i as usize).map(|c| &**c)).is_some()
+fn counts_at<'a>(art: &'a Node, path: &[u32], clips: bool) -> bool {
+    let counted = |n: &'a Node, i: usize| match n.clipping_path_index().filter(|_| clips) {
+        Some(at) => n.clipping_path().filter(|_| at == i),
+        None => counted_children(n, clips).get(i),
+    };
+    path.iter().try_fold(art, |n, &i| counted(n, i as usize).map(|c| &**c)).is_some()
 }
 
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape

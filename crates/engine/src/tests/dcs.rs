@@ -96,8 +96,9 @@ fn a_dcs_file_places_as_one_linked_image_of_its_plates() {
     let id = &r["ids"][0];
     let placed = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
     let NodeKind::Group { children, clip: true } = &placed.kind else { panic!("a clipping group: {:?}", placed.kind) };
-    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "the composite's clipping path");
-    assert_eq!(children[0].geometric_bounds().map(|b| b.width().round()), Some(10.0));
+    let [_, clip] = &children[..] else { panic!("{} children", children.len()) };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "the composite's clipping path, on top");
+    assert_eq!(clip.geometric_bounds().map(|b| b.width().round()), Some(10.0));
     assert_eq!(r["width"].as_f64().map(f64::round), Some(10.0), "clipped to the left half of its 20 pt page");
     let image = image_of(&s, id);
     let NodeKind::Image(im) = &image.kind else { not_an_image() };
@@ -719,8 +720,8 @@ fn update_link_takes_the_files_new_clipping_path() {
     let group = NodeId(r["ids"][0].as_u64().unwrap());
     let id = image_of(&s, &r["ids"][0]).id;
     let clip_width = |s: &Session| {
-        let NodeKind::Group { children, .. } = &s.doc().unwrap().doc.node(group).unwrap().kind else { panic!("a clipping group") };
-        children[0].geometric_bounds().map(|b| b.width())
+        let clip = s.doc().unwrap().doc.node(group).unwrap().clipping_path().expect("a clipping group");
+        clip.geometric_bounds().map(|b| b.width())
     };
     let before = clip_width(&s).unwrap();
     // The same file, its composite now drawn through the left quarter of the page (same length,
@@ -751,8 +752,8 @@ fn update_and_relink_draw_the_files_clipping_path_through_a_distorted_images_cor
     let corners = node(&s).image_corners().unwrap();
     // The clip group's path anchors, and points of the 2 × 2 pixels where the corners put them.
     let anchors = |s: &Session| {
-        let NodeKind::Group { children, clip: true } = &s.doc().unwrap().doc.node(group).unwrap().kind else { panic!("a clipping group") };
-        let NodeKind::Path { path, clipping: true, .. } = &children[0].kind else { panic!("a clipping path") };
+        let clip = s.doc().unwrap().doc.node(group).unwrap().clipping_path().expect("a clipping group");
+        let NodeKind::Path { path, clipping: true, .. } = &clip.kind else { panic!("a clipping path") };
         path.anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>()
     };
     let on_page = |s: &Session, x: f64| {
@@ -798,8 +799,8 @@ fn place_with_replace_draws_the_files_clipping_path_through_a_distorted_images_c
     let node = s.doc().unwrap().doc.node(id).unwrap().clone();
     assert!(node.is_distorted_image());
     assert_eq!(node.image_corners().unwrap(), corners);
-    let NodeKind::Group { children, clip: true } = &s.doc().unwrap().doc.node(group).unwrap().kind else { panic!("a clipping group") };
-    let NodeKind::Path { path, clipping: true, .. } = &children[0].kind else { panic!("a clipping path") };
+    let clip = s.doc().unwrap().doc.node(group).unwrap().clipping_path().expect("a clipping group");
+    let NodeKind::Path { path, clipping: true, .. } = &clip.kind else { panic!("a clipping path") };
     let anchors: Vec<_> = path.anchors().map(|(_, _, a)| a.p).collect();
     // The left half of the 2 × 2 pixels, where the corners put it.
     let map = node.image_map().unwrap();
@@ -821,8 +822,8 @@ fn update_link_clips_an_image_whose_file_gained_a_clipping_path() {
     s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
     let doc = &s.doc().unwrap().doc;
     let group = doc.node(doc.parent_of(id).expect("a parent")).unwrap();
-    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("a clipping group: {:?}", group.kind) };
-    assert_eq!(children[0].geometric_bounds().map(|b| b.width().round()), Some(10.0), "the left half of the page");
+    let clip = group.clipping_path().unwrap_or_else(|| panic!("a clipping group: {:?}", group.kind));
+    assert_eq!(clip.geometric_bounds().map(|b| b.width().round()), Some(10.0), "the left half of the page");
 }
 
 #[test]
@@ -1014,7 +1015,7 @@ fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
 fn symbol_clip_width(s: &Session, name: &str) -> Option<f64> {
     fn find(n: &Node) -> Option<Option<f64>> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [c, im] = &children[..]
+            && let [im, c] = &children[..]
             && matches!(im.kind, NodeKind::Image(_))
         {
             return Some(c.geometric_bounds().map(|b| b.width()));
@@ -1203,7 +1204,7 @@ fn a_file_that_gains_its_clipping_path_again_clips_the_group_that_stayed() {
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.parent_of(id), Some(placed), "the placed group holds the image itself");
         let NodeKind::Group { children, clip: true } = &doc.node(placed).unwrap().kind else { panic!("a clip group again") };
-        assert!(matches!(&children[..], [c, im] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && im.id == id));
+        assert!(matches!(&children[..], [im, c] if matches!(c.kind, NodeKind::Path { clipping: true, .. }) && im.id == id));
         assert_eq!(depth(&s), clipped_depth, "the symbol's image is not nested deeper");
         assert!(symbol_clip_width(&s, "Pic").is_some(), "the symbol's image is clipped again");
     }
@@ -1271,8 +1272,8 @@ fn a_clipping_mask_of_ones_own_stays_when_the_link_is_updated() {
     s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
     assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(g), "the clipping mask made in the document stays");
     let mask_width = |s: &Session| {
-        let NodeKind::Group { children, .. } = &s.doc().unwrap().doc.node(g).unwrap().kind else { panic!("the mask's group") };
-        children[0].geometric_bounds().map(|b| b.width().round())
+        let mask = s.doc().unwrap().doc.node(g).unwrap().clipping_path().cloned().expect("the mask's group");
+        mask.geometric_bounds().map(|b| b.width().round())
     };
     assert_eq!(mask_width(&s), Some(4.0));
     // The file gains a clipping path: its clip group goes inside the mask, which keeps its path.
@@ -1297,7 +1298,8 @@ fn two_plates_square() -> Vec<u8> {
 /// The bounds (width, height) of the clipping path of clip group `g`.
 fn clip_size(doc: &Document, g: NodeId) -> (f64, f64) {
     let NodeKind::Group { children, clip: true } = &doc.node(g).unwrap().kind else { panic!("a clip group: {:?}", doc.node(g).unwrap().kind) };
-    let b = children[0].geometric_bounds().expect("a clipping path");
+    let clip = vectorcraft_doc::clipping_path_in(children).expect("a clipping path");
+    let b = children[clip].geometric_bounds().expect("a clipping path");
     (b.width(), b.height())
 }
 
@@ -1374,8 +1376,8 @@ fn placement_options_clip_a_dcs_image_in_a_symbol_inside_its_files_clipping_path
             if !children.iter().any(|c| find(c, id, around)) {
                 return false;
             }
-            if let NodeKind::Group { clip: true, .. } = n.kind
-                && let Some(b) = children[0].geometric_bounds()
+            if let Some(clip) = n.clipping_path()
+                && let Some(b) = clip.geometric_bounds()
             {
                 around.push((b.width(), b.height()));
             }
@@ -1475,7 +1477,7 @@ fn an_opened_clipping_path_is_not_the_files_and_stays() {
     let id = image_of(&s, &r["ids"][0]).id;
     // The clipping path opened, its anchors where they were.
     s.edit("open", |d, _| {
-        let clip = d.node(group).and_then(|g| g.children()).map(|ch| ch[0].id).unwrap();
+        let clip = d.node(group).and_then(Node::clipping_path).unwrap().id;
         if let Some(Node { kind: NodeKind::Path { path, .. }, .. }) = d.node_mut(clip) {
             path.subpaths[0].closed = false;
         }
@@ -1498,7 +1500,7 @@ fn a_clipping_path_given_another_fill_rule_is_not_the_files_and_stays() {
     let id = image_of(&s, &r["ids"][0]).id;
     // The clipping path's fill rule changed, its anchors where they were.
     s.edit("rule", |d, _| {
-        let clip = d.node(group).and_then(|g| g.children()).map(|ch| ch[0].id).unwrap();
+        let clip = d.node(group).and_then(Node::clipping_path).unwrap().id;
         if let Some(Node { kind: NodeKind::Path { rule, .. }, .. }) = d.node_mut(clip) {
             *rule = craft_geom::FillRule::EvenOdd;
         }
@@ -1524,7 +1526,7 @@ fn an_even_odd_clipping_path_is_placed_and_matched_under_the_nonzero_rule() {
     let group = NodeId(r["ids"][0].as_u64().unwrap());
     let id = image_of(&s, &r["ids"][0]).id;
     let doc = &s.doc().unwrap().doc;
-    let clip = &doc.node(group).and_then(|g| g.children()).expect("the file's clip group")[0];
+    let clip = doc.node(group).and_then(Node::clipping_path).expect("the file's clip group");
     assert!(matches!(clip.kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
     // The file without its clipping path: the group's clipping path is the file's, and goes.
     let unclipped = String::from_utf8(two_plates()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);
@@ -1711,8 +1713,8 @@ fn dcs_transparency_looks_only_at_the_part_of_an_image_its_clipping_path_shows()
     let image = image_of(&s, &r["ids"][0]).id;
     let (clip, all) = {
         let doc = &s.doc().unwrap().doc;
-        let NodeKind::Group { children, clip: true } = &doc.node(group).unwrap().kind else { panic!("a clipping group") };
-        (children[0].geometric_bounds().unwrap(), doc.node(image).unwrap().geometric_bounds().unwrap())
+        let clip = doc.node(group).unwrap().clipping_path().expect("a clipping group");
+        (clip.geometric_bounds().unwrap(), doc.node(image).unwrap().geometric_bounds().unwrap())
     };
     assert!(all.x1 - clip.x1 > 2.0, "the file's clipping path shows the left half: {clip:?} of {all:?}");
     // A half-transparent square over the part of the image the clipping path hides.
@@ -1793,12 +1795,15 @@ fn dcs_transparency_skips_a_transparent_object_its_own_clipping_paths_hide() {
         let xf = craft_geom::Affine::translate((x, y));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
         let mask = doc.alloc_id();
+        let clip = doc.node(group).unwrap().clipping_path_index().unwrap();
         let members = doc.node_mut(group).unwrap().children_mut().unwrap();
         let mut in_mask = vec![std::sync::Arc::new(instance)];
         if with_shape {
-            in_mask.insert(0, members[0].clone());
+            in_mask.insert(0, members[clip].clone());
         }
-        members[0] = std::sync::Arc::new(Node::group(mask, in_mask));
+        let mut in_mask = Node::group(mask, in_mask);
+        in_mask.set_clipping_path(true);
+        members[clip] = std::sync::Arc::new(in_mask);
         assert!(!marked(&mut s), "a clipping path that shows none of the square, with a shape: {with_shape}");
     }
 }

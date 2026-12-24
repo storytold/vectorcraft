@@ -2412,6 +2412,10 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             // The glyphs' own transparency (the group's, kept, still applies over it).
             node.opacity = l.opacity;
             node.blend = l.blend;
+            // Type made of a clipping path alone clips in its place.
+            if l.image.is_none() {
+                super::object::mark_replacement(d, &l.pieces, &mut node);
+            }
             d.insert(par, idx, node)?;
             ids.push(id);
         }
@@ -2452,8 +2456,11 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             if children.is_empty() {
                 d.remove(g)?;
             } else if plain && only_type {
-                let kids: Vec<Arc<Node>> = children.clone();
+                let mut kids: Vec<Arc<Node>> = children.clone();
                 let (par, idx, _) = d.position(g).ok_or(EngineError::NoNode(g))?;
+                if let [only] = kids.as_mut_slice() {
+                    super::object::mark_replacement(d, &[g], Arc::make_mut(only));
+                }
                 d.remove(g)?;
                 for (i, k) in kids.into_iter().enumerate() {
                     d.insert(par, idx + i, (*k).clone())?;

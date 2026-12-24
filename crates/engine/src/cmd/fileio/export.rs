@@ -181,8 +181,14 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
         return;
     }
     let Some(children) = n.children().filter(|_| holders.contains(&n.id)) else { return };
+    // Where a clipping group's or layer's clipping path goes among what is kept.
+    let clip_at = n.clipping_path_index();
+    let mut clip_slot = 0;
     let mut kept = vec![];
-    for c in children {
+    for (i, c) in children.iter().enumerate() {
+        if clip_at == Some(i) {
+            clip_slot = kept.len();
+        }
         selected_part(c, keep, holders, shown, &mut kept);
     }
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }) {
@@ -192,10 +198,12 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
     if kept.is_empty() {
         return;
     }
-    // A clipping group or layer keeps its clipping path; a Shaper group its source art, which
-    // draws nothing.
-    let first_stays = n.clips() || n.extras().shaper.is_some();
-    if let Some(first) = children.first().filter(|f| first_stays && kept.first().is_none_or(|k| k.id != f.id)) {
+    // A clipping group or layer keeps its clipping path, in its place; a Shaper group its source
+    // art, its first member, which draws nothing.
+    if let Some(clip) = clip_at.and_then(|k| children.get(k)).filter(|c| kept.get(clip_slot).is_none_or(|k| k.id != c.id)) {
+        kept.insert(clip_slot.min(kept.len()), clip.clone());
+    }
+    if let Some(first) = children.first().filter(|f| n.extras().shaper.is_some() && kept.first().is_none_or(|k| k.id != f.id)) {
         kept.insert(0, first.clone());
     }
     let mut part = Node::clone(n);
@@ -268,11 +276,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
         return Some(node.clone());
     }
     let children = node.children()?;
-    let leading = node.clips() || node.editing_children().len() < children.len();
+    let clip = node.clipping_path_index();
+    let source = !node.clips() && node.editing_children().len() < children.len();
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -322,8 +331,8 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
 }
 
 /// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
-/// names no other art. One that clips to nothing becomes an empty group, which hides the clipped art
-/// too. A file that leaves out a hidden clipping path still clips by its outline.
+/// names no other art. One that clips to nothing becomes an empty group with `n`'s mark, which hides
+/// the clipped art too. A file that leaves out a hidden clipping path still clips by its outline.
 pub(crate) fn keep_clip_outline(n: &mut Node) {
     let kind = match without_lobe_fallback(|| vectorcraft_render::effects::clip_outline(n)) {
         Some((outline, rule)) => {
@@ -333,6 +342,9 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
     };
     let mut kept = Node::new(n.id, kind);
     kept.visible = n.visible;
+    if n.is_clipping_path() {
+        kept.set_clipping_path(true);
+    }
     *n = kept;
 }
 

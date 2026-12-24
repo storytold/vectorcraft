@@ -161,6 +161,18 @@ fn replace_puts_an_instance_where_the_layers_art_was() {
     assert_eq!(s.doc().unwrap().doc.layers.len(), 3, "the other layers untouched");
 }
 
+/// An instance in the place of a clipping layer's art would show what the clip hides: the art stays.
+#[test]
+fn a_clipping_layers_art_is_not_replaced_with_an_instance() {
+    let mut s = layered();
+    let layer = layer_ids(&s)[0];
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let error = s.execute("addon.document.symbolsFromLayers", &json!({"layers": [layer], "replace": true})).unwrap_err().to_string();
+    assert!(error.contains("clipping path"), "{error}");
+    assert!(before.0.layers[0].clips() && *s.doc().unwrap().doc == *before.0 && s.doc().unwrap().history.undo.len() == before.1);
+}
+
 #[test]
 fn locked_layers_keep_their_art_and_bad_layers_are_refused() {
     let mut s = layered();

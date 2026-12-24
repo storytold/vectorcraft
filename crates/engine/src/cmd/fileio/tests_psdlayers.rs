@@ -2830,11 +2830,11 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
     let kids = g.children().unwrap();
-    let b = kids[0].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
-    assert!(matches!(kids[0].kind, NodeKind::Path { clipping: true, .. }));
+    let b = kids[2].geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+    assert!(matches!(kids[2].kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!((b.x0, b.y0, b.x1, b.y1), (46.0, 46.0, 54.0, 54.0), "the clipping path is the canvas");
-    assert_eq!(kids[1..].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
-    assert_eq!(pixels_of(&s, &kids[2]).0, (44.0, 44.0));
+    assert_eq!(kids[..2].iter().map(|c| name(c)).collect::<Vec<_>>(), ["Bottom", "Over"]);
+    assert_eq!(pixels_of(&s, &kids[1]).0, (44.0, 44.0));
     // A hidden layer that reaches past the canvas clips the group too, so showing it later draws
     // only the canvas. Left out, it doesn't.
     let mut hidden = layer("Hidden", [-2, -2, 6, 6], [0, 255, 0, 255]);
@@ -2844,7 +2844,7 @@ fn placed_layers_keep_their_masks_and_are_clipped_to_the_canvas() {
     let r = r.unwrap();
     let g = placed(&s, &r);
     assert!(matches!(g.kind, NodeKind::Group { clip: true, .. }), "{r}");
-    assert_eq!(g.children().unwrap()[1..].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
+    assert_eq!(g.children().unwrap()[..2].iter().map(|c| (name(c), c.visible)).collect::<Vec<_>>(), [("Bottom", true), ("Hidden", false)]);
     let (s, r) = place(&f, json!({"layers": true}));
     assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Group { clip: false, .. }));
 }

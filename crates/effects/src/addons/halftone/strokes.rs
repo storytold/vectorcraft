@@ -206,7 +206,8 @@ pub fn paint_bounds(doc: &Document, nodes: &[Node]) -> Vec<Rect> {
         let unknown = n.is_compound_shape() || changed(&n.appearance.effects) || shown.iter().any(|item| changed(item.effects()) || brushed(item));
         match &n.kind {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !unknown && shown.is_empty() => {
-                for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+                let clip = n.clipping_path_index().filter(|_| !paints_clip(n));
+                for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
                     add(symbols, c, out);
                 }
             }
@@ -260,7 +261,8 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, left: usize, symbols: &mut H
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let mut leaves = 0;
-            for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+            let clip = n.clipping_path_index().filter(|_| !paints_clip(n));
+            for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
                 leaves += drawn_leaves(doc, c, left, symbols);
                 if leaves > 1 {
                     break;
@@ -568,22 +570,25 @@ impl Walk<'_> {
     /// [`Self::node`] for a group or layer [`is_plain_container`] takes.
     fn container(&mut self, n: &Node, deeper: usize) -> Option<Node> {
         self.cover_effects(n);
-        let mut members = n.children()?.iter();
         let mut kept: Vec<Arc<Node>> = vec![];
         let clips = n.clips();
+        let clip_at = n.clipping_path_index();
         if clips {
-            let clip = members.next()?;
-            let Some((outline, rule)) = crate::clip_outline(clip) else {
+            let Some((outline, rule)) = crate::clip_outline(n.clipping_path()?) else {
                 // Everything in it is hidden.
                 return Some(n.clone());
             };
             self.clips.push(Clip::new(&outline, rule));
-            kept.push(clip.clone());
         }
-        let frame = kept.len();
-        for c in members {
+        let frame = usize::from(clips);
+        for (i, c) in n.children()?.iter().enumerate() {
+            // The clipping path stays where it is among the members.
+            if Some(i) == clip_at {
+                kept.push(c.clone());
+                continue;
+            }
             if self.uncut {
-                break;
+                continue;
             }
             if self.may_hold(c) {
                 kept.extend(self.node(c, deeper).map(Arc::new));
@@ -723,11 +728,12 @@ impl Walk<'_> {
                 self.cover_effects(n);
                 let clips = n.clips();
                 if clips {
-                    let Some((outline, rule)) = children.first().and_then(|clip| crate::clip_outline(clip)) else { return };
+                    let Some((outline, rule)) = n.clipping_path().and_then(|clip| crate::clip_outline(clip)) else { return };
                     self.fill_outline(n);
                     self.clips.push(Clip::new(&outline, rule));
                 }
-                children.iter().skip(usize::from(clips)).for_each(|c| self.paint_over(c, deeper, solid));
+                let clip = n.clipping_path_index();
+                children.iter().enumerate().filter(|(i, _)| Some(*i) != clip).for_each(|(_, c)| self.paint_over(c, deeper, solid));
                 if clips {
                     self.clips.pop();
                 }
@@ -980,7 +986,7 @@ fn has_empty_area(n: &Node) -> bool {
 
 /// Does `n` clip to a path that has a fill or stroke?
 fn paints_clip(n: &Node) -> bool {
-    n.clips() && n.children().and_then(|ch| ch.first()).is_some_and(|clip| crate::clip_paints(clip))
+    n.clipping_path().is_some_and(|clip| crate::clip_paints(clip))
 }
 
 /// The fills and strokes of path or compound path `n` that paint, bottom to top.
@@ -1117,7 +1123,8 @@ fn draws(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(shows),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if is_plain_container(n) => {
-            children.iter().skip(usize::from(n.clips())).any(|c| draws(c))
+            let clip = n.clipping_path_index();
+            children.iter().enumerate().any(|(i, c)| Some(i) != clip && draws(c))
         }
         _ => true,
     }

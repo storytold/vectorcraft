@@ -324,6 +324,10 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         }
         d.linked_only_images()
     });
+    // A clip's clipping path is saved first, under its art (the art placed documents became too):
+    // versions that take a clip's first member as its clipping path read it there, and a compound
+    // path or type, whose mark isn't saved, is found there again.
+    put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
     // The art placed documents became for older versions is rounded too.
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
@@ -371,6 +375,25 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
     let out = f(d);
     art.write_back(d);
     out
+}
+
+/// Normalize document clipping order and the override paths in every stored brush. Temporary
+/// brush projections retain native-first order: their non-path clipping marks are not serialized.
+/// Existing mounted art keeps its owners and follows the requested display or wire order.
+pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
+    let art = StoredArt::read_all(d);
+    if art.is_empty() {
+        d.put_clipping_paths(at);
+        return;
+    }
+    let mounted = std::mem::take(&mut d.mounted_art);
+    art.mount_as_stored(d);
+    let native_roots = d.mounted_art.len();
+    d.mounted_art.extend(mounted);
+    d.put_clipping_paths_with_native_art(at, native_roots);
+    let mounted = d.mounted_art.split_off(native_roots);
+    art.write_back(d);
+    d.mounted_art = mounted;
 }
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
@@ -701,11 +724,17 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_graph_designs();
     doc.raster_effects.add_around = doc.raster_effects.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
     let mut depth_notes = vec![];
-    doc.limit_depth_noting(&mut depth_notes);
+    doc.limit_file_depth_noting(&mut depth_notes);
     // Untrusted: ruler guide nodes only directly in layers, above their art (after the depth limit:
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
     doc.tidy_ruler_guides();
+    // Untrusted: a clipping mark only on a clip's first member, where the file keeps its clipping
+    // path (versions before marks left marks on paths moved within or out of their clips; after
+    // the depth limit: the walk recurses; before the canvas check, which finds a clip's clipping
+    // path by its mark and drops the clip with it when it lies beyond the canvas).
+    // Reading a stored brush takes such marks off its art.
+    doc.tidy_clipping_marks();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
     // The canvas is the document's own: an infinite canvas keeps art a standard one removes.
@@ -721,6 +750,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
+    // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
+    // guides become nodes: it goes under them).
+    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.
@@ -1165,6 +1197,35 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A brush in a file clips by the first member of each clip in its art, whatever marks other
+    /// members carry, and an entry that isn't a brush stays as it is.
+    #[test]
+    fn stale_marks_in_a_files_brush_art_name_no_clipping_path() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let mut stale = leaf(4);
+        Arc::make_mut(&mut stale).set_clipping_path(true);
+        let mask = Node::new(NodeId(2), NodeKind::Compound { children: vec![leaf(3)], rule: Default::default() });
+        let art = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(mask), stale], clip: true });
+        let brush = Brush { name: "test".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush, {"invalid": true}]));
+        // Write raw legacy state. Save-time normalization would already have picked the stale mark.
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let loaded = load(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(loaded.unknown[vectorcraft_brush::DOC_KEY][1], serde_json::json!({"invalid": true}), "unrecognized entries survive cleanup");
+        let brushes = vectorcraft_brush::library(&loaded);
+        let art = brushes[0].art()[0];
+        assert_eq!(art.clipping_path().unwrap().id, NodeId(2));
+        assert!(!art.children().unwrap()[1].is_clipping_path());
+        let again = load(&save(&loaded, false)).unwrap();
+        assert_eq!(vectorcraft_brush::library(&again)[0], brushes[0]);
+    }
 
     thread_local! {
         pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

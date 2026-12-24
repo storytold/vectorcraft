@@ -9,6 +9,7 @@
 //! ([`Region::outline`]) give the stretches within the gap of an outline.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathEl, Point, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
@@ -94,7 +95,7 @@ impl<'a> Reader<'a> {
             NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } => {
                 let members = n.editing_children();
                 if *clip {
-                    let Some((first, rest)) = members.split_first() else { return Ok(None) };
+                    let Some((first, rest)) = vectorcraft_doc::split_clipping_path(members) else { return Ok(None) };
                     let Some(clip) = self.clip_region(first)? else { return Ok(None) };
                     let mut parts = vec![];
                     for c in rest {
@@ -158,7 +159,12 @@ impl<'a> Reader<'a> {
     /// group), `None` when they show no outlines.
     pub(super) fn read_ids(&mut self, ids: &[NodeId]) -> Result<Option<Region>, String> {
         let doc = self.doc;
-        let clips = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+        // The clipping path of each clip group and layer, looked for once: it can be the last member.
+        let mut found: HashMap<NodeId, Option<&Node>> = HashMap::new();
+        let mut clip_of = |n: &'a Node| {
+            let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+            *found.entry(n.id).or_insert_with(|| clips.then(|| clipping_member(n)).flatten())
+        };
         // Every object's place in the tree, found in one walk.
         let places = doc.index_paths(ids.iter().copied());
         let mut paths = vec![];
@@ -166,7 +172,7 @@ impl<'a> Reader<'a> {
             let Some(mut path) = places.get(id).cloned() else { continue };
             // A clipping path selected on its own stands for the art it shows: its clip group.
             while let (Some(n), Some(up)) = (doc.node_at(&path), path.split_last().map(|(_, up)| up).and_then(|up| doc.node_at(up))) {
-                if !(clips(up) && up.editing_children().first().is_some_and(|f| f.id == n.id)) {
+                if clip_of(up).is_none_or(|f| f.id != n.id) {
                     break;
                 }
                 path.pop();
@@ -194,9 +200,7 @@ impl<'a> Reader<'a> {
             let mut child = n.id;
             for depth in (1..path.len()).rev() {
                 let Some(container) = path.get(..depth).and_then(|p| doc.node_at(p)) else { break };
-                if clips(container)
-                    && let Some(first) = container.editing_children().first().filter(|f| f.id != child)
-                {
+                if let Some(first) = clip_of(container).filter(|f| f.id != child) {
                     let Some(clip) = self.clip_region(first)? else { continue 'ids };
                     region = Region::Clip { clip: Box::new(clip), content: Box::new(region) };
                 }
@@ -271,6 +275,13 @@ impl<'a> Reader<'a> {
 
 fn too_many() -> String {
     format!("the selected art has too many outline points to measure (more than {MAX_POINTS})")
+}
+
+/// The clipping path among the members of clip group or clipping layer `n`
+/// ([`vectorcraft_doc::clipping_path_in`]).
+fn clipping_member(n: &Node) -> Option<&Node> {
+    let members = n.editing_children();
+    members.get(vectorcraft_doc::clipping_path_in(members)?).map(|c| &**c)
 }
 
 /// The anchors of a path or compound path node, read without copying its path; 0 for type.

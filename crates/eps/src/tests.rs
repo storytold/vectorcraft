@@ -3121,10 +3121,16 @@ fn clipping_groups_clip_and_hidden_or_template_art_is_left_out() {
     let blue = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
     *t.children_mut().unwrap() = vec![Arc::new(blue)];
     d.layers.push(Arc::new(t));
-    let page = page_of(&d, &opts(&d));
-    let clip = page.find("W\n").unwrap();
-    assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
-    assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    // The clipping path below the art it clips, and above it.
+    let mut above = d.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    for d in [d, above] {
+        let page = page_of(&d, &opts(&d));
+        let clip = page.find("W\n").unwrap();
+        assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
+        assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    }
 }
 
 #[test]

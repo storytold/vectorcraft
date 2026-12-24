@@ -73,7 +73,7 @@ fn the_offset_of_a_clip_group_is_clipped_and_as_see_through_as_the_group() {
     let new = offset(&mut s, &[group], 20.0);
     assert_eq!(new.len(), 1);
     assert_eq!(top(&s), layer, "nothing is added outside the clip group");
-    assert_eq!(members(&s, group), [mask, art, new[0]], "directly above its original");
+    assert_eq!(members(&s, group), [art, new[0], mask], "directly above its original");
     assert_eq!(history(&s).0, undo + 1);
     let after = render(&s);
     assert_eq!(after.pixel(25, 50)[3], 0, "the offset reaches past the clipping path, where it is hidden");
@@ -82,7 +82,7 @@ fn the_offset_of_a_clip_group_is_clipped_and_as_see_through_as_the_group() {
     assert_eq!(after.pixel(50, 50), before.pixel(50, 50), "the group's opacity applies once to both");
 
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(members(&s, group), [mask, art]);
+    assert_eq!(members(&s, group), [art, mask]);
 }
 
 /// In a group that holds a clip group, each offset goes above its own original, inside the group that
@@ -101,7 +101,7 @@ fn a_clip_group_nested_in_a_selected_group_keeps_its_offsets() {
     assert_eq!(new.len(), 2);
     assert_eq!(top(&s), [outer]);
     assert_eq!(members(&s, outer), [clip, beside, new[1]]);
-    assert_eq!(members(&s, clip), [mask, pair, new[0]]);
+    assert_eq!(members(&s, clip), [pair, new[0], mask]);
     assert_eq!(members(&s, pair), inner);
     assert_eq!(members(&s, new[0]).len(), 2, "one group of the plain group's two offsets");
 }
@@ -209,7 +209,7 @@ fn a_clipping_compound_path_is_not_offset_with_its_group() {
     // Zero gives a copy of each path, in the group as any other offset.
     for by in [2.0, 0.0] {
         let new = offset(&mut s, &[group], by);
-        assert_eq!(members(&s, group), [mask, art, new[0]], "offset {by}");
+        assert_eq!(members(&s, group), [art, new[0], mask], "offset {by}");
         assert_eq!(new.len(), 1, "offset {by}");
         assert!(matches!(node(&s, new[0]).kind, NodeKind::Compound { .. }), "offset {by}");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -227,12 +227,12 @@ fn a_selected_clipping_group_keeps_its_members() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     let group = made(&mut s, "object.clippingMask.make", &[art, mask]);
     change(&mut s, mask, |n| n.opacity = 0.5);
-    // A group in an imported file can clip without the mark of a clipping path.
+    // An edit that takes the mark off leaves the group clipped by the same object.
     for marked in [true, false] {
         change(&mut s, mask, |n| n.set_clipping_path(marked));
         let new = offset(&mut s, &[mask], -5.0);
         assert_eq!(members(&s, mask), shapes, "marked {marked}");
-        assert_eq!(members(&s, group), [mask, new[0], art], "marked {marked}");
+        assert_eq!(members(&s, group), [art, mask, new[0]], "marked {marked}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
 }
@@ -276,7 +276,7 @@ fn a_pathfinder_effect_that_draws_nothing_leaves_the_offsets_inside() {
     let effect = |visible| Effect { id: "pathfinder.add".into(), params: json!({}), visible };
     change(&mut s, group, |g| g.appearance.effects.push(effect(true)));
     let new = offset(&mut s, &[group], 20.0);
-    assert_eq!(members(&s, group), [mask, art, new[0]]);
+    assert_eq!(members(&s, group), [art, new[0], mask]);
     assert_eq!(render(&s).pixel(25, 50)[3], 0, "the offset is clipped");
 
     let paths = [square(&mut s, 0.0, 5.0), square(&mut s, 10.0, 5.0)];
@@ -404,14 +404,13 @@ fn the_copied_clipping_path_clips_as_the_original_and_paints_nothing() {
     let inner = members(&s, new[0])[0];
     assert!(node(&s, inner).clips());
     let region = |id: NodeId| {
-        let clip = &node(&s, id).children().unwrap()[0];
-        let (path, _) = vectorcraft_render::effects::clip_outline(clip).unwrap();
+        let (path, _) = vectorcraft_render::effects::clip_outline(node(&s, id).clipping_path().unwrap()).unwrap();
         craft_geom::Shape::bounding_box(&path)
     };
     let (own, copy) = (region(group), region(inner));
     assert!((own.x0 - copy.x0).abs() < 0.1 && (own.x1 - copy.x1).abs() < 0.1, "{own:?} {copy:?}");
     assert!(own.width() > 45.0, "the effect on the fill enlarges the region: {own:?}");
-    assert!(!vectorcraft_render::effects::clip_paints(&node(&s, inner).children().unwrap()[0]));
+    assert!(!vectorcraft_render::effects::clip_paints(node(&s, inner).clipping_path().unwrap()));
 }
 
 /// A group with knockout off, in a group with it on, gets a group of offsets with it off too, so
@@ -479,7 +478,7 @@ fn hidden_and_locked_members_of_a_clip_group_get_no_offset() {
     change(&mut s, hidden, |n| n.visible = false);
     change(&mut s, locked, |n| n.locked = true);
     let new = offset(&mut s, &[group], 2.0);
-    assert_eq!(members(&s, group), [mask, shown, new[0], hidden, locked]);
+    assert_eq!(members(&s, group), [shown, new[0], hidden, locked, mask]);
 
     s.execute("edit.undo", &json!({})).unwrap();
     change(&mut s, shown, |n| n.visible = false);
@@ -544,7 +543,7 @@ fn a_compound_shape_in_a_clip_group_keeps_its_members() {
 
         let new = offset(&mut s, &[group], 2.0);
         assert_eq!(members(&s, shape), paths, "live effect {live_effect}");
-        assert_eq!(members(&s, group), [mask, shape, new[0]], "live effect {live_effect}");
+        assert_eq!(members(&s, group), [shape, new[0], mask], "live effect {live_effect}");
         let offsets = node(&s, new[0]);
         assert_eq!((offsets.opacity, offsets.blend), (0.5, BlendMode::Multiply));
         assert_eq!(offsets.children().unwrap().len(), 2);

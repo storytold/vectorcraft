@@ -591,8 +591,8 @@ fn a_relinked_file_follows_the_placement_options() {
     let clip_group = |s: &Session| {
         let doc = &s.doc().unwrap().doc;
         let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
-        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("not clipped: {g:?}") };
-        (g.id, children[0].geometric_bounds().unwrap())
+        let clip = g.clipping_path().unwrap_or_else(|| panic!("not clipped: {g:?}"));
+        (g.id, clip.geometric_bounds().unwrap())
     };
     let (group, clip) = clip_group(&s);
     assert_eq!(clip, craft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");

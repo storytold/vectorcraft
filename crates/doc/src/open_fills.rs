@@ -347,13 +347,13 @@ impl Kept {
             _ if joins_members(n) => {}
             _ => {
                 let inner = Within { blend: at.blend || matches!(n.kind, NodeKind::Blend { .. }), ..at };
-                let clips = n.clips();
+                let mask = n.clipping_path_index();
                 let made: Vec<Option<Arc<Node>>> = n
                     .children()
                     .into_iter()
                     .flatten()
                     .enumerate()
-                    .map(|(i, c)| self.shared(c, Within { clip: at.clip || (clips && i == 0), ..inner }))
+                    .map(|(i, c)| self.shared(c, Within { clip: at.clip || mask == Some(i), ..inner }))
                     .collect();
                 if made.iter().any(Option::is_some)
                     && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
@@ -722,12 +722,20 @@ mod tests {
 
     #[test]
     fn a_clipping_path_is_not_kept_as_an_unpainted_path() {
-        let mut g = Node::group(NodeId(10), vec![Arc::new(path(11, &[false], filled())), Arc::new(path(12, &[true], filled()))]);
-        if let NodeKind::Group { clip, .. } = &mut g.kind {
-            *clip = true;
+        for on_top in [false, true] {
+            let mut clip = path(11, &[false], filled());
+            clip.set_clipping_path(true);
+            let mut members = vec![Arc::new(clip), Arc::new(path(12, &[false], filled()))];
+            if on_top {
+                members.reverse();
+            }
+            let mut g = Node::group(NodeId(10), members);
+            g.set_clips(true);
+            let d = doc(vec![g]);
+            let drawn = d.with_open_fills_hidden();
+            assert_eq!(fills(&drawn, 11), (0, vec![OpenFill::Withheld]), "clipping path on top: {on_top}");
+            assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline]), "the clipped path, clipping path on top: {on_top}");
         }
-        let d = doc(vec![g]);
-        assert_eq!(fills(&d.with_open_fills_hidden(), 11), (0, vec![OpenFill::Withheld]));
     }
 
     #[test]

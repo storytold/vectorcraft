@@ -63,9 +63,8 @@ fn document_targets(d: &Document) -> Targets {
 fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let editable = d.editable();
     let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
-    let clipped_by = |id: NodeId| {
-        d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
+    let mut clipped_by = |id: NodeId| d.parent_of(id).filter(|p| clips.get(d, *p) == Some(id)).and_then(|p| d.node(p));
     // Whether all the visible art in `n` is a target, itself or in a sublayer that is one, on layers
     // that print alike. Guides are not art, and a hidden sublayer is kept whole.
     fn all_targets(n: &Node, prints: bool, held: bool, targets: &HashSet<NodeId>) -> bool {
@@ -98,6 +97,8 @@ fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
             out.clip_layers.push(holder.id);
         }
     }
+    // A layer comes before those inside it, whose clipping paths can lie below its own.
+    out.clip_layers.sort_by_cached_key(|id| d.index_path(*id));
     out
 }
 

@@ -615,7 +615,7 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     if !*clips {
         return children.iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
-    let Some((first, rest)) = children.split_first() else { return Ok(()) };
+    let Some((first, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return Ok(()) };
     let mut region = match vectorcraft_render::effects::clip_outline(first) {
         Some((outline, rule)) => Clip { path: PathData::from_bezpath(&outline), rule, nested: false },
         None => Clip::empty(),
@@ -629,7 +629,7 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         region = Clip { path, rule: FillRule::NonZero, nested: true };
     }
     let region = Arc::new(region);
-    rest.iter().try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    rest.try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// `path`, filled by `rule`, where `clip` shows it: its area intersected with the region, filled
@@ -1764,7 +1764,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             }
             return Err(EngineError::Other(format!("{label} produced an empty result")));
         }
-        let new_node = if op == PathfinderOp::Unite {
+        let mut new_node = if op == PathfinderOp::Unite {
             let r =
                 results.into_iter().next().ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
             // Test clipped leaves against the final outline, including art joined across roots.
@@ -1827,6 +1827,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
+        super::object::mark_replacement(d, &roots, &mut new_node);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
         Ok((vec![nid], no_area))
@@ -1975,7 +1976,8 @@ impl<'a> OffsetTargets<'a> {
 /// only when `whole`: `n` is, or is in, a group whose members make the art together
 /// ([`offsets_stay_outside`]), and a locked member shapes that art too.
 fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
-    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+    // Only a clip without marks takes its first member as its clipping path.
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.extras().shaper.is_some() || n.clipping_path_index() == Some(0)))
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`
@@ -2007,14 +2009,10 @@ fn offsets_stay_outside(n: &Node) -> bool {
 }
 
 /// Is `n` in a group whose members make the art together ([`offsets_stay_outside`]), or is it, or is
-/// it in, the clipping path of a clip group? That is its first member, which an imported file can
-/// leave without the mark of [`Node::is_clipping_path`].
+/// it in, the clipping path of a clip group ([`Node::clipping_path`])?
 fn makes_art_with_others(d: &Document, n: &Node) -> bool {
     let up = d.ancestry(n.id).unwrap_or_default();
-    up.windows(2).any(|pair| {
-        let first = |g: &Node| g.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1]);
-        d.node(pair[0]).is_some_and(|g| offsets_stay_outside(g) || (g.clips() && first(g)))
-    })
+    up.windows(2).any(|pair| d.node(pair[0]).is_some_and(|g| offsets_stay_outside(g) || g.clipping_path().is_some_and(|c| c.id == pair[1])))
 }
 
 /// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
@@ -2097,7 +2095,7 @@ impl OffsetPlan {
             opacity: n.opacity,
             blend: n.blend,
             transparency: OffsetTransparency::of(n),
-            clip: children.first().filter(|_| n.clips()).cloned(),
+            clip: n.clipping_path().cloned(),
             compound_shape: n.is_compound_shape(),
         };
         if cuts_members(n) {
@@ -2186,7 +2184,8 @@ impl OffsetPlan {
             let clip = vectorcraft_render::effects::expanded_clip(&clip).map_or(clip, Arc::new);
             let mut copy = d.reid_with_connectors(&clip);
             clear_paint(&mut copy);
-            children.insert(0, Arc::new(copy));
+            copy.set_clipping_path(true);
+            children.push(Arc::new(copy));
             *clips = true;
         }
         Ok(Some(g))
@@ -2717,6 +2716,7 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
 /// The copy is shown and unlocked.
 pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
+    f.set_clipping_path(false);
     f.appearance = Appearance { items, ..Default::default() }.into();
     f.opacity = 1.0;
     f.blend = BlendMode::Normal;
@@ -2739,6 +2739,8 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
         _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
     };
     let mut root = with_transparency(d, root, l.opacity, l.blend);
+    root.set_clipping_path(l.is_clipping_path());
+    d.clipping_replacements.push((l.id, root.id));
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
@@ -3107,13 +3109,24 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         edges.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
     }
     let ids = s.edit("Split Into Grid", |d, sel| {
+        let sources: Vec<_> = below.iter().copied().chain([top.id]).collect();
+        let mut role = top.clone();
+        super::object::mark_replacement(d, &sources, &mut role);
         d.remove_many(&below)?;
         let (par, idx, _) = d.position(top.id).ok_or(EngineError::NoNode(top.id))?;
         let layer = d.layer_containing(top.id);
         d.remove(top.id)?;
-        let mut out = Vec::with_capacity(cells.len());
-        for (k, c) in cells.into_iter().enumerate() {
-            let node = shape_node(d, c, Some(&top));
+        let mut nodes: Vec<_> = cells.into_iter().map(|c| shape_node(d, c, Some(&top))).collect();
+        if role.is_clipping_path() {
+            // All cells together replace the mask; no individual cell may take over its role.
+            let mut group = Node::group(d.alloc_id(), nodes.into_iter().map(Arc::new).collect());
+            group.set_clipping_path(true);
+            d.clipping_replacements.push((role.id, group.id));
+            group.extras_mut().clip_pieces = true;
+            nodes = vec![group];
+        }
+        let mut out = Vec::with_capacity(nodes.len());
+        for (k, node) in nodes.into_iter().enumerate() {
             out.push(d.insert(par, idx + k, node)?);
         }
         for &(vertical, pos) in &edges {
@@ -3250,9 +3263,9 @@ pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId)
                 if holds_generated_art(n) || draws_beyond_its_fill(&n.appearance) {
                     return;
                 }
-                let clips = n.clips();
+                let clip = n.clipping_path_index();
                 for (i, c) in children.iter().enumerate() {
-                    visit(c, clips && i == 0, w);
+                    visit(c, Some(i) == clip, w);
                 }
             }
             // Art on a locked artboard, or outside `within`, is left out before it is measured.
@@ -3286,11 +3299,11 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
     let (found, warning) = {
         let d = &s.doc()?.doc;
         let mut v = vec![];
-        fn visit(n: &Node, parent_compound: bool, parent_clip: bool, first: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
+        fn visit(n: &Node, parent_compound: bool, parent_clip: bool, clip_path: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
             let (stray, unpainted, empty_text) = opts;
             // The clipping path of a group or layer stays as it is, whatever kind of object it is,
             // and so does everything a group or compound path used as one holds.
-            if parent_clip && first {
+            if parent_clip && clip_path {
                 return;
             }
             match &n.kind {
@@ -3313,9 +3326,9 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 NodeKind::Text(t) if empty_text && t.plain_text().trim().is_empty() => v.push(n.id),
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                    let clips = n.clips();
+                    let clip = n.clipping_path_index();
                     for (i, c) in children.iter().enumerate() {
-                        visit(c, false, clips, i == 0, v, opts);
+                        visit(c, false, clip.is_some(), Some(i) == clip, v, opts);
                     }
                 }
                 _ => {}
@@ -3401,8 +3414,19 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
             if inside.is_empty() || outside.is_empty() {
                 continue;
             }
+            let mut role = n.clone();
+            super::object::mark_replacement(d, &[t], &mut role);
             let pieces: Vec<Node> = [outside, inside].into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
-            let pieces = as_one_key(d, t, pieces);
+            let pieces = if role.is_clipping_path() {
+                // Both sides together replace the clipping path, which keeps its whole region.
+                let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());
+                group.set_clipping_path(true);
+                group.extras_mut().clip_pieces = true;
+                d.clipping_replacements.push((t, group.id));
+                vec![group]
+            } else {
+                as_one_key(d, t, pieces)
+            };
             out.extend(pieces.iter().map(|p| p.id));
             cut.put(d, t, pieces)?;
         }

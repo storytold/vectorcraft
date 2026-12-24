@@ -2308,6 +2308,20 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
 }
 
+/// A clipping path on top keeps its id over the art below it that was made of its paint, which has
+/// the same id.
+#[test]
+fn fresh_ids_keep_the_id_of_a_clipping_path_on_top() {
+    let paint = Node::path(NodeId(711), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut mask = paint.clone();
+    mask.set_clipping_path(true);
+    let mut document = doc_with(paint.clone());
+    let mut clip = Node::new(NodeId(712), NodeKind::Group { children: vec![Arc::new(paint), Arc::new(mask)], clip: true });
+    fresh_ids(&mut document, &mut clip, &mut HashSet::new());
+    assert_eq!((clip.clipping_path_index(), clip.clipping_path().unwrap().id), (Some(1), NodeId(711)));
+    assert_ne!(clip.children().unwrap()[0].id, NodeId(711));
+}
+
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
 #[test]
 fn fresh_ids_keep_grouped_clipping_paint_excluded() {

@@ -899,6 +899,8 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
             Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() })
         }
     };
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
     Ok(node)
 }
@@ -972,12 +974,12 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
 /// raster or DCS image (`new_image`), except a DCS file's plates; else `old` itself.
 fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Node {
     match &old.kind {
-        NodeKind::Group { children, clip: true } if new_image => match &children[..] {
-            [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
+        NodeKind::Group { children, clip: true } if new_image => match super::links::lone_clip(children) {
+            Some((_, _, image)) => match &image.kind {
                 NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| b.separated().is_none()) => image,
                 _ => old,
             },
-            _ => old,
+            None => old,
         },
         _ => old,
     }
@@ -1018,7 +1020,9 @@ fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
     match &mut node.kind {
         NodeKind::Image(_) => node.set_image_corners(q).ok()?,
         NodeKind::Group { children, clip: true } => {
-            let [path, image] = &mut children[..] else { return None };
+            let clip = vectorcraft_doc::clipping_path_in(children)?;
+            let [a, b] = &mut children[..] else { return None };
+            let (path, image) = if clip == 0 { (a, b) } else { (b, a) };
             let image = Arc::make_mut(image);
             let NodeKind::Image(im) = &image.kind else { return None };
             if !Homography::affine_is_invertible(im.xf) {
@@ -1431,6 +1435,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
+                super::object::mark_replacement(d, &[old], &mut node);
                 d.remove(old)?;
                 (par, idx)
             }
@@ -1460,7 +1465,10 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     // take.
     if file_clipped {
         let image = s.doc()?.doc.node(id).and_then(|n| match &n.kind {
-            NodeKind::Group { children, clip: true } => children.get(1).filter(|c| matches!(c.kind, NodeKind::Image(_))).map(|c| c.id),
+            NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children)
+                .and_then(|(_, mut clipped)| clipped.next())
+                .filter(|c| matches!(c.kind, NodeKind::Image(_)))
+                .map(|c| c.id),
             _ => None,
         });
         if let Some(image) = image {

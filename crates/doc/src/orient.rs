@@ -240,7 +240,7 @@ impl Node {
     /// object or a guide shows nothing. An unclipped group or layer shows art when a member it
     /// draws does ([`Node::drawn_children`], an Image Trace object's source image in its source
     /// view included) or when its appearance paints a member's shape. A clip group or layer shows
-    /// art when a member after its clipping path does, when the clipping path paints a background,
+    /// art when a member other than its clipping path does, when the clipping path paints a background,
     /// fill or stroke, or when the group's own appearance draws a fill or stroke. Any other object
     /// shows art.
     pub fn shows_art(&self) -> bool {
@@ -258,8 +258,8 @@ impl Node {
                 self.drawn_children().any(|child| child.shows_drawn_art() || (paints_members && child.has_member_shape()))
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let Some((clip, members)) = children.split_first() else { return false };
-                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
+                if members.any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
                     return true;
                 }
                 let paint = clip.clip_paint();
@@ -331,7 +331,7 @@ impl Node {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !(selection && a == Affine::IDENTITY) => {
-                let clip = children.first()?;
+                let (clip, _) = crate::split_clipping_path(children)?;
                 if clip.clips_by_overlap() && !(visual && clip.extras().clip_pieces) {
                     let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));

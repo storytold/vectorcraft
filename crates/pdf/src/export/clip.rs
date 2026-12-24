@@ -347,10 +347,16 @@ fn drawn_as_is(n: &Node) -> bool {
 /// Flatten Transparency makes of art with gaps in it is in such a group, around the pixels the art
 /// paints, inside the clipping path of its regions. A group that is written as a transparency group,
 /// isolated or knocking out what it holds (as `knockout` says for the group around it), does more.
+/// So does one whose clipping object lies between the objects of its art.
 fn inner_clip(art: &[Arc<Node>], knockout: bool) -> Option<(&Node, &[Arc<Node>])> {
     let [n] = art else { return None };
     let NodeKind::Group { children, clip: true } = &n.kind else { return None };
-    let (clip, art) = children.split_first()?;
+    let (below, from) = children.split_at_checked(n.clipping_path_index()?)?;
+    let (clip, above) = from.split_first()?;
+    let art = match (below, above) {
+        ([], art) | (art, []) => art,
+        _ => return None,
+    };
     let paint = clip.clip_paint();
     let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
     (drawn_as_is(n) && !n.isolate && !n.knocks_out(knockout) && !paints).then_some((&**clip, art))

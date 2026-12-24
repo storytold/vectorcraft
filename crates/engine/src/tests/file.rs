@@ -159,10 +159,10 @@ fn draw_inside_keeps_the_objects_stroke_whole_and_over_the_new_art() {
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     let b = s.execute("shape.rectangle", &json!({"x": 20, "y": 110, "width": 220, "height": 110})).unwrap()["id"].as_u64().unwrap();
     let d = &s.doc().unwrap().doc;
-    // The clip group holds the object, its clipping path with its appearance, then the new art.
+    // The clip group holds the new art, then the object, its clipping path with its appearance.
     let g = d.parent_of(NodeId(a)).unwrap();
     let children: Vec<u64> = d.node(g).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
-    assert_eq!(children, [a, b], "no unpainted copy of the object");
+    assert_eq!(children, [b, a], "no unpainted copy of the object");
     let target = d.node(NodeId(a)).unwrap();
     assert!(matches!(target.kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!(target.appearance, look, "the object keeps its fill and stroke");
@@ -372,7 +372,7 @@ fn reverting_the_current_document_ends_draw_inside() {
 /// the object drawn into, as drawn art goes, each paste one undo step; the first one makes the
 /// clip group and the next ones add to it, with Paste Remembers Layers on and with the object
 /// isolated by a double-click too. Paste in Front and Paste in Back keep their places.
-/// Draw Inside a compound path: it becomes the clip group's clipping path, its first child, and no
+/// Draw Inside a compound path: it becomes the clip group's clipping path, and no
 /// two objects share an id. An artboard copied without art, pasted on all artboards in
 /// Draw Inside, makes no clip group.
 #[test]
@@ -395,7 +395,7 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     assert_eq!(ids.len(), all, "an id is used twice");
     let g = d.node(d.parent_of(NodeId(c)).unwrap()).unwrap();
     assert_eq!(g.kind_label(), "Clip Group");
-    assert_eq!(g.children().unwrap().first().map(|n| n.id.0), Some(c), "the compound path is the clipping path");
+    assert_eq!(g.clipping_path().map(|n| n.id.0), Some(c), "the compound path is the clipping path");
     // Type too: it is the clipping path, keeping its paint, and drawing inside it again adds to
     // the same clip group.
     s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
@@ -409,7 +409,7 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     let d = &s.doc().unwrap().doc;
     let g = d.node(d.parent_of(NodeId(t)).unwrap()).unwrap();
     assert_eq!((g.kind_label(), g.children().unwrap().len()), ("Clip Group", 3));
-    assert_eq!(**g.children().unwrap().first().unwrap(), look, "only the clipping mark changes");
+    assert_eq!(**g.clipping_path().unwrap(), look, "only the clipping mark changes");
     // An artboard alone on the clipboard: Paste on All Artboards adds nothing inside the object.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();
@@ -444,12 +444,12 @@ fn pasting_in_draw_inside_puts_the_copies_inside_the_object() {
     assert_eq!(*s.doc().unwrap().doc, *before, "one undo step takes the copy and the clip group away");
     s.execute("edit.redo", &json!({})).unwrap();
     // Paste in Place and Paste on All Artboards (one copy per artboard) go into the same group,
-    // on top of what is in it.
+    // on top of the art in it, under the clipping path.
     let in_place = pasted(s.execute("edit.pasteInPlace", &json!({})).unwrap());
     let all = pasted(s.execute("edit.pasteOnAllArtboards", &json!({})).unwrap());
     assert_eq!(all.len(), 2);
     let children: Vec<u64> = s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
-    assert_eq!(children, [a, ids[0], in_place[0], all[0], all[1]]);
+    assert_eq!(children, [ids[0], in_place[0], all[0], all[1], a]);
     // Paste Remembers Layers doesn't take the copy out of the object.
     s.execute("layer.pasteRemembersLayers", &json!({"on": true})).unwrap();
     let remembered = pasted(s.execute("edit.paste", &json!({})).unwrap());

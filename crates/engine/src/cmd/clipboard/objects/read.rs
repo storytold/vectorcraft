@@ -215,6 +215,8 @@ impl Reader<'_> {
             clip_path.appearance = Default::default();
             clip_path.set_clipping_path(true);
             *first = clip_path;
+            // The format keeps the clipping path first; a document keeps it on top of the art.
+            children.rotate_left(1);
         }
         let mut node = Node::group(self.id(), children.into_iter().map(Arc::new).collect());
         if let NodeKind::Group { clip: c, .. } = &mut node.kind {

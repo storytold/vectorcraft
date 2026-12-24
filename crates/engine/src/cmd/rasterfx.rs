@@ -843,9 +843,10 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 /// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
 /// the group shown and unlocked, and the clip group's clipping path does not clip the image.
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
+    let above_clip = usize::from(m.clipping_path_index() == Some(0));
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
-        NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
+        NodeKind::Layer { children, .. } => children.insert(above_clip.min(children.len()), Arc::new(image)),
         _ => {
             let mut inner = m.clone();
             inner.id = d.alloc_id();
@@ -1205,8 +1206,8 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
 
 /// Freeze a type clipping region before its painted frame can become an image rectangle.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.children()?.first()?;
-    (n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. }) && first.type_path_shape().is_some_and(|shape| needs(&shape, which)))
+    let clip = n.clipping_path()?;
+    (n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. }) && clip.type_path_shape().is_some_and(|shape| needs(&shape, which)))
         .then(|| effects::separate_type_clip(n))
         .flatten()
 }

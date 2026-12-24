@@ -1181,7 +1181,7 @@ fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
     let group = &st.doc.layers[0].children().unwrap()[0];
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
     let ids: Vec<u64> = group.children().unwrap().iter().map(|c| c.id.0).collect();
-    assert_eq!((ids[1], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[0]]));
+    assert_eq!((ids[0], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[1]]));
 }
 
 #[test]

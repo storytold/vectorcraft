@@ -1200,21 +1200,48 @@ fn pattern_tiles_follow_their_own_drawings_profile() {
     assert!(uploads_hold(&mut panel, colors)[1], "assigning sRGB draws the side tile again");
 }
 
-#[test]
-fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
+/// Adds pattern "Wide", whose tile is a clip group with its compound clipping path on top; the group.
+fn wide_pattern(app: &mut VectorcraftApp) -> vectorcraft_doc::Node {
     use craft_geom::Rect;
-    use std::sync::Arc;
-    use vectorcraft_doc::{Node, PatternDef};
+    use vectorcraft_doc::{Node, NodeKind, PatternDef};
 
-    let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
             let art =
                 Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
-            doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
-            Ok(())
+            let contour =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), vectorcraft_doc::Appearance::default());
+            let mut mask = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(contour)], rule: craft_geom::FillRule::EvenOdd });
+            mask.set_clipping_path(true);
+            let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(art), Arc::new(mask)]);
+            clip.set_clips(true);
+            let original = clip.clone();
+            doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(clip)]) });
+            Ok(original)
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn assert_wide_pattern_preview(app: &VectorcraftApp, original: &vectorcraft_doc::Node) {
+    let preview = brush_art_options::edited_def(&fields_of(app));
+    // Follow the tile row's edited definition and Node deserialization, rather than just the snapshot.
+    let tile: vectorcraft_doc::Node = serde_json::from_value(preview["side"].clone()).unwrap();
+    let root = &tile.children().unwrap()[0];
+    let mask = root.clipping_path().unwrap();
+    let expected_mask = original.clipping_path().unwrap();
+    assert_eq!(mask.id, expected_mask.id, "the compound mask still clips the preview tile");
+    assert_eq!(mask.kind, expected_mask.kind);
+    assert_eq!(root.children().unwrap().last().unwrap().id, original.children().unwrap()[0].id, "the artwork survives behind the mask");
+    assert_eq!(original.clipping_path_index(), Some(1), "the fixture's marked mask starts on top");
+    assert_eq!(app.session.active().unwrap().doc.patterns[0].art[0].as_ref(), original, "the source retains its original order and mask mark");
+}
+
+#[test]
+fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
+    use craft_geom::Rect;
+
+    let mut app = app();
+    let original = wide_pattern(&mut app);
     let before = app.run("brush.get", json!({"name":"Diamonds"})).unwrap();
     open(&mut app, "Diamonds");
     let d = fields_of(&app);
@@ -1244,6 +1271,7 @@ fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
     assert_eq!((&kept["side"], &kept["side_frame"]), (&before["side"], &before["side_frame"]));
     open(&mut app, "Diamonds");
     set(&mut app, json!({"sideTile": "Wide"}));
+    assert_wide_pattern_preview(&app, &original);
     let preview = brush_art_options::edited_def(&fields_of(&app));
     assert_eq!(preview["side_frame"], json!(Rect::new(0.0, 0.0, 10.0, 4.0)));
     assert_ne!(preview["side"], before["side"]);
@@ -1278,22 +1306,14 @@ fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
 #[test]
 fn new_pattern_brush_keeps_a_tile_swatch_choice() {
     use craft_geom::Rect;
-    use std::sync::Arc;
-    use vectorcraft_doc::{Node, PatternDef};
 
     let mut app = app();
     app.run("shape.rectangle", json!({"x":0,"y":0,"width":20,"height":4})).unwrap();
-    app.session
-        .edit("Pattern", |doc, _| {
-            let art =
-                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
-            doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
-            Ok(())
-        })
-        .unwrap();
+    let original = wide_pattern(&mut app);
     super::open_new(&mut app, "pattern", None).unwrap();
     let name = fields_of(&app).text("name").unwrap().to_string();
     set(&mut app, json!({"sideTile": "Wide"}));
+    assert_wide_pattern_preview(&app, &original);
     confirm(&mut app).unwrap();
     let def = app.run("brush.get", json!({"name":name})).unwrap();
     assert_eq!(def["side_swatch"], "Wide");
@@ -1372,6 +1392,37 @@ fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
     assert_eq!(after["inner_corner"], before["outer_corner"]);
     assert_eq!(after["inner_corner_frame"], before["outer_corner_frame"]);
     assert_eq!(after["outer_source"], json!("none"));
+}
+
+/// The tile a pattern swatch gives the dialog's picture and the saved brush is clipped by the
+/// swatch's marked clipping path, wherever that lies among the members of its clip.
+#[test]
+fn pattern_options_tile_keeps_a_swatchs_marked_clipping_path() {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, NodeKind, PatternDef};
+
+    let mut app = app();
+    let window = Rect::new(10.0, 1.0, 20.0, 3.0);
+    app.session
+        .edit("Pattern", |doc, _| {
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), Appearance::default_art());
+            let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(window), Appearance::default());
+            mask.set_clipping_path(true);
+            let clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+            doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 4.0), ..PatternDef::new("Clipped", vec![Arc::new(clip)]) });
+            Ok(())
+        })
+        .unwrap();
+    open(&mut app, "Diamonds");
+    set(&mut app, json!({"sideTile": "pattern:Clipped"}));
+    // As the dialog's picture reads the definition.
+    let shown = vectorcraft_brush::Brush::from_json(brush_art_options::edited_def(&fields_of(&app))).unwrap();
+    let clipped_to = |tile: &Node| tile.children().and_then(|c| c[0].clipping_path()).and_then(|n| n.geometric_bounds());
+    assert_eq!(clipped_to(shown.art()[0]), Some(window), "the picture");
+    confirm(&mut app).unwrap();
+    let saved = vectorcraft_brush::Brush::from_json(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()).unwrap();
+    assert_eq!(clipped_to(saved.art()[0]), Some(window), "the saved brush");
 }
 
 #[test]

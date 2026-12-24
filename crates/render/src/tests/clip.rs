@@ -30,6 +30,25 @@ fn clipped(mut d: Document, clip: Arc<Node>) -> Rendered {
     Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default())
 }
 
+/// A marked clipping path above the art it clips draws as one below that art: its fill behind the
+/// art, its stroke over it, and the art inside its region only.
+#[test]
+fn a_clipping_path_above_its_art_draws_where_it_did_below() {
+    let mut d = Document::new(100.0, 100.0);
+    let paint = |r: f32, g: f32, b: f32| Paint::solid(Color::rgb(r, g, b));
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(paint(1.0, 0.0, 0.0), paint(0.0, 0.0, 1.0), 8.0));
+    let art = Node::path(d.alloc_id(), rect(Rect::new(50.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    d.insert(d.default_layer(), 0, g).unwrap();
+    d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(d.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(r.pixel(35, 50), [255, 0, 0, 255], "the clipping path's fill");
+    assert_eq!(r.pixel(65, 50), BLACK, "the art over the fill");
+    assert_eq!(r.pixel(80, 50), [0, 0, 255, 255], "the stroke over the art");
+    assert_eq!(r.pixel(92, 50), CLEAR, "the art outside the region");
+}
+
 #[test]
 fn compound_clip_keeps_its_hole() {
     let mut d = Document::new(100.0, 100.0);

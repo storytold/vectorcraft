@@ -162,7 +162,7 @@ fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, b
     // A dimension on a generated face measures the geometry from this edit.
     let dimension_changed = cmd::dimension::refresh(before, doc)?;
     if shaper_changed {
-        cmd::refresh_positional_masks(before, doc);
+        cmd::refresh_clips(before, doc)?;
     }
     let rebuilt = shaper_changed || dimension_changed;
     let snapped = if rebuilt {
@@ -217,7 +217,7 @@ pub(crate) fn finish_snap_candidate(
     let held_ids = held_keys.map(|keys| keys.hold(current)).unwrap_or_default();
     #[cfg(test)]
     SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
-    cmd::refresh_positional_masks(before, current);
+    cmd::refresh_clips(before, current)?;
     cmd::refresh_pixel_aligned(before, current);
     let mut bound_art = Vec::new();
     refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -487,7 +487,8 @@ fn refresh_after_edit(
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool)> {
     let current = Arc::make_mut(doc);
-    cmd::refresh_positional_masks(before, current);
+    // Clips keep their clipping paths, or stop clipping without them.
+    cmd::refresh_clips(before, current)?;
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
@@ -904,6 +905,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let doc = Arc::make_mut(&mut st.doc);
         doc.clear_checked_templates();
+        doc.clipping_replacements.clear();
         let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let edit = Edit {
             before: &before,
@@ -944,6 +946,10 @@ impl Session {
                 Ok(v)
             }
             Ok(v) => {
+                // The clips are settled: the next edit starts from none.
+                if !st.doc.clipping_replacements.is_empty() {
+                    Arc::make_mut(&mut st.doc).clipping_replacements.clear();
+                }
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked

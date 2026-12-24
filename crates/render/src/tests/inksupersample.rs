@@ -50,6 +50,9 @@ fn a_clipped_out_image_leaves_the_frame_as_it_is() {
         let g = group(&mut d, vec![clip, fine], true);
         place(&mut d, g);
         assert_eq!(finest(&d).is_some(), shows, "clipping path {path:?}: {:?}", finest(&d));
+        d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        assert_eq!(d.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+        assert_eq!(finest(&d).is_some(), shows, "clipping path {path:?} above the image: {:?}", finest(&d));
     }
 }
 

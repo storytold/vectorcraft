@@ -1637,7 +1637,7 @@ fn apply(s: &mut Session, id: NodeId, effect: &str) {
 fn region(group: &Node) -> (craft_geom::Rect, f64) {
     use craft_geom::Shape;
     assert!(group.clips(), "{:?}", group.kind);
-    let (path, _) = vectorcraft_render::effects::clip_outline(&group.children().unwrap()[0]).expect("a region to clip to");
+    let (path, _) = vectorcraft_render::effects::clip_outline(group.clipping_path().unwrap()).expect("a region to clip to");
     (path.bounding_box(), path.area().abs())
 }
 
@@ -1713,13 +1713,13 @@ fn a_clipping_path_with_effects_expands_to_the_region_it_clips_to() {
                 run(&mut s, command, if command == "object.expand" { json!({"fill": false}) } else { json!({}) });
                 let g = node(&s, group);
                 assert_same_region(&name, region(&g), want);
-                let clip = &g.children().unwrap()[0];
+                let clip = g.clipping_path().unwrap();
                 assert!(!vectorcraft_render::effects::clip_has_effects(clip), "{name}: {clip:?}");
                 g.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_)), "{name}: a shadow became an image"));
                 let after = render(&s);
                 assert!(differing(&drawn, &after, 24) < 60, "{name}: {} pixels differ", differing(&drawn, &after, 24));
                 run(&mut s, "edit.undo", json!({}));
-                assert!(vectorcraft_render::effects::clip_has_effects(&node(&s, group).children().unwrap()[0]), "{name}: one undo step");
+                assert!(vectorcraft_render::effects::clip_has_effects(node(&s, group).clipping_path().unwrap()), "{name}: one undo step");
             }
         }
     }
@@ -1778,7 +1778,7 @@ fn a_clip_group_inside_an_object_with_an_effect_keeps_its_region() {
                 assert!(differing(&before, &after, 24) < 60, "{name}: {} pixels differ", differing(&before, &after, 24));
                 if !symbol {
                     let clip = first_clip(&node(&s, outer)).expect("the clip group");
-                    assert!(!vectorcraft_render::effects::clip_has_effects(&clip.children().unwrap()[0]), "{name}");
+                    assert!(!vectorcraft_render::effects::clip_has_effects(clip.clipping_path().unwrap()), "{name}");
                 }
             }
         }
@@ -1845,7 +1845,7 @@ fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
             assert_eq!(r["ids"], json!([t.0]), "{grouped} {fx}");
             let n = node(&s, g);
             assert_same_region(&format!("{grouped} {fx}"), region(&n), want);
-            assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]), "{grouped} {fx}");
+            assert!(!vectorcraft_render::effects::clip_has_effects(n.clipping_path().unwrap()), "{grouped} {fx}");
             assert_eq!((n.appearance.effects.len(), node(&s, art).appearance.effects.len()), (1, 1), "{grouped} {fx}");
         }
     }
@@ -1965,7 +1965,7 @@ fn a_compound_clipping_path_ignores_its_members_fill_and_stroke_effects_when_exp
             run(&mut s, "effect.expandAppearance", json!({"ids": [target.0]}));
             let n = node(&s, g);
             assert_same_region(&format!("whole {whole}, own effect {own_effect}"), region(&n), want);
-            assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]));
+            assert!(!vectorcraft_render::effects::clip_has_effects(n.clipping_path().unwrap()));
             if !whole {
                 assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }));
             }
@@ -2018,8 +2018,8 @@ fn a_clipping_type_without_an_outline_goes_on_hiding_the_art() {
         run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
         assert_eq!(differing(&before, &render(&s), 0), 0, "painted {painted}");
         let n = node(&s, g);
-        assert!(n.clips() && n.children().unwrap()[1].id == art, "painted {painted}: {n:?}");
-        assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]), "painted {painted}");
+        assert!(n.clips() && n.children().unwrap()[0].id == art, "painted {painted}: {n:?}");
+        assert!(!vectorcraft_render::effects::clip_has_effects(n.clipping_path().unwrap()), "painted {painted}");
         assert!(!expandable(&s), "painted {painted}: nothing is left to expand");
     }
 }
@@ -2052,7 +2052,8 @@ fn an_empty_clipping_frame_keeps_its_paint_and_hides_the_art() {
     run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
     assert!(differing(&before, &render(&s), 8) < 10);
     let inner = first_clip(&node(&s, g)).expect("a clip group in the group of both");
-    assert_eq!(inner.children().unwrap()[1].id, art);
+    let (_, clipped) = vectorcraft_doc::split_clipping_path(inner.children().unwrap()).unwrap();
+    assert_eq!(clipped.map(|n| n.id).collect::<Vec<_>>(), [art]);
     assert!(!expandable(&s));
     assert!(!node(&s, g).extras().clip_wrapper && inner.extras().clip_wrapper);
     run(&mut s, "select.set", json!({"ids": [inner.id.0]}));
@@ -2120,16 +2121,16 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
             let result = run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
             let n = node(&s, g);
             let inner = first_clip(&n).unwrap();
-            let children = inner.children().unwrap();
+            let (children, path) = (inner.children().unwrap(), inner.clipping_path().unwrap());
             if let Some(want) = want {
                 assert_same_region("outlined area type", region(&inner), want);
             } else {
-                assert!(children[0].path_data().is_some_and(|p| p.is_empty()));
+                assert!(path.path_data().is_some_and(|p| p.is_empty()));
             }
             if command == "type.createOutlines" {
-                assert!(children[0].appearance.effects.iter().any(|e| e.id == OFFSET && e.visible));
+                assert!(path.appearance.effects.iter().any(|e| e.id == OFFSET && e.visible));
                 let ids = result["ids"].as_array().unwrap();
-                assert!(ids.iter().any(|id| id.as_u64() == Some(children[0].id.0)));
+                assert!(ids.iter().any(|id| id.as_u64() == Some(path.id.0)));
                 if painted {
                     assert!(ids.iter().any(|id| id.as_u64() == Some(n.children().unwrap()[0].id.0)));
                 }
@@ -2165,7 +2166,7 @@ fn outlining_locked_empty_clipping_type_keeps_it_locked() {
         run(&mut s, "select.set", json!({"ids": [g.0]}));
         run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
         let inner = first_clip(&node(&s, g)).unwrap();
-        let path = &inner.children().unwrap()[0];
+        let path = inner.clipping_path().unwrap();
         assert!(path.path_data().is_some_and(|p| p.is_empty()), "{command}: {}", path.kind_label());
         assert!(path.locked, "{command}");
         assert!(!node(&s, art).locked, "{command}");
@@ -2279,8 +2280,9 @@ fn outlining_uneven_clipping_type_with_offset_keeps_its_region() {
     })
     .unwrap();
     let mut unstroked = node(&s, g);
-    let first = std::sync::Arc::make_mut(&mut unstroked.children_mut().unwrap()[0]);
-    let NodeKind::Text(t) = &mut first.kind else { panic!("type") };
+    let at = unstroked.clipping_path_index().unwrap();
+    let clipping = std::sync::Arc::make_mut(&mut unstroked.children_mut().unwrap()[at]);
+    let NodeKind::Text(t) = &mut clipping.kind else { panic!("type") };
     for r in &mut t.runs {
         r.style.stroke = Paint::None;
     }
@@ -2423,7 +2425,7 @@ fn object_expand_bakes_a_compound_clipping_fill_effect() {
     run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
     let n = node(&s, g);
     assert_same_region("fill effect", region(&n), want);
-    assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]));
+    assert!(!vectorcraft_render::effects::clip_has_effects(n.clipping_path().unwrap()));
 }
 
 /// Object Expand reaches the fill and stroke made from a directly selected clipping path.

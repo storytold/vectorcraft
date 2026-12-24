@@ -1109,7 +1109,7 @@ fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
             return Err(bad(cmd, format!("id {} is part of a compound path or another object; give that object's id", id.0)));
         }
         // A clipping path's image would clip its siblings to a rectangle.
-        if parent.is_some_and(Node::clips) && d.position(*id).is_some_and(|(_, i, _)| i == 0) {
+        if parent.and_then(Node::clipping_path).is_some_and(|c| c.id == *id) {
             let message = if parent.is_some_and(Node::is_layer) {
                 "is a layer's clipping path and cannot be rasterized on its own"
             } else {
@@ -1177,7 +1177,8 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
-        let node = image.into_node(d);
+        let mut node = image.into_node(d);
+        super::object::mark_replacement(d, &roots, &mut node);
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.
@@ -1383,6 +1384,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = d.alloc_id();
         let mut g = Node::group(gid, tiles);
         g.name = Some("Object Mosaic".into());
+        if delete {
+            super::object::mark_replacement(d, &[id], &mut g);
+        }
         d.insert(par, idx + 1, g)?;
         if delete {
             d.remove(id)?;
@@ -1826,12 +1830,14 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         let mut clip = super::pathops::shape_node(d, outline, None);
         super::object::as_clipping_path(&mut clip)?;
         let pid = clip.id;
-        let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         let gid = d.alloc_id();
-        d.keep_template_sources(&[id], |d| {
-            d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-            d.insert(Some(gid), 0, clip)?;
-            d.move_node(id, Some(gid), usize::MAX)
+        // An image that was a clipping path is art in the group, which clips in its place.
+        d.wrap(&[id], |mut children| {
+            for child in children.iter_mut().filter(|child| child.is_clipping_path()) {
+                Arc::make_mut(child).set_clipping_path(false);
+            }
+            children.push(Arc::new(clip));
+            Node::new(gid, NodeKind::Group { children, clip: true })
         })?;
         sel.set([pid]);
         Ok((gid, pid))

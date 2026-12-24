@@ -319,8 +319,9 @@ impl<'a> CharacterOutlines<'a> {
             }
             _ => {
                 // Symbol and inline roots draw as placed. Ordinary children obey visibility.
-                let skip_clip = node.clips() && clipping_text(node).is_none();
-                for child in node.children().into_iter().flatten().skip(usize::from(skip_clip)).filter(|child| paints(child)) {
+                let skipped = node.clipping_path_index().filter(|_| clipping_text(node).is_none());
+                let members = node.children().into_iter().flatten().enumerate().filter(|(i, child)| skipped != Some(*i) && paints(child));
+                for (_, child) in members {
                     if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
                         return Ok(true);
                     }
@@ -432,8 +433,8 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize) -> Result<()> {
-        let skip = usize::from(node.clips());
-        for child in node.children_mut().into_iter().flatten().skip(skip) {
+        let clip = node.clipping_path_index();
+        for (_, child) in node.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
             self.replace(child, placed, depth)?;
         }
         Ok(())
@@ -645,11 +646,11 @@ impl<'a> CharacterOutlines<'a> {
             *node = Arc::new(separated);
             return Ok(());
         }
-        let skip = usize::from(node.clips());
+        let clip = node.clipping_path_index();
         if node.children().is_some()
             && let Some(children) = Arc::make_mut(node).children_mut()
         {
-            for child in children.iter_mut().skip(skip) {
+            for (_, child) in children.iter_mut().enumerate().filter(|(i, _)| clip != Some(*i)) {
                 outline(child)?;
             }
         }
@@ -705,8 +706,8 @@ impl<'a> CharacterOutlines<'a> {
 
 /// A clipping text's glyph region and painted artwork must be processed separately.
 fn clipping_text(node: &Node) -> Option<&Node> {
-    let first = node.children()?.first()?;
-    (node.clips() && first.visible && matches!(first.kind, NodeKind::Text(_))).then_some(first)
+    let clip = node.clipping_path()?;
+    (clip.visible && matches!(clip.kind, NodeKind::Text(_))).then_some(clip)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler

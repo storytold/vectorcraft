@@ -869,7 +869,7 @@ fn outlining_warped_clipping_type_in_perspective_clips_without_its_inline_graphi
             assert!(!matches!(c.kind, NodeKind::Text(_)), "{case}: outlined");
             assert!(!matches!(c.kind, NodeKind::SymbolInstance { .. }), "{case}: no instance of the graphic");
         });
-        let got = clip_outline(&out.children().unwrap()[0]).unwrap().0.bounding_box();
+        let got = clip_outline(out.clipping_path().unwrap()).unwrap().0.bounding_box();
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
         assert!(off.iter().all(|d| d.abs() < 0.01), "{case}: {got:?}, clipped to {want:?}");
         let drawn = path_points(&out);
@@ -1319,7 +1319,7 @@ fn outlining_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
     let want = clip_outline(&node(&s, clip)).unwrap().0.bounding_box();
     s.execute("select.set", &json!({"ids": [mask]})).unwrap();
     s.execute("type.createOutlines", &json!({})).unwrap();
-    let out = node(&s, NodeId(mask)).children().unwrap()[0].clone();
+    let out = node(&s, NodeId(mask)).clipping_path().unwrap().clone();
     assert!(out.is_clipping_path() && matches!(out.kind, NodeKind::Group { .. }), "the outlines clip");
     let got = clip_outline(&out).unwrap().0.bounding_box();
     let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];

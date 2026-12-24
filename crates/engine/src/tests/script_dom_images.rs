@@ -293,9 +293,9 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     assert_eq!(out, vec![json!(["GroupItem", true])]);
     let st = s.active().unwrap();
     let group = st.doc.layers[0].children().unwrap().last().unwrap();
-    // The clipping path, then the first artboard's two objects.
+    // The clipping path and the first artboard's two objects.
     assert_eq!(group.children().unwrap().len(), 3);
-    let frame = group.children().unwrap()[0].geometric_bounds().unwrap();
+    let frame = group.clipping_path().unwrap().geometric_bounds().unwrap();
     assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
     assert!(st.doc.swatch("Brand").is_some());
     assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));

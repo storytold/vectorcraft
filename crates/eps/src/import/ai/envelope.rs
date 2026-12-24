@@ -1316,8 +1316,8 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
 fn replaceable(doc: &Document, id: NodeId) -> bool {
     let Some((Some(parent), at, _)) = doc.position(id) else { return false };
     doc.node(parent).is_some_and(|p| match &p.kind {
-        NodeKind::Layer { .. } => !p.clips() || at > 0,
-        NodeKind::Group { .. } => (!p.clips() || at > 0) && !p.is_compound_shape() && p.extras().objects_on_path.is_none(),
+        NodeKind::Layer { .. } => p.clipping_path_index() != Some(at),
+        NodeKind::Group { .. } => p.clipping_path_index() != Some(at) && !p.is_compound_shape() && p.extras().objects_on_path.is_none(),
         _ => false,
     })
 }
@@ -1327,7 +1327,7 @@ fn replaceable(doc: &Document, id: NodeId) -> bool {
 fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
     let (mut inner, mut left) = (id, bounds);
     while let Some((Some(outer), at, _)) = doc.position(inner) {
-        let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
+        let clip = doc.node(outer).filter(|n| n.clipping_path_index() != Some(at)).and_then(|n| n.clipping_path()?.geometric_bounds());
         left = clip.map_or(left, |c| left.intersect(c));
         inner = outer;
     }

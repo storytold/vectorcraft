@@ -335,7 +335,7 @@ fn insert_look_turned(
         match (mode, inside) {
             (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => {
                 let group = draw_inside_group(d, target)?;
-                d.insert(Some(group), usize::MAX, n)?;
+                d.insert(Some(group), draw_inside_index(d, group), n)?;
                 into = Some((target, group));
             }
             (crate::DrawMode::Behind, _) => match behind_of.and_then(|b| d.position(b)) {
@@ -367,26 +367,34 @@ fn insert_look_turned(
 /// already is the clipping path of, else one made where `target` was, with `target` as its
 /// clipping path. `target` keeps its appearance, so its fills paint behind the art drawn inside it
 /// and its strokes over that art, unclipped ([`Node::clip_paint`], #8753). New art and pastes go
-/// on top of the group's children.
+/// in at [`draw_inside_index`].
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p)
-            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
+        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, .. } if pn.clipping_path().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
     let gid = d.alloc_id();
+    let mut group = Node::new(gid, NodeKind::Group { children: vec![], clip: true });
+    // The clipping path of a clipping layer goes on clipping it from inside the group.
+    super::object::mark_replacement(d, &[target], &mut group);
     d.keep_template_sources(&[target], |d| {
-        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+        d.insert(par, idx + 1, group)?;
         d.move_node(target, Some(gid), 0)
     })?;
-    // A compound path or type is the clipping path by being the group's first child; a path is
-    // marked as well, as Make Clipping Mask marks it.
-    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
-        *clipping = true;
+    if let Some(path) = d.node_mut(target) {
+        path.set_clipping_path(true);
     }
     Ok(gid)
+}
+
+/// Where art drawn or pasted inside clip group `group` goes among its members: on top of the art in
+/// it, right under a clipping path that is on top, so the clipping path stays there. A clipping
+/// path moved under some of the art stays where it is, and new art goes on top of everything.
+pub(crate) fn draw_inside_index(d: &vectorcraft_doc::Document, group: NodeId) -> usize {
+    let Some((children, clip)) = d.node(group).and_then(|g| Some((g.children()?, g.clipping_path_index()?))) else { return usize::MAX };
+    if children.iter().skip(clip + 1).all(|c| c.is_ruler_guide()) { clip } else { usize::MAX }
 }
 
 /// Draw Inside into the isolated object (#3705): isolation mode moves to the clip group the art

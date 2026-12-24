@@ -844,6 +844,18 @@ fn images_are_written_in_the_form_the_specification_shows() {
     assert!(rgb.iter().zip([247.0, 148.0, 29.0]).all(|(c, want)| (c * 255.0 - want).abs() < 0.1), "{rgb:?}");
 }
 
+/// A marked clipping path above the art it clips is written before that art, as one below it is.
+#[test]
+fn a_clipping_path_above_its_art_is_written_the_same() {
+    let below = images_below_a_square(true);
+    let mut above = below.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(children(&above.layers[0])[0].clipping_path_index(), Some(1));
+    let written = |doc: &Document| String::from_utf8(write(doc).bytes).unwrap();
+    assert!(written(&below).contains("\nh\nW\nn\n%AI5_File:\n"));
+    assert_eq!(written(&above), written(&below));
+}
+
 /// An image's samples are written as upper-case hex on `%` comment lines (§8.1, §8.4) of 60
 /// digits, the last line shorter, each line ending with a newline: no samples write no line, and
 /// samples that fill their last line exactly write no empty `%` line after it.

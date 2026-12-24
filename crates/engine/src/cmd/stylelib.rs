@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
 use super::clipboard::resources::same_but_ids;
 use super::menucmds::squash;
@@ -166,9 +166,16 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 }
 
 /// Is `ours` (a document tile's art) the library tile art `theirs` as [`bring_pattern`] adds it,
-/// detached from its drawing, whatever ids and type measurements each has?
+/// detached from its drawing, whatever ids and type measurements each has, and wherever each clip
+/// keeps its clipping path (a library file keeps it first)?
 fn same_tile_art(ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
-    let detached = |art: &[Arc<Node>]| copy_tile_art(&mut Document::new(1.0, 1.0), art);
+    let detached = |art: &[Arc<Node>]| {
+        let mut art = copy_tile_art(&mut Document::new(1.0, 1.0), art);
+        for root in &mut art {
+            Arc::make_mut(root).put_clipping_paths(ClippingPathAt::Top);
+        }
+        art
+    };
     ours == theirs || (ours.len() == theirs.len() && same_but_ids(&detached(ours), &detached(theirs)))
 }
 
@@ -416,7 +423,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Brushes, matches_plain_style, matching_pattern, styles_unread};
+    use super::{Brushes, matches_plain_style, matching_pattern, style_libs, styles_unread};
     use craft_geom::{Point, Rect};
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StyleLibrary, TextObject};
@@ -448,6 +455,33 @@ mod tests {
         lib.patterns[0].art = vec![text(30, "Bye", false)];
         assert!(matching_pattern(&d, &lib.patterns[0]).is_none());
         assert!(!matches_plain_style(&d, &lib, &Brushes::new(&d, &lib), &have, &wanted));
+    }
+
+    /// A library file keeps a tile's clipping path first, and the document keeps it on top: the
+    /// pattern read back is still the document's. One that another object clips is not.
+    #[test]
+    fn a_library_pattern_matches_the_documents_with_its_clipping_path_on_top() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Paint;
+
+        let square = |id, size| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let clip = |by: usize| {
+            let mut members = [square(1, 80.0), square(2, 40.0)];
+            members[by].set_clipping_path(true);
+            let mut clip = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+            clip.set_clips(true);
+            Arc::new(clip)
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![clip(1)]));
+        let paint = vectorcraft_doc::pattern::pattern_paint("Clipped");
+        d.graphic_styles.push(GraphicStyle::new("Clipped", Appearance::basic(paint, Paint::None, 0.0)));
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let lib = style_libs::read(&style_libs::write(&lib), "Mine").unwrap();
+        assert_eq!(lib.patterns[0].art[0].clipping_path_index(), Some(0), "first in the file");
+        assert_eq!(matching_pattern(&d, &lib.patterns[0]).map(|p| p.name.as_str()), Some("Clipped"));
+        d.patterns[0].art = vec![clip(0)];
+        assert!(matching_pattern(&d, &lib.patterns[0]).is_none(), "the other square clips");
     }
 
     #[test]

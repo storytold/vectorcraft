@@ -32,10 +32,8 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             }
         }
         for (par, mut group) in by_parent {
-            // In a clip group or a clipping layer the bottom child is the clipping path, and in a
-            // Shaper Group it is the group's original shapes: it stays there, and the art above it
-            // never goes below it (#3188).
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.clips() || n.extras().shaper.is_some()));
+            // Keep a Shaper group's source shapes at the bottom.
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.extras().shaper.is_some()));
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
@@ -153,8 +151,6 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if compound { "Compound Path" } else { "Group" };
     let gid = s.edit(label, |d, _| {
         let gid = d.alloc_id();
-        let clips = d.node(parent).is_some_and(Node::clips);
-        let index = if clips { index.max(1) } else { index };
         let node = if compound {
             Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
         } else {
@@ -189,19 +185,20 @@ const UNGROUP_KEEPS_LAYER_CLIPS: &str =
 const UNGROUP_KEEPS_BOTH_CLIPS: &str = "Ungroup leaves clipping masks whole: select a clip group and use Object › Clipping Mask › Release, \
      or use Make/Release Clipping Mask in the Layers panel on a clipping layer, to remove its mask";
 
+/// The clip group or clipping layer that `id` is the clipping path of.
+fn clip_of(d: &Document, id: NodeId) -> Option<&Node> {
+    d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clipping_path().is_some_and(|c| c.id == id))
+}
+
 /// Is `id` the clipping path of a clipping layer?
 fn is_layer_clipping_path(d: &Document, id: NodeId) -> bool {
-    d.position(id)
-        .is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Layer { .. }) && p.clips()))
+    clip_of(d, id).is_some_and(Node::is_layer)
 }
 
 /// Is `id` a group that Ungroup leaves whole when it keeps clipping masks: a clip group, or a group that is
 /// the clipping path of the clip group or clipping layer that holds it?
 fn is_mask_group(d: &Document, id: NodeId) -> bool {
-    d.node(id).is_some_and(|n| {
-        matches!(n.kind, NodeKind::Group { .. })
-            && (n.clips() || d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
-    })
+    d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }) && (n.clips() || clip_of(d, id).is_some()))
 }
 
 /// Is `id` a group that Ungroup takes apart (`clips`: clip groups and groups used as clipping paths too)?
@@ -266,6 +263,13 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
             {
                 bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
+            }
+            // The one object of a group used as a clipping path clips in its place.
+            if let [only] = out.as_slice()
+                && clip_of(d, *id).is_some()
+            {
+                let only = only.id;
+                d.clipping_replacements.push((*id, only));
             }
             ungrouped.push((*id, out));
         }
@@ -596,4 +600,71 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
     st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeId, Session, json};
+
+    fn clipped_art() -> (Session, NodeId, NodeId, NodeId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut rect =
+            |x| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        let art = rect(10);
+        let mask = rect(30);
+        let group = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap()["id"].as_u64().unwrap());
+        // Make puts the mask on top: start with it under the art.
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        (s, group, art, mask)
+    }
+
+    #[test]
+    fn new_group_honors_index_zero_with_a_marked_mask_first_or_on_top() {
+        for compound in [false, true] {
+            for on_top in [false, true] {
+                let (mut s, group, art, mask) = clipped_art();
+                if on_top {
+                    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+                    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+                }
+                let before = s.doc().unwrap().doc.node(group).unwrap();
+                assert_eq!(before.clipping_path().unwrap().id, mask);
+                assert!(before.clipping_path().unwrap().is_clipping_path());
+                assert_eq!(before.children().unwrap().last().unwrap().id == mask, on_top);
+                let selection = s.doc().unwrap().selection.objects.clone();
+                let made = NodeId(
+                    s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap(),
+                );
+                let st = s.doc().unwrap();
+                let parent = st.doc.node(group).unwrap();
+                let expected = if on_top { vec![made, art, mask] } else { vec![made, mask, art] };
+                assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), expected);
+                assert_eq!(parent.clipping_path().unwrap().id, mask);
+                assert_eq!(st.selection.objects, selection);
+            }
+        }
+    }
+
+    #[test]
+    fn new_group_under_an_unmarked_mask_marks_the_mask() {
+        for compound in [false, true] {
+            let (mut s, group, art, mask) = clipped_art();
+            // A clip built in code may have a mask that only its place identifies.
+            s.edit("Unmark the mask", |d, _| {
+                d.node_mut(mask).unwrap().set_clipping_path(false);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!s.doc().unwrap().doc.node(group).unwrap().clipping_path().unwrap().is_clipping_path());
+            let made =
+                NodeId(s.execute("object.newGroup", &json!({"parent": group.0, "index": 0, "compound": compound})).unwrap()["id"].as_u64().unwrap());
+            let st = s.doc().unwrap();
+            let parent = st.doc.node(group).unwrap();
+            assert_eq!(parent.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [made, mask, art]);
+            assert_eq!(parent.clipping_path().unwrap().id, mask);
+            assert!(parent.clipping_path().unwrap().is_clipping_path());
+        }
+    }
 }

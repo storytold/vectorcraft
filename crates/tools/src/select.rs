@@ -1662,7 +1662,7 @@ fn raster_coverage(
             && let Some(children) = n.children()
         {
             let clipped = !n.clips()
-                || children.first().and_then(|c| vectorcraft_effects::clip_outline(c)).is_some_and(|(bp, rule)| {
+                || n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).is_some_and(|(bp, rule)| {
                     let w = bp.winding(p);
                     match rule {
                         craft_geom::FillRule::NonZero => w != 0,
@@ -1842,7 +1842,7 @@ fn raster_margin_walk(
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
             use craft_geom::kurbo::Shape;
-            let clip = n.children().and_then(|c| c.first()).and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
             children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
         }
         for region in children {

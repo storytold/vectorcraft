@@ -1962,7 +1962,7 @@ fn mask_image_clips_it_to_its_outline_and_selects_the_clipping_path() {
     let (g, p) = (id_of(&r), NodeId(r["path"].as_u64().unwrap()));
     let group = node(&s, g);
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
-    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [p, img]);
+    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [img, p]);
     // The clipping path follows the rotated image's outline, so nothing is cut off yet.
     assert!(matches!(node(&s, p).kind, NodeKind::Path { clipping: true, .. }));
     let pb = bounds(&s, p);

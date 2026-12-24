@@ -2627,11 +2627,6 @@ struct Stack {
     art_rows_above: Vec<(Vec<u32>, usize)>,
 }
 
-/// Whether `n` is a group or layer that clips the art it holds with its first object.
-fn clips(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
-}
-
 /// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
 /// path, drawn after the art its group clips.
 #[derive(PartialEq)]
@@ -2687,21 +2682,26 @@ impl Stack {
                     let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
                     target.push((sp.path[..k].to_vec(), row));
                 }
-                if clips(n) && at > 0 {
+                let clip_at = n.clipping_path_index().and_then(|index| u32::try_from(index).ok());
+                if let Some(clip_at) = clip_at.filter(|&clip_at| clip_at != at) {
                     let mut path = sp.path[..k].to_vec();
-                    path.push(0);
+                    path.push(clip_at);
                     out.art_clip_strokes.push(path);
                 }
-                let clip_stroke = stroke && clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some());
+                let picked_clip = clip_at == Some(at);
+                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
+                    if j32 == at {
+                        continue;
+                    }
                     let mut path = sp.path[..k].to_vec();
                     path.push(j32);
-                    match j32.cmp(&at) {
-                        std::cmp::Ordering::Less => out.art_below.push(path),
-                        std::cmp::Ordering::Greater if clip_stroke => out.art_below.push(path),
-                        std::cmp::Ordering::Greater => out.art_above.push(path),
-                        std::cmp::Ordering::Equal => {}
+                    let below = if picked_clip { clip_stroke } else { clip_at == Some(j32) || j32 < at };
+                    if below {
+                        out.art_below.push(path);
+                    } else {
+                        out.art_above.push(path);
                     }
                 }
                 let Some(c) = usize::try_from(at).ok().and_then(|i| children.get(i)) else { break };
@@ -2732,19 +2732,18 @@ impl Stack {
                         out.push((n.id, *seen + usize::from(i > row.index), Drawing::Row(i)));
                     }
                     if let Some(children) = n.children() {
-                        let contents = if let Some((path, rest)) = children.split_first().filter(|_| clips(n)) {
+                        let path = n.clipping_path();
+                        if let Some(path) = path {
                             // A clipping path paints its fill before all layer rows and its stroke after them.
                             out.push((path.id, *seen, Drawing::Object));
                             if path.clip_paint().stroke.is_some() {
                                 out.push((path.id, *seen + 1, Drawing::ClipStroke));
                             }
-                            rest
-                        } else {
-                            children.as_slice()
-                        };
+                        }
                         // Contents is rendered before the row at its insertion index.
                         let before = *seen + usize::from(n.appearance.contents_at() > row.index);
-                        out.extend(contents.iter().map(|child| (child.id, before, Drawing::Object)));
+                        let contents = children.iter().filter(|c| path.is_none_or(|p| p.id != c.id));
+                        out.extend(contents.map(|child| (child.id, before, Drawing::Object)));
                     }
                 }
                 *seen += 1;
@@ -2753,22 +2752,29 @@ impl Stack {
                     for row in 0..n.appearance.contents_at() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if stroke
-                        && clips(n)
-                        && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
+                    if let Some(mask) = n.clipping_path()
+                        && let Some(index) = n.clipping_path_index()
                     {
+                        let clip = std::slice::from_ref(mask);
+                        let (before, after) = (children.get(..index).unwrap_or_default(), children.get(index + 1..).unwrap_or_default());
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        Self::walk(&children[1..], targets, around, stroke, layer_row, seen, out);
-                        Self::walk(&children[..1], targets, around, stroke, layer_row, seen, out);
+                        let measured_stroke =
+                            stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.clip_paint().stroke.is_some();
+                        if !measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
+                        Self::walk(before, targets, around, stroke, layer_row, seen, out);
+                        Self::walk(after, targets, around, stroke, layer_row, seen, out);
+                        if measured_stroke {
+                            Self::walk(clip, targets, around, stroke, layer_row, seen, out);
+                        }
                     } else {
                         Self::walk(children, targets, around, stroke, layer_row, seen, out);
                     }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if clips(n)
-                        && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
-                    {
+                    if let Some(path) = n.clipping_path().filter(|c| !targets.contains(&c.id)) {
                         out.push((path.id, *seen, Drawing::ClipStroke));
                     }
                 }

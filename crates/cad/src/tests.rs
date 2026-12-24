@@ -2379,6 +2379,27 @@ fn review10_clip_frame_background_matches_separate_art() {
     }
 }
 
+/// A marked clipping path above the art it clips exports its fill below that art and its stroke
+/// over it, as one below the art does.
+#[test]
+fn a_clipping_path_above_its_art_exports_the_same() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let mut above = doc_with(|d| {
+        let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(red, blue, 2.0));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        vec![group]
+    });
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let mut below = above.clone();
+    below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    let of = |d: &Document| entities(&export(d, &opts(d)).unwrap());
+    assert!(!of(&below).is_empty());
+    assert_eq!(of(&above), of(&below));
+}
+
 /// Editable ordinary area text exports its frame once, including when the characters are empty.
 #[test]
 fn review11_editable_text_keeps_frame() {

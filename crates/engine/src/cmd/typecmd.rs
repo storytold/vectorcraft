@@ -890,8 +890,8 @@ fn validate_live_clip_plane_outlines(d: &Document, live: NodeId) -> Result<()> {
 fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
     match &n.kind {
         NodeKind::Text(_) => out.push(n.id),
-        NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
+        NodeKind::Group { clip: true, .. } => {
+            if let Some(c) = n.clipping_path() {
                 region_texts(c, out);
             }
         }
@@ -1312,6 +1312,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     clip.appearance.effects = effects;
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = clip;
                 }
+                // Type in a clip built without marks has none for its region to take.
+                d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))?.set_clipping_path(true);
                 for id in parts.painted.iter().map(|p| p.id).chain([parts.id]).rev() {
                     if selected.contains(&tid) {
                         selected.insert(id);

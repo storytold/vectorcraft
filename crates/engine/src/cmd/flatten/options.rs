@@ -556,12 +556,12 @@ impl<'a> Painters<'a> {
         let mut drawn_elsewhere = false;
         match &n.kind {
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-                // The members after a clipping path paint only inside its bounds, unless the
+                // The members a clipping path clips paint only inside its bounds, unless the
                 // group's or layer's own effects draw them elsewhere. The clipping path itself is
                 // added with the clip around the group.
                 let own_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-                let clips = n.clips() && !own_effects;
-                let inner = match n.children().and_then(|c| c.first()).filter(|_| clips) {
+                let clip_at = n.clipping_path_index().filter(|_| !own_effects);
+                let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
                         let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
                         // A clipping path without an outline shows nothing.
@@ -574,7 +574,7 @@ impl<'a> Painters<'a> {
                     None => clip,
                 };
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    self.add(c, transparent, if clips && i == 0 { clip } else { inner });
+                    self.add(c, transparent, if clip_at == Some(i) { clip } else { inner });
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {}

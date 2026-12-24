@@ -406,6 +406,29 @@ fn live_type_selected_between_loose_glyphs_still_ends_the_line() {
     assert_eq!(r["texts"], json!(["A", "B"]), "the selected live type between them ends the line: {r}");
 }
 
+/// Type made of a clipping path and a glyph it clips is art: the clip is released, and the glyph
+/// left in it still shows.
+#[test]
+fn type_made_of_a_clipping_path_and_clipped_glyphs_releases_the_clip() {
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "beb", "size": 40}));
+    let glyphs = children_of(&s, g);
+    s.edit("Clip by the e", |d, _| {
+        d.node_mut(NodeId(glyphs[1])).unwrap().set_clipping_path(true);
+        d.node_mut(NodeId(g)).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(g)).unwrap().clipping_path().map(|c| c.id.0), Some(glyphs[1]));
+    s.execute("select.set", &json!({"ids": [glyphs[1], glyphs[2]]})).unwrap();
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["eb"]), "{r}");
+    let text = r["ids"][0].as_u64().unwrap();
+    assert_eq!(children_of(&s, g), [glyphs[0], text]);
+    let d = &s.doc().unwrap().doc;
+    assert!(!d.node(NodeId(g)).unwrap().clips() && !d.node(NodeId(text)).unwrap().is_clipping_path());
+}
+
 #[test]
 fn glyphs_selected_inside_groups_join_only_their_siblings() {
     let mut s = session();

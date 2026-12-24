@@ -271,19 +271,19 @@ fn paints(n: &Node) -> bool {
 /// of one around it) can take in the shapes of members at opacity 0, which stay then.
 fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
     let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
-    let clips = n.clips();
+    let clip_at = n.clipping_path_index();
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
+    // One that paints nothing in the file still clips.
+    if let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
     let mut at = 0;
     children.retain(|c| {
-        // The clipping path always stays first.
-        let clipping = clips && at == 0;
+        // The clipping path always stays.
+        let clipping = clip_at == Some(at);
         at += 1;
         clipping || ((shaping || paints(c)) && (c.visible || !omit))
     });
-    // One that paints nothing in the file still clips.
-    if let Some(clip) = children.first_mut().filter(|c| clips && (!c.visible && omit || !paints(c))) {
-        super::export::keep_clip_outline(Arc::make_mut(clip));
-    }
     for c in children {
         drop_unwritten(Arc::make_mut(c), omit, shaping);
     }
@@ -483,15 +483,26 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
 }
 
 /// `n` without the nodes after the `last`th in paint order (`i` counts them, as
-/// [`Document::walk`] does); `None` when `n` itself comes after it.
+/// [`Document::walk`] does); `None` when `n` itself comes after it. A clip group or clipping layer
+/// keeps its clipping path wherever it is among its members (on top, as Make Clipping Mask leaves
+/// it): it clips what is kept, and its fill is painted under it.
 fn up_to(n: &Node, last: usize, i: &mut usize) -> Option<Node> {
     if *i > last {
         return None;
     }
     *i += 1;
     let mut n = n.clone();
+    let clip = n.clipping_path_index();
     if let Some(ch) = n.children_mut() {
-        let kept: Vec<Arc<Node>> = ch.iter().filter_map(|c| up_to(c, last, i)).map(Arc::new).collect();
+        let kept: Vec<Arc<Node>> = ch
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| match up_to(c, last, i) {
+                Some(c) => Some(Arc::new(c)),
+                None if Some(k) == clip => Some(c.clone()),
+                None => None,
+            })
+            .collect();
         *ch = kept;
     }
     Some(n)

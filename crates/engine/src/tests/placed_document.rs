@@ -2231,8 +2231,7 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     let child = read(&p, &full.images[&p.key].bytes).unwrap();
     fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [path, image] = children.as_slice()
-            && matches!(image.kind, NodeKind::Image(_))
+            && let (Some(path), Some(image)) = (n.clipping_path(), children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))))
         {
             return Some((path.geometric_bounds()?, image.geometric_bounds()?));
         }
@@ -6120,6 +6119,8 @@ fn flattening_a_clipping_layer_keeps_its_hidden_objects_and_guides() {
             let holders = d.ancestry(id).unwrap();
             assert!(holders.iter().any(|a| d.node(*a).unwrap().clips()), "a path made into a guide stays clipped");
         }
+        let kept = d.node(d.parent_of(hidden[2]).unwrap()).unwrap();
+        assert_eq!(kept.clipping_path_index(), Some(kept.children().unwrap().len() - 1), "the clipping path lies on top");
         for (x, y) in [(200, 95), (200, 150), (20, 20)] {
             assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
         }
@@ -6776,6 +6777,40 @@ fn flattening_a_nested_clipping_layer_keeps_its_art_out_of_the_sublayer_above() 
         assert_eq!(d.node(id).unwrap().children().unwrap().len(), 1, "each sublayer keeps flat art of its own");
     }
     assert_eq!(d.parent_of(below_id), Some(lower), "the art below keeps its layer");
+}
+
+/// A clipping layer in another one is flattened with it when both clipping paths, on top of what they
+/// clip, paint something see-through.
+#[test]
+fn flattening_a_clipping_layer_takes_in_the_clipping_layer_below_its_clipping_path() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let see_through_clip = |d: &mut Document, rect| {
+        let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::None, red, 20.0));
+        clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        clip.set_clipping_path(true);
+        Arc::new(clip)
+    };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    let mut inner = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(art), see_through_clip(d, Rect::new(150.0, 130.0, 250.0, 170.0))];
+    inner.set_clips(true);
+    let outer_clip = see_through_clip(d, Rect::new(100.0, 100.0, 300.0, 200.0));
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(inner), outer_clip];
+    l.set_clips(true);
+    let preview = s.execute("flattener.preview", &json!({"ids": [layer.0]})).unwrap();
+    assert_eq!(preview["counts"]["transparentObjects"], 1, "the inner layer counts with the outer one: {preview}");
+    let before = picture(&s);
+    s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    let after = picture(&s);
+    for (x, y) in [(200, 95), (200, 125), (200, 150), (20, 20)] {
+        assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+    }
+    assert!(!s.doc().unwrap().doc.node(layer).unwrap().clips(), "the outer clipping layer was flattened");
 }
 
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being

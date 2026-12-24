@@ -998,7 +998,8 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
     }
-    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
+    let mut art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
+    art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     let mut out = n.clone();
     out.kind = art.kind;
     if d.node(id).is_none() {

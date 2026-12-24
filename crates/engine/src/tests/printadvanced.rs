@@ -1628,7 +1628,7 @@ fn simulated_character_outlines_clip_warped_text_to_glyphs() {
         let envelope = print_envelope(&mut doc, vec![Arc::new(group), Arc::new(companion), anchor.clone()], 55.0);
         let reference = print_envelope(&mut doc, vec![Arc::new(clip(NodeId(0), glyphs)), anchor], 55.0);
         let expected = vectorcraft_doc::live::expand_deep(&reference, None);
-        let region = |group: &Node| effects::clip_outline(&group.children().unwrap()[0]).unwrap().0;
+        let region = |group: &Node| effects::clip_outline(group.clipping_path().unwrap()).unwrap().0;
         define(&mut doc, "Artwork", envelope);
         let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
         placed.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
@@ -1638,7 +1638,7 @@ fn simulated_character_outlines_clip_warped_text_to_glyphs() {
         outline_simulated_characters("file.print", &mut doc, 100).unwrap();
         let clip = named(&doc.layers[0], "Warped clip").unwrap();
         assert!(clip.clips());
-        assert!(named(&clip.children().unwrap()[0], "Inline chip").is_none(), "the clipping path must exclude the inline placement");
+        assert!(named(clip.clipping_path().unwrap(), "Inline chip").is_none(), "the clipping path must exclude the inline placement");
         assert!(region(clip) == region(&expected.children().unwrap()[0]), "the warp clips to the glyphs alone (grouped mask: {grouped})");
         assert!(named(&doc.layers[0], "Inline chip").is_some(), "painted text still places inline graphics");
     }

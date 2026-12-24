@@ -144,7 +144,7 @@ fn clipping_mask_quick_action_needs_a_valid_front_object() {
     let clipped = app.run(mask, json!({})).unwrap();
     let st = app.session.active().unwrap();
     let group = st.doc.node(vectorcraft_doc::NodeId(clipped["id"].as_u64().unwrap())).unwrap();
-    assert_eq!(group.children().unwrap()[0].id.0, back.as_u64().unwrap());
+    assert_eq!(group.clipping_path().unwrap().id.0, back.as_u64().unwrap());
 }
 
 /// A front group can mask art only if it contains eligible art and another selected root is outside it.
@@ -164,7 +164,7 @@ fn clipping_mask_quick_action_checks_group_members_and_selected_roots() {
     let result = app.run(mask, json!({})).unwrap();
     let st = app.session.active().unwrap();
     let clip = st.doc.node(vectorcraft_doc::NodeId(result["id"].as_u64().unwrap())).unwrap();
-    assert!(clip.children().unwrap()[0].extras().clip_intersect);
+    assert!(clip.clipping_path().unwrap().extras().clip_intersect);
 
     let outside = rect(&mut app, 80.0);
     app.run(SEND_TO_BACK, json!({"ids": [outside]})).unwrap();

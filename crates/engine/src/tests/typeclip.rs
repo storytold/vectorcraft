@@ -117,7 +117,8 @@ fn type_clip(change: Change, area: bool, holder: Option<&str>, perspective: bool
         if let Some(live) = live {
             let mut n = d.remove(live)?;
             Arc::make_mut(&mut n).set_clipping_path(true);
-            d.node_mut(mask).unwrap().children_mut().unwrap()[0] = n;
+            d.clipping_replacements.push((clip, live));
+            *d.node_mut(mask).unwrap().children_mut().unwrap().last_mut().unwrap() = n;
         }
         let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) else { panic!("type") };
         change(t);
@@ -128,16 +129,29 @@ fn type_clip(change: Change, area: bool, holder: Option<&str>, perspective: bool
     (s, mask)
 }
 
+/// The clipping path of clip group `mask`.
+fn clip_of(d: &Document, mask: NodeId) -> Arc<Node> {
+    d.node(mask).unwrap().clipping_path().unwrap().clone()
+}
+
+/// The one object clip group `mask` clips.
+fn art_of(d: &Document, mask: NodeId) -> NodeId {
+    let (_, mut clipped) = vectorcraft_doc::split_clipping_path(d.node(mask).unwrap().children().unwrap()).unwrap();
+    clipped.next().unwrap().id
+}
+
 /// The clip group `mask` of `d` as a clipping layer, its art in a sublayer and a ruler guide above
 /// it: the guide's id.
 pub(crate) fn as_clipping_layer(d: &mut Document, mask: NodeId) -> NodeId {
     let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 10.0, angle: 0.0, artboard: None });
     let id = guide.id;
-    let members = d.node(mask).unwrap().children().unwrap().to_vec();
+    let clip = clip_of(d, mask);
+    let mut members = d.node(mask).unwrap().children().unwrap().to_vec();
+    members.retain(|n| n.id != clip.id);
     let mut sublayer = Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(1));
-    *sublayer.children_mut().unwrap() = members[1..].to_vec();
+    *sublayer.children_mut().unwrap() = members;
     let layer = Arc::make_mut(&mut d.layers[0]);
-    *layer.children_mut().unwrap() = vec![members[0].clone(), Arc::new(sublayer), Arc::new(guide)];
+    *layer.children_mut().unwrap() = vec![Arc::new(sublayer), clip, Arc::new(guide)];
     layer.set_clips(true);
     id
 }
@@ -234,13 +248,14 @@ fn flattening_type_that_clips_a_painted_group_keeps_the_groups_paint_inside_the_
 fn flattening_type_in_a_live_object_that_clips_gives_the_region() {
     let _fonts = adding_fonts();
     for TypeClip { name, session: mut s, mask } in type_clips().into_iter().filter(|c| c.name.contains("repeat")) {
-        let children = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap().clone();
+        let before = &s.doc().unwrap().doc;
+        let (clip, art) = (clip_of(before, mask), art_of(before, mask).0);
         let mut text = None;
-        children[0].walk(&mut |n| text = text.or(matches!(n.kind, NodeKind::Text(_)).then_some(n.id.0)));
-        let r = s.execute("object.flattenTransparency", &json!({"ids": [text, children[1].id.0], "textToOutlines": true})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let region = doc.node(mask).unwrap().children().unwrap()[0].id.0;
-        assert_eq!(r["ids"], json!([region, children[1].id.0]), "{name}");
+        clip.walk(&mut |n| text = text.or(matches!(n.kind, NodeKind::Text(_)).then_some(n.id.0)));
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [text, art], "textToOutlines": true})).unwrap();
+        let region = clip_of(&s.doc().unwrap().doc, mask).id.0;
+        let ids: std::collections::HashSet<u64> = r["ids"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+        assert_eq!(ids, [region, art].into(), "{name}");
     }
 }
 
@@ -267,8 +282,8 @@ fn flattening_type_inside_a_clip_group_that_clips_keeps_its_paint() {
         })
         .unwrap();
     s.execute("object.flattenTransparency", &json!({"ids": [outer.0], "textToOutlines": true})).unwrap();
-    let n = s.doc().unwrap().doc.node(NodeId(inner)).unwrap().clone();
-    let letters = &n.children().unwrap()[1];
+    let doc = &s.doc().unwrap().doc;
+    let letters = doc.node(art_of(doc, NodeId(inner))).unwrap();
     let mut painted = false;
     letters.walk(&mut |c| painted |= c.path_data().is_some() && c.appearance.items.iter().any(|i| i.is_fill()));
     assert!(outlined(letters) && painted, "{letters:#?}");
@@ -577,7 +592,8 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     s.edit("Show the repeat, hide the art", |d, _| {
         let mask = d.node_mut(mask).unwrap();
         mask.visible = true;
-        Arc::make_mut(&mut mask.children_mut().unwrap()[1]).visible = false;
+        let clip_at = mask.clipping_path_index().unwrap();
+        Arc::make_mut(&mut mask.children_mut().unwrap()[1 - clip_at]).visible = false;
         Ok(())
     })
     .unwrap();
@@ -624,7 +640,8 @@ fn flattening_type_in_a_clipping_repeat_of_unpainted_art_keeps_it_past_the_objec
             d.node_mut(layer).unwrap().knockout = if knockout { Knockout::On } else { Knockout::Neutral };
             let mask = d.node_mut(mask).unwrap();
             mask.opacity = art;
-            Arc::make_mut(&mut mask.children_mut().unwrap()[0]).opacity = repeat;
+            let clip_at = mask.clipping_path_index().unwrap();
+            Arc::make_mut(&mut mask.children_mut().unwrap()[clip_at]).opacity = repeat;
             Ok(())
         })
         .unwrap();
@@ -839,7 +856,7 @@ fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
 fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {
     let _fonts = adding_fonts();
     let (mut s, mask) = type_clip(bars, false, Some("group"), false);
-    let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    let group = clip_of(&s.doc().unwrap().doc, mask).id;
     s.edit("Clip by union", |d, _| {
         d.node_mut(group).unwrap().extras_mut().clip_intersect = false;
         Ok(())
@@ -862,7 +879,7 @@ fn creating_outlines_of_type_in_a_group_with_geometry_effects_keeps_its_region()
     let clips =
         |c: &TypeClip| matches!(c.name.as_str(), "bars, in Some(\"group\"), perspective false" | "painted, in Some(\"group\"), perspective false");
     for TypeClip { name, session: mut s, mask } in type_clips().into_iter().filter(clips) {
-        let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+        let group = clip_of(&s.doc().unwrap().doc, mask).id;
         s.edit("Clip by union", |d, _| {
             d.node_mut(group).unwrap().extras_mut().clip_intersect = false;
             Ok(())
@@ -885,7 +902,7 @@ fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its
     let _fonts = adding_fonts();
     for nested in [false, true] {
         let (mut s, mask) = type_clip(bars, false, Some("group"), false);
-        let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+        let group = clip_of(&s.doc().unwrap().doc, mask).id;
         s.edit("Clip by overlap", |d, _| {
             let path = craft_geom::shapes::rectangle(Rect::new(400.0, 250.0, 700.0, 500.0));
             let rect = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -904,7 +921,9 @@ fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its
         if nested {
             s.edit("Nest overlap group", |d, _| {
                 let outer = d.alloc_id();
-                let clip = &mut d.node_mut(mask).unwrap().children_mut().unwrap()[0];
+                let holder = d.node_mut(mask).unwrap();
+                let clip_at = holder.clipping_path_index().unwrap();
+                let clip = &mut holder.children_mut().unwrap()[clip_at];
                 Arc::make_mut(clip).set_clipping_path(false);
                 let mut n = Node::group(outer, vec![clip.clone()]);
                 n.set_clipping_path(true);
@@ -967,11 +986,11 @@ fn creating_outlines_of_type_in_a_repeat_that_clips_selects_its_region() {
     let _fonts = adding_fonts();
     let TypeClip { session: mut s, mask, .. } = type_clips().into_iter().find(|c| c.name.contains("repeat")).unwrap();
     let doc = Document::clone(&s.doc().unwrap().doc);
-    let art = doc.node(mask).unwrap().children().unwrap()[1].id;
+    let art = art_of(&doc, mask);
     s.execute("select.set", &json!({"ids": [the_type(&doc).0, art.0]})).unwrap();
     let r = s.execute("type.createOutlines", &json!({})).unwrap();
     let st = s.doc().unwrap();
-    let region = st.doc.node(mask).unwrap().children().unwrap()[0].id;
+    let region = clip_of(&st.doc, mask).id;
     assert_eq!(r["ids"], json!([region.0]));
     let (mut selected, mut want) = (st.selection.objects.clone(), [region, art]);
     selected.sort();
@@ -994,7 +1013,7 @@ fn creating_outlines_of_a_threaded_frame_that_clips_leaves_the_thread() {
     s.execute("text.thread.create", &json!({})).unwrap();
     let art = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 160, "height": 80})).unwrap());
     let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [a, art]})).unwrap()));
-    let clip = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    let clip = clip_of(&s.doc().unwrap().doc, mask).id;
     s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [clip.0]})).unwrap();
     let text = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind {
         NodeKind::Text(t) => t.plain_text(),
@@ -1024,7 +1043,7 @@ fn creating_outlines_of_a_continued_paragraph_that_clips_keeps_its_layout() {
     s.execute("text.thread.create", &json!({})).unwrap();
     s.execute("text.setFormat", &json!({"ids": [a, b], "firstLineIndent": 40})).unwrap();
     let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [art, b]})).unwrap()));
-    let clip = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    let clip = clip_of(&s.doc().unwrap().doc, mask).id;
     assert_eq!(clip, NodeId(b));
     s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [clip.0]})).unwrap();
     let NodeKind::Text(t) = &s.doc().unwrap().doc.node(clip).unwrap().kind else { panic!("the second frame") };
@@ -1069,7 +1088,7 @@ fn creating_outlines_of_painted_type_in_a_group_that_clips_gives_unpainted_lette
     let before = picture(&s.doc().unwrap().doc);
     create_outlines(&mut s, mask, &name);
     let doc = &s.doc().unwrap().doc;
-    let clip = doc.node(mask).unwrap().children().unwrap()[0].clone();
+    let clip = clip_of(doc, mask);
     assert!(clip.is_clipping_path(), "{name}");
     let mut paths = 0;
     clip.walk(&mut |n| {
@@ -1130,7 +1149,7 @@ fn creating_outlines_of_clipping_type_without_letters_keeps_the_art_hidden() {
             })
             .unwrap();
         }
-        let art = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[1].id;
+        let art = art_of(&s.doc().unwrap().doc, mask);
         let before = picture(&s.doc().unwrap().doc);
         create_outlines(&mut s, mask, &name);
         let doc = &s.doc().unwrap().doc;
@@ -1145,7 +1164,7 @@ fn flattening_type_that_clips_keeps_the_clipped_art_and_undoes_in_one_step() {
     let _fonts = adding_fonts();
     for TypeClip { name, session: mut s, mask, .. } in type_clips() {
         let before = Document::clone(&s.doc().unwrap().doc);
-        let art = before.node(mask).unwrap().children().unwrap()[1].id;
+        let art = art_of(&before, mask);
         s.execute("object.flattenTransparency", &json!({"ids": [mask.0], "textToOutlines": true})).unwrap();
         assert!(s.doc().unwrap().doc.node(art).is_some(), "{name}: the rectangle stays");
         s.execute("edit.undo", &json!({})).unwrap();

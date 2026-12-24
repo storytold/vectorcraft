@@ -1052,6 +1052,29 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
 }
 
+/// A symbol instance whose override paints the clipping path of its symbol's art holds art, wherever
+/// the path lies among its clip's members; one whose override paints another member doesn't by that.
+#[test]
+fn an_instance_that_paints_its_symbols_clipping_path_holds_art() {
+    use vectorcraft_color::{Color, Paint};
+
+    for mask_at in [0, 1] {
+        let mut mask = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        mask.set_clipping_path(true);
+        let mut children = vec![Arc::new(Node::group(NodeId(12), vec![]))];
+        children.insert(mask_at, Arc::new(mask));
+        let art = Node::new(NodeId(10), NodeKind::Group { children, clip: true });
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(art), dynamic: true });
+        for painted in [0, 1] {
+            let mut inst = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+            let fill = Some(Paint::solid(Color::BLACK));
+            inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![painted as u32], fill, ..Default::default() }];
+            assert_eq!(d.symbol_boxes().holds_art(&inst, &mut Default::default()), painted == mask_at, "{mask_at} {painted}");
+        }
+    }
+}
+
 /// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
 /// visible fill, stroke or effect; it keeps its place. Without one, the document is borrowed.
 #[test]

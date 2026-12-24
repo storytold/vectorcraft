@@ -1369,7 +1369,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             // A clipping group measures as the objects in its clipping path that clip. Hidden members
             // of other layers count, since visual bounds measure them.
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+                if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
             {
                 turned_grid_excess(&clip_objects_of(children), placing, count)
             }
@@ -1400,7 +1400,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
 /// The objects that a clip group or clipping layer with these `children` is measured by
 /// ([`Node::clip_objects`]).
 fn clip_objects_of(children: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    children.first().into_iter().flat_map(|c| c.clip_objects()).cloned().collect()
+    crate::split_clipping_path(children).into_iter().flat_map(|(c, _)| c.clip_objects()).cloned().collect()
 }
 
 /// How far the copy of `nodes` at each of `transforms` can draw past its placed box, across and down
@@ -1525,7 +1525,7 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
         }
         // A clipping group measures as the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             clamped_grid_reach(&clip_objects_of(children), least, most, count, memo)
         }
@@ -1837,10 +1837,10 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             })
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
-            let clip = children.first()?.clip_objects();
+            let clip = crate::split_clipping_path(children)?.0.clip_objects();
             clip.into_iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
@@ -2598,9 +2598,7 @@ impl RepeatSpec {
                     zero_ids(&mut clip);
                 }
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
-                if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                    *clipping = true;
-                }
+                clip.set_clipping_path(true);
                 let children = std::iter::once(clip).chain(copies).map(Arc::new).collect();
                 vec![Node::new(NodeId(0), NodeKind::Group { children, clip: true })]
             }

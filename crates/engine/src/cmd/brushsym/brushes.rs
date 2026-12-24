@@ -3,6 +3,7 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
+use vectorcraft_doc::ClippingPathAt;
 
 // ---------- brushes ----------
 
@@ -55,10 +56,11 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
+/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]), with
+/// each clipping path first, as a brush keeps its art ([`brush::store`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
     let art = selection_art(s, p, "brush.selectionArt")?;
-    Ok(json!({ "art": art.map(|n| serde_json::to_value(&n).unwrap_or_default()) }))
+    Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
 /// The stroke paint a brush gives paths without one: the current stroke colour, else black.
@@ -315,7 +317,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
-        v[k] = serde_json::to_value(&art).unwrap_or_default();
+        v[k] = brush::art_json(art);
     }
     lib.push(parse_brush(C, v)?);
     save_library(s, "New Brush", lib, &[])?;
@@ -559,7 +561,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     let pattern = s.doc()?.doc.pattern(choice).ok_or_else(|| bad(C, format!("no pattern named `{choice}`")))?;
                     let copy = Node::new(NodeId(0), NodeKind::Group { children: pattern.art.clone(), clip: false });
-                    v[art] = serde_json::to_value(copy).unwrap_or_default();
+                    v[art] = brush::art_json(copy);
                     v[frame.as_str()] = serde_json::to_value(pattern.tile).unwrap_or_default();
                     v[swatch.as_str()] = json!(choice);
                     if art.ends_with("corner") {
@@ -877,6 +879,8 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let b = brush::find(d, &name).ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
     let symbols = d.symbol_boxes();
     let mut art = placed_art(&b, &symbols).ok_or_else(|| bad(C, no_art(&name)))?;
+    // Art in the document: each clip's clipping path on top, marked.
+    art.put_clipping_paths(ClippingPathAt::Top);
     if let Some(r) = art.geometric_bounds_with(&symbols) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
@@ -1142,8 +1146,9 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(n) = d.node(*id).cloned() else { continue };
             let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
             let Some(g) = expanded else { continue };
-            let g = d.reid(&g);
+            let mut g = d.reid(&g);
             let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+            crate::cmd::object::mark_replacement(d, &[*id], &mut g);
             let gid = g.id;
             d.remove(*id)?;
             d.insert(par, idx, g)?;

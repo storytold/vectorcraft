@@ -1352,17 +1352,18 @@ impl<'a> FineImages<'a> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        let (clip, children) = match children.split_first() {
+        let clip_index = n.clipping_path_index();
+        let clip = match clip_index.and_then(|i| children.get(i)) {
             // Only what lies inside the clipping path shows. Effects can move or grow the region
             // it clips to: then everything inside counts.
-            Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+            Some(path) => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
                 Some(b) if !rects_overlap(to.transform_rect_bbox(b), clip) => return,
-                Some(b) => (to.transform_rect_bbox(b).intersect(clip), rest),
-                None => (clip, rest),
+                Some(b) => to.transform_rect_bbox(b).intersect(clip),
+                None => clip,
             },
-            _ => (clip, &children[..]),
+            None => clip,
         };
-        for c in children {
+        for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_index) {
             self.visit(c, view, place, clip, depth + 1, found);
         }
     }
@@ -1442,19 +1443,20 @@ impl<'a> FineImages<'a> {
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                let (art_clip, children) = match children.split_first() {
+                let clip_index = n.clipping_path_index();
+                let art_clip = match clip_index.and_then(|i| children.get(i)) {
                     // As in `visit`: only what lies inside the clipping path shows.
-                    Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                    Some(path) => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
                         Some(p) => match art_clip {
                             Some(c) if !rects_overlap(p, c) => return,
-                            Some(c) => (Some(p.intersect(c)), rest),
-                            None => (Some(p), rest),
+                            Some(c) => Some(p.intersect(c)),
+                            None => Some(p),
                         },
-                        None => (art_clip, rest),
+                        None => art_clip,
                     },
-                    _ => (art_clip, &children[..]),
+                    None => art_clip,
                 };
-                for c in children {
+                for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_index) {
                     self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
                 }
             }
