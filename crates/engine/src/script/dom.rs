@@ -77,6 +77,10 @@
 //!   so it is refused too. Its `name` and `note`
 //!   still change. An object that is hidden or locked itself, or is in a hidden or locked group,
 //!   takes them.
+//! - `sliced` is whether the object is an object slice, as Object › Slice › Make makes it, and an
+//!   object inside a group or a compound path can be one. Changing it on an object that is hidden or
+//!   locked, itself or by a layer or group it is in, or is on a locked artboard throws `Cannot edit`;
+//!   the value the object has changes nothing.
 //! - `name` and `note` take a number or a Boolean as the text `String(value)` gives.
 //! - A compound path whose last path `move` or `remove()` takes out stays, empty.
 //! - An object with nothing in it, such as an empty group or a compound path whose paths moved out,
@@ -507,8 +511,7 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point, text range or `GroupItems` collection
-/// `this` is still there.
+/// the check that a document, layer, page item, path point or text range `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -532,9 +535,6 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             }
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
-            }
-            "GroupItems" => {
-                layers::check_groups(&h, arg(&a, 0))?;
             }
             _ => {}
         }
@@ -2756,6 +2756,39 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
+/// Whether the object or layer `n` is an object slice.
+fn is_sliced(n: &crate::doc::Node) -> bool {
+    n.extras().slice.is_some()
+}
+
+/// The command and its params that make the object or layer `id` an object slice (`on`) or release
+/// its slice.
+fn slice_command(id: NodeId, on: bool) -> (&'static str, Value) {
+    if on { ("object.slice.make", json!({"ids": [id.0]})) } else { ("object.slice.delete", json!({"slices": [id.0]})) }
+}
+
+fn item_sliced(h: &Host, a: &[Data]) -> Answer {
+    read_item(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
+}
+
+/// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
+/// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
+/// refused.
+fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
+    let on = boolean(arg(a, 1), "sliced")?;
+    let (same, class) = with_doc(h, item.doc, |_, st| {
+        let n = st.doc.node(item.id);
+        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+    });
+    if !same {
+        text::refuse_protected(h, item, class)?;
+        let (id, params) = slice_command(item.id, on);
+        edit_item(h, item, id, &params)?;
+    }
+    Ok(Data::Undefined)
+}
+
 /// The item's geometric bounds (`visual`: its visible bounds) in document coordinates and the
 /// document's [`Frame`]. An object with nothing in it, such as an empty group or a compound path
 /// whose paths moved out, has no bounds: its bounds read as zeros, and moving or resizing it does
@@ -3689,6 +3722,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("hidden", property(l, item_hidden, item_set_hidden), typed("boolean")),
         ("locked", property(l, item_locked, item_set_locked), typed("boolean")),
         ("selected", property(l, item_selected, item_set_selected), typed("boolean")),
+        ("sliced", property(l, item_sliced, item_set_sliced), typed("boolean")),
         ("opacity", property(l, item_opacity, item_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
         ("blendingMode", property(l, item_blending_mode, item_set_blending_mode), typed("BlendModes")),
         ("position", property(l, item_position, item_set_position), typed("Array")),
@@ -3778,7 +3812,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     page_item.extend(layers::page_item_members(l));
     page_item.extend(
-        ["artworkKnockout", "isIsolated", "pixelAligned", "sliced", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
+        ["artworkKnockout", "isIsolated", "pixelAligned", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
             .into_iter()
             .map(|m| later(l, "PageItem", m)),
     );
