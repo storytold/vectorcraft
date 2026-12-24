@@ -825,7 +825,31 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
     let bytes = crate::encode::write(ops, r, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    Ok(Output { bytes, warnings, ..Output::default() })
+}
+
+/// The writer tells art it draws as it looks, a pattern written as its tiles included, from art
+/// whose picture looks different.
+#[test]
+fn a_metafile_says_whether_it_changes_the_look_of_the_art() {
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, Paint::None, 0.0);
+    let mut faint = square(red());
+    faint.opacity = 0.5;
+    let mut blended = square(red());
+    blended.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut d = doc_with(100.0, 100.0, vec![square(pattern("dots"))]);
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), red(), Paint::None, 0.0)));
+    let tiled = emf(&d);
+    assert!(!tiled.warnings.is_empty() && !tiled.changes_look, "{:?}", tiled.warnings);
+    for (what, art, changes) in [("a plain fill", square(red()), false), ("50% opacity", faint, true), ("a blending mode", blended, true)] {
+        let out = emf(&doc_with(100.0, 100.0, vec![art]));
+        assert_eq!(out.changes_look, changes, "{what}: {:?}", out.warnings);
+    }
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, b"not a png".to_vec(), 10, 10, Affine::IDENTITY);
+    add(&mut d, image);
+    let out = emf(&d);
+    assert!(out.changes_look, "an image left out: {:?}", out.warnings);
 }
 
 /// A Zig Zag effect with its default settings.

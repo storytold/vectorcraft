@@ -36,6 +36,7 @@ pub use flavours::{
     names_a_picture,
 };
 pub use flavours::{ImageRead, read_image, read_pixels};
+pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};

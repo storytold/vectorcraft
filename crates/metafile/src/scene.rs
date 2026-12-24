@@ -56,6 +56,13 @@ const UNDECODED: &str = "an image couldn't be decoded and is missing from the pi
 /// The warning about how distorted images are written.
 pub(crate) const DISTORTED_IMAGES_NOTE: &str = DISTORTED_IMAGES;
 
+/// Whether a picture written with `warning` shows the art as it looks: type written as outlines and
+/// patterns written as their tiles are drawn the same. Any other warning counts as a difference that
+/// can be seen, an image that can't be decoded included: the renderer reads larger ones.
+pub(crate) fn keeps_look(warning: &str) -> bool {
+    [TEXT_OUTLINES, PATTERN_TILES, PATTERN_SHAPES].contains(&warning)
+}
+
 /// A stroke as a pen draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pen {

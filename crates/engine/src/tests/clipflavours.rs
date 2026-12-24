@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, put_metafile_after_picture};
 use crate::*;
 
 fn session() -> Session {
@@ -596,6 +596,37 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     assert_eq!((paths, images), (1, 0), "a path, not a picture");
     let b = node.geometric_bounds().unwrap();
     assert!((b.width() - 40.0).abs() < 0.05 && (b.height() - 40.0).abs() < 0.05, "{b:?}");
+}
+
+/// The EMF of a transparent square is opaque, so `clipboard.flavours` and the formats Copy makes
+/// both put it after the PNG; back at full opacity it is before the PNG again.
+#[test]
+fn a_metafile_that_changes_the_look_is_offered_after_the_png() {
+    let mut s = session();
+    s.clipboard_metafile = true;
+    copy_red_square(&mut s);
+    for (opacity, order) in [(50, [TEXT, SVG, PDF, PNG, EMF]), (100, [TEXT, SVG, PDF, EMF, PNG])] {
+        run(&mut s, "transparency.set", json!({"opacity": opacity}));
+        run(&mut s, "edit.copy", json!({}));
+        assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(order), "{opacity}%");
+        assert_eq!(s.clipboard_flavours().iter().map(|f| f.mime).collect::<Vec<_>>(), order, "{opacity}%");
+    }
+}
+
+/// Moving the metafile leaves the other formats in their order, and does nothing without a PNG or
+/// when the metafile is already after it.
+#[test]
+fn the_metafile_moves_to_right_after_the_png_only_from_before_it() {
+    for (types, moved) in [
+        (vec![SVG, EMF, PDF, PNG, TEXT], vec![SVG, PDF, PNG, EMF, TEXT]),
+        (vec![PNG, EMF, TEXT], vec![PNG, EMF, TEXT]),
+        (vec![PNG, TEXT, EMF], vec![PNG, TEXT, EMF]),
+        (vec![EMF, TEXT], vec![EMF, TEXT]),
+    ] {
+        let mut order = types.clone();
+        put_metafile_after_picture(&mut order, |mime| mime);
+        assert_eq!(order, moved, "{types:?}");
+    }
 }
 
 /// A PNG of `side` × `side` noise pixels: noise keeps it about `side² × 3` bytes, as a photo.
