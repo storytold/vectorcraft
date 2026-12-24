@@ -7,6 +7,7 @@ use super::{
     switch_or,
 };
 use crate::cmd::edit::roots_in_paint_order;
+use vectorcraft_doc::VariantBases;
 
 // ---------- symbols ----------
 
@@ -29,9 +30,11 @@ pub(crate) fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, 
     }
 }
 
-/// Make the graphics mapped onto 3D objects that draw symbol `from` draw symbol `to`: in the layers,
-/// the art of symbols, patterns, graph designs and brushes, their opacity masks, and graphic styles.
-pub(super) fn rename_graphics(d: &mut Document, from: &str, to: &str) {
+/// Make what shows symbol `from` show symbol `to` (its instances, the inline graphics of type and the
+/// graphics mapped onto 3D objects and type paths): in the layers, the art of symbols, patterns, graph
+/// designs and brushes, their opacity masks, and graphic styles. With `bases`, the document's before
+/// the rename, the areas of Repeater templates keep the art they take by the symbol's name.
+pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     let trees = d
         .layers
@@ -39,8 +42,10 @@ pub(super) fn rename_graphics(d: &mut Document, from: &str, to: &str) {
         .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
         .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
         .chain(patterns.flat_map(|p| p.art.iter_mut()));
-    for art in trees.filter(|art| vectorcraft_render::effects::names_graphic_symbol(art, from)) {
-        vectorcraft_render::effects::rename_graphic_symbol_in(Arc::make_mut(art), from, to);
+    for art in trees {
+        if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+            *art = Arc::new(renamed);
+        }
     }
     let styled =
         |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).iter().any(|name| name == from);
@@ -49,14 +54,27 @@ pub(super) fn rename_graphics(d: &mut Document, from: &str, to: &str) {
             vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, from, to);
         }
     }
-    // The brush library is stored again only when a brush's art changed.
-    let mut lib = brush::library(d);
-    let mut brushes = false;
-    for art in lib.iter_mut().flat_map(|b| b.art_mut()) {
-        brushes |= vectorcraft_render::effects::rename_graphic_symbol_in(art, from, to);
-    }
-    if brushes {
-        brush::store(d, &lib);
+    rename_in_brushes(d, from, to, bases);
+}
+
+/// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
+/// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
+/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
+fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    for raw in stored {
+        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
+        let base = json!(b);
+        let mut changed = false;
+        for art in b.art_mut() {
+            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
+                *art = renamed;
+                changed = true;
+            }
+        }
+        if changed {
+            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        }
     }
 }
 
@@ -483,15 +501,11 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref n) = new_name
             && n != &name
         {
+            let bases = d.variant_bases();
             if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
                 sym.name = n.clone();
             }
-            for id in instances_of(d, Some(&name)) {
-                if let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node_mut(id).map(|node| &mut node.kind) {
-                    *symbol = n.clone();
-                }
-            }
-            rename_graphics(d, &name, n);
+            rename_everywhere(d, &name, n, Some(&bases));
             rename_natural_size(d, &name, n);
             d.rename_symbol_registration(&name, n);
             d.rename_symbol_export_type(&name, n);

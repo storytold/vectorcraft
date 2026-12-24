@@ -20,6 +20,9 @@ use crate::{Document, Node, NodeId, NodeKind, Symbol};
 /// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
 pub const SYMBOL_VARIANTS: &str = "symbolVariants";
 
+/// The name of each variant's base symbol, by the variant's name ([`Document::variant_bases`]).
+pub type VariantBases = HashMap<String, String>;
+
 /// One nested instance replaced in a variant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolSwap {
@@ -174,6 +177,11 @@ impl Document {
     pub fn symbol_variants(&self) -> Vec<(String, SymbolVariant)> {
         let Some(m) = self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()) else { return vec![] };
         m.keys().filter(|n| self.symbols.iter().any(|s| s.name == **n)).filter_map(|n| Some((n.clone(), self.symbol_variant(n)?))).collect()
+    }
+
+    /// The base symbols of the document's variants.
+    pub fn variant_bases(&self) -> VariantBases {
+        self.symbol_variants().into_iter().map(|(name, v)| (name, v.of)).collect()
     }
 
     /// Symbol `name` and its variants.

@@ -8,7 +8,7 @@ use std::hash::{Hash as _, Hasher as _};
 
 use vectorcraft_doc::{SymbolSwap, SymbolVariant, symbol_overrides};
 
-use super::symbols::{art_symbols, rename_graphics, selected_instances};
+use super::symbols::{art_symbols, rename_everywhere, selected_instances};
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Symbol, SymbolRegistration, Value, bad, brush, dynamic, given,
     ids_json, json, named_ids, set_natural_size,
@@ -225,46 +225,11 @@ pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
     }
 }
 
-/// Make every instance of the first symbol of a pair of `names`, and every graphic on a 3D object that
-/// draws it, draw the second: in the layers, the art of symbols, graph designs, patterns and brushes,
-/// and opacity masks.
+/// Make everything that shows the first symbol of a pair of `names` show the second
+/// ([`rename_everywhere`]). The areas of Repeater templates take a variant's instances by its base
+/// symbol's name, which stays, so they are left as they are.
 fn show_everywhere(d: &mut Document, names: &[(String, String)]) {
-    names.iter().for_each(|(from, to)| rename_graphics(d, from, to));
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-    let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
-    for art in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|art| shows_any(art, names)) {
-        show_others(Arc::make_mut(art), names);
-    }
-    let mut lib = brush::library(d);
-    if lib.iter().flat_map(|b| b.art()).any(|art| shows_any(art, names)) {
-        lib.iter_mut().flat_map(|b| b.art_mut()).for_each(|art| show_others(art, names));
-        brush::store(d, &lib);
-    }
-}
-
-/// Does art `n` (opacity masks included) hold an instance of the first symbol of a pair of `names`?
-fn shows_any(n: &Node, names: &[(String, String)]) -> bool {
-    let mut drawn = vec![];
-    art_symbols(n, &mut drawn);
-    drawn.iter().any(|name| names.iter().any(|(from, _)| from == name))
-}
-
-/// Make each instance in art `n` (opacity masks included) of the first symbol of a pair of `names`
-/// draw the second, copying only the shared nodes on the way to one.
-fn show_others(n: &mut Node, names: &[(String, String)]) {
-    if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
-        && let Some((_, to)) = names.iter().find(|(from, _)| from == symbol)
-    {
-        symbol.clone_from(to);
-    }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-        && shows_any(&mask.art, names)
-    {
-        show_others(Arc::make_mut(&mut mask.art), names);
-    }
-    for c in n.children_mut().into_iter().flatten().filter(|c| shows_any(c, names)) {
-        show_others(Arc::make_mut(c), names);
-    }
+    names.iter().for_each(|(from, to)| rename_everywhere(d, from, to, None));
 }
 
 /// The symbols that instances and graphics of `d` place: in the art (opacity masks included), graph
