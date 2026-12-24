@@ -427,6 +427,27 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     Ok(json!({"name": name, "original": original.0, "id": id.0}))
 }
 
+/// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
+/// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
+/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
+fn rename_in_brushes(d: &mut Document, from: &str, to: &str) {
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    for raw in stored {
+        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
+        let base = json!(b);
+        let mut changed = false;
+        for art in b.art_mut() {
+            if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to) {
+                *art = renamed;
+                changed = true;
+            }
+        }
+        if changed {
+            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        }
+    }
+}
+
 pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.options";
     let name = resolve_symbol(&s.doc()?.doc, p, C)?;
@@ -454,12 +475,8 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
                 sym.name = n.clone();
             }
-            for id in instances_of(d, Some(&name)) {
-                if let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node_mut(id).map(|node| &mut node.kind) {
-                    *symbol = n.clone();
-                }
-            }
-            // The graphics mapped onto 3D objects follow the new name: in the layers, the art of
+            // What shows the symbol follows the new name (its instances, the inline graphics of type
+            // and the graphics mapped onto 3D objects and type paths): in the layers, the art of
             // symbols, patterns, graph designs and brushes, their opacity masks, and graphic styles.
             let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
             let trees = d
@@ -468,8 +485,10 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
                 .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
                 .chain(patterns.flat_map(|p| p.art.iter_mut()));
-            for art in trees.filter(|art| vectorcraft_render::effects::names_graphic_symbol(art, &name)) {
-                vectorcraft_render::effects::rename_graphic_symbol_in(Arc::make_mut(art), &name, n);
+            for art in trees {
+                if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, &name, n) {
+                    *art = Arc::new(renamed);
+                }
             }
             let styled = |g: &vectorcraft_doc::GraphicStyle| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance).contains(&name);
             if d.graphic_styles.iter().any(styled) {
@@ -477,15 +496,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                     vectorcraft_render::effects::rename_appearance_graphic_symbol(&mut style.appearance, &name, n);
                 }
             }
-            // The brush library is stored again only when a brush's art changed.
-            let mut lib = brush::library(d);
-            let mut brushes = false;
-            for art in lib.iter_mut().flat_map(|b| b.art_mut()) {
-                brushes |= vectorcraft_render::effects::rename_graphic_symbol_in(art, &name, n);
-            }
-            if brushes {
-                brush::store(d, &lib);
-            }
+            rename_in_brushes(d, &name, n);
             rename_natural_size(d, &name, n);
             d.rename_symbol_registration(&name, n);
             d.rename_symbol_export_type(&name, n);
@@ -576,11 +587,7 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
-    let mut art = d.place_symbol_art(symbol, &art, *xf)?;
-    let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
-    if turn != 0.0 {
-        art.turn_boxes(turn);
-    }
+    let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
     if inst.isolate
