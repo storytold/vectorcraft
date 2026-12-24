@@ -22,6 +22,7 @@
 //! textures: <https://openusd.org/release/spec_usdpreviewsurface.html>), OBJ and MTL
 //! <https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -136,19 +137,15 @@ fn images(parts: usize, textures: &[Option<Texture>]) -> (Vec<Picture>, Vec<Opti
     (out, index)
 }
 
-/// Whether two of `textures` were drawn from different graphics and came out the same. At a larger size they may differ.
-pub(crate) fn pictures_meet(textures: &[Option<Texture>]) -> bool {
-    let mut seen: Vec<&Arc<Vec<u8>>> = vec![];
+/// For each of `textures`, whether another was drawn apart from it and came out the same. At a larger size they may differ.
+pub(crate) fn pictures_meet(textures: &[Option<Texture>]) -> Vec<bool> {
+    // Each picture's first drawing, and whether another drawing gave it too.
+    let mut seen: HashMap<&[u8], (&Arc<Vec<u8>>, bool)> = HashMap::new();
     for png in textures.iter().flatten().map(|t| &t.png) {
-        if seen.iter().any(|p| Arc::ptr_eq(p, png)) {
-            continue;
-        }
-        if seen.contains(&png) {
-            return true;
-        }
-        seen.push(png);
+        let (first, met) = seen.entry(png.as_slice()).or_insert((png, false));
+        *met |= !Arc::ptr_eq(first, png);
     }
-    false
+    textures.iter().map(|t| t.as_ref().is_some_and(|t| seen.get(t.png.as_slice()).is_some_and(|(_, met)| *met))).collect()
 }
 
 /// For each distinct picture of `textures`, whether it has an opacity map ([`mesh_file_names`]).

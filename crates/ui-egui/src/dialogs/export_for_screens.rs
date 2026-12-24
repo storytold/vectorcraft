@@ -63,7 +63,8 @@ use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use egui::{Context, TextureHandle, Ui};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, ExportAsset, Node, Symbol};
+use vectorcraft_color::Swatch;
+use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, PatternDef, Shared, Symbol};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
@@ -798,6 +799,9 @@ pub(super) struct MeshCounts {
     document: Option<(u64, u64)>,
     layers: Vec<Arc<Node>>,
     symbols: Vec<Symbol>,
+    patterns: Vec<PatternDef>,
+    swatches: Shared<Vec<Swatch>>,
+    color_mode: ColorMode,
     /// Each counted asset, as it was then, with its files.
     assets: HashMap<u64, (ExportAsset, usize)>,
     #[cfg(test)]
@@ -812,6 +816,9 @@ impl MeshCounts {
                 self.assets.clear();
                 self.layers.clone_from(&doc.layers);
                 self.symbols.clone_from(&doc.symbols);
+                self.patterns.clone_from(&doc.patterns);
+                self.swatches = doc.swatches.clone();
+                self.color_mode = doc.color_mode;
             }
             self.document = Some(document);
         }
@@ -834,13 +841,16 @@ impl MeshCounts {
         files
     }
 
-    /// Whether `doc` still holds the layers and symbols the counts were made from.
+    /// Whether `doc` still holds the art the counts were made from, and what paints it.
     fn same_art(&self, doc: &Document) -> bool {
         let same_symbol = |a: &Symbol, b: &Symbol| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic;
         self.layers.len() == doc.layers.len()
             && self.symbols.len() == doc.symbols.len()
             && self.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b))
             && self.symbols.iter().zip(&doc.symbols).all(|(a, b)| same_symbol(a, b))
+            && self.color_mode == doc.color_mode
+            && self.swatches == doc.swatches
+            && self.patterns == doc.patterns
     }
 }
 

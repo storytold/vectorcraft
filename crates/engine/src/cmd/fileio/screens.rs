@@ -1536,13 +1536,16 @@ impl ScreenExportSettings {
         Some(Self { over: true, ..changed })
     }
 
-    /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
+    /// Remember for the owning document unless it was closed, reverted, or a newer export completed. The folder and Open
+    /// Location alone also go beside picture settings changed since the export started, unless those changed either too.
     pub fn remember(mut self, s: &mut Session) {
         let Some(st) = s.document_mut(self.uid) else { return };
-        if st.reverts != self.reverts || st.exports_remembered >= self.order {
+        let remembered = if self.over { st.export_folder_remembered } else { st.exports_remembered };
+        if st.reverts != self.reverts || remembered >= self.order {
             return;
         }
-        st.exports_remembered = self.order;
+        st.exports_remembered = st.exports_remembered.max(self.order);
+        st.export_folder_remembered = st.export_folder_remembered.max(self.order);
         if self.over {
             let mut settings = st.doc.export_settings.clone();
             if settings.is_empty() {
@@ -2041,6 +2044,9 @@ pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) 
     let st = s.doc_mut()?;
     st.exports_started += 1;
     st.exports_remembered = st.exports_started;
+    if ["folder", "openLocation"].iter().any(|key| st.doc.export_settings.get(*key) != settings.get(*key)) {
+        st.export_folder_remembered = st.exports_started;
+    }
     if st.doc.export_settings != settings {
         Arc::make_mut(&mut st.doc).export_settings = settings;
         st.revision += 1;

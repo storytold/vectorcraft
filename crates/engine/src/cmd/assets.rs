@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, ExportAsset, NodeId};
+use vectorcraft_render::effects::SolidMesh;
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
@@ -331,17 +332,22 @@ pub fn maps_graphics(d: &Document, a: &ExportAsset) -> bool {
 
 /// How many files `assets.export3D` writes for 3D asset `a` of `d` at the default `textureSize`. The mesh is built and its
 /// textures are drawn only when the format keeps them in files of their own and the asset maps graphics; the answer is
-/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and again at the default one when
-/// different graphics look the same at the smallest: the export writes one file for those that also match at its own size.
+/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and those of different graphics that
+/// look the same there again at the default one: the export writes one file for those that also match at its own size.
 pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
     let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
     let mut images = vec![];
     if matches!(format, "obj" | "usda") && maps_graphics(d, a) {
         let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), a.nodes.iter().filter_map(|id| d.node(*id)))?;
-        let drawn = |size: u32| textures(d, &parts, size, &mut 0, &mut TextureReads::default());
-        let mut pictures = drawn(TEXTURE_SIZES.0)?;
-        if pictures_meet(&pictures) {
-            pictures = drawn(TEXTURE_SIZE)?;
+        let drawn = |parts: &[SolidMesh], size: u32| textures(d, parts, size, &mut 0, &mut TextureReads::default());
+        let mut pictures = drawn(&parts, TEXTURE_SIZES.0)?;
+        let meet = pictures_meet(&pictures);
+        let mut met = meet.iter().copied();
+        let again: Vec<SolidMesh> = parts.into_iter().filter(|_| met.next() == Some(true)).collect();
+        if !again.is_empty() {
+            let mut met = meet.into_iter();
+            pictures.retain(|_| met.next() != Some(true));
+            pictures.extend(drawn(&again, TEXTURE_SIZE)?);
         }
         images = image_maps(&pictures);
     }
