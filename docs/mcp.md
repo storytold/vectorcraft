@@ -24892,7 +24892,8 @@ envelopes, graphs, symbols), are left out.
 clip group in it counts by the region it shows, with the effects on its clipping path, and type clips by its glyphs.
 Both leave an object alone when it holds a clip group whose clipping path has type, a blend, a compound shape or effects
 in it, inside a symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. They also leave it
-alone when its live art or the region that clips it is too large to evaluate. `needlessClipGroups` and
+alone when its live art or the region that clips it is too large to evaluate. `needlessClipGroups` still removes a group
+whose clipping region evaluates to nothing, however large its clipped art is. `needlessClipGroups` and
 `needlessGroups` leave clipping paths and the objects in them alone, and `needlessCompounds` leaves empty compound
 paths there.
 

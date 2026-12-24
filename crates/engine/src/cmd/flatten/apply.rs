@@ -277,8 +277,9 @@ fn plan_keeping(
     let (clipped, clip_refused) = clipped_roots(src, roots, &plain, regions, &mut clip_outlines, budgets);
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     for (i, error) in outline_errors.iter_mut().enumerate().filter(|(i, _)| clip_refused[*i]) {
-        let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
-        if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(shows) {
+        let shows = |r: Rect| r.area() > 0.0 && shows_in_known_clips(src, roots[i], r, &clip_outlines);
+        let on_pages = |r: Rect| regions.map_or_else(|| shows(r), |rs| rs.iter().any(|page| shows(r.intersect(*page))));
+        if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(on_pages) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
         }
     }
@@ -965,6 +966,26 @@ fn clipped_roots(
         .collect();
     clipped.sort_by_key(|(i, _)| *i);
     clipped.into_iter().map(|(_, clipped)| clipped).unzip()
+}
+
+/// Whether part of `area`, where object `id` of `src` can paint, lies inside every clipping path
+/// around it that `outlines` holds the region of. Only their boxes count when a container around the
+/// object is live or has effects, which can draw its art elsewhere.
+fn shows_in_known_clips(src: &Document, id: NodeId, area: Rect, outlines: &ClipOutlines) -> bool {
+    let ancestry = src.ancestry(id).unwrap_or_default();
+    let around = ancestry.get(..ancestry.len().saturating_sub(1)).unwrap_or_default();
+    let moved = around.iter().filter_map(|a| src.node(*a)).any(|n| vectorcraft_doc::live::is_live(n) || has_effects(n));
+    let mut page = if moved { ClippedPage::under_effects(area) } else { ClippedPage::new(area) };
+    for pair in ancestry.windows(2) {
+        let Some(clip) = src.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first()) else { continue };
+        if clip.id != pair[1]
+            && let Some(Ok(Some(region))) = outlines.get(&clip.id)
+            && let NodeKind::Path { path, rule, .. } = &region.kind
+        {
+            page = page.clipped_by(path, *rule);
+        }
+    }
+    !page.is_empty()
 }
 
 /// Whether layer or group `n` draws what it holds as it is: opaque, in Normal mode, not isolated.
@@ -5607,6 +5628,53 @@ mod tests {
         let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(outer_clip), group], clip: true });
         d.insert(Some(layer), 0, outer).unwrap();
         with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
+    }
+
+    /// Art in the hole of a clipping path outside a live one past the object limit does not show, so
+    /// it gives no error. Art that reaches the filled part does, and so does art that an effect or a
+    /// repeat between the two clipping paths can draw there.
+    #[test]
+    fn flatten_leaves_art_in_the_hole_of_an_outer_clip_around_a_refused_live_clip() {
+        use vectorcraft_doc::live::with_generation_budget;
+
+        let none = || Appearance::basic(Paint::None, Paint::None, 0.0);
+        for (hole, between, refuses) in [
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "nothing", false),
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "effect", true),
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "repeat", true),
+            (Rect::new(2.0, 2.0, 20.0, 38.0), "nothing", true),
+        ] {
+            let mut d = Document::new(40.0, 40.0);
+            let square = |d: &mut Document, r: Rect| {
+                Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+            };
+            let keys = [0.0, 20.0].map(|x| Arc::new(square(&mut d, Rect::new(x, 0.0, x + 20.0, 40.0))));
+            let live = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+            let mut art = square(&mut d, Rect::new(5.0, 5.0, 35.0, 35.0));
+            art.opacity = 0.5;
+            let id = art.id;
+            let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(live), Arc::new(art)], clip: true });
+            if between == "effect" {
+                let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true };
+                inner.appearance.effects.push(effect);
+            } else if between == "repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(inner)], 0.0, 0.0);
+                inner = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            }
+            let mut ring = shapes::rectangle(Rect::new(-10.0, -10.0, 50.0, 50.0));
+            ring.subpaths.extend(shapes::rectangle(hole).subpaths);
+            let mut clip = Node::path(d.alloc_id(), ring, none());
+            if let NodeKind::Path { rule, .. } = &mut clip.kind {
+                *rule = FillRule::EvenOdd;
+            }
+            let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inner)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, outer).unwrap();
+
+            let limited = with_generation_budget(1, || plan(&d, &[id], &FlattenOptions::default(), false, None).map(|_| ()));
+            let error = limited.err().map(|e| e.to_string());
+            assert_eq!(error.as_deref(), refuses.then_some(TOO_MANY_LIVE_OBJECTS), "hole {hole:?}, {between} between");
+        }
     }
 
     /// The live clipping paths around art at 0% opacity and around art off the page do not take the
