@@ -4,7 +4,7 @@ use super::{
     holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length, rects_overlap,
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
-use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members};
+use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::kept_paths::{self, KeptPath};
 use crate::node_checks::{holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
@@ -30,6 +30,11 @@ fn near_view(f: &Frame, b: Rect, reach: f64) -> bool {
     let pad = f.px * reach.max(2.0);
     rects_overlap(b.inflate(pad, pad), f.visible)
 }
+
+/// How many output pixels past its bounds the widened strokes of an object smaller than a quarter
+/// pixel can paint while it still counts as invisible ([`Renderer::too_small`]): the most that a
+/// stroke reaches at the default miter limit of 10, with its width profile on one side of the path.
+const SMALL_REACH: f64 = 5.0;
 
 /// Runs of members that two versions of a layer share, as ranges of the members of each.
 type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
@@ -705,8 +710,7 @@ impl Renderer {
         }
         match bounds {
             Some(b) => {
-                // Level of detail: leaves smaller than a quarter pixel are invisible.
-                let culled = (!a.is_container() && b.width() < f.px * 0.25 && b.height() < f.px * 0.25) || !self.in_view(f, a, b);
+                let culled = !self.in_view(f, a, b) || self.too_small(f, a, b);
                 self.stats.culled += culled as usize;
                 culled
             }
@@ -1745,6 +1749,21 @@ impl Renderer {
     fn in_view(&mut self, f: &Frame, n: &Node, b: Rect) -> bool {
         near_view(f, b, 2.0)
             || near_view(f, b, self.hairlines_of(f.symbols, n)) && near_view(f, self.with_widened_strokes(f.symbols, f.px, n, b), 2.0)
+    }
+
+    /// Level of detail: whether `n` with cull bounds `b` is a leaf smaller than a quarter pixel in
+    /// frame `f`, which is invisible, unless its strokes drawn wider than their weight reach more than
+    /// [`SMALL_REACH`] output pixels past its bounds. A path is measured by the miters it has. Any
+    /// other object is measured by its miter limits, and twice the reach is let by: type counts its
+    /// strokes at twice the width they are drawn at.
+    fn too_small(&mut self, f: &Frame, n: &Node, b: Rect) -> bool {
+        if n.is_container() || b.width() >= f.px * 0.25 || b.height() >= f.px * 0.25 {
+            return false;
+        }
+        // The kept reach includes two output pixels, and the box of the widened strokes one.
+        let reach = self.hairlines_of(f.symbols, n) - 2.0;
+        let near = b.inflate(f.px * (SMALL_REACH + 1.0), f.px * (SMALL_REACH + 1.0));
+        reach <= SMALL_REACH || widened_box(n, f.px).map_or(reach <= SMALL_REACH * 2.0, |drawn| near.contains_rect(drawn))
     }
 
     /// The children of a knockout group ([`Node::knockout_elements`]). Each element first erases

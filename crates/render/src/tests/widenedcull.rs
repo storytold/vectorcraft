@@ -11,7 +11,7 @@ use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
-use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, LineJoin, StrokeAlign, Symbol, SymbolNineSlice};
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, LineJoin, StrokeAlign, Symbol, SymbolNineSlice, WidthProfile};
 
 const PAGE: u32 = 100;
 
@@ -247,6 +247,65 @@ fn culling_measures_a_stroke_once_and_a_large_miter_limit_draws_no_more_objects(
         });
         assert_eq!(culled, [96; 4], "a {width} pt stroke with miter limit {limit}");
         assert_eq!(reaches[1..], [measured; 3], "a {width} pt stroke with miter limit {limit}");
+    }
+}
+
+/// An object smaller than a quarter pixel is drawn when a miter of its widened stroke reaches many
+/// pixels past it: here the corner's 12.5 pixels, at a zoom that draws the corner 0.2 pixels wide.
+#[test]
+fn a_long_miter_of_an_object_smaller_than_a_quarter_pixel_is_drawn() {
+    let opts = on_white();
+    let tip = Affine::translate((55.0, 50.5));
+    let view = tip * Affine::scale(0.005) * tip.inverse();
+    for (what, make) in HOLDERS {
+        let d = page(make);
+        let whole = Renderer::new().render(&d, PAGE, PAGE, view, &opts);
+        assert!(whole.pixel(48, 50)[0] < 230, "{what}: the miter reaches pixel (48, 50): {:?}", whole.pixel(48, 50));
+        assert_tiles_match(&mut Renderer::new(), &d, view, &opts, &whole, what);
+    }
+}
+
+/// Paths smaller than a quarter pixel whose miters stay near them are still left out, whatever
+/// their miter limit, also with a width profile. The reach of each is measured once for all zooms.
+#[test]
+fn paths_smaller_than_a_quarter_pixel_with_short_miters_are_not_drawn() {
+    let _fonts = fonts_steady();
+    let opts = RenderOptions::default();
+    let looks = [(1.0, 10.0), (0.01, 10.0), (0.01, 25.0), (0.01, 60.0), (0.01, 500.0), (0.01, 1e9)];
+    for ((width, limit), profiled) in looks.into_iter().flat_map(|look| [(look, false), (look, true)]) {
+        let mut d = grid(width, limit);
+        let layer = d.layers[0].id;
+        for square in d.children_mut(Some(layer)).unwrap().iter_mut().filter(|_| profiled) {
+            let one_sided = WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 1.0, 0.0)] };
+            Arc::make_mut(square).appearance.stroke_mut().unwrap().profile = Some(one_sided);
+        }
+        let (culled, reaches) = with_bounds_kept(|| {
+            let mut r = Renderer::new();
+            let culled = [0.005, 0.004, 0.003].map(|zoom| {
+                r.render(&d, TILE, TILE, Affine::scale(zoom), &opts);
+                r.stats.culled
+            });
+            (culled, r.reaches_measured)
+        });
+        assert_eq!((culled, reaches), ([100; 3], 100), "a {width} pt stroke with miter limit {limit}, with a width profile: {profiled}");
+    }
+}
+
+/// Type smaller than a quarter pixel with a character stroke at the default miter limit is left out,
+/// also when it is rotated or stretched, which adds to the reach counted for its strokes.
+#[test]
+fn type_smaller_than_a_quarter_pixel_is_not_drawn_at_the_default_miter_limit() {
+    let _fonts = fonts_steady();
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    assert_eq!((style.stroke_join, style.stroke_miter_limit), (LineJoin::Miter, 10.0));
+    for xf in [Affine::IDENTITY, Affine::rotate(3_f64.to_radians()), Affine::scale_non_uniform(1.5, 1.0)] {
+        let mut typed = TextObject::point(Point::new(50.0, 50.0), "A", style.clone());
+        typed.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &typed).ink_bounds().unwrap());
+        typed.xf = xf;
+        let d = page(|d| Node::new(d.alloc_id(), NodeKind::Text(Box::new(typed))));
+        let mut r = Renderer::new();
+        r.render(&d, TILE, TILE, Affine::scale(0.005), &on_white());
+        assert_eq!(r.stats.culled, 1, "placed by {xf:?}");
     }
 }
 

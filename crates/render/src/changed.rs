@@ -505,9 +505,9 @@ pub(crate) fn grown_by_widened(n: &Node, bounds: Rect, past: f64, px: f64) -> Re
 }
 
 /// The box that path or compound path `n` paints with its strokes at the width they are drawn at
-/// `px` points per output pixel. None for other objects, and when effects or a brush draw the
-/// strokes.
-fn widened_box(n: &Node, px: f64) -> Option<Rect> {
+/// `px` points per output pixel, with one output pixel around it. None for other objects, and when
+/// effects or a brush draw the strokes.
+pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     let brushed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
     if brushed || !keeps_stroke_widths(n, usize::MAX) {
         return None;
