@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::Affine;
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, StrokeLayer, SymbolExportType};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
@@ -107,8 +107,39 @@ impl OmissionFacts {
     }
 }
 
+/// Has `n` a shown stroke that is written as its filled outline or its brush's art: one that a plain
+/// line can't draw, and in version 14 data (`v14`) one with a gradient ([`Writer::direct_stroke`])?
+/// A gradient along or across the stroke and one the data can't hold are written as their average
+/// color ([`Writer::items`]), which a plain line draws.
+fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
+    super::visible_items(n).into_iter().any(|i| {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        if s.path_gradient().is_some() {
+            let averaged = StrokeLayer { paint: Paint::solid(Color::BLACK), ..s.clone() };
+            return !crate::ai_ops::plain_stroke(&averaged);
+        }
+        !crate::ai_ops::plain_stroke(s) || (v14 && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
+    })
+}
+
+/// Does child `i` of a clipping group of `count` children, the first one `first`, have another place
+/// or paint as the group is written ([`Writer::clipped`])? They all do when the art is cut to an
+/// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
+/// of their own: its fills come before the other children and move them, and its strokes come after
+/// them. The clipping path itself is then unpainted.
+fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
+    let apart = super::splits(first) || outlines_a_stroke(first, v14);
+    super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
+}
+
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
-fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>) -> Option<Vec<u8>> {
+/// `v14`: the data is version 14's.
+fn changes_kept(
+    art: &Node,
+    overrides: &[vectorcraft_doc::SymbolOverride],
+    omissions: &mut HashMap<*const Node, OmissionFacts>,
+    v14: bool,
+) -> Option<Vec<u8>> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
@@ -125,12 +156,31 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
         let mut n = art;
         for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
+            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+                return None;
+            }
             let Some(c) = kids.get(i as usize) else { break };
             let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
             if facts.first.is_some_and(|f| f <= i as usize) {
                 return None;
             }
             n = c;
+        }
+        // A part written as several objects is a group, and one with a stroke alone written as its
+        // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
+        // fill or stroke, and a path past the part names an object in the group. A single fill's or
+        // stroke's own transparency is the part's, which a change sets.
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !o.is_empty() {
+            let kept = match super::visible_items(n).as_slice() {
+                [one] if super::translucent(one) => false,
+                _ if super::splits(n) || outlines_a_stroke(n, v14) => {
+                    o.fill.is_none() && o.stroke.is_none() && vectorcraft_doc::symbol_overrides::part(art, &o.path).is_some()
+                }
+                _ => true,
+            };
+            if !kept {
+                return None;
+            }
         }
     }
     Some(json)
@@ -172,7 +222,7 @@ impl Writer<'_> {
             && self.keeps_scale(symbol, xf)
             && (overrides.is_empty()
                 || sym.is_some_and(|s| {
-                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions) else { return false };
+                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions, self.v14) else { return false };
                     let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
                     self.instance_entries = Some((n.id, e));
                     true
