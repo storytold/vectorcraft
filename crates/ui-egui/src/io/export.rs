@@ -905,9 +905,14 @@ fn create_export_folder(folder: &str) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|e| export_write_error(folder, e.to_string()))
 }
 
-/// Runs `commit`, the write of one staged file. The file writers stop at a cancel themselves; with
-/// `together`, for a file written together with others, one that comes now does not stop it.
-fn commit_file<R>(together: bool, commit: impl FnOnce() -> R) -> R {
+/// Runs `commit`, the write of one staged file, unless the export has been canceled. The file
+/// writers stop at a cancel themselves. With `together`, for a file written together with others,
+/// one that comes from now on does not stop it, nor does one that came once some of them were
+/// `begun`.
+fn commit_file<R>(together: bool, begun: bool, commit: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    if !(together && begun) {
+        cancel::check().map_err(|e| e.to_string())?;
+    }
     if together { cancel::scope(&cancel::CancelToken::new(), None, commit) } else { commit() }
 }
 
@@ -1039,9 +1044,6 @@ fn write_prepared(
                 create_export_folder(&folder)?;
             }
             while prepared.written < prepared.files.entries.len() {
-                if !prepared.whole {
-                    cancel::check().map_err(|e| e.to_string())?;
-                }
                 let index = prepared.written;
                 let bytes = prepared.files.read(index)?;
                 let path = &prepared.files.entries[index].0;
@@ -1062,7 +1064,7 @@ fn write_prepared(
                     }
                     Ok(true)
                 };
-                if !commit_file(prepared.whole, commit)? {
+                if !commit_file(prepared.whole, index > 0, commit)? {
                     return Ok(json!({ "replaces": [path] }));
                 }
                 prepared.written += 1;
@@ -1341,7 +1343,6 @@ impl JointAssets {
                         return Ok(json!({"replaces": replaced}));
                     }
                     while batch.written < batch.files.entries.len() {
-                        batch.check_cancel()?;
                         let bytes = batch.files.read(batch.written)?;
                         let path = &batch.files.entries[batch.written].0;
                         vectorcraft_engine::file_access::check_write(path)?;
@@ -1356,7 +1357,7 @@ impl JointAssets {
                             fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
                             Ok(true)
                         };
-                        if !commit_file(batch.written < batch.mesh_files, commit)? {
+                        if !commit_file(batch.written < batch.mesh_files, batch.written > 0, commit)? {
                             return Ok(json!({"replaces": [path]}));
                         }
                         batch.written += 1;
@@ -1668,6 +1669,27 @@ mod staging_tests {
 mod tests {
     use super::*;
     use vectorcraft_render::effects::stroke::note_lobe_fallback;
+
+    /// A cancel seen right before a file is written stops it, but for the rest of the files that
+    /// are written together once the first of them has begun.
+    #[test]
+    fn a_cancel_stops_a_write_unless_files_written_together_have_begun() {
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        for (together, begun) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut wrote = false;
+            let r = cancel::scope(&token, None, || {
+                commit_file(together, begun, || {
+                    wrote = true;
+                    Ok(cancel::is_cancelled())
+                })
+            });
+            let goes_on = together && begun;
+            assert_eq!(wrote, goes_on, "together: {together}, begun: {begun}");
+            // The write that goes on does not see the cancel.
+            assert_eq!(r.ok(), goes_on.then_some(false), "together: {together}, begun: {begun}");
+        }
+    }
 
     /// Selection export reports a fallback raised while cropping even when encoding has none.
     #[test]

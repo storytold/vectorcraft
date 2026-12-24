@@ -361,7 +361,10 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         check_files_not_lossy_overwrite(source, paths.iter().map(String::as_str), C)?;
     }
+    // A cancel during the checks makes no folder, and one while the folder is made writes no file.
+    cancel::check()?;
     create_dir(dir)?;
+    cancel::check()?;
     // The files belong together: a cancel that comes now does not stop between them.
     let token = cancel::CancelToken::new();
     for (path, (_, bytes)) in paths.iter().zip(&made.files) {

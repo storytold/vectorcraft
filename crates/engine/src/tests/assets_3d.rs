@@ -1176,6 +1176,27 @@ fn a_canceled_3d_export_gives_no_file() {
     }
 }
 
+/// A cancel that comes once the meshes are made, while the command looks for files to replace,
+/// leaves no file and no folder.
+#[test]
+fn a_3d_export_canceled_before_its_first_write_leaves_no_file() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-late-cancel");
+    let out = dir.join("new");
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    s.replace_check = Some(std::sync::Arc::new(move |_| {
+        canceled.cancel();
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &json!({"folder": out.to_str().unwrap()})));
+    assert!(token.is_cancelled(), "the files are looked for once their names are known");
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    assert!(!out.exists(), "a canceled export makes no folder");
+}
+
 #[test]
 fn only_graphics_that_draw_count_as_textures() {
     let parts_of = |s: &Session, asset: u64| {
