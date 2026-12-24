@@ -393,6 +393,27 @@ fn a_painted_clipping_path_shows_over_a_squeezed_image() {
     assert_eq!(drawn(&d).pixel(120, 120), [0, 0, 255, 255]);
 }
 
+/// A piece whose image the warp squeezed to a line is written with the pieces around it, and on its
+/// own when it holds other art too.
+#[test]
+fn art_added_to_a_squeezed_piece_is_not_joined_with_the_image() {
+    // GUARDS: a squeezed piece was joined whatever it held, and the image's outline cut that art.
+    for added in [false, true] {
+        let d = warped(&|p| p, false, false, |g| {
+            let parts = Arc::make_mut(&mut g.children_mut().unwrap()[9]).children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("an image") };
+            im.xf = Affine::new([20.0, 0.0, 0.0, 0.0, 10.0, 50.0]);
+            if added {
+                let square = craft_geom::shapes::rectangle(Rect::new(92.0, 40.0, 98.0, 60.0));
+                parts.push(Arc::new(Node::path(NodeId(900), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+            }
+        });
+        let joined = joined_warp_pieces(d.layers[0].children().unwrap()[0].children().unwrap(), 0.5);
+        let alone: Vec<usize> = joined.pieces.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(i, _)| i).collect();
+        assert_eq!(alone, if added { vec![9] } else { vec![] }, "added {added}");
+    }
+}
+
 /// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
 /// again.
 #[test]

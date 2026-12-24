@@ -136,7 +136,8 @@ pub struct JoinedPieces {
 /// when each of its pieces, clipped by its shape alone, paints that shape whole: pieces that opacity
 /// masks cut and those of an image whose pixels are small beside `reach` stop at the image's frame,
 /// and an outline over them would draw the image's outer edge too light. A piece the warp squeezed
-/// to a line stays with the pieces around it, and a hidden one is no part of the outline.
+/// to a line stays with the pieces around it, unless other art was added to it, which the outline
+/// would cut. A hidden piece is no part of the outline.
 pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
     let WarpImages { pieces: shown, image_of, outlines } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
     let within = crate::effects::warp_pieces_edge_over(&shown, &image_of, reach);
@@ -144,7 +145,7 @@ pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
     let mut before = None;
     let mut joined: Vec<Option<(usize, Node)>> = Vec::with_capacity(shown.len());
     for ((c, image), within) in shown.iter().zip(&image_of).zip(within) {
-        if crate::effects::collapsed_warp_piece(c) {
+        if painted_straight(c) && crate::effects::collapsed_warp_piece(c) {
             joined.push(before.map(|image| (image, Node::clone(c))));
             continue;
         }

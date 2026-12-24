@@ -711,9 +711,13 @@ impl Writer<'_> {
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
         let in_look = std::mem::take(&mut self.in_look);
+        // A tile is read back on its own, not inside the object that uses it. The reader may put its
+        // art in a clipping group.
+        let depth = std::mem::replace(&mut self.depth, 1);
         for a in &def.art {
             self.node(a);
         }
+        self.depth = depth;
         self.in_look = in_look;
         self.hidden -= 1;
         self.nest -= 1;
