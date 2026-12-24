@@ -544,6 +544,37 @@ fn actual_text_vertical_column_keeps_replacement_once() {
     assert!((tracking[0] - tracking[1]).abs() < 1e-6, "{tracking:?}");
 }
 
+/// A column that ends with one space drawn, and whose text ends with three, is spaced as one whose
+/// text ends with that space alone: the two that no glyph draws take none of its length. So too when
+/// the font names the space a control character.
+#[test]
+fn a_columns_spacing_counts_only_the_end_spaces_its_glyphs_draw() {
+    let data = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+    let face = vectorcraft_text::FontDb::global().find_postscript("SourceSans3-Regular").unwrap();
+    let [a, b, space] = ['a', 'b', ' '].map(|c| face.glyph_for(c));
+    let font = b"<< /Type /Font /Subtype /Type0 /BaseFont /SourceSans3-Regular /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>";
+    let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSans3-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 500 /DW2 [880 -1000] >>".to_vec();
+    let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSans3-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
+    // The tracking of the first of two columns of `replacement`, `ab` and a space, then `ab`.
+    let tracking = |replacement: &str, named: &str| {
+        let map = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <{a:04X}> <0061> <{b:04X}> <0062> <{space:04X}> <{named}> endbfchar endcmap end end"
+        );
+        let extra = [descendant.clone(), descriptor.clone(), stream("", data), stream("", map.as_bytes())];
+        let content = format!("/Span << /ActualText ({replacement}) >> BDC <{a:04X}{b:04X}{space:04X}> Tj 100 0 Td <{a:04X}{b:04X}> Tj EMC");
+        let report = import_with_report(&custom_pdf(&content, font, "", &extra), &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), [replacement.trim_end_matches("ab"), "ab"], "{replacement:?} <{named}>");
+        let first = &texts(&report)[0];
+        assert!(first.vertical, "{replacement:?} <{named}>");
+        first.first_style().tracking
+    };
+    let drawn = tracking("ab ab", "0020");
+    for (replacement, named) in [("ab   ab", "0020"), ("ab ab", "0003"), ("ab   ab", "0003")] {
+        let got = tracking(replacement, named);
+        assert!((got - drawn).abs() < 1e-6, "{replacement:?} <{named}>: {got}, not {drawn}");
+    }
+}
+
 /// The glyph id of `c` in Source Serif 4 and its advance in thousandths of an em. The fixtures
 /// below embed that font under a name that isn't installed, so its glyphs go into a font kept with
 /// the document.

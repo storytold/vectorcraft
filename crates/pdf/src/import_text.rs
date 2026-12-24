@@ -304,9 +304,10 @@ pub(crate) struct TextLine {
     /// A glyph of the line is drawn in a font the file carries for a family that isn't available
     /// ([`keep_file_fonts`]).
     pub file_font: bool,
-    /// The last glyph of an ActualText span added is a space, so whitespace the line's text ends
-    /// with is drawn.
-    pub space_ends: bool,
+    /// How many characters of whitespace the glyphs after the last one that shows something draw.
+    end_spaces: usize,
+    /// How many of [`end_spaces`](Self::end_spaces) are before [`visible`](Self::visible).
+    visible_spaces: usize,
     /// The line's text ends in a part of an ActualText that another line or style goes on with.
     pub runs_on: bool,
     /// Whether this line holds Type 3 font glyphs.
@@ -461,7 +462,8 @@ impl TextLine {
             drawn_space: None,
             held: vec![],
             file_font: false,
-            space_ends: false,
+            end_spaces: 0,
+            visible_spaces: 0,
             runs_on: false,
             has_type3: false,
             file_conflict: false,
@@ -572,7 +574,9 @@ impl TextLine {
     /// line's single glyph a column): below the last one, in the same column. `false`: it starts
     /// another line.
     pub fn push_upright(&mut self, look: &Look, at: Placement, opacity: f32, upright: Upright, text: &str) -> bool {
-        self.push_upright_content(look, at, opacity, upright, TextContent::Mapped(text))
+        let added = self.push_upright_content(look, at, opacity, upright, TextContent::Mapped(text));
+        self.note_mapped(added, text);
+        added
     }
 
     pub fn push_upright_content(&mut self, look: &Look, at: Placement, opacity: f32, upright: Upright, content: TextContent<'_>) -> bool {
@@ -652,7 +656,25 @@ impl TextLine {
     /// Add glyph `text` drawn with `look` at `at` (advancing `advance` points) at `opacity` if
     /// it continues this line; `false`: it starts another.
     pub fn push(&mut self, look: &Look, at: Placement, opacity: f32, advance: f64, text: &str) -> bool {
-        self.push_content(look, at, opacity, advance, TextContent::Mapped(text))
+        let added = self.push_content(look, at, opacity, advance, TextContent::Mapped(text));
+        self.note_mapped(added, text);
+        added
+    }
+
+    /// [`note_spaces`](Self::note_spaces) for a glyph that stands for `text` itself, if it was `added`.
+    fn note_mapped(&mut self, added: bool, text: &str) {
+        if added && !text.is_empty() {
+            self.note_spaces(text.trim().is_empty().then(|| text.chars().count()));
+        }
+    }
+
+    /// The glyph just added shows nothing and draws `spaces` characters of whitespace, or shows
+    /// something (`None`).
+    pub fn note_spaces(&mut self, spaces: Option<usize>) {
+        self.end_spaces = spaces.map_or(0, |n| self.end_spaces.saturating_add(n));
+        if self.visible == self.next {
+            self.visible_spaces = self.end_spaces;
+        }
     }
 
     pub fn push_content(&mut self, look: &Look, at: Placement, opacity: f32, advance: f64, content: TextContent<'_>) -> bool {
@@ -1232,13 +1254,8 @@ impl TextLine {
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
         let gaps: Vec<(usize, f64)> =
             if path.is_none() && t.para.direction.is_none() { gaps.into_iter().filter(|(b, _)| *b < total).collect() } else { vec![] };
-        let undrawn = if self.authored.last().copied().unwrap_or(false) && !self.space_ends {
-            t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count()
-        } else {
-            0
-        };
         let s = Spacing {
-            undrawn,
+            undrawn: undrawn_end(&t, &self.authored, self.end_spaces, self.visible_spaces),
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
             along: t.para.direction.is_none().then_some(along),
@@ -1326,8 +1343,8 @@ pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObj
 /// measured again against that font once it is kept with the document ([`keep_file_fonts`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Spacing {
-    /// How many characters of whitespace the line's text ends with that no glyph drew, as a part of
-    /// an ActualText may: they take none of its length.
+    /// How many characters of whitespace the line's text ends with that [`length`](Self::length)
+    /// leaves out: no glyph drew them, as a part of an ActualText may hold, or it ends before them.
     undrawn: usize,
     /// The line's runs, unspaced.
     runs: Vec<TextRun>,
@@ -1347,6 +1364,18 @@ pub(crate) struct Spacing {
     /// The characters of some syllables are not in the order the file draws them, and each of those
     /// syllables has one slot, at its first character ([`in_reading_order`]).
     syllables: bool,
+}
+
+/// How much of the whitespace `t` ends with its length leaves out ([`Spacing::undrawn`]), when its
+/// glyphs draw `end` characters of it and `visible` of them before a horizontal line's length ends:
+/// a column, and type on a path, is measured to the end of its last glyph. Whitespace the file's
+/// mappings give at the end was dropped, so only that of an ActualText (`authored`) is left.
+fn undrawn_end(t: &TextObject, authored: &[bool], end: usize, visible: usize) -> usize {
+    if authored.last() != Some(&true) {
+        return 0;
+    }
+    let measured = if t.vertical || matches!(t.kind, TextKind::OnPath { .. }) { end } else { visible };
+    t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count().saturating_sub(measured)
 }
 
 /// Space `t` (whose runs are `s`'s, unspaced) as the file did ([`Spacing`]): each glyph where the
@@ -2250,5 +2279,61 @@ mod tests {
         let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
         t.runs = vec![run("\u{093F}", CharStyle::default().fill), run("\u{0915}", red)];
         assert_eq!(in_reading_order(&t, drawn(&t)), None);
+    }
+
+    /// Of the whitespace a line ends with, what no glyph draws isn't measured, nor in horizontal type
+    /// what is drawn past its length. Glyphs outside an ActualText span count like those in one.
+    #[test]
+    fn end_whitespace_outside_a_lines_length_is_undrawn() {
+        use TextContent::{Actual, Mapped, Pen};
+        let look = Look {
+            font: 1,
+            family: "Source Sans 3".into(),
+            style: "Regular".into(),
+            version: None,
+            size: 20.0,
+            h_scale: 100.0,
+            fill: Some(Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 0.0))),
+            stroke: None,
+            overprint_fill: false,
+            overprint_stroke: false,
+        };
+        // Glyphs of one em each, given as the text they take and whether they show nothing.
+        let undrawn = |upright: bool, glyphs: &[(TextContent<'_>, bool)]| {
+            let at = |i: usize| {
+                let along = 20.0 * i as f64;
+                let origin = if upright { Point::new(100.0, along) } else { Point::new(along, 100.0) };
+                Placement { origin, dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 }
+            };
+            let mut line = TextLine::new(at(0), 1.0);
+            line.file_font = true;
+            for (i, &(content, blank)) in glyphs.iter().enumerate() {
+                let (at, top) = (at(i), Upright { top: at(i).origin });
+                let added = match (content, upright) {
+                    (Mapped(text), true) => line.push_upright(&look, at, 1.0, top, text),
+                    (Mapped(text), false) => line.push(&look, at, 1.0, 20.0, text),
+                    (_, true) => line.push_upright_content(&look, at, 1.0, top, content),
+                    (_, false) => line.push_content(&look, at, 1.0, 20.0, content),
+                };
+                assert!(added, "glyph {i} goes on the line");
+                if !matches!(content, Mapped(_)) {
+                    line.note_spaces(blank.then_some(1));
+                }
+            }
+            let (.., facts) = line.finish().expect("a line of type");
+            facts.respace.expect("its spacing").undrawn
+        };
+        // Two of the three spaces are drawn by no glyph.
+        let one_of_three = [(Actual("a   "), false), (Pen, true)];
+        assert_eq!((undrawn(true, &one_of_three), undrawn(false, &one_of_three)), (2, 2));
+        // The length of a horizontal line ends before spaces that take text of their own.
+        let after_a_plain_space = [(Mapped("a"), false), (Mapped(" "), true), (Actual(" "), true)];
+        assert_eq!((undrawn(true, &after_a_plain_space), undrawn(false, &after_a_plain_space)), (0, 2));
+        // The space drawn before `b` is none of those after it.
+        let after_plain_ink = [(Actual("a "), false), (Pen, true), (Mapped("b"), false), (Actual("   "), true)];
+        assert_eq!((undrawn(true, &after_plain_ink), undrawn(false, &after_plain_ink)), (2, 3));
+        // It ends after a later glyph without text.
+        let two_of_two = [(Actual("a"), false), (Actual("  "), true), (Pen, true)];
+        assert_eq!((undrawn(true, &two_of_two), undrawn(false, &two_of_two)), (0, 0));
     }
 }

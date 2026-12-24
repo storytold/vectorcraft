@@ -256,6 +256,11 @@ impl SpanGlyph {
         }
     }
 
+    /// How many characters of whitespace it draws if it shows nothing; `None` if it shows something.
+    fn spaces(&self) -> Option<usize> {
+        self.blank().then(|| self.draws(true).chars().count())
+    }
+
     /// How many bytes its look's names and paints keep, which the file may make very long.
     fn look_bytes(&self) -> usize {
         let name = |name: &Option<String>| name.as_ref().map_or(0, String::len);
@@ -446,14 +451,15 @@ impl Builder<'_> {
     /// Place glyph `g` of the open span with the part of the replacement that is pending, or with no
     /// text.
     fn place_span_glyph(&mut self, mut g: SpanGlyph) {
+        let spaces = g.spaces();
         match g.outline.take() {
-            Some(outline) => self.place_span_outline(&g, *outline),
-            None => self.place_span_type3(&g),
+            Some(outline) => self.place_span_outline(&g, *outline, spaces),
+            None => self.place_span_type3(&g, spaces),
         }
     }
 
-    /// Place glyph `g` of a Type 3 font ([`Self::place_span_glyph`]).
-    fn place_span_type3(&mut self, g: &SpanGlyph) {
+    /// Place glyph `g` of a Type 3 font, which draws `spaces` ([`Self::place_span_glyph`]).
+    fn place_span_type3(&mut self, g: &SpanGlyph, spaces: Option<usize>) {
         self.flush_glyphs();
         self.flush_type3();
         if let (Some(stroke), Some(line)) = (&g.look.stroke, &mut self.text)
@@ -462,16 +468,16 @@ impl Builder<'_> {
         {
             return;
         }
-        self.push_span_glyph(g, Self::flush_text);
+        self.push_span_glyph(g, spaces, Self::flush_text);
         if let Some(line) = &mut self.text {
             line.has_type3 = true;
         }
     }
 
-    /// Place glyph `g` of an outline font ([`Self::place_span_glyph`]).
+    /// Place glyph `g` of an outline font, which draws `spaces` ([`Self::place_span_glyph`]).
     /// Like any other glyph, it is kept as the outline its line may come in as (`stroke`, `scale`
     /// and `overprint` as for [`Builder::keep_glyph`]).
-    fn place_span_outline(&mut self, g: &SpanGlyph, outline: SpanOutline) {
+    fn place_span_outline(&mut self, g: &SpanGlyph, outline: SpanOutline, spaces: Option<usize>) {
         // A fill and stroke callback for the same glyph consumes its text only once: the stroke
         // goes over the glyph of the span filled, matched as the stroke pass ends as any other
         // (`Builder::hold_stroke`), on a line the operator's kerning finished too.
@@ -500,13 +506,14 @@ impl Builder<'_> {
         if stroking {
             self.end_fills();
         }
-        self.push_span_glyph(g, |builder| builder.park_text(!stroking));
+        self.push_span_glyph(g, spaces, |builder| builder.park_text(!stroking));
         self.keep_span_outline(g, outline);
     }
 
     /// Add glyph `g` to the open line with the part of the replacement that is pending, or start
-    /// another line with it after `finish` ends the open one.
-    fn push_span_glyph(&mut self, g: &SpanGlyph, finish: impl FnOnce(&mut Self)) {
+    /// another line with it after `finish` ends the open one. The glyph draws `spaces`
+    /// ([`SpanGlyph::spaces`]).
+    fn push_span_glyph(&mut self, g: &SpanGlyph, spaces: Option<usize>, finish: impl FnOnce(&mut Self)) {
         let part = self.actual.pending.take();
         let text = part.clone().and_then(|part| self.actual.replacement.get(part)).unwrap_or_default().to_string();
         let content = match &part {
@@ -525,7 +532,7 @@ impl Builder<'_> {
             started = true;
         }
         if let Some(line) = &mut self.text {
-            line.space_ends = g.space();
+            line.note_spaces(spaces);
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();
             }
