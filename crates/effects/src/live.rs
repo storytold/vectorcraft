@@ -47,21 +47,18 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool) -> Option
             }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
             let reserve = |most: u64| live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize);
-            let mut art = if clip_slices {
-                doc.place_symbol_art_reserving(symbol, &art, *xf, reserve)?
-            } else {
-                let most = doc.symbol_slice_map(symbol, *xf).map_or(0, |m| m.most_placed_unclipped(&art, doc));
-                if !reserve(most) {
-                    return None;
+            let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
+            let mut art = match unclipped {
+                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)?,
+                Some(map) => {
+                    if !reserve(map.most_placed_unclipped(&art, doc)) {
+                        return None;
+                    }
+                    doc.place_symbol_art_unclipped(symbol, &art, *xf)?
                 }
-                doc.place_symbol_art_unclipped(symbol, &art, *xf)?
             };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
-            let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
-            if turn != 0.0 {
-                art.turn_boxes(turn);
-            }
             let mut out = Node::group(n.id, vec![Arc::new(art)]);
             out.bbox_angle = n.bbox_angle;
             Some(out)
