@@ -292,7 +292,8 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
-    let mut art = reshaped_art(doc, n, hook, nodes)?;
+    // The crop marks that copies among the members carry take no part in the operation.
+    let mut art = crate::without_carried_marks(&reshaped_art(doc, n, hook, nodes)?).into_owned();
     transparency_into_members(&mut art);
     Some(art)
 }
@@ -913,7 +914,8 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
         }
     }
     let mut out = vec![];
-    members(doc, n, &mut out);
+    // The crop marks that copies among the members carry are no shape of theirs.
+    members(doc, &crate::without_carried_marks(n), &mut out);
     out
 }
 
@@ -1225,7 +1227,8 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
 /// among them, and that piece copied by the Transform effect, each copy a group of its own carrying
 /// those raster effects moved, turned, reflected and scaled with it
-/// ([`crate::reshape::copied_container_art`]). The art keeps the kind,
+/// ([`crate::reshape::copied_container_art`]) and holding the crop marks among those effects
+/// ([`crate::marks::carried_marks`]). The art keeps the kind,
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
 /// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
@@ -1238,7 +1241,8 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
         p
     });
-    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // The copies are recolored once, together.
+    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
     piece.visible = true;
@@ -1247,12 +1251,16 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     piece.extras_mut().mask = None;
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
-    // without the art of its own fills and strokes, which paint its original shapes too.
-    let bounds = if source.extras().shaper.is_some() { faces_bounds(&source, &piece) } else { piece.geometric_bounds() };
+    // without the art of its own fills and strokes, which paint its original shapes too. The crop
+    // marks that the copies of an earlier Transform effect carry are left out as well.
+    let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(&source, piece) } else { piece.geometric_bounds() };
+    let bounds = measure(&crate::without_carried_marks(&piece));
+    let marks = crate::marks::carried_marks(doc, &source, &mut piece);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
+    let piece = crate::marks::with_marks(piece, marks);
     let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.

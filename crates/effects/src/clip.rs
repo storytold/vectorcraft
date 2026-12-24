@@ -419,7 +419,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         && !cur.clips_by_overlap()
         && let Some(e) = crate::group::evaluate_container(None, cur)
     {
-        return Some(e);
+        // The crop marks that its copies carry clip nothing.
+        return Some(crate::without_carried_marks(&e).into_owned());
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {

@@ -1504,6 +1504,74 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
     }
 }
 
+/// Crop Marks listed before a Transform effect that makes copies are drawn around each copy of a
+/// path, a group and a layer, and the bounds reach as far as they do: a red square (40..50 across
+/// and down) with a green shadow 20 pt to its right has a copy at 200 % (35..55 across) moved 30 pt
+/// down (65..85 down). The copy's marks are scaled with it: they start 18 pt off and end 54 pt off,
+/// past the page. The shadow beside them is the copy's, 40 pt to its right (75..95 across), and the
+/// marks cast none.
+#[test]
+fn each_copy_of_a_transform_effect_draws_its_own_crop_marks() {
+    let effects = vec![
+        fx("cropMarks", json!({})),
+        fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"})),
+        fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 30, "copies": 1})),
+    ];
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    for kind in ["path", "group", "layer"] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0)), red.clone());
+        let l = d.layers[0].id;
+        match kind {
+            "path" => {
+                square.appearance.effects = effects.clone();
+                d.insert(Some(l), 0, square).unwrap();
+            }
+            "group" => {
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+                g.appearance.effects = effects.clone();
+                d.insert(Some(l), 0, g).unwrap();
+            }
+            _ => {
+                d.insert(Some(l), 0, square).unwrap();
+                Arc::make_mut(&mut d.layers[0]).appearance.effects = effects.clone();
+            }
+        }
+        let img = render(&d);
+        // A mark is a line 0.3 pt wide on a pixel edge: it tints the pixels on both sides of it.
+        let drawn = |x: u32, y: u32| (y - 1..=y).any(|y| img.pixel(x, y) != [255, 255, 255, 255]);
+        assert_eq!(img.pixel(45, 80), [255, 0, 0, 255], "{kind}: the copy");
+        assert_eq!(img.pixel(85, 75), [0, 255, 0, 255], "{kind}: the copy's shadow, 40 pt to its right");
+        assert!(drawn(20, 40), "{kind}: a mark beside the square, 13..31 across");
+        assert!(drawn(8, 65), "{kind}: a mark beside the copy, up to 17 across");
+        assert!(!drawn(25, 65), "{kind}: nothing between the copy and its mark");
+        let n = if kind == "layer" { d.layers[0].clone() } else { d.layers[0].children().unwrap()[0].clone() };
+        let free = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
+        // The copy's marks reach 54 pt past it, below it past the square's.
+        assert!((free.y1 - 139.0).abs() < 1.0, "{kind}: {free:?}");
+        let held = Renderer::new().bounds_of(&d.symbol_boxes(), &n).unwrap();
+        assert!((held.y1 - 139.0).abs() < 1.0, "{kind}: {held:?}");
+    }
+}
+
+/// Fit to Artwork Bounds leaves out the crop marks that the copies of a layer with a Pathfinder
+/// effect carry: a square 40..50 across and down, with a copy 60 pt below it.
+#[test]
+fn artwork_bounds_leave_out_the_crop_marks_on_a_layers_copies() {
+    let mut d = Document::new(300.0, 300.0);
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0)), red);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, square).unwrap();
+    Arc::make_mut(&mut d.layers[0]).appearance.effects =
+        vec![fx("pathfinder.add", json!({})), fx("cropMarks", json!({})), fx("distort.transform", json!({"moveV": 60, "copies": 1}))];
+    let page = Rect::new(0.0, 0.0, 300.0, 300.0);
+    for b in [crate::encode::art_bounds_on(&d, page).unwrap(), Renderer::new().art_bounds_on(&d, page).unwrap()] {
+        assert!((b.x0 - 40.0).abs() < 1e-6 && (b.y0 - 40.0).abs() < 1e-6, "{b:?}");
+        assert!((b.x1 - 50.0).abs() < 1e-6 && (b.y1 - 110.0).abs() < 1e-6, "{b:?}");
+    }
+}
+
 /// A group's drop shadow is cast by all the brush art of its members: a line with a 5 pt stroke that
 /// a 3 pt round brush draws 15 pt wide (12.5..27.5 down) has a shadow as wide 40 pt below it.
 #[test]

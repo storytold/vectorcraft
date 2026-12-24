@@ -652,7 +652,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
 /// Marks, the [`drawn_bounds`] of its art: the marks and the object, which paints its own raster
 /// effects inside the art.
 pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    if let Some(art) = effects::crop_marks_art(n) {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
         return drawn_bounds(symbols, &art);
     }
     if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
@@ -672,12 +672,17 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// instances are found in `symbols`.
 pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let doc = symbols.document();
-    if let Some(art) = effects::crop_marks_art(n) {
+    if let Some(art) = effects::crop_marks_art(Some(doc), n) {
         return drawn_outline(symbols, art.children()?.first()?);
+    }
+    // The marks that the object's copies carry are no part of its outline.
+    if effects::has_crop_marks(n) {
+        return drawn_outline(symbols, &effects::without_crop_marks(n));
     }
     if has_object_fx(n) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(n.clone()), false);
-        return effects::clip_outline(&art);
+        // Nor are those that the copies of its members carry.
+        return effects::clip_outline(&effects::without_carried_marks(&art));
     }
     match &n.kind {
         NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } if effects::has_geometry(&n.appearance.effects) => {
@@ -694,11 +699,14 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 /// object, a clip group included, adds [`drawn_outline`]. Each outline's points and each evaluated
 /// object are taken from `left`; `None` when they do not fit in it.
 pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, left: &mut usize, out: &mut Vec<BezPath>) -> Option<()> {
-    if let Some(art) = effects::crop_marks_art(n) {
+    if let Some(art) = effects::crop_marks_art(Some(doc), n) {
         return match art.children().and_then(|c| c.first()) {
             Some(object) => drawn_outlines(doc, symbols, object, left, out),
             None => Some(()),
         };
+    }
+    if effects::has_crop_marks(n) {
+        return drawn_outlines(doc, symbols, &effects::without_crop_marks(n), left, out);
     }
     if has_object_fx(n) {
         let makes_art = effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n);
@@ -715,6 +723,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             object.appearance.items.clear();
         }
         let art = Renderer::new().fx_art(symbols, &Arc::new(object), false);
+        let art = effects::without_carried_marks(&art);
         if art.children().is_some() && !has_object_fx(&art) {
             return evaluated_outlines(doc, symbols, &art, left, out);
         }
@@ -896,7 +905,7 @@ fn measured_cull_bounds_in(
     let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results, work);
     match &n.kind {
         // The object and its crop marks.
-        _ if effects::has_crop_marks(n) => effects::crop_marks_art(n).and_then(|art| held(&art)),
+        _ if effects::has_outer_crop_marks(n) => effects::crop_marks_art(Some(symbols.document()), n).and_then(|art| held(&art)),
         // The object Vector Halftone samples, and as far as its dots reach past it.
         _ if effects::addons::halftone::has_halftone(n) => {
             let reach = effects::addons::halftone::reach(n);

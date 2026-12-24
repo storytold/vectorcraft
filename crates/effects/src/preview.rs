@@ -58,7 +58,7 @@ use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
     has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
     has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects, without_carried_marks, without_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -308,7 +308,7 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 /// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
 /// or symbols. Other member evaluation and clipping regions are left to the caller.
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    Drawn::without_3d(symbols).own_art(n).map(|(art, _)| art)
+    Drawn::without_3d(symbols).own_art(n).map(|(art, _)| without_carried_marks(&art).into_owned())
 }
 
 /// Whether `n` is measured by art of its own with Use Preview Bounds, or an object in it is: a
@@ -944,15 +944,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let doc = self.symbols.document();
         let as_they_are = |c: &Node| c.transform_bounds_in(self.symbols, a, true);
         let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if whole && let Some(art) = crop_marks_art(n) {
+        if whole && let Some(art) = crop_marks_art(Some(doc), n) {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
-        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects(&n.appearance.effects)) {
+        let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
+        // A path without paint of its own has only what an effect such as a Rasterize on white
+        // paints, and the crop marks that its copies carry.
+        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects(&n.appearance.effects)) && !(copies && has_crop_marks(n)) {
             return Painted::default();
         }
-        let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container {
             if (copies || (reshapes(n) || has_own_paint(n)) && (whole || self.has_raster_reach(n)))
@@ -1238,8 +1239,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// The area `n` takes in the [`Self::raster_extent`] of a group around it: its own, with its own
     /// raster effects.
     fn member_extent(&self, n: &Node) -> Option<Rect> {
-        if let Some(art) = crop_marks_art(n) {
+        if let Some(art) = crop_marks_art(Some(self.symbols.document()), n) {
             return self.raster_extent(&art);
+        }
+        // The copies of any other object than a group or layer, with the crop marks they carry.
+        if has_crop_marks(n)
+            && !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && (!matches!(n.kind, NodeKind::SymbolInstance { .. }) || self.charge_instance().is_some())
+            && let Some(art) = reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref())
+        {
+            return self.member_extent(&art);
         }
         if let Some((stage, maps)) = self.raster_stage(n) {
             let b = self.member_extent(&stage)?;
@@ -1369,7 +1378,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// Evaluates the object's art and its members, with a flag when only trimming needed the evaluation.
     fn drawn_own_art(&self, n: &Node) -> Option<(Node, bool)> {
-        let (mut art, trim_only) = self.own_art(n)?;
+        let (art, trim_only) = self.own_art(n)?;
+        // The marks that copies of the object's members carry are left out, as its own are.
+        let mut art = without_carried_marks(&art).into_owned();
         // The art's members can still need evaluation: type's fills and strokes, the members of
         // an evaluated group, and the objects in a symbol's art, including their trimmed strokes.
         if let Some(m) = self.clip_art(&art).or_else(|| self.with_drawn_members(&art)) {
@@ -1532,8 +1543,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// geometry effects or potentially trimmed strokes is evaluated as the renderer evaluates it
     /// ([`expanded_live_group`]). Its evaluated art keeps those objects' geometry effects.
     /// The flag is set when trimming is the only reason to use the evaluated art.
+    /// The art is without the object's crop marks, those that its copies carry included.
     /// `None` when no evaluation is needed, and for a symbol instance past [`MAX_INSTANCES`].
     fn own_art(&self, n: &Node) -> Option<(Node, bool)> {
+        if has_crop_marks(n) {
+            return self.own_art(&without_crop_marks(n));
+        }
         let doc = Some(self.symbols.document());
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.
         let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.projects(n);

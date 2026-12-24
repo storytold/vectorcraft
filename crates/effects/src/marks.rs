@@ -1,30 +1,227 @@
 //! Effect → Crop Marks: live trim marks in the Registration colour around the object, which follow
 //! it as it moves or changes size. The renderer, the exporters ([`crate::bake_document`]) and
-//! Expand Appearance draw the object as [`crop_marks_art`].
+//! Expand Appearance draw the object as [`crop_marks_art`]. Marks listed before a Transform effect
+//! that makes copies are part of each copy ([`carried_marks`]).
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use vectorcraft_doc::Node;
+use craft_geom::Rect;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
+use vectorcraft_doc::{Document, Effect, Node, NodeId, NodeKind};
 
 /// The effect id.
 pub const CROP_MARKS: &str = "cropMarks";
 
+/// Is `e` a visible Crop Marks effect?
+pub(crate) fn draws_marks(e: &Effect) -> bool {
+    e.visible && e.id == CROP_MARKS
+}
+
 /// Does `n` carry a visible Crop Marks effect?
 pub fn has_crop_marks(n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible && e.id == CROP_MARKS)
+    n.appearance.effects.iter().any(draws_marks)
+}
+
+/// Does `n` carry a visible Crop Marks effect whose marks go around its whole art, rather than
+/// around each copy that a later Transform effect makes ([`crate::outer_effects`])?
+pub fn has_outer_crop_marks(n: &Node) -> bool {
+    outer_marks(n).is_some()
+}
+
+/// `n` without its Crop Marks effects. The marks move nothing else that `n` draws.
+pub fn without_crop_marks(n: &Node) -> Node {
+    let mut object = n.clone();
+    object.appearance.effects.retain(|e| e.id != CROP_MARKS);
+    object
+}
+
+/// The last visible Crop Marks effect among the [`crate::outer_effects`] of `n`: its index in the
+/// effects of `n`, and the index the outer effects start at.
+fn outer_marks(n: &Node) -> Option<(usize, usize)> {
+    let effects = &n.appearance.effects;
+    let at = effects.iter().rposition(draws_marks)?;
+    let from = effects.len() - crate::outer_effects(n).len();
+    (at >= from).then_some((at, from))
+}
+
+/// The marks that the effect of `n` at `at` draws around `bounds`, with the id of `n`.
+fn marks_around(n: &Node, at: usize, bounds: Rect) -> Node {
+    let style = n.appearance.effects.get(at).and_then(|e| e.params.get("style")?.as_str().and_then(MarkStyle::parse)).unwrap_or_default();
+    TrimMarks::of(style).group(bounds, &mut || n.id)
+}
+
+/// The visual bounds of `art`, symbol instances measured by their art in `doc`.
+fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
+    match doc {
+        Some(d) => art.visual_bounds_with(&d.symbol_boxes()),
+        None => art.visual_bounds(),
+    }
+}
+
+/// The marks that the effects of `source`, those of an object listed before a Transform effect that
+/// makes copies, draw around `piece`, the art they make of the object: around what the piece
+/// paints, without the reach of its raster effects and the marks already in it, in the style of the
+/// last visible Crop Marks effect that an earlier copying Transform effect does not carry. Those of
+/// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
+/// own box, such as its area frame, as they do when it has no copies. The marks have the id of
+/// `source`, and `piece` is left without Crop Marks effects. `None` when there are no such marks or
+/// nothing to go around.
+pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node) -> Option<Node> {
+    let (at, _) = outer_marks(source)?;
+    piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
+    let bounds = if holds_type(source) && keeps_shape(source) { art_bounds(doc, source) } else { art_bounds(doc, &without_carried_marks(piece)) };
+    Some(marks_around(source, at, bounds?))
+}
+
+/// Is `n` type, or does it hold some?
+fn holds_type(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) || n.children().into_iter().flatten().any(|c| holds_type(c))
+}
+
+/// Does no geometry or Pathfinder effect of `n`, its fills and strokes or its members change a shape
+/// in it?
+fn keeps_shape(n: &Node) -> bool {
+    !crate::has_geometry(&n.appearance.effects)
+        && !crate::has_pathfinder(n)
+        && !n.appearance.items.iter().any(|i| crate::has_geometry(i.effects()))
+        && n.children().into_iter().flatten().all(|c| keeps_shape(c))
+}
+
+/// How many copies with marks of their own ([`with_marks`]) the effects before and at `t`, a
+/// Transform effect that makes copies, make in all.
+fn marked_copies(effects: &[Effect], t: usize) -> usize {
+    let (mut marks, mut listed) = (0_usize, false);
+    for e in effects.iter().take(t.saturating_add(1)).filter(|e| e.visible) {
+        listed |= draws_marks(e);
+        if e.id == "distort.transform" {
+            let copies = crate::distort::transform_map(Rect::ZERO, &crate::merged_params(&e.id, &e.params), 0).1;
+            if copies > 0 {
+                marks = marks.saturating_add(usize::from(std::mem::take(&mut listed))).saturating_mul(copies.saturating_add(1));
+            }
+        }
+    }
+    marks
+}
+
+/// `piece` with its `marks` ([`carried_marks`]) as one object to copy: a group of both with the id
+/// of the marks. `piece` as it is without marks.
+pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
+    match marks {
+        Some(marks) => Node::group(marks.id, vec![Arc::new(piece), Arc::new(marks)]),
+        None => piece,
+    }
+}
+
+/// The copy and its marks when `n` is a group that [`with_marks`] made. The three share an id, which
+/// objects of a document never do. Copies that live objects make have the id 0 and are not told apart.
+fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return None };
+    let [piece, marks] = children.as_slice() else { return None };
+    let shared = n.id != NodeId(0) && piece.id == n.id && marks.id == n.id;
+    (shared && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
+}
+
+/// Is `n`, in evaluated art, a copy with the crop marks it carries: a group of the copy, and of its
+/// marks above it?
+pub fn is_marked_copy(n: &Node) -> bool {
+    marked_copy(n).is_some()
+}
+
+/// Which paths of `art` are lines of the marks that copies carry: their places among its paths and
+/// compound paths in paint order, without guides. Only Transform effects change those lines.
+pub(crate) fn mark_lines(art: &Node) -> HashSet<usize> {
+    fn find(n: &Node, in_marks: bool, at: &mut usize, out: &mut HashSet<usize>) {
+        match &n.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+                if in_marks {
+                    out.insert(*at);
+                }
+                *at += 1;
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                let marked = is_marked_copy(n);
+                for (i, c) in children.iter().enumerate() {
+                    find(c, in_marks || (marked && i == 1), at, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    find(art, false, &mut 0, &mut out);
+    out
+}
+
+/// Evaluated art `n` without the marks that copies in it carry, at every depth: each group that
+/// [`with_marks`] made of a copy is that copy alone. Effects place art about its bounds without
+/// those marks, and so are a group's own fills and strokes, clicks and outlines.
+pub fn without_carried_marks(n: &Node) -> Cow<'_, Node> {
+    fn holds(n: &Node) -> bool {
+        marked_copy(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    fn strip(n: &mut Node) {
+        while let Some(piece) = marked_copy(n).map(|(piece, _)| Node::clone(piece)) {
+            *n = piece;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if holds(c) {
+                strip(Arc::make_mut(c));
+            }
+        }
+    }
+    if !holds(n) {
+        return Cow::Borrowed(n);
+    }
+    let mut out = n.clone();
+    strip(&mut out);
+    Cow::Owned(out)
+}
+
+/// Is a visible raster effect listed among the effects of `n` before the one at `t`?
+pub(crate) fn raster_before(n: &Node, t: usize) -> bool {
+    n.appearance.effects.iter().take(t).any(|e| e.visible && crate::is_raster(&e.id))
+}
+
+/// The marks that the copies of `n` carry in the art it draws, which `art` gives, when they can be
+/// drawn above all the copies: when no raster effect is listed among the effects before the one that
+/// makes the copies, whose index is `t`, the art has every copy, and the marks around each copy are
+/// as large and clear of those around the others. `None` otherwise.
+pub(crate) fn marks_apart(n: &Node, t: usize, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Arc<Node>>> {
+    if raster_before(n, t) {
+        return None;
+    }
+    let art = art()?;
+    let mut marks = vec![];
+    art.walk(&mut |c| marks.extend(marked_copy(c).filter(|_| c.id == n.id).map(|(_, m)| m.clone())));
+    let boxes: Vec<Rect> = marks.iter().filter_map(|m| m.visual_bounds()).collect();
+    let first = *boxes.first()?;
+    let alike = |b: &Rect| (b.width() - first.width()).abs() < 1e-6 && (b.height() - first.height()).abs() < 1e-6;
+    let offsets: Vec<_> = boxes.iter().map(|b| b.origin() - first.origin()).collect();
+    let every = marks.len() == marked_copies(&n.appearance.effects, t) && boxes.len() == marks.len();
+    (every && boxes.iter().all(alike) && crate::bake::apart(&offsets, first)).then_some(marks)
 }
 
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
 /// the object itself, without the effect, and the marks around its visual bounds (the last Crop
-/// Marks effect's style). `None` without a visible Crop Marks effect.
-pub fn crop_marks_art(n: &Node) -> Option<Node> {
-    let fx = n.appearance.effects.iter().rev().find(|e| e.visible && e.id == CROP_MARKS)?;
-    let style = fx.params.get("style").and_then(|v| v.as_str()).and_then(MarkStyle::parse).unwrap_or_default();
-    let bounds = n.visual_bounds()?;
-    let marks = TrimMarks::of(style).group(bounds, &mut || n.id);
+/// Marks effect's style). Marks listed after a Transform effect that makes copies go around all the
+/// copies the object draws, except with a 3D effect. Marks that each of those copies carries stay
+/// among the object's effects, and the marks here go around the copies without them. The symbols of
+/// instances are found in `doc`; without it, the marks go around the object itself. `None` without a
+/// visible Crop Marks effect around the whole object ([`has_outer_crop_marks`]).
+pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let (at, from) = outer_marks(n)?;
     let mut object = n.clone();
-    object.appearance.effects.retain(|e| e.id != CROP_MARKS);
+    let mut listed = 0..;
+    object.appearance.effects.retain(|e| listed.next().is_some_and(|i| i < from) || e.id != CROP_MARKS);
+    let before = n.appearance.effects.get(..at).unwrap_or_default();
+    let copies = crate::geometry_makes_copies(before) && !crate::has_solid(n) && !crate::has_revolve(n);
+    let drawn = doc.filter(|_| copies).and_then(|d| {
+        let symbols = d.symbol_boxes();
+        crate::preview::drawn_art(&symbols, &object)?.visual_bounds_with(&symbols)
+    });
+    let marks = marks_around(n, at, drawn.or_else(|| n.visual_bounds())?);
     // The group takes over the object's identity, transparency, mask and link.
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
@@ -48,17 +245,17 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Rect, shapes};
+    use craft_geom::shapes;
     use serde_json::json;
-    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    use vectorcraft_doc::Appearance;
 
     #[test]
     fn the_marks_surround_the_object_and_follow_it() {
         let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
-        assert!(crop_marks_art(&n).is_none());
+        assert!(crop_marks_art(None, &n).is_none());
         n.opacity = 0.5;
         n.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({"style": "japanese"}), visible: true });
-        let art = crop_marks_art(&n).unwrap();
+        let art = crop_marks_art(None, &n).unwrap();
         assert_eq!((art.id, art.opacity), (NodeId(7), 0.5));
         let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
         assert!(object.appearance.effects.is_empty() && object.opacity == 1.0);
@@ -69,7 +266,7 @@ mod tests {
         assert!((b.x0 + reach).abs() < 2.0 && (b.x1 - 100.0 - reach).abs() < 2.0, "{b:?}");
         // Moved, the marks move along.
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
-        let b2 = crop_marks_art(&n).unwrap().visual_bounds().unwrap();
+        let b2 = crop_marks_art(None, &n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
     }
 
@@ -85,7 +282,7 @@ mod tests {
             copy.extras_mut().mask = Some(Box::new(mask));
             copy.extras_mut().graph_design_art = design;
             copy.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
-            let mut graph = Node::group(NodeId(3), vec![Arc::new(crop_marks_art(&copy).unwrap())]);
+            let mut graph = Node::group(NodeId(3), vec![Arc::new(crop_marks_art(None, &copy).unwrap())]);
             graph.extras_mut().graph = in_graph.then(Default::default);
             graph.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
             let mask = graph.children().unwrap()[0].extras().mask.as_deref().unwrap();

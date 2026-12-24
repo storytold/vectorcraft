@@ -845,10 +845,10 @@ impl Renderer {
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
         let outer = self.made_again;
         self.made_again = outer || !kept;
-        // With Crop Marks, the object inside the art paints its own raster effects; Vector
-        // Halftone samples them with the object. The copies of a Transform effect that carry the
-        // raster effects listed before it paint those themselves.
-        let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
+        // With Crop Marks around it, the object inside the art paints its own raster effects;
+        // Vector Halftone samples them with the object. The copies of a Transform effect that carry
+        // the raster effects listed before it paint those themselves.
+        let rfx = if effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
             effects::raster_effects(effects::outer_effects(a))
@@ -1085,7 +1085,7 @@ impl Renderer {
             _ => None,
         };
         let container = is_container(a);
-        let art = match effects::crop_marks_art(a)
+        let art = match effects::crop_marks_art(Some(doc), a)
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
                 let art = if self.three_d_draft {

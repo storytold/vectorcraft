@@ -56,6 +56,9 @@ impl Default for TrimMarks {
 }
 
 impl TrimMarks {
+    /// The name of the group that [`Self::group`] makes.
+    pub const GROUP_NAME: &str = "Trim Marks";
+
     /// The default marks of `style`.
     pub fn of(style: MarkStyle) -> Self {
         Self { style, ..Default::default() }
@@ -116,7 +119,7 @@ impl TrimMarks {
         let ap = Appearance::basic(Paint::None, Paint::registration(), self.weight);
         let children = self.lines(r).into_iter().map(|(a, b)| Arc::new(Node::path(alloc(), shapes::line(a, b), ap.clone()))).collect();
         let mut g = Node::group(alloc(), children);
-        g.name = Some("Trim Marks".into());
+        g.name = Some(Self::GROUP_NAME.into());
         g
     }
 }

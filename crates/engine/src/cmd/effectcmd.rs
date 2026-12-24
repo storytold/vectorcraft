@@ -2240,7 +2240,7 @@ fn expanded_art(
     }
     // (A symbol instance has become its art, a group.)
     let container = is_container(&n);
-    if let Some(m) = effects::crop_marks_art(&n) {
+    if let Some(m) = effects::crop_marks_art(Some(&*d), &n) {
         let Ok(m) = expand_crop_marks(d, m, brushes, skip, out, listed_n, raster) else {
             leave(d, out, raster);
             return None;

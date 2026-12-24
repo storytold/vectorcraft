@@ -2165,6 +2165,317 @@ fn copies_past_the_budget_each_keep_their_shadow() {
     assert_eq!(shadows_in(&art).len(), paths);
 }
 
+fn crop_marks() -> Effect {
+    fx(crate::CROP_MARKS, json!({}))
+}
+
+/// The bounds of each group of crop marks in `n`, in the order they are drawn.
+fn marks_in(n: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    n.walk(&mut |m| {
+        if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+            out.extend(m.geometric_bounds());
+        }
+    });
+    out
+}
+
+/// What the crop marks around `r` reach, `scale` times their own size: 9 pt off, 18 pt long.
+fn framed(r: Rect, scale: f64) -> Rect {
+    r.inflate(27.0 * scale, 27.0 * scale)
+}
+
+/// The art of `n`, evaluated for the canvas.
+fn evaluated(n: &Node) -> Node {
+    let art = match n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => crate::evaluate_container(None, n),
+        _ => crate::reshape(None, n, None),
+    };
+    art.unwrap()
+}
+
+/// Crop Marks listed before a Transform effect that makes copies are drawn around each copy, moved,
+/// turned and scaled with it, on a path, a group, a layer and a Shaper group, drawn and baked, with
+/// or without a raster effect beside them. A shadow beside them, before or after them, is on the
+/// object in each copy and not on its marks. The copies are placed about the object without its
+/// marks. No marks are left around the whole art.
+#[test]
+fn each_copy_of_a_transform_effect_carries_the_crop_marks_listed_before_it() {
+    let cases = [
+        (json!({"moveH": 300, "copies": 2}), vec![(600.0, 1.0), (300.0, 1.0), (0.0, 1.0)], vec![(10.0, 0.0); 3]),
+        (json!({"rotate": 180, "moveH": 300, "copies": 1}), vec![(300.0, 1.0), (0.0, 1.0)], vec![(-10.0, 0.0), (10.0, 0.0)]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 300, "copies": 1}), vec![(300.0, 2.0), (0.0, 1.0)], vec![(20.0, 0.0), (10.0, 0.0)]),
+    ];
+    for (params, places, offsets) in cases {
+        for kind in ["path", "group", "layer", "shaper"] {
+            for (listed, before) in [
+                ("marks first", vec![crop_marks(), shadow(10.0, 0.0, 0.0)]),
+                ("shadow first", vec![shadow(10.0, 0.0, 0.0), crop_marks()]),
+                ("marks alone", vec![crop_marks()]),
+            ] {
+                let effects = [before, vec![transform(params.clone())]].concat();
+                let n = match kind {
+                    "path" => square(300, effects),
+                    "group" => group(300, vec![square(301, vec![]), square(302, vec![])], effects),
+                    "layer" => layer(300, vec![square(301, vec![]), square(302, vec![])], effects),
+                    _ => shaper(300, effects),
+                };
+                let what = format!("{params}: {kind}, {listed}");
+                assert!(!crate::has_outer_crop_marks(&n), "{what}");
+                assert!(crate::crop_marks_art(None, &n).is_none(), "{what}");
+                let width = if kind == "shaper" { 75.0 } else { 50.0 };
+                let want: Vec<Rect> = places
+                    .iter()
+                    .map(|(x, k)| {
+                        let r = Rect::new(0.0, 0.0, width, 50.0).inflate(width * (k - 1.0) / 2.0, 50.0 * (k - 1.0) / 2.0);
+                        framed(r + Vec2::new(*x, 0.0), *k)
+                    })
+                    .collect();
+                let shadows = if listed == "marks alone" { vec![] } else { offsets.clone() };
+                for (how, art) in [("drawn", evaluated(&n)), ("baked", baked(n.clone()))] {
+                    let marks = marks_in(&art);
+                    assert!(rects_near(&marks, &want), "{what}, {how}: {marks:?}, not {want:?}");
+                    assert!(near(&shadows_in(&art), &shadows), "{what}, {how}: {:?}", shadows_in(&art));
+                    art.walk(&mut |m| {
+                        let on_marks = m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME);
+                        assert!(!on_marks || shadows_in(m).is_empty(), "{what}, {how}: the marks cast no shadow");
+                        assert!(!crate::has_crop_marks(m), "{what}, {how}: no Crop Marks are left");
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Crop Marks listed after a Transform effect that makes copies are drawn once, around all the
+/// copies, and those listed before it around each copy as well, whose marks do not move the outer
+/// ones out. A shadow listed before that effect stays on each copy.
+#[test]
+fn crop_marks_after_a_copying_transform_frame_all_the_copies() {
+    let copies = || transform(json!({"moveH": 200, "copies": 1}));
+    let d = Document::new(800.0, 800.0);
+    let (first, second) = (Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(200.0, 0.0, 250.0, 50.0));
+    let all = first.union(second);
+    let cases = [
+        (vec![shadow(10.0, 0.0, 0.0), copies(), crop_marks()], vec![framed(all, 1.0)], 2),
+        (vec![copies(), crop_marks()], vec![framed(all, 1.0)], 0),
+        (vec![crop_marks(), shadow(10.0, 0.0, 0.0), copies(), crop_marks()], vec![framed(second, 1.0), framed(first, 1.0), framed(all, 1.0)], 2),
+    ];
+    for (effects, want, shadows) in cases {
+        for container in [false, true] {
+            let n = if container { group(310, vec![square(311, vec![])], effects.clone()) } else { square(310, effects.clone()) };
+            let what = format!("container {container}, {} effects", effects.len());
+            assert!(crate::has_outer_crop_marks(&n), "{what}");
+            let art = crate::crop_marks_art(Some(&d), &n).unwrap();
+            let [object, _] = art.children().unwrap().as_slice() else { panic!("{what}: {art:?}") };
+            assert_eq!(crate::has_crop_marks(object), want.len() > 1, "{what}: the object keeps the marks its copies carry");
+            let art = baked(n);
+            let marks = marks_in(&art);
+            assert!(rects_near(&marks, &want), "{what}: {marks:?}, not {want:?}");
+            assert_eq!(shadows_in(&art).len(), shadows, "{what}");
+        }
+    }
+}
+
+/// The crop marks that the copies of an earlier Transform effect carry move, turn and scale with
+/// each copy of a later one, which places its copies about the objects without those marks: a square
+/// (0..50 across) and its copy at 200 % (75..175 across) turned by 180° about the middle of both.
+#[test]
+fn a_later_copying_transform_carries_the_crop_marks_of_earlier_copies() {
+    let effects = vec![
+        crop_marks(),
+        transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1})),
+        transform(json!({"rotate": 180, "copies": 1})),
+    ];
+    let want = [
+        framed(Rect::new(0.0, -25.0, 100.0, 75.0), 2.0),
+        framed(Rect::new(125.0, 0.0, 175.0, 50.0), 1.0),
+        framed(Rect::new(75.0, -25.0, 175.0, 75.0), 2.0),
+        framed(Rect::new(0.0, 0.0, 50.0, 50.0), 1.0),
+    ];
+    for n in [square(320, effects.clone()), group(320, vec![square(321, vec![])], effects)] {
+        for (how, art) in [("drawn", evaluated(&n)), ("baked", baked(n.clone()))] {
+            let marks = marks_in(&art);
+            assert!(rects_near(&marks, &want), "{how}: {marks:?}, not {want:?}");
+        }
+    }
+}
+
+/// Copies that stop at the effect budget each keep their crop marks and their shadow.
+#[test]
+fn copies_past_the_budget_each_keep_their_crop_marks() {
+    let effects = vec![crop_marks(), shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 50, "copies": 1000}))];
+    for n in [path_node(330, wavy(30_000), effects.clone()), group(330, vec![path_node(331, wavy(30_000), vec![])], effects)] {
+        let art = evaluated(&n);
+        let marks = marks_in(&art).len();
+        assert!(marks > 1 && marks < 1001, "{marks}");
+        assert_eq!(shadows_in(&art).len(), marks);
+        assert_eq!(paths_in(&art), marks * 9, "each copy is the path and its eight marks");
+    }
+}
+
+/// The crop marks that copies carry do not move those copies: the effects listed after the copies,
+/// those of a group around them and that group's own fill are placed about the art without the
+/// marks, and clicks and Use Preview Bounds measure the art where it is drawn, without them. A
+/// square (0..50 across) and its copy at 200 % (275..375 across) are turned by 90° about their
+/// middle, as are a square, its copy and a square far to their right in a group.
+#[test]
+fn crop_marks_on_copies_do_not_move_what_later_effects_place() {
+    let turned = || transform(json!({"rotate": 90}));
+    let effects = vec![crop_marks(), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 300, "copies": 1})), turned()];
+    let mut far = square(364, vec![]);
+    far.transform(craft_geom::Affine::translate((500.0, 0.0)), false);
+    let member = square(363, vec![crop_marks(), transform(json!({"moveH": 100, "copies": 1}))]);
+    let mut around = group(362, vec![member, far], vec![turned()]);
+    around.appearance.items = square(365, vec![]).appearance.items.clone();
+    let cases = [
+        ("path", square(360, effects.clone()), Rect::new(137.5, -162.5, 237.5, 212.5)),
+        ("group", group(360, vec![square(361, vec![])], effects), Rect::new(137.5, -162.5, 237.5, 212.5)),
+        ("group around it", around, Rect::new(250.0, -250.0, 300.0, 300.0)),
+    ];
+    let mut d = Document::new(800.0, 800.0);
+    for (kind, n, want) in cases {
+        let art = evaluated(&n);
+        assert_eq!(marks_in(&art).len(), 2, "{kind}: marks around each copy");
+        let drawn = crate::without_carried_marks(&art).geometric_bounds().unwrap();
+        assert!(rects_near(&[drawn], &[want]), "{kind}: {drawn:?}, not {want:?}");
+        if kind == "group around it" {
+            let own = art.children().unwrap().iter().find(|c| c.id == n.id).expect("the group's own fill").geometric_bounds().unwrap();
+            assert!(rects_near(&[own], &[want]), "{kind}: its fill paints {own:?}, not {want:?}");
+        }
+        let id = n.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let clicked = crate::preview::drawn_art(&d.symbol_boxes(), &n).unwrap();
+        assert!(marks_in(&clicked).is_empty(), "{kind}: a click does not find the marks");
+        let measured = crate::preview::bounds_of(&d, &[id], true).unwrap();
+        assert!(rects_near(&[measured], &[want]), "{kind}: Use Preview Bounds measures {measured:?}, not {want:?}");
+        d.remove(id).unwrap();
+    }
+}
+
+/// Effects other than Transform that are listed after the copies reshape the copies and leave the
+/// crop marks they carry as lines where they are.
+#[test]
+fn later_effects_leave_the_crop_marks_on_copies_as_lines() {
+    let copied = || vec![crop_marks(), transform(json!({"moveH": 200, "copies": 1}))];
+    for later in [fx("convertToShape.rectangle", json!({})), fx("path.outlineStroke", json!({})), fx("warp.arc", json!({"bend": 50}))] {
+        let effects = || [copied(), vec![later.clone()]].concat();
+        for (n, plain) in [
+            (square(380, effects()), square(380, copied())),
+            (group(380, vec![square(381, vec![])], effects()), group(380, vec![square(381, vec![])], copied())),
+        ] {
+            let (marks, want) = (marks_in(&evaluated(&n)), marks_in(&evaluated(&plain)));
+            assert_eq!(want.len(), 2);
+            assert!(rects_near(&marks, &want), "{}: {marks:?}, not {want:?}", later.id);
+        }
+    }
+}
+
+/// A color adjustment listed before a Transform effect that makes copies recolors all the copies
+/// once: each copy carries its marks and shadow, and the adjustment is on the group of the copies.
+#[test]
+fn a_color_adjustment_leaves_each_copy_its_crop_marks() {
+    let adjust = || fx("adjust.hueSaturation", json!({"hue": 120}));
+    let effects = vec![crop_marks(), adjust(), shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 200, "copies": 1}))];
+    for n in [square(382, effects.clone()), group(382, vec![square(383, vec![])], effects)] {
+        assert!(!crate::has_outer_crop_marks(&n));
+        let art = evaluated(&n);
+        assert_eq!(marks_in(&art).len(), 2);
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}", shadows_in(&art));
+        assert!(crate::has_adjustment(&art), "the adjustment is on all the copies");
+        let mut adjusted = 0;
+        art.walk(&mut |c| adjusted += usize::from(crate::has_adjustment(c)));
+        assert_eq!(adjusted, 1, "and on nothing in them");
+    }
+}
+
+/// The crop marks on copies of area type go around its frame, as they do without copies.
+#[test]
+fn crop_marks_on_copies_of_area_type_go_around_its_frame() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let area = |effects: Vec<Effect>| {
+        let mut n = type_node(384, effects);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 150.0)) };
+        }
+        n
+    };
+    let copied = || vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))];
+    for (plain, n) in
+        [(area(vec![crop_marks()]), area(copied())), (group(385, vec![area(vec![])], vec![crop_marks()]), group(385, vec![area(vec![])], copied()))]
+    {
+        let without = marks_in(&crate::crop_marks_art(None, &plain).unwrap());
+        let marks = marks_in(&evaluated(&n));
+        assert_eq!((without.len(), marks.len()), (1, 2));
+        // The original is above its copy.
+        assert!(rects_near(&marks[1..], &without), "{marks:?}, not {without:?}");
+    }
+}
+
+/// The marks on copies are drawn above all of them only when the art has every copy: one set for
+/// each copy of the Transform effects from the first that carries marks on.
+#[test]
+fn crop_marks_above_all_the_copies_need_every_copy() {
+    let copies = |by: &str, n: usize| transform(json!({by: 200 * n, "copies": n}));
+    for (effects, t, made) in [
+        (vec![crop_marks(), copies("moveH", 2)], 1, 3),
+        (vec![crop_marks(), copies("moveH", 1), copies("moveV", 2)], 2, 6),
+        (vec![copies("moveH", 1), crop_marks(), copies("moveV", 2)], 2, 3),
+    ] {
+        let n = square(386, effects);
+        let whole = evaluated(&n);
+        assert_eq!(marks_in(&whole).len(), made);
+        assert_eq!(crate::marks::marks_apart(&n, t, || Some(whole.clone())).map(|m| m.len()), Some(made));
+        let mut short = whole;
+        short.children_mut().unwrap().remove(0);
+        assert!(crate::marks::marks_apart(&n, t, || Some(short)).is_none(), "a copy is missing: {t}");
+    }
+}
+
+/// A shadow listed after a Transform effect that makes copies is cast by all that is drawn before
+/// it, the crop marks that the copies carry included: it is on the group of the copies.
+#[test]
+fn a_shadow_after_a_copying_transform_goes_around_copies_and_their_crop_marks() {
+    let effects = vec![crop_marks(), transform(json!({"moveH": 200, "copies": 1})), shadow(10.0, 0.0, 0.0)];
+    for n in [square(370, effects.clone()), group(370, vec![square(371, vec![])], effects)] {
+        let art = baked(n);
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0)]), "{:?}", shadows_in(&art));
+        assert_eq!(art.appearance.effects.len(), 1, "the shadow is on the art of both copies");
+        assert_eq!(marks_in(&art).len(), 2, "which holds the marks of each");
+    }
+}
+
+/// Crop Marks listed before a Transform effect that makes copies stay around the object without its
+/// copies when those carry no effects: with Vector Halftone or a linked opacity mask.
+#[test]
+fn crop_marks_stay_around_objects_whose_copies_carry_no_effects() {
+    let effects = |extra: Vec<Effect>| [vec![crop_marks()], extra, vec![transform(json!({"moveH": 200, "copies": 1}))]].concat();
+    let d = Document::new(800.0, 800.0);
+    let halftone = || vec![fx(crate::addons::halftone::HALFTONE, json!({}))];
+    let masked = |mut n: Node| {
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(349, vec![]), true)));
+        n
+    };
+    let objects = [
+        square(340, effects(halftone())),
+        group(340, vec![square(341, vec![])], effects(halftone())),
+        masked(square(340, effects(vec![]))),
+        masked(group(340, vec![square(341, vec![])], effects(vec![]))),
+    ];
+    for n in objects {
+        assert_eq!(crate::outer_effects(&n).len(), n.appearance.effects.len(), "{n:?}");
+        assert!(crate::has_outer_crop_marks(&n), "{n:?}");
+        for doc in [None, Some(&d)] {
+            let marks = marks_in(&crate::crop_marks_art(doc, &n).unwrap());
+            assert!(rects_near(&marks, &[framed(Rect::new(0.0, 0.0, 50.0, 50.0), 1.0)]), "{marks:?}: {n:?}");
+        }
+    }
+}
+
 /// `n` with only its fill (or only a 4 pt blue stroke, with `stroke`), whose own effects are
 /// `effects`.
 fn one_row(mut n: Node, stroke: bool, effects: Vec<Effect>) -> Node {

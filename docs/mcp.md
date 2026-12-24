@@ -7530,7 +7530,7 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a
+a linked opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints, a perspective, or a
 painted fill or stroke with geometry effects of its own. The group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
 group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
@@ -8484,8 +8484,8 @@ already walks Image Trace. Short agent entry points:
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies do not carry the effect when Rasterize or an
   SVG filter is also listed before the Transform effect, or on a shape with a linked opacity mask, a 3D effect,
-  Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted row with geometry
-  effects of its own: one set of raster effects then goes around all the copies, as it does for Rasterize or an SVG
+  Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted row with geometry effects
+  of its own: one set of raster effects then goes around all the copies, as it does for Rasterize or an SVG
   filter alone. When no brushed stroke draws brush art, for want of a paint, a width or painted art in its brush,
   no copies are made: a shape with a fill or a stroke without a brush, as above, stays editable with all its effects,
   and one without either leaves an empty group. A shape too complex to evaluate is refused
@@ -13618,6 +13618,18 @@ duplicated, merged or deleted. Separations Preview shows it on each plate and PD
 selection, or around every artboard when nothing is selected; `effect.apply {effect: "cropMarks"}` adds live crop
 marks that follow the object. Both use Japanese marks (double lines at the trim and bleed edges, centre marks) when
 the preference `japaneseCropMarks` is on or `style: "japanese"` is given.
+
+Crop marks listed before a Transform effect that makes copies are drawn around each copy, moved, turned and scaled with
+it, and those listed after that effect once around all the copies. Marks do not count in the bounds that the copies,
+later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
+raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
+copies together with the marks they carry. An object with a linked opacity mask, Vector Halftone, a perspective, a
+live-effect plug-in that paints what it returns, a fill or stroke with geometry effects of its own, or a Rasterize or SVG
+filter effect before its copies has one set of marks: around the object without its copies when Crop Marks is listed
+before the Transform effect, and around all the copies when it is listed after it. An object with a 3D effect has them
+around the object itself. In the copies that a Repeat or another live object makes, later effects treat the marks as part
+of the art. SVG and PDF export keep type as type when its copies carry only Crop Marks and the marks of the copies do not
+overlap. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"japaneseCropMarks","value":true}}}

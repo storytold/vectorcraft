@@ -1034,6 +1034,66 @@ fn type_with_its_own_transform_effect_copies_stays_type() {
     assert!(!d.node(NodeId(50)).unwrap().visible);
 }
 
+/// Type whose copies carry Crop Marks alone stays type in each place, with the marks where the canvas
+/// draws them. It is outlined when the marks of one copy reach those of another, when each copy
+/// carries a shadow as well, and in a clip group.
+#[test]
+fn type_whose_copies_carry_crop_marks_stays_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let boxes = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |m| {
+            if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                out.extend(m.geometric_bounds());
+            }
+        });
+        out
+    };
+    let marked = |more: Vec<Effect>, moved: f64| {
+        [vec![fx("cropMarks", json!({}))], more, vec![fx("distort.transform", json!({"moveV": moved, "copies": 1}))]].concat()
+    };
+    let shadow = || vec![fx("stylize.dropShadow", json!({}))];
+    let mut clipping = type_group(marked(vec![], 200.0));
+    clipping.children_mut().unwrap().reverse();
+    clipping.set_clips(true);
+    let own = |effects: Vec<Effect>| {
+        let mut n = type_node(50);
+        n.appearance.effects = effects;
+        n
+    };
+    for (case, n, stays) in [
+        ("type", own(marked(vec![], 200.0)), true),
+        ("a group", type_group(marked(vec![], 200.0)), true),
+        ("type, marks that meet", own(marked(vec![], 50.0)), false),
+        ("a group, marks that meet", type_group(marked(vec![], 50.0)), false),
+        ("type with a shadow", own(marked(shadow(), 200.0)), false),
+        ("a group with a shadow", type_group(marked(shadow(), 200.0)), false),
+        ("a clip group", clipping, false),
+    ] {
+        let mut d = Document::new(400.0, 400.0);
+        let canvas = if n.children().is_some() { evaluate_container(Some(&d), &n) } else { reshape(Some(&d), &n, None) };
+        let layer = d.layers[0].id;
+        let id = n.id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let d = bake_document(&d).unwrap();
+        assert_eq!(type_origins(&d), if stays { vec![(20.0, 60.0), (20.0, 260.0)] } else { vec![] }, "{case}");
+        let art = d.node(id).unwrap();
+        let (drawn, want) = (boxes(art), boxes(&canvas.unwrap()));
+        assert_eq!((drawn.len(), want.len()), (2, 2), "{case}");
+        for (a, b) in drawn.iter().zip(&want) {
+            assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+            assert!((a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+        }
+        let mut ids = std::collections::HashSet::new();
+        art.walk(&mut |m| {
+            assert!(ids.insert(m.id), "{case}: duplicate id {}", m.id);
+            assert!(!has_crop_marks(m), "{case}: no Crop Marks effect is left");
+        });
+    }
+}
+
 #[test]
 fn type_under_other_geometry_effects_is_still_outlined() {
     for effects in [

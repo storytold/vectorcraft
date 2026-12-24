@@ -788,7 +788,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(baked);
     }
     // Crop marks: the object and its marks.
-    if let Some(m) = crop_marks_art(n) {
+    if let Some(m) = crop_marks_art(Some(d), n) {
         return Some(bake_pieces(d, m));
     }
     // Vector Halftone: the object as its dots.
@@ -806,7 +806,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // ([`has_instance_row_raster`]). Type that Transform effects only move and copy stays type,
     // moved to each place.
     if needs_outline(n) && (has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n)) {
-        if let Some(m) = moved_type_group(n) {
+        if let Some(m) = moved_type_group(d, n) {
             return Some(bake_pieces(d, m));
         }
         // A symbol instance's art as the canvas draws it: with its own appearance changes, stained
@@ -1201,7 +1201,7 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
 
 /// Do the copies of box `b` moved by each of `offsets` stay clear of each other? Copies may touch.
 /// False as well when an offset is 10^15 or more times the box's width or height.
-fn apart(offsets: &[Vec2], b: Rect) -> bool {
+pub(crate) fn apart(offsets: &[Vec2], b: Rect) -> bool {
     let (w, h) = (b.width(), b.height());
     if offsets.len() < 2 {
         return true;
@@ -1234,14 +1234,19 @@ fn apart(offsets: &[Vec2], b: Rect) -> bool {
 
 /// Type `n` whose own geometry effects only move it ([`transform_moves`]) as a group of the moved
 /// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask and
-/// remaining (raster) effects, and the type in it has none of them. `None` otherwise, and for type
-/// whose copies each carry the raster effects listed before their Transform effect
-/// ([`crate::outer_effects`]), which is baked through its outlines as the canvas draws it.
-fn moved_type_group(n: &Node) -> Option<Node> {
-    if !matches!(n.kind, NodeKind::Text(_)) || crate::reshape::copied_raster_at(n).is_some() {
+/// remaining (raster) effects, and the type in it has none of them. The crop marks that the copies
+/// carry go above them ([`crate::marks::marks_apart`]). `None` otherwise, and for type whose copies
+/// each carry the raster effects listed before their Transform effect ([`crate::outer_effects`]) or
+/// marks that the other copies' reach, which is baked through its outlines as the canvas draws it.
+fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
+    if !matches!(n.kind, NodeKind::Text(_)) {
         return None;
     }
     let moves = transform_moves(&geometry_effects(n))?;
+    let marks = match crate::reshape::copied_raster_at(n) {
+        Some(t) => crate::marks::marks_apart(n, t, || reshape(Some(d), n, None))?,
+        None => vec![],
+    };
     let mut plain = n.clone();
     plain.visible = true;
     plain.opacity = 1.0;
@@ -1251,7 +1256,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     plain.extras_mut().mask = None;
     plain.appearance.effects.clear();
     let copies = moved_type(&plain, &moves)?;
-    let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).collect());
+    let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).chain(marks).collect());
     g.name = n.name.clone();
     g.visible = n.visible;
     g.opacity = n.opacity;
@@ -1265,6 +1270,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
         g.extras_mut().graph_design_art = true;
     }
     g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
+    g.appearance.effects.retain(|e| e.id != crate::CROP_MARKS);
     Some(g)
 }
 
@@ -1274,9 +1280,11 @@ fn moved_type_group(n: &Node) -> Option<Node> {
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
-/// them. `None` when no type stays type, and for a group or layer whose copies each carry the raster
-/// effects listed before their Transform effect ([`crate::outer_effects`]), which is baked as the
-/// canvas draws it ([`evaluate_container`]).
+/// them. The crop marks that the copies carry go above them ([`crate::marks::marks_apart`]). `None`
+/// when no type stays type, and for a group or layer whose copies each carry the raster effects
+/// listed before their Transform effect ([`crate::outer_effects`]) or marks that the other copies'
+/// reach, and a clip group or clipping layer whose copies carry marks, which are baked as the canvas
+/// draws them ([`evaluate_container`]).
 fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     fn keep(d: &Document, n: &mut Node, moves: &[serde_json::Value], clipping: bool, kept: &mut bool) {
         if !clipping {
@@ -1312,11 +1320,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             }
         }
     }
-    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        || has_pathfinder(n)
-        || has_own_paint(n)
-        || crate::reshape::copied_container_raster_at(n).is_some()
-    {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || has_pathfinder(n) || has_own_paint(n) {
         return None;
     }
     let fx = geometry_effects(n);
@@ -1326,6 +1330,11 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
+    let marks = match crate::reshape::copied_container_raster_at(n) {
+        Some(_) if n.clips() => return None,
+        Some(t) => crate::marks::marks_apart(n, t, || evaluate_container(Some(d), n))?,
+        None => vec![],
+    };
     let mut m = crate::reshape::evaluated(Some(d), n);
     crate::group::drop_shaper_sources(&mut m);
     let mut kept = false;
@@ -1337,9 +1346,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     crate::group::members_as_drawn(Some(d), &mut m);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id) && e.id != crate::CROP_MARKS);
     m.appearance.items.clear();
     m.appearance.contents_index = None;
+    if let Some(ch) = m.children_mut() {
+        // Ruler guides stay above everything else.
+        let at = Node::guide_run_start(ch);
+        ch.splice(at..at, marks);
+    }
     Some(m)
 }
 
