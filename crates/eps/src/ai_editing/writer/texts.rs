@@ -1796,6 +1796,11 @@ pub(in crate::ai_editing) fn stub_objects(t: &TextObject) -> usize {
     1 + shape(t).map_or(0, |p| p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())
 }
 
+/// The anchors of the path [`stub`] writes for `t`.
+pub(in crate::ai_editing) fn stub_anchors(t: &TextObject) -> usize {
+    shape(t).map_or(0, |p| super::copies::anchor_count(&p.subpaths))
+}
+
 /// The text object stub of story `story`, frame `frame`: `/AI11Text :`, `/FreeUndo`, `/FrameIndex`,
 /// `/StoryIndex`, for area type and type on a path the frame's path (`/Art :`, `X=`, the path in
 /// art space through `to_art`, `X+`, `; /ConfiningPath ,`), with `antialiasing`

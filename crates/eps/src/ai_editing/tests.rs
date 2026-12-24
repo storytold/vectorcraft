@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod copies;
 mod v14;
 
 fn opts() -> AiEditingOptions {

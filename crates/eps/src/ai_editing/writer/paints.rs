@@ -663,7 +663,8 @@ impl Writer<'_> {
     /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art
     /// on `%_` lines, `E`, `%AI3_EndPattern`.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
-    /// within the object limit ([`Self::take_objects`]).
+    /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
+    /// more room than there was for it ([`Self::still_short`]).
     fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
@@ -673,6 +674,11 @@ impl Writer<'_> {
             p.used |= used;
             return true;
         }
+        // Art that didn't fit is written again only when there is more room for it.
+        let short = self.short_patterns.get(name).copied();
+        if self.still_short(short) {
+            return false;
+        }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
@@ -681,9 +687,12 @@ impl Writer<'_> {
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
         if !self.take_objects(1) {
+            self.short_patterns.insert(name.to_string(), self.shortfall(before, short));
             self.in_symbol = in_symbol;
             return false;
         }
+        #[cfg(test)]
+        super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
         self.defining.push(name.to_string());
         // The art is written in the pattern's space, y up, from the state a definition starts in.
         let saved = (
@@ -709,12 +718,13 @@ impl Writer<'_> {
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
         self.hidden += 1;
-        // The tile's effects are its own, not those of a drawn look that first uses it.
-        let in_look = std::mem::take(&mut self.in_look);
+        // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
+        // copy, whatever copy of art first uses it.
+        let used_in = (std::mem::take(&mut self.in_look), std::mem::take(&mut self.copied));
         for a in &def.art {
             self.node(a);
         }
-        self.in_look = in_look;
+        (self.in_look, self.copied) = used_in;
         self.hidden -= 1;
         self.nest -= 1;
         let art;
@@ -734,6 +744,7 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.short_patterns.insert(name.to_string(), self.shortfall(before, short));
             return false;
         }
         self.keep_since(before);

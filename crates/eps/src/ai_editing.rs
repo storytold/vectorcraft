@@ -237,7 +237,9 @@
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
-//! reader counts them, is left out.
+//! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
+//! (written for an instance, a brushed stroke or a fill that isn't written live) past 4,000,000
+//! anchors in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -456,6 +458,8 @@ fn export_held_inner(
     let unbaked_blends = writer::unbaked_blends(doc);
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(doc);
+    // The symbol instances, before baking makes art of those with live effects.
+    let instances = writer::instance_ids(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
     let doc = baked.as_ref().unwrap_or(doc);
@@ -497,6 +501,7 @@ fn export_held_inner(
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.own_meshes = own_meshes;
+    w.instances = instances;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;

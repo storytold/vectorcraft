@@ -295,7 +295,8 @@ impl Writer<'_> {
     /// have the symbol, it is being written (its art holds an instance of itself), it is reached
     /// through more than [`MAX_NEST`] definitions being written, the definitions written and
     /// being written leave no place under [`MAX_SYMBOLS`], or its art doesn't all fit within the
-    /// object limit ([`Self::take_objects`]).
+    /// limits ([`Self::take_art`]). Art that didn't fit is written again only when there is more room
+    /// than there was for it ([`Self::still_short`]).
     pub(super) fn define_symbol(&mut self, name: &str) -> bool {
         if self.defined_symbols.contains(name) {
             return true;
@@ -303,6 +304,11 @@ impl Writer<'_> {
         let doc = self.symbol_doc;
         let Some(sym) = doc.symbols.iter().find(|s| s.name == name) else { return false };
         if self.defining_symbols.iter().any(|d| d == name) || self.defining_symbols.len() >= MAX_NEST as usize {
+            return false;
+        }
+        // Art that didn't fit is written again only when there is more room for it.
+        let short = self.short_symbols.get(name).copied();
+        if self.still_short(short) {
             return false;
         }
         // The reader keeps no more definitions than this, and each definition being written takes
@@ -317,7 +323,13 @@ impl Writer<'_> {
         // The art's effects are its own, not those of a drawn look that first places it, and its
         // text wrap options are its own, not left out with the drawn art that first places it. Nor is
         // it art of the pattern's tile whose opacity mask first places it.
-        let placed_in = (std::mem::take(&mut self.in_look), std::mem::take(&mut self.drawn), std::mem::take(&mut self.pattern_mask_art));
+        // It isn't a copy, whatever copy of art first places it.
+        let placed_in = (
+            std::mem::take(&mut self.in_look),
+            std::mem::take(&mut self.drawn),
+            std::mem::take(&mut self.pattern_mask_art),
+            std::mem::take(&mut self.copied),
+        );
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
         let before = self.charges();
@@ -334,7 +346,7 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
@@ -343,10 +355,13 @@ impl Writer<'_> {
         let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         if !self.take_objects(1) {
             self.defining_symbols.pop();
+            self.short_symbols.insert(name.to_string(), self.shortfall(art_start, short));
             self.keep_since(before);
-            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
             return false;
         }
+        #[cfg(test)]
+        super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
         // The art is written in the symbol's space, from the state `0 A` and `0 Xw` set, from the
         // document at its own size.
         let origin = self.canvas_origin;
@@ -431,7 +446,7 @@ impl Writer<'_> {
             (self.styled, self.mask_level),
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+        (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         self.defining_symbols.pop();
         if self.left_out_since(art_start) {
@@ -443,6 +458,7 @@ impl Writer<'_> {
             if self.defined_symbols.len() == defined {
                 self.texts.take_back(texts);
             }
+            self.short_symbols.insert(name.to_string(), self.shortfall(art_start, short));
             self.keep_since(before);
             return false;
         }

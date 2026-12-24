@@ -370,8 +370,8 @@ impl Writer<'_> {
             return false;
         }
         // The image, and where it is cut, the clipping group and its clipping path.
-        let clipping = self.clip.as_ref().map_or(0, Self::cut_objects);
-        if !self.take_objects(1 + clipping) {
+        let (clipping, anchors) = self.clip.as_ref().map_or((0, 0), |c| (Self::cut_objects(c), super::copies::anchor_count(&c.subpaths)));
+        if !self.take_art(1 + clipping, anchors) {
             return false;
         }
         if *deep {
