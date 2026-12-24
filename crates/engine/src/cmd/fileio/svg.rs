@@ -218,21 +218,27 @@ pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom
         return page;
     }
     let mut shown = doc.clone();
-    shown.edit_nodes_where(crate::cmd::pathops::cuts_members, drop_hidden_members);
-    shown.edit_nodes_where(is_hidden, |n| n.visible = true);
+    let mut clips = HashSet::new();
+    shown.edit_nodes_where(crate::cmd::pathops::cuts_members, |n| drop_hidden_members(n, &mut clips));
+    shown.edit_nodes_where(|n| is_hidden(n) && !clips.contains(&n.id), |n| n.visible = true);
     craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"))
 }
 
 /// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
-/// layer keeps its members, so that its clipping path stays the first.
-fn drop_hidden_members(n: &mut Node) {
-    if n.clips() {
-        return;
-    }
+/// layer keeps a hidden clipping path, its first member, so that no other member clips in its place.
+/// The ids of those clipping paths go to `clips`: they stay hidden, as the operation leaves them out.
+fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
+    let mut clip_path = n.clips();
     let Some(children) = n.children_mut() else { return };
-    children.retain(|c| c.visible);
+    children.retain(|c| {
+        let clips_others = std::mem::take(&mut clip_path);
+        if clips_others && !c.visible {
+            clips.insert(c.id);
+        }
+        clips_others || c.visible
+    });
     for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })) {
-        drop_hidden_members(Arc::make_mut(c));
+        drop_hidden_members(Arc::make_mut(c), clips);
     }
 }
 
