@@ -595,8 +595,9 @@ pub struct UiState {
     /// including New Workspace; held dialogs detect leaving and returning between frames.
     #[serde(skip)]
     pub(crate) workspace_transition: std::sync::Arc<()>,
-    /// The last save of each workspace in this window. A script's change to a workspace the person
-    /// saved again while it ran is left out ([`crate::workspaces::apply_script_changes`]).
+    /// The last save or rename of each workspace in this window. A script's change to a workspace the
+    /// person saved again or renamed while it ran is left out
+    /// ([`crate::workspaces::apply_script_changes`]).
     #[serde(skip)]
     pub(crate) workspace_saves: crate::workspaces::Saves,
     /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸

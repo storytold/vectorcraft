@@ -33,10 +33,10 @@ pub struct WorkspaceChange {
     /// it saved a new one. The frontend leaves the change out when the call would act on another
     /// workspace, since the person can change the workspaces while the script runs.
     pub id: Option<String>,
-    /// The frontend's number for the last save of that workspace when the run started. A workspace
-    /// saved again under its name keeps its id and gets another number, so the frontend also leaves
-    /// the change out when the numbers differ. `None` when the call saved a new workspace, and for a
-    /// workspace the run itself saved earlier.
+    /// The frontend's number for the last save or rename of that workspace when the run started. A
+    /// workspace saved again under its name, or renamed, keeps its id and gets another number, so the
+    /// frontend also leaves the change out when the numbers differ. `None` when the call saved a new
+    /// workspace, and for a workspace the run itself saved earlier.
     pub saved: Option<u64>,
 }
 

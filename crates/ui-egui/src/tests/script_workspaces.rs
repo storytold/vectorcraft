@@ -145,6 +145,38 @@ fn a_change_leaves_the_workspace_the_person_saved_again() {
     }
 }
 
+/// The person renames Mine while a script that deletes or switches to it runs. Mine is still the id
+/// of the renamed workspace, but the script's change and the ones after it are left out.
+#[test]
+fn a_change_leaves_the_workspace_the_person_renamed() {
+    for call in ["app.deleteWorkspace('Mine')", "app.switchWorkspace('Mine')"] {
+        let mut app = app();
+        app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+        app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+        start(&mut app, &format!("vc.log({call}); app.saveWorkspace('Last');"));
+        app.run("window.workspace.rename", json!({"name": "Mine", "to": "Keep"})).unwrap();
+        assert_eq!(find(&app.ui, "Mine").map(|w| w.name.as_str()), Some("Keep"));
+        let before = app.ui.workspaces.clone();
+        finish(&mut app);
+        assert_eq!(log(&app), json!([true]), "{call}");
+        assert_eq!(app.ui.workspaces, before, "{call}");
+        assert!(app.session.script_report().unwrap()["workspaceError"].is_string(), "{call}");
+    }
+}
+
+/// A rename to the name a workspace already has changes nothing, so the script's change is made.
+#[test]
+fn a_rename_to_the_same_name_keeps_the_scripts_change() {
+    let mut app = app();
+    app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+    start(&mut app, "app.switchWorkspace('Mine');");
+    app.run("window.workspace.rename", json!({"name": "Mine", "to": "Mine"})).unwrap();
+    finish(&mut app);
+    assert_eq!(current_name(&app.ui), "Mine");
+    assert!(app.session.script_report().unwrap().get("workspaceError").is_none(), "{}", app.ui.status);
+}
+
 /// A run's own saves are no change of the person's: its later calls act on what it saved.
 #[test]
 fn a_script_acts_on_the_workspaces_it_saved() {

@@ -746,16 +746,17 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
     if existing.is_some_and(|other| other != id) || resolve(&ui.workspaces.set, &to).is_some_and(|w| w.id != id) {
         return Err(unavailable());
     }
-    if let Some(w) = ui.workspaces.set.saved.iter_mut().find(|w| w.id == id) {
+    if let Some(w) = ui.workspaces.set.saved.iter_mut().find(|w| w.id == id && w.name != to) {
         w.name = to;
+        ui.workspace_saves.mark(&id);
     }
     Ok(())
 }
 
 // ---------- scripts ----------
 
-/// The saves and imports of workspaces in this window, numbered from 1: the number of the last one
-/// of each workspace, by id.
+/// The saves, imports and renames of workspaces in this window, numbered from 1: the number of the
+/// last one of each workspace, by id.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Saves {
     count: u64,
@@ -768,7 +769,7 @@ impl Saves {
         self.last.insert(id.to_owned(), self.count);
     }
 
-    /// The number of the last save of `id`; 0 for a workspace not saved in this window.
+    /// The number of the last of them for `id`; 0 when this window made none.
     fn of(&self, id: &str) -> u64 {
         self.last.get(id).copied().unwrap_or(0)
     }
@@ -826,8 +827,8 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 
 /// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
 /// since the run started: the first change that can no longer be made, or that would act on another
-/// workspace or on one the person saved again, is left out with the ones after it, which may rest
-/// on it. The status bar and the run's report then show why. → that error.
+/// workspace or on one the person saved again or renamed, is left out with the ones after it, which
+/// may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
     let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
