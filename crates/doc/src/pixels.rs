@@ -8,7 +8,7 @@ use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, extra_samples_tiff_inks};
+use crate::cmyk::{Inks, extra_samples_tiff_inks, tiff_icc_profile};
 
 /// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
 /// for other colors.
@@ -158,22 +158,25 @@ impl ImageBlob {
     /// The image with `f` applied to each pixel's color, as Edit › Edit Colors maps colors. A CMYK
     /// image whose inks [`Self::cmyk`] reads gives `f` each pixel's inks as a CMYK color; any other
     /// image gives its straight RGB, and its fully transparent pixels are left alone. The new
-    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f`
-    /// gives a CMYK color for every pixel and the image is opaque, carrying the CMYK ICC profile
-    /// of a CMYK source ([`Self::cmyk_icc_profile`]); otherwise it is a PNG of each result's RGB
-    /// with the alpha kept. Either one declares the resolution the file declares. If
-    /// `use_embedded_profile` is set, the map sees the source's CMYK profile as active when it
-    /// converts inks to another color model. `None` when the image can't be decoded, or when
-    /// nothing changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the
-    /// same pixels.
+    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f` gives a CMYK color for every
+    /// pixel and the image is opaque, carrying the CMYK ICC profile of a CMYK source, one of
+    /// 32-bit samples included; otherwise it is a PNG of each result's RGB with the alpha kept.
+    /// Either one declares the resolution the file declares. If `use_embedded_profile` is set, the
+    /// map sees the source's CMYK profile ([`Self::cmyk_icc_profile`]) as active when it converts
+    /// inks to another color model. `None` when the image can't be decoded, or when nothing
+    /// changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the same
+    /// pixels.
     pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
         let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
             Some((inks, alpha)) => (Some(inks), Some(alpha)),
             None => (self.cmyk(), None),
         };
         if let Some(inks) = inks {
-            let profile = self.cmyk_icc_profile();
-            let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            let shown = self.cmyk_icc_profile();
+            let own = shown.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            // A TIFF of 32-bit samples isn't drawn through its profile, so `cmyk_icc_profile` reads
+            // none and the map doesn't see it, but the new image still carries it.
+            let profile = shown.or_else(|| tiff_icc_profile(&self.bytes));
             let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
             return match own {
                 Some(own) => cms::with_active(Arc::new(own), recolor),
