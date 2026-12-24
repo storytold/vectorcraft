@@ -232,6 +232,40 @@ fn a_delete_leaves_the_workspace_the_person_gave_other_units() {
     assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
 }
 
+/// The person sets the units of the built-in workspace a script resets while it runs: the reset, which
+/// would drop them, is left out.
+#[test]
+fn a_reset_leaves_the_built_in_workspace_the_person_gave_other_units() {
+    let mut app = app();
+    start(&mut app, "vc.log(app.resetWorkspace());");
+    app.run("window.workspace.setUnits", json!({"type": "millimeters"})).unwrap();
+    let units = app.ui.workspace_units;
+    finish(&mut app);
+    assert_eq!(log(&app), json!([true]));
+    assert_ne!(units, Default::default());
+    assert_eq!(app.ui.workspace_units, units);
+    assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
+}
+
+/// A switch keeps the units the person set while the script ran, so it is made with the ones after it.
+#[test]
+fn a_switch_away_and_back_keeps_the_units_the_person_set() {
+    for name in ["Essentials", "Mine"] {
+        let mut app = app();
+        app.run("window.workspace.new", json!({"name": "Old"})).unwrap();
+        app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+        app.run("window.workspace", json!({"name": name})).unwrap();
+        start(&mut app, &format!("app.switchWorkspace('Web'); app.switchWorkspace('{name}'); app.deleteWorkspace('Old');"));
+        app.run("window.workspace.setUnits", json!({"type": "millimeters"})).unwrap();
+        let units = app.ui.workspace_units;
+        finish(&mut app);
+        assert!(app.session.script_report().unwrap().get("workspaceError").is_none(), "{name}: {}", app.ui.status);
+        assert_eq!(current_name(&app.ui), name);
+        assert_eq!(app.ui.workspace_units, units, "{name}");
+        assert!(find(&app.ui, "Old").is_none(), "{name}");
+    }
+}
+
 /// A rename to the name a workspace already has changes nothing, so the script's change is made.
 #[test]
 fn a_rename_to_the_same_name_keeps_the_scripts_change() {

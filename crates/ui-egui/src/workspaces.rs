@@ -552,8 +552,9 @@ pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, S
     let id = app.ui.workspaces.set.current.clone();
     if let Some(saved) = app.ui.workspaces.records.get_mut(&id) {
         saved.units = units;
-        app.ui.workspace_saves.mark(&id);
     }
+    // A built-in workspace too: a script's reset would drop its units.
+    app.ui.workspace_saves.mark_units(&id);
     sync_units(app);
     Ok(units)
 }
@@ -735,7 +736,7 @@ pub fn delete(ui: &mut UiState, key: &str) -> Result<(), String> {
     ui.workspaces.set.delete(&id).map_err(|e| refusal(e, key))?;
     ui.workspaces.records.remove(&id);
     ui.workspaces.forget(&id);
-    ui.workspace_saves.last.remove(&id);
+    ui.workspace_saves.forget(&id);
     Ok(())
 }
 
@@ -756,12 +757,15 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
 
 // ---------- scripts ----------
 
-/// The saves, imports and renames of workspaces in this window, and the units saved in them, numbered
-/// from 1: the number of the last one of each workspace, by id.
+/// The saves, imports, renames and changes of units of the workspaces in this window, numbered from
+/// 1: the number of the last one of each workspace, by id.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Saves {
     count: u64,
+    /// The last save, import or rename.
     last: BTreeMap<String, u64>,
+    /// The last change of units.
+    units: BTreeMap<String, u64>,
 }
 
 impl Saves {
@@ -770,9 +774,24 @@ impl Saves {
         self.last.insert(id.to_owned(), self.count);
     }
 
-    /// The number of the last of them for `id`; 0 when this window made none.
-    fn of(&self, id: &str) -> u64 {
-        self.last.get(id).copied().unwrap_or(0)
+    fn mark_units(&mut self, id: &str) {
+        self.count += 1;
+        self.units.insert(id.to_owned(), self.count);
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.last.remove(id);
+        self.units.remove(id);
+    }
+
+    /// The number of the last of them for `id` that `call` could undo; 0 when this window made none.
+    /// A switch keeps the units each workspace has, so a change of units does not count for it.
+    fn of(&self, id: &str, call: &WorkspaceCall) -> u64 {
+        let last = self.last.get(id).copied().unwrap_or(0);
+        match call {
+            WorkspaceCall::Switch(_) => last,
+            WorkspaceCall::Save(_) | WorkspaceCall::Delete(_) | WorkspaceCall::Reset => last.max(self.units.get(id).copied().unwrap_or(0)),
+        }
     }
 }
 
@@ -790,7 +809,7 @@ impl ScriptWorkspaces for ScriptCopy {
     fn change(&mut self, call: WorkspaceCall) -> Option<WorkspaceChange> {
         let set = &mut self.set;
         let (id, new_id) = acts_on(set, &call).ok()?;
-        let saved = id.as_ref().filter(|id| !self.own.contains(*id)).map(|id| self.saves.of(id));
+        let saved = id.as_ref().filter(|id| !self.own.contains(*id)).map(|id| self.saves.of(id, &call));
         match (&call, &id) {
             (WorkspaceCall::Save(name), _) => {
                 self.own.insert(set.save(name, DockWorkspace::default(), WorkspaceChrome::default(), WorkspaceKeeps::NONE).ok()?);
@@ -828,9 +847,9 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 
 /// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
 /// since the run started: the first change that can no longer be made, or that would act on another
-/// workspace or on one the person saved again or renamed, or whose new workspace would get another id
-/// than in the copy, is left out with the ones after it, which may rest on it. The status bar and the
-/// run's report then show why. → that error.
+/// workspace or on one the person saved again, renamed or, unless the change is a switch, gave other
+/// units, or whose new workspace would get another id than in the copy, is left out with the ones
+/// after it, which may rest on it. The status bar and the run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
     let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
@@ -841,7 +860,7 @@ pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
 
 fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Result<(), String> {
     let (id, new_id) = acts_on(&app.ui.workspaces.set, &change.call)?;
-    let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id) != saved);
+    let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id, &change.call) != saved);
     if id != change.id || new_id != change.new_id || saved_again {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
     }
