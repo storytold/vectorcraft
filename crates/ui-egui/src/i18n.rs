@@ -647,10 +647,16 @@ fn job_failure(catalog: &I18n, lang: Lang, s: &str) -> Option<String> {
 }
 
 /// The name or the line of a job in progress, translated so that a file's own name that holds ` failed: ` does not
-/// fit the template of a failure.
+/// fit the template of a failure. A private-use character that the text does not hold stands for those words while
+/// the text is matched, so every character of the file's own name stays as it is.
 fn job_name(catalog: &I18n, lang: Lang, s: &str) -> String {
-    const MARKER: &str = "\u{F0000}";
-    message_whole(catalog, lang, &s.replace(" failed: ", MARKER)).replace(MARKER, " failed: ")
+    const FAILED: &str = " failed: ";
+    if !s.contains(FAILED) {
+        return message_whole(catalog, lang, s);
+    }
+    // A text that holds all of these characters stays in English.
+    let Some(marker) = ('\u{F0000}'..='\u{FFFFD}').find(|c| !s.contains(*c)) else { return s.to_string() };
+    message_whole(catalog, lang, &s.replace(FAILED, marker.encode_utf8(&mut [0; 4]))).replace(marker, FAILED)
 }
 
 /// File access errors from scripts put the app's reason before the literal path.

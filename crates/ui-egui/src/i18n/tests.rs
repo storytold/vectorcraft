@@ -3518,6 +3518,18 @@ fn a_job_in_progress_keeps_a_name_that_reads_like_a_failure() {
     assert!(shown.contains(file) && !shown.contains("pick the printer"), "{shown}");
 }
 
+/// Private-use characters in the file name of a job in progress stay in it, with and without " failed: " beside them.
+#[test]
+fn a_job_in_progress_keeps_the_private_use_characters_of_a_name() {
+    for file in ["proof\u{F0000}.png", "proof\u{F0000} failed: \u{F0001}.png"] {
+        for code in ["en", "de", "zh-hans"] {
+            let job = format!("Exporting {file}");
+            let name = in_language(lang(code), || msg_job(&job));
+            assert!(name.contains(file) && name.contains("Exporting") == (code == "en"), "{code}: {name:?}");
+        }
+    }
+}
+
 #[test]
 fn swedish_script_ui_errors_keep_control_names() {
     let swedish = lang("sv");
