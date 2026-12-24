@@ -17,7 +17,7 @@ fn web_image(b: &ImageBlob) -> std::borrow::Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
         return Cow::Borrowed(b);
     }
-    let png = craft_image_codecs::decode(&b.bytes).ok().and_then(|img| {
+    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|img| {
         let raw = craft_image_codecs::Image::from_raw(
             img.width(),
             img.height(),

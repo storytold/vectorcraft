@@ -1675,7 +1675,7 @@ pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
             _ => "RGB",
         },
         _ if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::WebP) => "RGB",
-        _ => match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
+        _ => match vectorcraft_doc::decode::decode_stored(bytes, &Default::default()).ok().map(|img| img.layout()) {
             Some(L::Gray | L::GrayA) => "Grayscale",
             Some(L::Cmyk | L::CmykA) => "CMYK",
             _ => "RGB",

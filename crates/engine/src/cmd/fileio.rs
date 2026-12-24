@@ -54,6 +54,9 @@ pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
     preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
+#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
+mod avifbox;
+mod avifread;
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -320,6 +323,8 @@ mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 
+#[cfg(test)]
+mod tests_avifread;
 #[cfg(test)]
 mod tests_heifread;
 #[cfg(test)]
