@@ -17,18 +17,22 @@
 //!   `min(C, M, Y)`, add [`BlackGeneration::shortfall`] for each L* point by which that solve stays
 //!   lighter than the target, map the sum through the black curve to K, re-solve CMY. Under-color
 //!   removal enforces the total area coverage (TAC) limit by adding K and re-solving, then scaling
-//!   CMY as a last resort. The black point, which source black separates to and which displays as
+//!   CMY as a last resort. The nearest color is the nearest in CIELAB, except that a blue or violet
+//!   outside the gamut is matched mostly in OKLab, where it does not turn purple
+//!   (`super::blues`). The black point, which source black separates to and which displays as
 //!   black with black-point compensation, is [`BlackGeneration::black_point_k`] black with neutral
 //!   CMY filling the TAC. With compensation, a build darker than it in every XYZ channel also
 //!   displays as black (see [`GenericCmyk::display_xyz`]).
 //! * **Rendering intents:** colorimetric intents map the source white to paper (relative) or not
 //!   (absolute) and clip; perceptual applies black-point compensation plus soft chroma compression
 //!   against a gamut boundary descriptor (segment maxima of the forward model); saturation keeps
-//!   chroma by pulling out-of-gamut colours towards the hue's cusp lightness.
+//!   chroma by pulling out-of-gamut colours towards the hue's cusp lightness. Both turn the CIELAB
+//!   hue of a blue or violet that loses chroma so that it keeps looking blue or violet.
 
 use std::sync::OnceLock;
 
 use super::Intent;
+use super::blues::Blue;
 use super::lab::{D50, Lab, delta_e2000, lab_to_xyz, srgb_to_lab, xyz_to_lab, xyz_to_srgb};
 use super::measured::Lattice;
 
@@ -120,6 +124,13 @@ struct Gbd {
 
 const GBD_L: usize = 51; // L 0..100, step 2
 const GBD_H: usize = 72; // 5° bins
+
+/// ΔE76 up to which a solved build counts as printing its target.
+const IN_GAMUT: f32 = 0.1;
+
+fn lab_differences(x: Lab, y: Lab) -> [f32; 3] {
+    [x.l - y.l, x.a - y.a, x.b - y.b]
+}
 
 pub struct GenericCmyk {
     pub params: GenericCmykParams,
@@ -240,15 +251,18 @@ impl GenericCmyk {
     /// Media-relative XYZ of the Neugebauer model alone.
     fn neugebauer(&self, cmyk: [f32; 4]) -> [f32; 3] {
         let e = [0, 1, 2, 3].map(|i| self.gain(i, cmyk[i]));
+        // The share of the paper each primary covers. Without black, the second half covers none.
+        let inks = if e[3] == 0.0 { 3 } else { 4 };
+        let mut weights = [1.0f32; 16];
+        for (bit, a) in e[..inks].iter().enumerate() {
+            let (without, with) = weights.split_at_mut(1 << bit);
+            for (w, v) in without.iter_mut().zip(with) {
+                *v = *w * a;
+                *w *= 1.0 - a;
+            }
+        }
         let mut out = [0.0f32; 3];
-        for (i, p) in self.prim.iter().enumerate() {
-            let mut w = 1.0;
-            for (bit, a) in e.iter().enumerate() {
-                w *= if i & (1 << bit) != 0 { *a } else { 1.0 - a };
-            }
-            if w == 0.0 {
-                continue;
-            }
+        for (w, p) in weights[..1 << inks].iter().zip(&self.prim) {
             for (o, v) in out.iter_mut().zip(p) {
                 *o += w * v;
             }
@@ -313,11 +327,14 @@ impl GenericCmyk {
 
     /// Solve C, M and Y so that the Lab `lab` gives for them matches `target` (bounded).
     pub(super) fn solve_cmy_in(lab: impl Fn([f32; 3]) -> Lab, target: Lab, init: [f32; 3]) -> [f32; 3] {
+        Self::least_squares(|x| lab_differences(lab(x), target), init, 1e-6).0
+    }
+
+    /// The C, M and Y (0..1) with the smallest sum of the squares of what `f` gives for them, and
+    /// that sum. The search starts from `init` and ends when a step puts no ink on a bound and changes
+    /// none by more than 1e-6, or than `coarse` while the sum is above [`IN_GAMUT`] squared.
+    fn least_squares<const N: usize>(f: impl Fn([f32; 3]) -> [f32; N], init: [f32; 3], coarse: f32) -> ([f32; 3], f32) {
         let mut x = init.map(|v| v.clamp(0.0, 1.0));
-        let f = |x: [f32; 3]| {
-            let l = lab(x);
-            [l.l - target.l, l.a - target.a, l.b - target.b]
-        };
         let mut r = f(x);
         let mut err = r.iter().map(|v| v * v).sum::<f32>();
         let mut lambda = 1e-3f32;
@@ -326,13 +343,13 @@ impl GenericCmyk {
                 break;
             }
             // Numeric Jacobian (one-sided, pointing into the box).
-            let mut j = [[0.0f32; 3]; 3];
+            let mut j = [[0.0f32; 3]; N];
             for col in 0..3 {
                 let h = if x[col] > 0.5 { -1e-3 } else { 1e-3 };
                 let mut xp = x;
                 xp[col] += h;
                 let rp = f(xp);
-                for row in 0..3 {
+                for row in 0..N {
                     j[row][col] = (rp[row] - r[row]) / h;
                 }
             }
@@ -341,9 +358,9 @@ impl GenericCmyk {
             let mut g = [0.0f32; 3];
             for p in 0..3 {
                 for q in 0..3 {
-                    a[p][q] = (0..3).map(|i| j[i][p] * j[i][q]).sum();
+                    a[p][q] = (0..N).map(|i| j[i][p] * j[i][q]).sum();
                 }
-                g[p] = -(0..3).map(|i| j[i][p] * r[i]).sum::<f32>();
+                g[p] = -(0..N).map(|i| j[i][p] * r[i]).sum::<f32>();
             }
             // An ink at a bound whose descent direction points out of the box stays where it is; the step moves the other inks.
             for p in 0..3 {
@@ -375,11 +392,13 @@ impl GenericCmyk {
                 let en = rn.iter().map(|v| v * v).sum::<f32>();
                 if en < err {
                     let step = (0..3).map(|i| (xn[i] - x[i]).abs()).fold(0.0, f32::max);
+                    // An ink that has just reached a bound frees the others to move further.
+                    let bounded = (0..3).any(|i| xn[i] != x[i] && (xn[i] == 0.0 || xn[i] == 1.0));
                     x = xn;
                     r = rn;
                     err = en;
                     lambda = (lambda * 0.3).max(1e-7);
-                    improved = step > 1e-6;
+                    improved = bounded || step > if err > IN_GAMUT * IN_GAMUT { coarse } else { 1e-6 };
                     break;
                 }
                 lambda *= 10.0;
@@ -388,7 +407,7 @@ impl GenericCmyk {
                 break;
             }
         }
-        x
+        (x, err)
     }
 
     fn initial_cmy(target: Lab, k: f32) -> [f32; 3] {
@@ -419,12 +438,16 @@ impl GenericCmyk {
         if target.l >= 99.99 && target.a.abs() < 0.01 && target.b.abs() < 0.01 {
             return [0.0; 4];
         }
-        let cmy0 = self.solve_cmy(target, 0.0, Self::initial_cmy(target, 0.0));
+        // A blue or violet that no build prints is matched again below, so its first match may be coarse.
+        let blue = Blue::new(target);
+        let coarse = if blue.is_some() { 1e-4 } else { 1e-6 };
+        let solve = |k, init| Self::least_squares(|[c, m, y]| lab_differences(self.to_lab_rel([c, m, y, k]), target), init, coarse);
+        let (cmy0, error) = solve(0.0, Self::initial_cmy(target, 0.0));
         let gray = cmy0[0].min(cmy0[1]).min(cmy0[2]);
         // When CMY alone can't get dark enough, black carries the rest.
         let l0 = self.to_lab_rel([cmy0[0], cmy0[1], cmy0[2], 0.0]).l;
         let mut k = self.black_for(gray + self.params.bg.shortfall * (l0 - target.l).max(0.0));
-        let mut cmy = if k > 0.0 { self.solve_cmy(target, k, Self::initial_cmy(target, k)) } else { cmy0 };
+        let (mut cmy, mut error) = if k > 0.0 { solve(k, Self::initial_cmy(target, k)) } else { (cmy0, error) };
         // UCR: trade CMY for K until within the TAC limit.
         for _ in 0..6 {
             let sum = cmy.iter().sum::<f32>() + k;
@@ -432,7 +455,14 @@ impl GenericCmyk {
                 break;
             }
             k = (k + (sum - self.params.tac) * 0.5).min(1.0);
-            cmy = self.solve_cmy(target, k, cmy);
+            (cmy, error) = solve(k, cmy);
+        }
+        // The second match is made in a space that keeps the hue of blues. The black stays, so the
+        // inks change smoothly where colors leave the gamut.
+        if error > IN_GAMUT * IN_GAMUT
+            && let Some(blue) = blue.and_then(|blue| blue.with_black(k))
+        {
+            cmy = Self::least_squares(|[c, m, y]| blue.differences(self.to_lab_rel([c, m, y, k])), cmy, 1e-3).0;
         }
         let sum = cmy.iter().sum::<f32>() + k;
         if sum > self.params.tac {
@@ -514,6 +544,18 @@ impl GenericCmyk {
         self.gbd().cusp_l[((hue.rem_euclid(360.0) / 5.0) as usize).min(GBD_H - 1)]
     }
 
+    /// The CIELAB hue that `lab` takes when it is printed at the lightness `l` with less chroma: its
+    /// own, or for a blue or violet outside the gamut the one that looks the same.
+    fn printed_hue(&self, lab: Lab, l: f32) -> f32 {
+        let (c, h) = (lab.chroma(), lab.hue());
+        // The hue turns in full for colors that lose 30% of their chroma or more.
+        let turned = ((c - self.max_chroma(lab.l, h).max(1.0)) / (0.3 * c)).min(1.0);
+        if turned <= 0.0 {
+            return h;
+        }
+        Blue::new(lab).map_or(h, |blue| blue.hue_at(l, self.max_chroma(l, h).max(1.0), turned))
+    }
+
     /// Map an absolute source Lab (D50; sRGB white = L 100) to the media-relative target for `intent`.
     pub fn gamut_map(&self, src: Lab, intent: Intent, bpc: bool) -> Lab {
         if intent == Intent::AbsoluteColorimetric {
@@ -537,15 +579,18 @@ impl GenericCmyk {
                     // where the press reaches its maximum chroma for this hue.
                     let h = lab.hue();
                     let cmax0 = self.max_chroma(lab.l, h).max(1.0);
+                    let mut l = lab.l;
                     if c > cmax0 {
                         let w = ((c - cmax0) / c).clamp(0.0, 1.0) * 0.9;
-                        lab.l += (self.cusp_l(h) - lab.l) * w;
+                        l += (self.cusp_l(h) - l) * w;
                     }
+                    let h = self.printed_hue(lab, l);
+                    lab.l = l;
                     let cmax = self.max_chroma(lab.l, h).max(1.0);
                     let r = c / cmax;
                     const KNEE: f32 = 0.75;
                     let r2 = if r > KNEE { KNEE + (1.0 - KNEE) * (1.0 - (-(r - KNEE) / (1.0 - KNEE)).exp()) } else { r };
-                    lab = Lab::from_lch(lab.l, r2 * cmax * 0.995, lab.hue());
+                    lab = Lab::from_lch(lab.l, r2 * cmax * 0.995, h);
                 }
                 lab
             }
@@ -558,6 +603,7 @@ impl GenericCmyk {
                         let cl = self.cusp_l(h);
                         l += (cl - l) * ((c - cmax) / c.max(1.0)).clamp(0.0, 1.0);
                     }
+                    let h = self.printed_hue(lab, l);
                     let cmax = self.max_chroma(l, h);
                     lab = Lab::from_lch(l, (c * 1.1).min(cmax * 0.995), h);
                 }

@@ -17,6 +17,7 @@
 //!   thread, as for a document drawn through its own profiles ([`for_document`]). Code that needs
 //!   deterministic numbers builds its own [`Cms`] with [`Cms::new`].
 
+mod blues;
 pub mod generic;
 pub mod icc;
 pub mod installed;

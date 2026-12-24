@@ -278,9 +278,10 @@ std::thread_local! {
     pub(super) static PRESS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether two CMYK profiles have the same paper and convert through the same tables. Curves that
-/// change nothing don't count.
-fn same_tables(a: &Profile, b: &Profile) -> bool {
+/// Whether two CMYK profiles are of one press: the same paper, and inks that look the same through
+/// the same tables. Curves that change nothing don't count. The tables that separate colors have to
+/// be there for the same intents, but their inks may differ, as they do between versions of the app.
+fn same_press(a: &Profile, b: &Profile) -> bool {
     let same = |a: &Option<Lut>, b: &Option<Lut>| match (a, b) {
         (Some(a), Some(b)) => {
             let working = |s: &&Stage| !matches!(s, Stage::Curves(curves) if curves.iter().all(Curve::is_identity));
@@ -292,7 +293,8 @@ fn same_tables(a: &Profile, b: &Profile) -> bool {
     a.pcs == b.pcs
         && a.class == b.class
         && a.white_point == b.white_point
-        && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
+        && a.a2b.iter().zip(&b.a2b).all(|(a, b)| same(a, b))
+        && a.b2a.iter().zip(&b.b2a).all(|(a, b)| a.is_some() == b.is_some())
 }
 
 impl IccProfile {
@@ -398,15 +400,16 @@ impl IccProfile {
     }
 
     /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
-    /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
-    /// tables differently. They are compared once for each profile.
+    /// holds that space's paper and its tables from inks to colors. Not its bytes: files of earlier
+    /// versions pack the same tables differently and separate some colors into other inks. They are
+    /// compared once for each profile.
     pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
         let name = self.described_cmyk?;
         let same = *self.generated_cmyk.get_or_init(|| {
             #[cfg(test)]
             PRESS_COMPARISONS.with(|count| count.set(count.get() + 1));
             let generated = super::builtin_icc_bytes(name).ok().and_then(|file| Profile::parse(&file).ok());
-            generated.is_some_and(|generated| same_tables(&self.profile, &generated))
+            generated.is_some_and(|generated| same_press(&self.profile, &generated))
         });
         same.then_some(name)
     }
@@ -417,9 +420,14 @@ impl IccProfile {
         self.described_cmyk == Some(name) && self.builtin_cmyk() == Some(name)
     }
 
-    /// The generated perceptual and saturation tables already map zero to press black.
-    fn has_generated_cmyk_tables(&self) -> bool {
-        self.source.is_some() && self.builtin_cmyk().is_some()
+    /// Whether this is a built-in press's file whose table for `intent`, perceptual or saturation,
+    /// already maps zero to press black, as the generated one does: a dark gray separates the same.
+    fn compensates_black(&self, intent: Intent) -> bool {
+        let name = self.source.as_ref().and_then(|_| self.builtin_cmyk());
+        let generated = name.and_then(|name| super::builtin_icc_bytes(name).ok()).and_then(|file| Self::from_bytes(None, &file).ok());
+        let gray = |p: &Self| p.from_srgb([0.2; 3], intent);
+        let grays = generated.and_then(|generated| gray(self).zip(gray(&generated)));
+        grays.is_some_and(|(own, generated)| own.iter().zip(&generated).all(|(a, b)| (a - b).abs() < 0.005))
     }
 
     fn channels(&self) -> usize {
@@ -681,7 +689,7 @@ impl IccProfile {
         if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
             && matches!(intent, Intent::Perceptual | Intent::Saturation)
-            && dest.has_generated_cmyk_tables()
+            && dest.compensates_black(intent)
         {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
