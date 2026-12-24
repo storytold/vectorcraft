@@ -176,7 +176,7 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
     header(&mut Reader::new(bytes)).is_ok_and(|h| match h.mode {
         Mode::Bitmap | Mode::Gray => true,
         Mode::Indexed => h.palette.get(..768).is_some_and(|p| p[..256] == p[256..512] && p[256..512] == p[512..]),
-        Mode::Rgb | Mode::Cmyk | Mode::Lab => false,
+        Mode::Rgb | Mode::Cmyk | Mode::Lab | Mode::Multichannel => false,
     })
 }
 
