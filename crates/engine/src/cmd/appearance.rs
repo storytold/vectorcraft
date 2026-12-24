@@ -1473,10 +1473,11 @@ fn top_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another paint, or a
-/// stroke another weight, in `d` than in `before` (no row counts as no paint), for
+/// stroke another weight, caps, joins, miter limit or dashes, in `d` than in `before` (no row counts as no paint), for
 /// [`super::graph::capture_series_top_paints`].
 fn top_paint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| super::graph::shown_paint(n, fill));
+    let style = |n: &Node, fill: bool| if fill { None } else { super::graph::shown_stroke_style(n) };
+    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| d.node(id).map(|n| (super::graph::shown_paint(n, fill), style(n, fill)));
     ids.iter().flat_map(|id| [(*id, true), (*id, false)]).filter(|(id, fill)| top(before, *id, *fill) != top(d, *id, *fill)).collect()
 }
 
@@ -1524,9 +1525,10 @@ pub(super) fn capture_series_writes(
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) changed on the series marks among them: the paint,
-/// weight, opacity or blend mode of the topmost visible fill and stroke, and the object opacity and blend mode. Rows
-/// and objects the edit left as they were keep what the graph stores. When the edit changes several marks of one series,
-/// the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether the stored paint changed.
+/// weight, caps, joins, miter limit, dashes, opacity or blend mode of the topmost visible fill and stroke, and the object
+/// opacity and blend mode. Rows and objects the edit left as they were keep what the graph stores. When the edit changes
+/// several marks of one series, the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether
+/// the stored paint changed.
 pub(crate) fn capture_series_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let marks = series_children_in_paint_order(d, ids);
     !marks.is_empty() && capture_series_writes(before, d, &marks, (false, false), (false, false), false, false)

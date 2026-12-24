@@ -422,8 +422,9 @@ private editing data. VectorCraft:
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
   and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges, and each series'
   group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
-  paint; Graph Data then edits it. Other graphs (pie and scatter graphs, graphs with designs or
-  customizations, records of later versions) come in as plain groups, paths and type, with a note. Saving a graph to
+  paint, with the stroke's caps, joins, miter limit and dashes; Graph Data then edits it. Other graphs (pie and
+  scatter graphs, graphs with designs or customizations, a series whose marks differ in any of these or have a fill or
+  stroke that overprints, records of later versions) come in as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. A
   legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column or area graph

@@ -15765,6 +15765,22 @@ fn a_line_graph_drawn_with_filled_lines_keeps_them_and_their_width() {
     assert_eq!((g.filled_lines, g.line_width), (false, None), "lines not filled, 0 pt");
 }
 
+/// A line graph whose points are connected, but whose art shows only marks without a stroke, keeps an empty stroke for a
+/// series with neighboring values (East), so its line stays unseen when the graph is drawn again. A series without them
+/// (West, with an empty cell between its two values) had no line to show and keeps no stroke. Neither does any series
+/// while the points are not connected.
+#[test]
+fn a_connected_line_graph_that_shows_no_line_keeps_it_empty() {
+    let strokes = |style: &str| {
+        let r = read(stream7(&layer7("Graph", &live_graph().replace(LIVE_STYLE, style))).as_bytes()).unwrap();
+        assert!(r.warnings.is_empty(), "{style}: {:?}", r.warnings);
+        let g = art(&r.doc)[0].extras().graph.clone().expect("a live graph");
+        g.series_paints.iter().map(|p| p.stroke.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(strokes("%_7 0 0 14 1 1 0 0 6 44 Gy\n"), [Some(Paint::None), None], "points connected");
+    assert_eq!(strokes("%_7 0 0 14 1 0 0 0 6 44 Gy\n"), [None, None], "points not connected");
+}
+
 /// A graph with filled lines whose Line Width the model doesn't hold (0, under 0.01 points, or out of
 /// the records' 0 to 100), or with a lines-as-shapes value other than 0 and 1, keeps its drawn art
 /// as plain objects, with one note.
