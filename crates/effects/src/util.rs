@@ -1,7 +1,8 @@
 //! Parameter parsing, deterministic noise and path-mapping helpers.
 
-use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use serde_json::Value;
+use vectorcraft_doc::segment_length::{segment_scale, working_scale};
 
 /// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
 pub fn num(p: &Value, key: &str, default: f64) -> f64 {
@@ -60,7 +61,8 @@ pub fn seed(p: &Value) -> u64 {
 
 /// Mean side of a box (the reference for "relative" sizes).
 pub fn mean_size(b: Rect) -> f64 {
-    (b.width().abs() + b.height().abs()) / 2.0
+    // Halved first: a side can be longer than the largest number.
+    ((b.x1 / 2.0 - b.x0 / 2.0).abs() + (b.y1 / 2.0 - b.y0 / 2.0).abs()).min(f64::MAX)
 }
 
 /// Segment as a cubic; straight lines get handles at 1/3 and 2/3 so a non-linear map bends them.
@@ -99,7 +101,10 @@ pub fn catmull_rom(pts: &[Point], closed: bool, tension: f64) -> SubPath {
         .map(|i| {
             let prev = if i == 0 { if closed { pts[n - 1] } else { pts[0] } } else { pts[i - 1] };
             let next = if i == n - 1 { if closed { pts[0] } else { pts[n - 1] } } else { pts[i + 1] };
-            let t: Vec2 = turn_tangent(prev, pts[i], next) * (tension / 6.0);
+            // Far points are brought near, as the squares of their distances can pass the largest number.
+            let scale = working_scale([prev, pts[i], next].iter().fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs())));
+            let near = |q: Point| Point::new(q.x * scale, q.y * scale);
+            let t: Vec2 = turn_tangent(near(prev), near(pts[i]), near(next)) * (tension / 6.0) * (1.0 / scale);
             Anchor::with_handles(pts[i], pts[i] - t, pts[i] + t)
         })
         .collect();
@@ -133,6 +138,8 @@ fn turn_tangent(prev: Point, p: Point, next: Point) -> Vec2 {
 
 /// Unit normal (left of travel direction in y-down coordinates) of cubic `c` at `t`.
 pub fn normal_at(c: &CubicBez, t: f64) -> Vec2 {
+    let scale = segment_scale(&PathSeg::Cubic(*c));
+    let c = if scale == 1.0 { *c } else { Affine::scale(scale) * *c };
     let eps = 1e-4;
     let a = c.eval((t - eps).max(0.0));
     let b = c.eval((t + eps).min(1.0));

@@ -1,4 +1,4 @@
-//! Lengths along single path segments, for geometry that may hold any coordinates.
+//! Lengths and points along single path segments, for geometry that may hold any coordinates.
 //!
 //! kurbo's measurements need coordinates of a moderate size. Its search for the point at a length
 //! doubles a step count in 64 bits, and never ends (or panics, in a debug build) once a segment is
@@ -7,8 +7,11 @@
 //! geometry from ordinary art: Free Distort takes any finite corner. So a segment that is too large
 //! is measured on a smaller copy of itself, whose parameters are the same.
 
+use std::ops::Range;
+
+use craft_geom::bez::{CORNER_COS, tangent, unit};
 use craft_geom::path::measured_arclen;
-use kurbo::{Affine, ParamCurveArclen, PathSeg};
+use kurbo::{Affine, ParamCurve, ParamCurveArclen, PathSeg, Point, Vec2};
 
 /// The largest x or y, in size, of a segment's control points for which the segment is measured as
 /// it is. Document coordinates are far inside it, and [`measured_arclen`] measures this far.
@@ -17,22 +20,76 @@ const MEASURE_LIMIT: f64 = 1e9;
 /// The finest accuracy asked of kurbo, as a share of the length measured.
 const FINEST: f64 = 1e-14;
 
-/// `seg`, or a copy scaled down when a coordinate is past [`MEASURE_LIMIT`], and the copy's scale.
-/// `None` for a segment with a coordinate that is not finite.
-fn within_limit(seg: &PathSeg) -> Option<(PathSeg, f64)> {
-    let far = match seg {
+/// The largest coordinate, in size, that points and directions are worked out from as it is. The
+/// square of a few times this is still a number.
+const SQUARE_LIMIT: f64 = 1e150;
+
+/// The largest x or y, in size, of `seg`'s control points; infinity when one is not finite.
+fn farthest(seg: &PathSeg) -> f64 {
+    match seg {
         PathSeg::Line(l) => [l.p0, l.p1, l.p1, l.p1],
         PathSeg::Quad(q) => [q.p0, q.p1, q.p2, q.p2],
         PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
     }
     .iter()
-    .fold(0.0, |far: f64, p| if p.is_finite() { far.max(p.x.abs()).max(p.y.abs()) } else { f64::INFINITY });
+    .fold(0.0, |far: f64, p| if p.is_finite() { far.max(p.x.abs()).max(p.y.abs()) } else { f64::INFINITY })
+}
+
+/// The power of two that brings `far` below [`MEASURE_LIMIT`]. It scales a coordinate and a length
+/// without rounding them. It is taken for half the limit, so that rounding the logarithm cannot put
+/// the copy past it.
+fn scale_down(far: f64) -> f64 {
+    2.0f64.powi((MEASURE_LIMIT / 2.0 / far).log2().floor() as i32)
+}
+
+/// The scale at which geometry whose largest coordinate is `far` is worked out: 1, or a power of
+/// two that brings it near when the squares of its coordinates pass the largest number.
+pub fn working_scale(far: f64) -> f64 {
+    if far.is_finite() && far > SQUARE_LIMIT { scale_down(far) } else { 1.0 }
+}
+
+/// [`working_scale`] for `seg`.
+pub fn segment_scale(seg: &PathSeg) -> f64 {
+    working_scale(farthest(seg))
+}
+
+/// The point at parameter `t` of `seg`, also where kurbo's sums pass the largest number.
+pub fn segment_point(seg: &PathSeg, t: f64) -> Point {
+    let scale = segment_scale(seg);
+    if scale == 1.0 { seg.eval(t) } else { Affine::scale(1.0 / scale) * (Affine::scale(scale) * *seg).eval(t) }
+}
+
+/// The part of `seg` between two parameters, also where kurbo's sums pass the largest number.
+pub fn segment_part(seg: &PathSeg, range: Range<f64>) -> PathSeg {
+    let scale = segment_scale(seg);
+    if scale == 1.0 { seg.subsegment(range) } else { Affine::scale(1.0 / scale) * (Affine::scale(scale) * *seg).subsegment(range) }
+}
+
+/// The unit direction of `seg` at parameter `t`, also where squares pass the largest number.
+pub fn segment_tangent(seg: &PathSeg, t: f64) -> Vec2 {
+    let scale = segment_scale(seg);
+    if scale == 1.0 { tangent(seg, t) } else { tangent(&(Affine::scale(scale) * *seg), t) }
+}
+
+/// Do segments `a` and `b` (`b` following `a`) meet at a corner? [`craft_geom::bez::kink`] for
+/// segments of any size.
+pub fn segment_kink(a: &PathSeg, b: &PathSeg) -> bool {
+    segment_tangent(a, 1.0).dot(segment_tangent(b, 0.0)) < CORNER_COS
+}
+
+/// `v` normalized, or +x when it has no length, also where its square passes the largest number.
+pub fn direction(v: Vec2) -> Vec2 {
+    unit(v * working_scale(v.x.abs().max(v.y.abs())))
+}
+
+/// `seg`, or a copy scaled down when a coordinate is past [`MEASURE_LIMIT`], and the copy's scale.
+/// `None` for a segment with a coordinate that is not finite.
+fn within_limit(seg: &PathSeg) -> Option<(PathSeg, f64)> {
+    let far = farthest(seg);
     if far <= MEASURE_LIMIT {
         return Some((*seg, 1.0));
     }
-    // A power of two scales a coordinate and a length without rounding them. It is taken for half
-    // the limit, so that rounding the logarithm cannot put the copy past it.
-    let scale = 2.0f64.powi((MEASURE_LIMIT / 2.0 / far).log2().floor() as i32);
+    let scale = scale_down(far);
     far.is_finite().then(|| (Affine::scale(scale) * *seg, scale))
 }
 
@@ -132,6 +189,40 @@ mod tests {
             assert!((t - want).abs() < 1e-9, "curve at {share}: {t}, not {want}");
         }
         assert_eq!((segment_param(&line, len, len, 1e-6), segment_param(&far, len, len, 1e-6)), (1.0, 1.0));
+    }
+
+    /// kurbo's squares overflow at both sizes, and its sums at the larger one too.
+    #[test]
+    fn a_point_on_a_far_segment_is_the_one_on_a_small_copy() {
+        let curve = |scale: f64| Affine::scale(scale) * PathSeg::Cubic(CubicBez::new((-1.5, 0.0), (-1.5, 1.0), (1.5, -1.0), (1.5, 0.5)));
+        let near = curve(1.0);
+        for scale in [1e200, 1e308] {
+            let far = curve(scale);
+            let same = |a: Point, b: Point| (a.x / scale - b.x).abs() < 1e-12 && (a.y / scale - b.y).abs() < 1e-12;
+            for t in [0.0, 0.25, 0.5, 1.0] {
+                let (p, want) = (segment_point(&far, t), near.eval(t));
+                assert!(same(p, want), "{scale:e} at {t}: {p:?}, not {want:?}");
+                let (d, want) = (segment_tangent(&far, t), tangent(&near, t));
+                assert!((d - want).hypot() < 1e-12, "{scale:e} at {t}: {d:?}, not {want:?}");
+                assert_eq!((segment_point(&near, t), segment_tangent(&near, t)), (near.eval(t), want));
+            }
+            let (PathSeg::Cubic(part), PathSeg::Cubic(want)) = (segment_part(&far, 0.25..0.75), near.subsegment(0.25..0.75)) else {
+                panic!("a part of a cubic is a cubic")
+            };
+            assert!(same(part.p0, want.p0) && same(part.p1, want.p1) && same(part.p2, want.p2) && same(part.p3, want.p3), "{part:?}, not {want:?}");
+        }
+    }
+
+    #[test]
+    fn far_segments_meet_at_a_corner_only_where_they_turn() {
+        for scale in [1.0, 1e200, 1e308] {
+            let line = |a: (f64, f64), b: (f64, f64)| Affine::scale(scale) * PathSeg::Line(Line::new(a, b));
+            let first = line((-1.5, 0.0), (0.5, 0.0));
+            assert!(!segment_kink(&first, &line((0.5, 0.0), (1.5, 0.0))), "{scale:e}: straight on");
+            assert!(segment_kink(&first, &line((0.5, 0.0), (0.5, 1.5))), "{scale:e}: a right angle");
+            let d = direction(Vec2::new(3.0 / 5.0, 4.0 / 5.0) * scale);
+            assert!((d - Vec2::new(0.6, 0.8)).hypot() < 1e-12, "{scale:e}: {d:?}");
+        }
     }
 
     #[test]

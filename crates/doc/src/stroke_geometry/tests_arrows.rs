@@ -178,6 +178,27 @@ fn a_far_curve_is_trimmed_by_its_length() {
     }
 }
 
+/// kurbo's points on this curve are not numbers: their sums pass the largest one.
+#[test]
+fn a_curve_near_the_largest_number_is_trimmed_at_real_points() {
+    let mut curve = BezPath::new();
+    curve.move_to((-8e307, 0.0));
+    curve.curve_to((-7e307, 0.0), (7e307, 0.0), (8e307, 0.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1e306);
+    st.cap = LineCap::Butt;
+    (st.start_arrow, st.end_arrow) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle));
+    for align in [ArrowAlign::Tip, ArrowAlign::Extend] {
+        st.arrow_align = align;
+        let p = stroke_pieces(&curve, &st);
+        assert!((p.heads[0].dir.x + 1.0).abs() < 1e-9 && (p.heads[1].dir.x - 1.0).abs() < 1e-9, "{align:?}: {:?}", p.heads);
+        let seg = p.line.segments().next().unwrap();
+        // With the tips on the end points, the line stops an inset of 2e306 pt short of each.
+        let end = if align == ArrowAlign::Tip { 78.0 } else { 80.0 };
+        let ends = (seg.start().x / 1e306, seg.end().x / 1e306);
+        assert!((ends.0 + end).abs() < 1e-9 && (ends.1 - end).abs() < 1e-9, "{align:?}: {ends:?}");
+    }
+}
+
 #[test]
 fn half_arrows_barb_on_their_own_side() {
     // Pointing along +x on a y-down page, left is −y.

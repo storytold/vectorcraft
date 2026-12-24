@@ -406,6 +406,22 @@ fn a_far_curve_is_dashed_by_its_length() {
     assert!(dash(&huge, &dashed(&[12.0], 0.0)).is_none());
 }
 
+/// kurbo's points on this curve are not numbers: their sums pass the largest one.
+#[test]
+fn a_curve_near_the_largest_number_is_dashed_at_real_points() {
+    let mut curve = BezPath::new();
+    curve.move_to((-8e307, 0.0));
+    curve.curve_to((-7e307, 0.0), (7e307, 0.0), (8e307, 0.0));
+    let d = dash(&curve, &dashed(&[5e307, 5e307], 0.0)).unwrap();
+    let ends: Vec<f64> = d.path.segments().flat_map(|s| [s.start().x / 1e307, s.end().x / 1e307]).collect();
+    assert_eq!(ends.len(), 4, "{ends:?}");
+    for (end, want) in ends.iter().zip([-8.0, -3.0, 2.0, 7.0]) {
+        assert!(near(*end, want, 1e-9), "{ends:?}");
+    }
+    let dots = dash(&curve, &dashed(&[0.0, 1e308], -8e307)).unwrap().dots;
+    assert!(matches!(dots[..], [dot] if near(dot.at.x / 1e307, 0.0, 1e-9) && near(dot.dir.x, 1.0, 1e-9)), "{dots:?}");
+}
+
 /// The dashes of `d` as (start x, end x), for dashes along the x axis.
 fn spans_x(d: &Dashed) -> Vec<(f64, f64)> {
     let mut out = vec![];

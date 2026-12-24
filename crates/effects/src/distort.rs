@@ -1,9 +1,9 @@
 //! Distort & Transform effects.
 
-use craft_geom::{Affine, Anchor, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::Value;
-use vectorcraft_doc::segment_length::{segment_length, segment_param};
+use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -77,6 +77,18 @@ pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     }
 }
 
+/// `sp` with anchors added at `places` ([`insert_at`]). A subpath within a factor 1024 of the
+/// largest number is cut on a copy 1024 times smaller, as sums of its coordinates would pass it.
+fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
+    const ROOM: f64 = 1.0 / 1024.0;
+    let far = sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs()));
+    if far <= f64::MAX * ROOM || !far.is_finite() {
+        return insert_at(sp, places).0;
+    }
+    let scaled = |sp: &SubPath, scale: f64| SubPath::new(sp.anchors.iter().map(|a| a.transform(Affine::scale(scale))).collect(), sp.closed);
+    scaled(&insert_at(&scaled(sp, ROOM), places).0, 1.0 / ROOM)
+}
+
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
@@ -111,7 +123,7 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     places.extend((1..k).map(|j| (i, segment_param(&c, len, len * (j as f64 / k as f64), ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
-            subs.push(insert_at(sp, &places).0);
+            subs.push(cut_at(sp, &places));
         }
         return PathData::new(subs);
     }
@@ -121,10 +133,10 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     for (si, sp) in path.subpaths.iter().enumerate() {
         let mut pts = vec![];
         for (i, &len) in (0..sp.segment_count()).zip(&mut lens) {
-            let c = sp.segment(i);
+            let c = PathSeg::Cubic(sp.segment(i));
             let k = pieces(len, spacing, MAX_ROUGHEN_POINTS);
             for j in 0..k {
-                pts.push(c.eval(j as f64 / k as f64));
+                pts.push(segment_point(&c, j as f64 / k as f64));
             }
         }
         if !sp.closed
@@ -456,7 +468,12 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     normal_at(&c, t)
                 };
                 let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-                pts.push(Ridge { p: c.eval(t) + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), gap_in, gap_out: step });
+                pts.push(Ridge {
+                    p: segment_point(&PathSeg::Cubic(c), t) + nrm * (amp * sign),
+                    dir: Vec2::new(-nrm.y, nrm.x),
+                    gap_in,
+                    gap_out: step,
+                });
                 k += 1;
             }
         }
