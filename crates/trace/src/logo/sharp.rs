@@ -128,3 +128,48 @@ pub(crate) fn sharpen_corners(r: &mut [Point], s: &[Point], closed: bool, taken:
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: f64 = 0.25;
+
+    /// The sharp corners of an open outline that runs straight for 20 px either side of a bend of 40
+    /// degrees with the given radius. Each sample is `bump` of its distance from the bend's middle
+    /// off to its left.
+    fn found(radius: f64, bump: impl Fn(f64) -> f64) -> usize {
+        let turn = 40f64.to_radians();
+        let half = (radius * turn / 2.0).max(1e-9);
+        // The direction at `s` px along the outline from the bend's middle.
+        let heading = |s: f64| (s / half).clamp(-1.0, 1.0) * turn / 2.0;
+        let fine = 0.01;
+        let every = (STEP / fine) as usize;
+        let mut p = Point::ORIGIN;
+        let mut outline = Vec::new();
+        for k in 0..4000 {
+            let s = (f64::from(k) - 2000.0) * fine;
+            let (sin, cos) = heading(s).sin_cos();
+            if (k as usize).is_multiple_of(every) {
+                outline.push(p + Vec2::new(-sin, cos) * bump(s));
+            }
+            p += Vec2::new(cos, sin) * fine;
+        }
+        let same = outline.clone();
+        sharpen_corners(&mut outline, &same, false, &[0, same.len() - 1], STEP, &Sharp { reach: 9.45, turn: 30.0 }).len()
+    }
+
+    #[test]
+    fn a_bend_that_turns_over_a_length_is_not_a_corner() {
+        assert_eq!(found(0.0, |_| 0.0), 1, "a sharp bend");
+        assert_eq!(found(7.0, |_| 0.0), 0, "a bend of 7 px radius");
+    }
+
+    #[test]
+    fn a_bend_between_uneven_sides_is_not_a_corner() {
+        // Waves 2 px long, as long as the blur of a corner, leave its turn as it is.
+        let waves = |high: f64| move |s: f64| high * (s * std::f64::consts::PI).sin();
+        assert_eq!(found(0.0, waves(0.05)), 1, "sides within 0.05 px of a line");
+        assert_eq!(found(0.0, waves(0.2)), 0, "sides 0.2 px off a line");
+    }
+}
