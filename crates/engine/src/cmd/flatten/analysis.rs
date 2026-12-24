@@ -583,7 +583,27 @@ impl Scratch {
             outline_bounds_in(&self.doc, n, c.id, self.failed_bake_bounds(c, knockout), false)
         };
         bounds.extend(n.children().into_iter().flatten().enumerate().flat_map(shown));
+        // A Pathfinder effect also takes the art that a clip in its group hides
+        // ([`OutlineOutput::misses_bounds`]).
+        if bounds.is_empty() && effects::has_pathfinder(n) && self.holds_failed_bake(n, parent_knockout) {
+            bounds.extend(vectorcraft_render::painted_bounds(&self.doc, n));
+        }
         bounds
+    }
+
+    /// Whether `n` holds art that [`Self::failed_bake_bounds`] counts, whatever its clip groups hide.
+    fn holds_failed_bake(&self, n: &Node, parent_knockout: bool) -> bool {
+        if !n.visible || (n.opacity <= 0.0 && !parent_knockout) {
+            return false;
+        }
+        if self.failed_bakes.contains(&n.id) || !self.failed_mask_bounds(n).is_empty() {
+            return true;
+        }
+        let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
+        n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+            let region_only = clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none();
+            !region_only && self.holds_failed_bake(c, knockout)
+        })
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
@@ -3628,6 +3648,27 @@ mod tests {
             let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
             assert_eq!(!sc.failed_mask_bounds(&masked).is_empty(), paints, "a clipping path that paints: {paints}");
+        }
+    }
+
+    /// A Pathfinder effect in a mask takes the failed stroke that a clip group in it hides, so the stroke
+    /// counts where the group with the effect paints. A hidden stroke does not count.
+    #[test]
+    fn masks_report_a_failed_stroke_that_a_clip_hides_in_a_pathfinder_group() {
+        for (pathfinder, visible, shows) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let mut sc = Scratch::new(Document::new(40.0, 40.0), Default::default());
+            let failed = Node { visible, ..black_square(&mut sc.doc, Rect::new(0.0, 0.0, 10.0, 10.0)) };
+            sc.failed_bakes = BTreeSet::from([failed.id]);
+            let region = black_square(&mut sc.doc, Rect::new(20.0, 20.0, 30.0, 30.0));
+            let clip = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(failed)], clip: true });
+            let beside = black_square(&mut sc.doc, Rect::new(5.0, 5.0, 15.0, 15.0));
+            let mut group = Node::group(sc.doc.alloc_id(), vec![Arc::new(clip), Arc::new(beside)]);
+            if pathfinder {
+                group.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+            }
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+            assert_eq!(!sc.failed_mask_bounds(&masked).is_empty(), shows, "Pathfinder {pathfinder}, visible {visible}");
         }
     }
 
