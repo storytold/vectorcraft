@@ -311,10 +311,7 @@ pub(super) struct Writer<'a> {
     pub(super) symbol_doc: &'a Document,
     /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
     typed_symbols: bool,
-    /// What the art of each symbol written as its art in a mask places ([`Self::define_mask_symbols`]).
-    placed_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
-    /// The same of each symbol whose instances all ask for definitions: an inline graphic's or one in a
-    /// brush's art ([`Self::define_placed_symbols`]).
+    /// What the art of each symbol that is an inline graphic places ([`Self::define_placed_symbols`]).
     inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
     /// What the document's brushes and placed documents draw, once worked out
     /// ([`Self::resource_symbols`]).
@@ -489,7 +486,6 @@ impl<'a> Writer<'a> {
             symbols_live: true,
             symbol_doc: doc,
             typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
-            placed_symbols: HashMap::new(),
             inline_symbols: HashMap::new(),
             resource_symbols: None,
             in_symbol: false,
@@ -1320,14 +1316,7 @@ impl<'a> Writer<'a> {
         if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
             return;
         }
-        let resources = self.resource_symbols();
-        let mut placed = std::mem::take(&mut self.placed_symbols);
-        let asks = |n: &Node, symbol: &str| self.may_need_definition(n, symbol);
-        let asked = symbols::asked_symbols(self.symbol_doc, art, &asks, &resources, &mut placed);
-        self.placed_symbols = placed;
-        for symbol in asked {
-            self.define_symbol(symbol);
-        }
+        self.define_placed_symbols(art);
     }
 
     /// Writes the definitions of the patterns that may have type in their tiles and that the art of the
@@ -1359,7 +1348,7 @@ impl<'a> Writer<'a> {
     fn define_placed_symbols(&mut self, art: &Node) {
         let resources = self.resource_symbols();
         let mut inline = std::mem::take(&mut self.inline_symbols);
-        let asked = symbols::asked_symbols(self.symbol_doc, art, &|_, _| true, &resources, &mut inline);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &resources, &mut inline);
         self.inline_symbols = inline;
         for symbol in asked {
             self.define_symbol(symbol);
@@ -1379,14 +1368,13 @@ impl<'a> Writer<'a> {
         let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
         if !names.is_empty() {
             let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
-            let asks = |n: &Node, symbol: &str| self.may_need_definition(n, symbol);
             let mut known = vectorcraft_brush::Known::new();
             let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
             for brush in &library {
                 let mut placed = symbols::PlacedSymbols::default();
                 for art in brush.art() {
                     found.typed |= holds_text(art);
-                    let own = symbols::PlacedSymbols::of(art, &asks, &no_brushes);
+                    let own = symbols::PlacedSymbols::of(art, &no_brushes);
                     placed.asked.extend(own.asked.into_iter().filter_map(&mut drawn));
                     placed.drawn.extend(own.drawn.into_iter().filter_map(&mut drawn));
                 }
