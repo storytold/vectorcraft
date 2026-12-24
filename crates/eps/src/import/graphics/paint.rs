@@ -287,6 +287,11 @@ impl Interp<'_> {
         let sparing = self.sparing;
         self.sparing |= other.is_some();
         let (saves, mark) = (self.open_saves(), self.out.mark());
+        // Nor does it restore a `save` the program made before it.
+        let kept_saves = self.kept_saves;
+        if other.is_some() {
+            self.kept_saves = saves;
+        }
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
@@ -294,7 +299,7 @@ impl Interp<'_> {
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
         });
-        self.sparing = sparing;
+        (self.sparing, self.kept_saves) = (sparing, kept_saves);
         self.out.cell = around;
         let images = std::mem::replace(&mut self.out.images, images_around);
         let after = self.used();
@@ -330,6 +335,8 @@ impl Interp<'_> {
                 self.out.list_tiling(hash, kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
             }
+            // A `save` the cell left open went from the stack with the rest of what it left there.
+            self.forget_saves(saves);
         }
         let art = art?;
         self.out.images.add(&images, m);
@@ -341,7 +348,7 @@ impl Interp<'_> {
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
-        self.out.doc.patterns.push(def);
+        self.out.add_pattern(def, mark);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
             let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };

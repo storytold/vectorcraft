@@ -1240,6 +1240,149 @@ fn an_image_left_out_of_a_pattern_stays_out_at_another_size() {
     assert_eq!(art, [1], "the small image alone, in one swatch");
 }
 
+/// A pattern whose image is short of data is drawn again for another size when it lacks less of it
+/// then: the new swatch shows more of the image.
+#[test]
+fn a_pattern_whose_image_lacks_less_when_drawn_again_gets_another_swatch() {
+    // The image has 1 of its 4 bytes, then 3.
+    let r = read(
+        "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop userdict /runs runs 1 add put \
+         2 2 8 [2 0 0 -2 0 2] runs 1 eq { (00>) } { (00ffff>) } ifelse /ASCIIHexDecode filter image } >> def \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    let marks: Vec<bool> = r.document.patterns.iter().map(|p| p.art[0].extras().pixelated).collect();
+    assert_eq!(marks, [true, false]);
+}
+
+/// A `save` that a pattern's cell leaves open when it is drawn again is forgotten with the rest of
+/// what the cell left on the stack. What the program changed since an older `save` is still put
+/// back. One that the cell put in a dictionary or an array stays: the program can restore it.
+#[test]
+fn a_save_left_open_in_a_pattern_drawn_again_is_forgotten() {
+    let uses = |again: &str| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill"
+        )
+    };
+    let (left, named, listed) = (uses("save"), uses("userdict /inner save put"), uses("list 0 save put"));
+    let put_back = "restore x 1 eq not { x_was_not_put_back } if";
+    for (body, open) in [
+        (format!("/runs 0 def {left}"), 0),
+        (format!("/runs 0 def /outer save def {left}"), 1),
+        (format!("/runs 0 def /x 1 def /outer save def /x 2 def {left} outer {put_back}"), 0),
+        (format!("/runs 0 def /x 1 def {named} /x 2 def inner {put_back}"), 0),
+        (format!("/runs 0 def /x 1 def /list 1 array def {listed} /x 2 def list 0 get {put_back}"), 0),
+    ] {
+        let found = super::tests::run_looking(&body, |it| (it.open_saves(), it.out.doc.patterns.len()));
+        assert_eq!(found, (open, 2), "{body}");
+    }
+}
+
+/// A pattern's cell that is drawn again can't restore a `save` the program made before it: the
+/// program restores it afterwards, and its art after that is read. A `save` of its own it can.
+#[test]
+fn a_pattern_drawn_again_leaves_the_saves_of_the_program_alone() {
+    for (again, swatches) in [("dup restore stop", 1), ("dup restore", 1), ("{ dup restore } stopped pop", 2), ("save restore", 2)] {
+        // The `save` is under the pattern's dictionary on the stack.
+        let r = read(&format!(
+            "/runs 0 def /x 1 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             save /x 2 def P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             restore x 1 eq {{ 20 0 8 8 rectfill }} if"
+        ));
+        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (swatches, 3), "{again}");
+    }
+}
+
+/// A graphics state made in a pattern's cell that is drawn again and not used still paints with
+/// the pattern or the spot ink it was made with, when the program sets it later. The art of that
+/// pattern still counts as drawn.
+#[test]
+fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
+    let drawn = |again: &str| {
+        let body = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 0 0 0.5 0.5 rectfill }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill"
+        );
+        super::tests::run_looking(&body, |it| (it.out.doc.patterns.len(), it.out.elements))
+    };
+    let (without, with) = (drawn("Q matrix makepattern setpattern stop"), drawn("Q matrix makepattern setpattern gstate stop"));
+    assert_eq!((without.0, with.0), (1, 2));
+    assert!(with.1 > without.1, "{with:?}, {without:?}");
+    // The cell's own art doesn't count.
+    assert_eq!(drawn("0 0 1 1 rectfill Q matrix makepattern setpattern gstate stop"), with);
+    let read_with = |paint: &str| {
+        read(&format!(
+            "/pattern {{ 7 dict begin /PaintProc exch def /PatternType 1 def /PaintType 1 def /TilingType 1 def /BBox [0 0 1 1] def \
+             /XStep 1 def /YStep 1 def currentdict end }} bind def /runs 0 def \
+             /Q {{ pop 1 0 0 setrgbcolor 0 0 0.5 0.5 rectfill }} pattern def /R {{ pop 0 0 0.25 0.25 rectfill }} pattern def \
+             /P {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image \
+             runs 2 eq {{ {paint} userdict /GS gstate put stop }} if }} pattern def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             R matrix makepattern setpattern 20 0 8 8 rectfill GS setgstate 30 0 8 8 rectfill"
+        ))
+    };
+    let r = read_with("Q matrix makepattern setpattern");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let squares = objects(&r.document);
+    let art: Vec<Option<&Paint>> = squares
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Pattern { pattern, .. }) => fill(&r.document.patterns.iter().find(|p| p.name == *pattern).expect("its swatch").art[0]),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let is_red: Vec<bool> = art.iter().map(|p| *p == Some(&red)).collect();
+    assert_eq!(is_red, [false, false, false, true]);
+    let r = read_with("[/Separation /Foil /DeviceGray { 1 exch sub }] setcolorspace 1 setcolor");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let squares = objects(&r.document);
+    assert!(matches!(squares.last().and_then(|n| fill(n)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Foil"));
+    assert!(r.document.swatches.iter().any(|s| s.name == "Foil"));
+}
+
+/// An image that fails while it is read stops counting the buffers it was read into, so the
+/// program goes on with the memory it had.
+#[test]
+fn an_image_that_fails_stops_counting_its_buffers() {
+    const M: &str = "[1000 0 0 -1000 0 1000]";
+    let masked = |interleave: u32, image: &str, mask: &str| {
+        format!(
+            "<< /ImageType 3 /InterleaveType {interleave} \
+             /DataDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix {M} /DataSource {image} >> \
+             /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix {M} /DataSource {mask} >> >> image"
+        )
+    };
+    let cases = [
+        // The source fails, in an image and in one interleaved with its mask by sample and by row.
+        format!("1000 1000 8 {M} {{ stop }} image"),
+        masked(1, "{ stop }", "<00>"),
+        masked(2, "{ stop }", "<00>"),
+        // The mask's own source fails once the image is read.
+        masked(3, "<c0>", "{ stop }"),
+        // The tint transform fails once the pixels are counted.
+        format!(
+            "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
+             << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
+        ),
+        // The rows of an image read at a lower resolution, from data that isn't compressed.
+        "9000 9000 1 [9000 0 0 -9000 0 9000] currentfile /FlateDecode filter image".to_string(),
+    ];
+    for image in cases {
+        // Each buffer is 1 MB or more.
+        let used = super::tests::run_looking(&format!("/bad false def {{ {image} }} stopped not {{ the_image_was_read }} if"), |it| it.used().0);
+        assert!(used < 100_000, "{image}: {used} bytes");
+    }
+}
+
 /// A pattern set where art is nested too deep to draw its cell keeps the swatch it has, also when
 /// its image would be smoothed there and has hard pixels in that swatch.
 #[test]

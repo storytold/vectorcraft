@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point, Rc,
-    Rect, Shared, StrokeLayer, TOO_MUCH, Vec2, coarse,
+    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef,
+    Point, Rc, Rect, Shared, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
 /// A colour space.
@@ -132,7 +132,9 @@ pub(crate) struct Out {
     pub(super) groups: Vec<Arc<Clip>>,
     pub(super) too_deep: usize,
     /// Path elements (and the clips and groups of each object) drawn so far (see [`MAX_DRAWN`]).
-    elements: usize,
+    pub(in super::super) elements: usize,
+    /// How many of them are in the cells of the pattern swatches.
+    in_swatches: usize,
     /// The path the last object was filled with: a stroke of the same path right after joins it.
     pub(super) merge: Option<BezPath>,
     /// Process colours painted, by model (the document opens in CMYK when most are).
@@ -157,6 +159,9 @@ pub(crate) struct Out {
     pub cell: Affine,
     /// The images drawn so far in that space.
     pub(super) images: Images,
+    /// How many graphics state objects (`gstate`, `currentgstate`) the program made so far. One can
+    /// name a swatch, and outlive the art it was made in.
+    pub(super) gstates_made: u64,
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
@@ -166,10 +171,12 @@ pub(crate) struct Out {
 #[derive(Clone, Copy)]
 pub(super) struct OutMark {
     elements: usize,
+    in_swatches: usize,
     patterns: usize,
     listed: usize,
     spots: usize,
     warnings: usize,
+    gstates_made: u64,
 }
 
 fn sane(r: Rect) -> bool {
@@ -230,10 +237,18 @@ pub(super) struct Images {
     /// Did a source not have all the data its image reads (zeros stand for the rest), or was an
     /// image left out, too large to read?
     short: bool,
-    /// A hash of how many bytes each read of image data was short of, and of the images left out,
-    /// in the order drawn.
-    reads: u64,
+    /// How many bytes each read of image data was short of ([`LEFT_OUT`] for an image left out), in
+    /// the order drawn: the first [`MAX_READS`].
+    reads: Vec<usize>,
+    /// A hash of the same for the reads after those.
+    more_reads: u64,
 }
+
+/// Most reads of image data listed for one space ([`Images::reads`]).
+const MAX_READS: usize = 64;
+
+/// What [`Images::reads`] has for an image left out.
+const LEFT_OUT: usize = usize::MAX;
 
 impl Images {
     fn measure(&mut self, samples: Affine) {
@@ -253,20 +268,36 @@ impl Images {
         cell.sizes.iter().for_each(|samples| self.measure(m * *samples));
         self.more |= cell.more;
         self.short |= cell.short;
-        self.note(cell.reads);
+        cell.reads.iter().for_each(|lacked| self.note(*lacked));
+        if cell.more_reads != 0 {
+            self.note_more(cell.more_reads);
+        }
     }
 
-    /// Note what a read lacked, or the reads of a pattern's cell, after those before it.
-    fn note(&mut self, read: impl Hash) {
+    /// Note how many bytes a read lacked, after those before it.
+    fn note(&mut self, lacked: usize) {
+        if self.reads.len() < MAX_READS {
+            self.reads.push(lacked);
+        } else {
+            self.note_more(lacked as u64);
+        }
+    }
+
+    /// Note a read, or a hash of several, past those listed.
+    fn note_more(&mut self, read: u64) {
         let mut h = DefaultHasher::new();
-        (self.reads, read).hash(&mut h);
-        self.reads = h.finish();
+        (self.more_reads, read).hash(&mut h);
+        self.more_reads = h.finish();
     }
 
     /// Does each image have as much of its data as in `first`, the same ones read before? It does
-    /// when none lacks any, or when each lacks what it did then.
+    /// when none lacks any, or when none lacks more than it did then. One left out then has to be
+    /// left out now or have all its data: zeros for the rest would be drawn. Past the reads listed,
+    /// each has to lack just what it did.
     pub fn as_whole_as(&self, first: &Self) -> bool {
-        !self.short || self.reads == first.reads
+        let as_whole = |(now, then): (&usize, &usize)| now == then || *now == 0 || (*then != LEFT_OUT && now < then);
+        let same_reads = self.reads.len() == first.reads.len() && self.more_reads == first.more_reads;
+        !self.short || (same_reads && self.reads.iter().zip(&first.reads).all(as_whole))
     }
 }
 
@@ -302,6 +333,7 @@ impl Out {
             groups: vec![],
             too_deep: 0,
             elements: 0,
+            in_swatches: 0,
             merge: None,
             cmyk: 0,
             rgb: 0,
@@ -313,6 +345,7 @@ impl Out {
             apart: 0,
             cell: Affine::IDENTITY,
             images: Images::default(),
+            gstates_made: 0,
             file_glyphs: Default::default(),
         }
     }
@@ -327,26 +360,43 @@ impl Out {
     pub(super) fn mark(&self) -> OutMark {
         OutMark {
             elements: self.elements,
+            in_swatches: self.in_swatches,
             patterns: self.doc.patterns.len(),
             listed: self.listed.len(),
             spots: self.spots.len(),
             warnings: self.warnings.len(),
+            gstates_made: self.gstates_made,
         }
     }
 
+    /// Add pattern swatch `def`, whose cell was drawn since `mark`.
+    pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark) {
+        // With what the swatches made for the cell itself have: it was drawn since then too.
+        self.in_swatches = mark.in_swatches + self.elements.saturating_sub(mark.elements);
+        self.doc.patterns.push(def);
+    }
+
     /// Take back what art that isn't used left since `mark`: its share of the elements drawn, the
-    /// swatches of the patterns and spot inks first used in it, and what it warned of.
+    /// swatches of the patterns and spot inks first used in it, and what it warned of. The swatches
+    /// stay, and the elements in them, when it made a graphics state object, which the program can
+    /// set later.
     pub(super) fn take_back(&mut self, mark: OutMark) {
-        self.elements = mark.elements;
-        self.doc.patterns.truncate(mark.patterns);
+        let unnamed = self.gstates_made == mark.gstates_made;
+        if unnamed {
+            self.in_swatches = mark.in_swatches;
+            self.doc.patterns.truncate(mark.patterns);
+        }
+        self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
         // The last one listed under a hash is the last in its list.
         for hash in self.listed.drain(mark.listed..).rev() {
             if let Some(list) = self.tilings.get_mut(&hash) {
                 list.pop();
             }
         }
-        for (ink, _) in self.spots.drain(mark.spots..) {
-            self.spot_colors.remove(ink.as_str());
+        if unnamed {
+            for (ink, _) in self.spots.drain(mark.spots..) {
+                self.spot_colors.remove(ink.as_str());
+            }
         }
         self.warnings.truncate(mark.warnings);
     }
@@ -365,13 +415,13 @@ impl Out {
     /// Note a read of image data whose source was `bytes` short (0 when it had them all).
     pub fn miss(&mut self, bytes: usize) {
         self.images.short |= bytes > 0;
-        self.images.note(Some(bytes));
+        self.images.note(bytes);
     }
 
     /// Note an image left out, too large to read.
     pub fn leave_out(&mut self) {
         self.images.short = true;
-        self.images.note(None::<usize>);
+        self.images.note(LEFT_OUT);
     }
 
     pub fn warn(&mut self, w: &str) {

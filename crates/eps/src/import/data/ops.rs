@@ -620,8 +620,8 @@ impl Interp<'_> {
     /// program's data with Flate or LZW last among its filters (and no predictor): the filters
     /// before it are decoded as usual, and it decodes into the rows read alone, dropping the
     /// others as it goes. `None` (nothing read) for other data, or rows read that would still be
-    /// more than the reader holds.
-    fn read_rows(&mut self, s: &Spec, row: usize, step: usize) -> Res<Option<Vec<u8>>> {
+    /// more than the reader holds. `held` is the bytes counted for them, also when it fails.
+    fn read_rows(&mut self, s: &Spec, row: usize, step: usize, held: &mut usize) -> Res<Option<Vec<u8>>> {
         let ([Source::File(f)], oh) = (s.sources.as_slice(), s.h.div_ceil(step)) else { return Ok(None) };
         let (chain, from) = match &*f.borrow() {
             Stream::Pending { chain, from } => (chain.clone(), from.clone()),
@@ -633,6 +633,7 @@ impl Interp<'_> {
         }
         let Some(kept) = row.checked_mul(oh).filter(|k| *k <= max_data()) else { return Ok(None) };
         self.alloc(kept)?;
+        *held = kept;
         // The compressed data: what the filters before the last one decode, or the file itself.
         let compressed = if head.is_empty() {
             None
@@ -720,6 +721,18 @@ impl Interp<'_> {
         let mut v = self.read_sources(std::slice::from_ref(src), n, n)?.pop().unwrap_or_default();
         self.pad(&mut v, n);
         Ok(v)
+    }
+
+    /// [`Self::source_bytes`] in a buffer of the image reader's own, counted while it is held: the
+    /// caller stops counting its `n` bytes when it is done with them. They don't count when the
+    /// read fails.
+    fn held_bytes(&mut self, src: &Source, n: usize) -> Res<Vec<u8>> {
+        self.alloc(n)?;
+        let read = self.source_bytes(src, n);
+        if read.is_err() {
+            self.unalloc(n);
+        }
+        read
     }
 
     /// Fill image data `v` up to `n` bytes with zeros, and note how many its source didn't have.
@@ -868,8 +881,7 @@ impl Interp<'_> {
                 let total = mrow.saturating_mul(stencil.h).saturating_add(drow.saturating_mul(image.h));
                 // What is read: an image past the pixel cap is reduced from the samples read.
                 charged = total.min(max_data());
-                self.alloc(charged)?;
-                let raw = self.source_bytes(&src, charged)?;
+                let raw = self.held_bytes(&src, charged)?;
                 by_rows(&raw, (mrow, stencil.h), (drow, image.h))
             } else {
                 // Each sample: the mask's value, then the colour's, as many bits each.
@@ -877,15 +889,21 @@ impl Interp<'_> {
                 (stencil.w, stencil.h) = (image.w, image.h);
                 let row = (image.w * (n + 1) * usize::from(image.bpc)).div_ceil(8);
                 charged = row.saturating_mul(image.h).min(max_data());
-                self.alloc(charged)?;
-                let raw = self.source_bytes(&src, charged)?;
+                let raw = self.held_bytes(&src, charged)?;
                 by_samples(&raw, image.w, image.h, n, image.bpc)
             };
             stencil.sources = vec![Source::Str(pixels)];
             image.sources = vec![Source::Str(samples)];
         }
         let decoded = match self.decode_image(image) {
-            Ok(Some(img)) => self.decode_image(stencil).map(|m| Some((img, m))),
+            Ok(Some(img)) => match self.decode_image(stencil) {
+                Ok(m) => Ok(Some((img, m))),
+                Err(e) => {
+                    // The image goes with its mask: its pixels stop counting too.
+                    self.unalloc(img.rgba.len() + img.inks.as_ref().map_or(0, Vec::len));
+                    Err(e)
+                }
+            },
             Ok(None) => {
                 // The mask's own data (`InterleaveType` 3) is skipped with the image's.
                 let _ = self.leave_out(&stencil);
@@ -1004,8 +1022,17 @@ impl Interp<'_> {
     }
 
     /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
-    /// amounts.
+    /// amounts. Only the pixels it gives still count against the memory the program may use.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
+        let mut held = 0;
+        let img = self.decode_holding(s, &mut held);
+        self.unalloc(held);
+        img
+    }
+
+    /// [`Self::decode_image`], with the bytes counted for buffers that are dropped when it returns,
+    /// also when it fails, in `held`.
+    fn decode_holding(&mut self, s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
         if !matches!(s.bpc, 1 | 2 | 4 | 8 | 12 | 16) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
@@ -1017,11 +1044,14 @@ impl Interp<'_> {
         let bpc = usize::from(s.bpc);
         // A reduced image compressed last with Flate or LZW keeps only the rows it reads, as they
         // are decoded: its whole data can be more than the reader holds.
-        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step) } else { Ok(None) } {
+        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step, held) } else { Ok(None) } {
             Ok(rows) => rows,
             Err(PsError::Limit(_)) => return Ok(self.leave_out(&s)),
             Err(e) => return Err(e),
         };
+        if streamed.is_none() {
+            self.unalloc(std::mem::take(held));
+        }
         for src in s.sources.iter().filter(|_| streamed.is_none()) {
             // Decoded data past the cap: a reduced image is left out (its data skipped) rather
             // than failing the file, as an image too large to read at all is.
@@ -1076,6 +1106,7 @@ impl Interp<'_> {
                 };
                 let plane_bytes = plane.saturating_mul(sources.len());
                 self.alloc(plane_bytes)?;
+                *held = plane_bytes;
                 let mut planes = self.read_sources(sources, row * s.h, if multi { row } else { row * s.h })?;
                 for p in &mut planes {
                     self.pad(p, row * s.h);
@@ -1085,10 +1116,8 @@ impl Interp<'_> {
         };
         let colorize = self.mask_colorize(&s);
         let px_bytes = if colorize.is_some() { 1 } else { 4 };
-        if let Err(e) = self.alloc(ow * oh * px_bytes) {
-            self.unalloc(plane_bytes);
-            return Err(e);
-        }
+        self.alloc(ow * oh * px_bytes)?;
+        *held += ow * oh * px_bytes;
         if step > 1 {
             self.out.warn(REDUCED);
         }
@@ -1118,6 +1147,7 @@ impl Interp<'_> {
         // CMYK samples keep their ink amounts, as the Decode array reads them.
         let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
             self.alloc(ow * oh * 4)?;
+            *held += ow * oh * 4;
             Some(Vec::with_capacity(ow * oh * 4))
         } else {
             None
@@ -1163,8 +1193,8 @@ impl Interp<'_> {
                 rgba.extend([rgb[0], rgb[1], rgb[2], if masked { 0 } else { 255 }]);
             }
         }
-        drop(planes);
-        self.unalloc(plane_bytes);
+        // The pixels are the image's from here: they still count.
+        *held = plane_bytes;
         // The reduced samples cover the image's area: image space scaled to them.
         let reduced = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64);
         let (matrix, interpolate) = (reduced * s.matrix, s.interpolate);
