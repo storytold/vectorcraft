@@ -906,7 +906,8 @@ mod tests {
     fn import_recenters_drawing_area_on_glyph_artboards() -> std::result::Result<(), String> {
         let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Z").map_err(|error| error.to_string())?;
         let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        let source: Letters = chars.chars().map(|ch| (ch, (path.clone(), 600))).collect();
+        let letters: [char; 26] = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        let source = Letters::from(letters.map(|ch| (ch, (path.clone(), 600))));
         let bytes = export(&source, "Recenter Proof", "", "otf")?;
         let doc = import(&bytes, chars)?;
         assert_eq!(doc.artboards.len(), chars.len());

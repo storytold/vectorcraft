@@ -130,7 +130,7 @@ fn canvas_guides_use_drawing_area_span() {
 #[test]
 fn angled_canvas_guide_uses_drawing_area_span_and_none_on_infinite() {
     let mut app = app();
-    let t = Tokens::default();
+    let t = tokens();
     app.session.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
     app.session.execute("guide.select", &json!({"indexes": [0]})).unwrap();
     app.session.execute("object.rotate", &json!({"angle": 45})).unwrap();
