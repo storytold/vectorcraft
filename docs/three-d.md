@@ -833,7 +833,7 @@ These rules are VectorCraft's own:
 - `effect.apply` and `effect.setParams` refuse a graphic that names a symbol the document does not have, unless
   the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn, and
   `threeD.addGraphic` without a name does not give new art the deleted name while something in the document still
-  names it. Renaming a symbol renames it in the graphics that use it,
+  names it. Renaming a symbol renames it in the graphics that use it, a type path's included,
   in the layers, in the art of symbols, patterns, graph designs, brushes and opacity masks, and in graphic
   styles, and Select All Unused in the Symbols panel counts a symbol a graphic uses as used, a graphic in a graphic style included.
 
