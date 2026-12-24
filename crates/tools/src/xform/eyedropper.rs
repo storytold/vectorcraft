@@ -602,6 +602,7 @@ fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
     if vectorcraft_effects::has_transform_art(n) {
         let mut art = vectorcraft_effects::reshape(Some(doc), n, None)?;
         art.extras_mut().mask = None;
+        split_paints(&mut art);
         return Some(art);
     }
     let (path, rule) = match &n.kind {
@@ -630,6 +631,31 @@ fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
         pieces.push(Arc::new(piece));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Each opaque path and compound path in groups of `art` with several paints, as a group of one path
+/// per paint in appearance order, so that a fill over a stroke is sampled over it. Clipping paths
+/// stay as they are.
+fn split_paints(art: &mut Node) {
+    if let NodeKind::Group { children, .. } = &mut art.kind {
+        children.iter_mut().for_each(|c| split_paints(Arc::make_mut(c)));
+        return;
+    }
+    let paints = |item: &vectorcraft_doc::AppearanceItem| item.visible() && !item.paint().is_none();
+    if !matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || art.is_clipping_path()
+        || art.opacity < 1.0
+        || art.appearance.items.iter().filter(|item| paints(item)).count() < 2
+    {
+        return;
+    }
+    let piece = |item: &vectorcraft_doc::AppearanceItem| {
+        let mut piece = art.clone();
+        piece.appearance.items = vec![item.clone()];
+        Arc::new(piece)
+    };
+    let pieces = art.appearance.items.iter().filter(|item| paints(item)).map(piece).collect();
+    *art = Node::group(art.id, pieces);
 }
 
 /// Source-over composition in document inks for CMYK, or display RGB otherwise.
@@ -3396,6 +3422,34 @@ mod tests {
             let (selection, paint) = (Selection::default(), paint());
             let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(65.0, 150.0)).unwrap().to_rgb();
             assert!(got.iter().zip([0.0, 0.5, 0.5]).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "clips {clips}: {got:?}");
+        }
+    }
+
+    /// A fill over a stroke that a Transform effect widens is sampled over it, and the stroke where
+    /// it shows outside the fill.
+    #[test]
+    fn a_fill_over_a_stroke_widened_by_its_transform_samples_over_it() {
+        let (red, green) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.layers[0].id;
+        // Drawn from 50 to 250, with a 40 pt stroke from 30 to 70 on the left under the fill.
+        let mut square = (*filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None)).clone();
+        square.id = d.alloc_id();
+        square.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(red), Paint::solid(green), 20.0).into();
+        square.appearance.items.sort_by_key(|item| item.is_fill());
+        square.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"scaleH": 200, "scaleV": 200, "strokes": true}),
+            visible: true,
+        });
+        square.opacity = 0.5;
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
+        for (x, want) in [(60.0, [1.0, 0.5, 0.5]), (40.0, [0.5, 1.0, 0.5])] {
+            let got = sample(x);
+            assert!(got.iter().zip(want).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "at {x} over paper: {got:?}");
         }
     }
 
