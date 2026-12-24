@@ -73,6 +73,25 @@ fn the_solids_after_a_mesh_past_the_budget_are_not_built() {
     assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
 }
 
+/// A canceled export builds no more solids; drawing does not look at the cancel.
+#[test]
+fn a_canceled_export_builds_no_more_solids() {
+    let mut n = square_node(1, 100.0);
+    n.appearance.effects.push(fx(EXTRUDE, json!({})));
+    let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
+    let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    cancel::scope(&token, None, || {
+        SOLIDS_BUILT.with(|b| b.set(0));
+        assert_eq!(three_d_meshes_of_in(None, [&n]).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 0, "not one solid of a new object");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, false).unwrap_err(), "cancelled");
+        assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
+        assert_eq!(meshes_for(None, effect, &shapes, &mut 0, MAX_MESH_TRIANGLES, true).unwrap().len(), 2);
+    });
+}
+
 #[test]
 fn revolve_stops_at_the_first_mesh_past_the_budget() {
     // The fill revolves into a mesh; the stroke's profile, copied 1000 times, is too complex to

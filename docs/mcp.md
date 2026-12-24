@@ -1477,7 +1477,7 @@ while a long call runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation))
   removes a queued request or asks a running call to stop. **The canceled request
   gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
-  and artboards, between flattened groups, while drawing objects), returns, and writes nothing: the
+  and artboards, between 3D assets, between flattened groups, while drawing objects), returns, and writes nothing: the
   document is exactly as it was and the engine is free for the next call. `object.pushTogether` checks
   while it follows and places outlines, and once more before it moves anything. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
@@ -1495,7 +1495,8 @@ while a long call runs (#2165, #2171, #2172):
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
   export reports each artboard, `document.exportForScreens` and `assets.export` report each file
-  ("Exporting file 3 of 250", in place of their encoders' steps), and the PDF flattening stage
+  ("Exporting file 3 of 250", in place of their encoders' steps), `assets.export3D` reports each 3D
+  asset ("Making the 3D assets"), and the PDF flattening stage
   reports a message without a total. Each update increases `progress`, and updates stop before
   the reply. The server sends updates at least 200 ms apart and can send a final step with a known
   total sooner. A slow client can miss progress updates while the server waits to deliver the reply.

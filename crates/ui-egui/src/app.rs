@@ -642,10 +642,13 @@ impl VectorcraftApp {
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
     /// it waits for a running script to be asked and for a file dialog's sheet, and asks about
     /// unsaved documents, once the saves running in the background are done and a Shape Builder
-    /// merge being computed is applied. With nothing to ask, the window closes and no recovery
-    /// copies are left behind.
+    /// merge being computed is applied. It also waits when a background save or export then asks
+    /// about replacing files. With nothing to ask, the window closes and no recovery copies are
+    /// left behind.
     pub fn close_decision(&mut self) -> CloseDecision {
-        unsaved::finish_pending(self);
+        if unsaved::finish_pending(self) {
+            return CloseDecision::Hold;
+        }
         if self.session.script_running() {
             dialogs::script_run::ask_to_close(self);
             return CloseDecision::Hold;

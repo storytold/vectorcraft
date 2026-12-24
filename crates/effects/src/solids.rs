@@ -7,7 +7,7 @@ use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
 use craft_pathops::BoolOp;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace, SolidFaces,
     SolidSurface, View,
@@ -3651,6 +3651,7 @@ pub(crate) fn keep_mesh(out: &mut Vec<SolidMesh>, total: &mut usize, mesh: Solid
 /// from the outline of each stroke. A stroke whose solid is past the limits is left out. Each mesh
 /// is counted against `limit` ([`keep_mesh`]) before the next is built. With `rendered`,
 /// zero-opacity solids add no meshes or triangles to the budget; the shared bounds stay the same.
+/// Without it, a canceled export ([`cancel`]) stops with an error before the next solid.
 /// With `doc`, each surface of Extrude & Bevel (Classic) that Map Art maps a symbol of `doc` onto is
 /// a mesh of its own ([`split_mapped`]).
 fn meshes_for(
@@ -3698,6 +3699,9 @@ fn meshes_for(
     // or mapped art count together against the limit.
     type Built = (LaidMesh, Option<vectorcraft_three_d::MeshProjection>);
     let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): Built, (item, shape): (&AppearanceItem, &Profile), bounds: Rect| {
+        if !rendered {
+            cancel::check().map_err(|e| e.to_string())?;
+        }
         let (paint, opacity, blend) = paint_of(item, shape.opacity);
         if rendered && !shadow::casts(opacity) {
             return Ok(());
@@ -3816,6 +3820,7 @@ fn meshes_of_within<'a>(doc: Option<&Document>, nodes: impl IntoIterator<Item = 
     let mut total = 0usize;
     let mut out = vec![];
     for n in nodes {
+        cancel::check().map_err(|e| e.to_string())?;
         out.extend(meshes_within(doc, n, &mut total, limit)?);
     }
     Ok(out)

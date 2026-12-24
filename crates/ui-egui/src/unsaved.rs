@@ -67,11 +67,14 @@ pub(crate) fn refuse_while_picking(app: &VectorcraftApp) -> Result<(), String> {
 
 /// Finishes the work that decides whether there is anything left to save: the saves running in
 /// the background, and an edit the active tool is computing on another thread (a Shape Builder
-/// merge), which is applied.
-pub fn finish_pending(app: &mut VectorcraftApp) {
+/// merge), which is applied → whether a save or export that ended asks about replacing files: it
+/// is not done yet, so nothing closes.
+pub fn finish_pending(app: &mut VectorcraftApp) -> bool {
+    let asked = app.saves.replace_asks;
     crate::background::wait_all(app);
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
+    app.saves.replace_asks != asked
 }
 
 /// The drawing or its SVG Source editor has edits that still need saving.
@@ -82,7 +85,9 @@ pub(crate) fn has_unsaved_changes(app: &VectorcraftApp, doc: &DocState) -> bool 
 /// File → Close (or a tab's ×) for document `i`.
 pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     refuse_while_picking(app)?;
-    finish_pending(app);
+    if finish_pending(app) {
+        return Ok(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
+    }
     let doc = app.session.documents().get(i).ok_or("no such document")?;
     if has_unsaved_changes(app, doc) { ask(app, i, Then::Close) } else { close_now(app, i, None) }
 }
@@ -91,7 +96,9 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
 /// finish once none is left.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
     refuse_while_picking(app)?;
-    finish_pending(app);
+    if finish_pending(app) {
+        return Ok(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
+    }
     let then = if then == "quit" { Then::Quit } else { Then::CloseAll };
     if let Some(i) = app.session.documents().iter().position(|d| has_unsaved_changes(app, d)) {
         return ask(app, i, then);

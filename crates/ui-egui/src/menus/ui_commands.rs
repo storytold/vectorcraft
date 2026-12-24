@@ -1894,7 +1894,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelExport",
         "Cancel Export",
         "",
-        "{} stop every export running in the background (Background Export): an export stops between artboards and writes no file once cancelled → {cancelled: n}",
+        "{} stop every export running in the background (Background Export): an export stops between artboards and writes no file once cancelled, and one of 3D assets stops between assets and, once it has written its first file, writes the rest of theirs → {cancelled: n}",
     ),
     (
         "file.exportInBackground",

@@ -59,11 +59,13 @@ impl Pictures {
         Self { list: vec![], bytes: 0, pixels: 0, limit, drawn_pixels: 0, drawn: HashMap::new() }
     }
 
-    /// The indices of the pictures `draw` makes for `of`, which are drawn once.
+    /// The indices of the pictures `draw` makes for `of`, which are drawn once. A canceled export
+    /// draws no more of them.
     pub fn draw(&mut self, of: Use, draw: impl FnOnce() -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.drawn.get(&of) {
             return Ok(known.clone());
         }
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let made = draw()?;
         self.drawn_pixels = made.iter().fold(self.drawn_pixels, |sum, png| sum.saturating_add(png_pixels(png)));
         if self.drawn_pixels > MAX_DRAWN_PIXELS {

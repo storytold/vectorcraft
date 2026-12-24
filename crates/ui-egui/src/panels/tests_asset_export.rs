@@ -1917,6 +1917,362 @@ fn asset_thumbnail_cache_follows_profile_generation() {
     assert!(cms::unregister_icc(&profile.name));
 }
 
+type HeldJob = Box<dyn FnOnce() + Send>;
+
+/// Background jobs that wait until the test runs them.
+#[derive(Default)]
+struct HeldJobs(std::sync::Mutex<Vec<HeldJob>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _: &str, job: HeldJob) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+impl HeldJobs {
+    /// Runs the work queued so far, whose results wait for the app.
+    fn work(&self) {
+        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(!jobs.is_empty(), "work is queued");
+        for job in jobs {
+            job();
+        }
+    }
+
+    /// Runs the work queued so far, then applies its results.
+    fn run(&self, app: &mut VectorcraftApp) {
+        self.work();
+        crate::background::wait_all(app);
+    }
+}
+
+/// An app that exports in the background, on jobs the test runs, with the 3D assets Box and Crate →
+/// the app, its jobs, and the ids of the two objects and the two assets.
+fn held_meshes() -> (VectorcraftApp, std::sync::Arc<HeldJobs>, [u64; 2], Vec<u64>) {
+    let (mut app, _, nodes) = app(false);
+    let jobs = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, jobs.clone());
+    app.services.write_shared = Some(std::sync::Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+    app.services.exists = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+    for (node, name) in nodes.iter().zip(["Box", "Crate"]) {
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("layer.setProps", json!({"id": node, "name": name})).unwrap();
+        app.run("assets.add3D", json!({"ids": [node]})).unwrap();
+    }
+    let ids = asset_ids(&mut app);
+    (app, jobs, nodes, ids)
+}
+
+/// `(name, bytes)` of each file that `assets.export3D` returns now.
+fn meshes_now(app: &mut VectorcraftApp, ids: &[u64]) -> Vec<(String, Vec<u8>)> {
+    let reply = app.session.execute("assets.export3D", &json!({"assets": ids})).unwrap();
+    let files = reply["files"].as_array().unwrap().iter();
+    files.map(|f| (f["name"].as_str().unwrap().into(), vectorcraft_format::base64_decode(f["dataBase64"].as_str().unwrap()).unwrap())).collect()
+}
+
+/// An export of 3D assets is made on the background thread from the document as it was: nothing is
+/// written before its turn comes, an edit meanwhile does not change its files, and the export is
+/// journaled once they are written, unless the document has changed.
+#[test]
+fn a_3d_export_is_made_in_the_background_from_the_document_as_it_was() {
+    for edited in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("mesh-background");
+        let out = dir.join("new");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        assert_eq!(want.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Box.usda", "Crate.usda"]);
+        let (before, undo) = (app.session.journal.len(), app.session.doc().unwrap().history.undo.len());
+        let r = crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": out.to_str().unwrap()})).unwrap();
+        assert_eq!(r["background"], true);
+        assert_eq!(app.session.journal.len(), before);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+        if edited {
+            app.run("select.set", json!({"ids": [nodes[0]]})).unwrap();
+            app.run("effect.setParams", json!({"index": 0, "params": {"depth": 60}})).unwrap();
+            assert_ne!(meshes_now(&mut app, &ids), want, "the edit changes the files of a later export");
+            app.run("assets.remove", json!({"assets": [ids[1]]})).unwrap();
+        }
+        assert!(!out.exists(), "nothing is written before the job runs");
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(out.join(name)).unwrap(), bytes, "{name}: {}", app.ui.status);
+        }
+        let journaled = app.session.journal.since(before).iter().filter(|(id, p)| id == "assets.export3D" && p.get("folder").is_some()).count();
+        assert_eq!(journaled, usize::from(!edited));
+    }
+}
+
+/// Cancel before an export of 3D assets writes its first file, waiting or with its meshes made,
+/// leaves no file and no folder. Once the first file is being written, every file is.
+#[test]
+fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
+    use std::sync::{Arc, Mutex};
+    use vectorcraft_engine::cmd::fileio::progress::Progress;
+    for (joint, when) in [(false, "waiting"), (false, "made"), (false, "writing"), (true, "waiting"), (true, "made"), (true, "writing")] {
+        let case = format!("joint: {joint}, {when}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-cancel");
+        let out = dir.join("new");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let running: Arc<Mutex<Option<Arc<Progress>>>> = Arc::default();
+        let cancel = {
+            let running = running.clone();
+            move || {
+                if let Some(progress) = running.lock().unwrap().as_ref() {
+                    progress.cancel();
+                }
+            }
+        };
+        if when == "made" {
+            // The files that are there are looked at once the meshes' names are known.
+            let cancel = cancel.clone();
+            app.services.exists = Some(Arc::new(move |p| {
+                if p.ends_with(".usda") {
+                    cancel();
+                }
+                std::path::Path::new(p).exists()
+            }));
+        }
+        if when == "writing" {
+            let create = app.services.write_new.clone().unwrap();
+            app.services.write_new = Some(Arc::new(move |p, b| {
+                cancel();
+                create(p, b)
+            }));
+        }
+        if joint {
+            app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+            let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+            let folder = out.to_str().unwrap();
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": ids}),
+                json!({"folder": folder, "assets": [flat], "subfolders": true}),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+        } else {
+            crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": out.to_str().unwrap()})).unwrap();
+        }
+        let steps = app.session.journal.len();
+        *running.lock().unwrap() = app.background.jobs[0].progress.clone();
+        if when == "waiting" {
+            assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1, "{case}");
+        }
+        jobs.run(&mut app);
+        let there = ["Box.usda", "Crate.usda"].map(|name| out.join(name).exists());
+        assert_eq!(there, [when == "writing"; 2], "{case}: {}", app.ui.status);
+        assert!(!out.join("1x").join("Flat.png").exists(), "{case}");
+        assert_eq!(out.exists(), when == "writing", "{case}");
+        // Only the export of meshes alone was complete when the cancel came.
+        let canceled = joint || when != "writing";
+        assert_eq!(app.ui.status == crate::io::EXPORT_CANCELLED, canceled, "{case}: {}", app.ui.status);
+        let journaled = app.session.journal.since(steps).iter().filter(|(id, _)| id.starts_with("assets.export")).count();
+        assert_eq!(journaled, usize::from(!canceled), "{case}");
+    }
+}
+
+/// A mesh file that comes to be there once others are written is asked about, and OK writes the
+/// rest of the meshes, with a cancel before the question and one after it.
+#[test]
+fn a_cancel_between_mesh_files_does_not_leave_some_of_them() {
+    use std::sync::{Arc, Mutex};
+    use vectorcraft_engine::cmd::fileio::progress::Progress;
+    for joint in [false, true] {
+        let case = format!("joint: {joint}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-cancel-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, jobs, nodes, ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        let running: Arc<Mutex<Option<Arc<Progress>>>> = Arc::default();
+        let (first, create) = (running.clone(), app.services.write_new.clone().unwrap());
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            if p.ends_with("/Crate.usda")
+                && let Some(progress) = first.lock().unwrap().take()
+            {
+                progress.cancel();
+                std::fs::write(p, b"other mesh").unwrap();
+            }
+            create(p, b)
+        }));
+        if joint {
+            app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+            let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": ids}),
+                json!({"folder": folder, "assets": [flat], "subfolders": false}),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+        } else {
+            crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder})).unwrap();
+        }
+        *running.lock().unwrap() = app.background.jobs[0].progress.clone();
+        jobs.run(&mut app);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/Crate.usda")]), "{case}: {}", app.ui.status);
+        assert!(dir.join("Box.usda").exists(), "{case}");
+        crate::tests::picks::answer_replace(&mut app, true);
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1, "{case}");
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{case}, {name}: {}", app.ui.status);
+        }
+        assert!(!dir.join("Flat.png").exists(), "{case}: the cancel stops the pictures");
+    }
+}
+
+/// Close and Quit wait for the answer when an export that ends asks about replacing a mesh file.
+#[test]
+fn closing_waits_for_the_question_of_a_background_3d_export() {
+    for how in ["file.close", "file.closeAll", "app.quit", "window"] {
+        let dir = vectorcraft_testkit::TempDir::new("mesh-background-close");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, jobs, _, ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        app.run("file.save", json!({"path": format!("{folder}/art.vectorcraft")})).unwrap();
+        jobs.run(&mut app);
+        assert!(!app.session.active().unwrap().is_dirty(), "{how}: {}", app.ui.status);
+        std::fs::write(dir.join("Box.usda"), b"other mesh").unwrap();
+        crate::io::export_files(&mut app, "assets.export3D", json!({"assets": ids, "folder": folder})).unwrap();
+        jobs.work();
+        if how == "window" {
+            assert!(matches!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold));
+        } else {
+            assert_eq!(app.run(how, json!({})).unwrap(), json!({"pending": crate::dialogs::confirm::REPLACE_FILES}), "{how}");
+        }
+        assert_ne!(app.ui.status, "quit", "{how}");
+        assert_eq!(app.session.documents().len(), 1, "{how}");
+        crate::tests::picks::answer_replace(&mut app, true);
+        jobs.run(&mut app);
+        for (name, bytes) in &want {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{how}, {name}: {}", app.ui.status);
+        }
+    }
+}
+
+/// The worker asks about a mesh file that is there, once the meshes' names are known, and a joint
+/// export's meshes are made there too: Cancel keeps the file, and OK writes the assets of the
+/// document as it was, one removed since among them.
+#[test]
+fn a_background_3d_export_asks_about_the_files_that_are_there() {
+    for (joint, proceed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("joint: {joint}, OK: {proceed}");
+        let dir = vectorcraft_testkit::TempDir::new("mesh-background-replace");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, jobs, nodes, mut ids) = held_meshes();
+        let want = meshes_now(&mut app, &ids);
+        std::fs::write(dir.join("Box.usda"), b"other mesh").unwrap();
+        if joint {
+            app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+            ids = asset_ids(&mut app);
+        }
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        let settings = &mut std::sync::Arc::make_mut(doc).export_settings;
+        settings.insert("folder".into(), json!(folder));
+        settings.insert("subfolders".into(), json!(false));
+        let last = *ids.last().unwrap();
+        super::asset_export::export(&mut app, ids);
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none(), "{case}: the meshes are not made yet");
+        app.run("assets.remove", json!({"assets": [last]})).unwrap();
+        jobs.run(&mut app);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/Box.usda")]), "{case}");
+        assert_eq!(app.ui.status, "", "{case}: it does not go on until the question is answered");
+        assert_eq!(std::fs::read(dir.join("Box.usda")).unwrap(), b"other mesh", "{case}");
+        assert!(!dir.join("Crate.usda").exists(), "{case}: nothing is written while it asks");
+        app.run("select.set", json!({"ids": [nodes[0]]})).unwrap();
+        app.run("effect.setParams", json!({"index": 0, "params": {"depth": 60}})).unwrap();
+        crate::tests::picks::answer_replace(&mut app, proceed);
+        if proceed {
+            jobs.run(&mut app);
+            for (name, bytes) in &want {
+                assert_eq!(&std::fs::read(dir.join(name)).unwrap(), bytes, "{case}, {name}: {}", app.ui.status);
+            }
+        } else {
+            assert_eq!(std::fs::read(dir.join("Box.usda")).unwrap(), b"other mesh", "{case}");
+            assert!(!dir.join("Crate.usda").exists(), "{case}");
+        }
+        assert_eq!(dir.join("Flat.png").exists(), joint && proceed, "{case}");
+    }
+}
+
+/// Two exports of 3D assets can wait at once and both are written, the progress window counts the
+/// assets, and a write that fails is reported.
+#[test]
+fn background_3d_exports_wait_in_turn_and_report_a_failed_write() {
+    use vectorcraft_engine::cmd::fileio::progress;
+    let dir = vectorcraft_testkit::TempDir::new("mesh-background-two");
+    let (mut app, jobs, _, ids) = held_meshes();
+    let create = app.services.write_new.clone().unwrap();
+    app.services.write_new = Some(std::sync::Arc::new(move |p, b| if p.contains("refused") { Err("disk full".into()) } else { create(p, b) }));
+    let export = |app: &mut VectorcraftApp, folder: &str| {
+        crate::io::export_files(app, "assets.export3D", json!({"assets": ids, "folder": dir.join(folder).to_str().unwrap()})).unwrap();
+    };
+    export(&mut app, "first");
+    export(&mut app, "second");
+    assert_eq!(app.background.jobs.len(), 2);
+    let first = app.background.jobs[0].progress.clone().unwrap();
+    progress::scope(&first, || vectorcraft_doc::cancel::progress(1, 2, vectorcraft_engine::cmd::ASSET_STEP));
+    assert_eq!(crate::background::shown(&app).unwrap().counts.as_deref(), Some("Asset 2 of 2"));
+    jobs.run(&mut app);
+    let there = |folder: &str| ["Box.usda", "Crate.usda"].map(|name| dir.join(folder).join(name).exists());
+    assert_eq!(there("first"), [true; 2], "{}", app.ui.status);
+    assert_eq!(there("second"), [true; 2], "{}", app.ui.status);
+    export(&mut app, "refused");
+    jobs.run(&mut app);
+    assert_eq!(there("refused"), [false; 2]);
+    assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+}
+
+/// An export of 3D assets and pictures that fails in the background says so in a message, also when
+/// the status bar shows something else by then.
+#[test]
+fn a_failed_background_joint_export_is_told_over_another_status() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-background-told");
+    let (mut app, jobs, nodes, ids) = held_meshes();
+    app.services.write_new = Some(std::sync::Arc::new(|_, _| Err("disk full".into())));
+    app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+    let flat = asset_ids(&mut app).into_iter().find(|id| !ids.contains(id)).unwrap();
+    let staged = crate::io::export::stage_joint_assets(
+        &mut app,
+        json!({"folder": dir.to_str().unwrap(), "assets": ids}),
+        json!({"folder": dir.to_str().unwrap(), "assets": [flat]}),
+    )
+    .unwrap();
+    let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+    staged.write(&mut app, asking).unwrap();
+    app.status("something else");
+    jobs.run(&mut app);
+    assert_eq!(app.ui.status, "something else");
+    assert_eq!(app.told.0.len(), 1);
+    assert!(app.told.0[0].1.contains("disk full"), "{:?}", app.told.0);
+}
+
+/// With Background Export off, an export of 3D assets and pictures is journaled after the
+/// background save it waits for.
+#[test]
+fn a_joint_export_is_journaled_after_the_save_it_waits_for() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-after-save");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, jobs, nodes, _) = held_meshes();
+    app.session.prefs.background_export = false;
+    app.run("assets.add", json!({"ids": [nodes[1]], "name": "Flat"})).unwrap();
+    let settings = &mut std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings;
+    settings.insert("folder".into(), json!(folder));
+    settings.insert("subfolders".into(), json!(false));
+    let r = app.run("file.save", json!({"path": format!("{folder}/art.vectorcraft")})).unwrap();
+    assert_eq!(r["background"], true, "{r}");
+    jobs.work();
+    let before = app.session.journal.len();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    assert!(dir.join("Box.usda").exists() && dir.join("Flat.png").exists(), "{}", app.ui.status);
+    let journaled: Vec<_> = app.session.journal.since(before).iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with("assets.")).collect();
+    assert_eq!(journaled, ["assets.export3D", "assets.export"]);
+}
+
 /// A mesh-only export retains its encoded payload through approval, including ZIP output.
 #[test]
 fn mesh_only_exports_retain_prepared_output_through_confirmation() {

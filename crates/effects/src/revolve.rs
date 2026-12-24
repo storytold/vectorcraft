@@ -1161,6 +1161,9 @@ fn members_meshes(
     let mut out = vec![];
     for (k, s) in shapes.iter().enumerate() {
         let Some(item) = surface_item(&s.items) else { continue };
+        if !rendered {
+            vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+        }
         if rendered && !crate::solids::shadow::casts(item.opacity() * s.opacity) {
             continue;
         }
