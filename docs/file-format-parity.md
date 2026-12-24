@@ -291,12 +291,12 @@ private editing data. VectorCraft:
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
   Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
-  and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps on a fill or a stroke,
+  and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
-  blurs), Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images and
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images and
   type objects with a Warp it compares, or past 1,024 comparisons with artboards), gradients on strokes
   in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no
-  length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more
+  length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or a stroke beside a Warp, lie at more
   than one place, are moved by an effect or are hidden and placed by hand among them) or that has
   attributes the text document leaves out (underlines and a painted type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along

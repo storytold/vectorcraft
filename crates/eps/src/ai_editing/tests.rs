@@ -9796,28 +9796,151 @@ fn every_kind_of_type_keeps_its_warp() {
     }
 }
 
-/// Type with a Warp and an opacity mask keeps both.
-#[test]
-fn type_with_a_warp_keeps_its_opacity_mask() {
-    let mut doc = one_swatch_document(200.0, 200.0);
-    let mut n = label(&mut doc, 60.0, 100.0, "Masked");
-    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
-    put(&mut doc, n);
-    assert_eq!(mask_each_type(&mut doc), 1);
-    assert_type_stays_live(&doc, "a mask");
-    let back = read_back(&doc);
-    assert!(back.layers[0].children().unwrap()[0].extras().mask.is_some());
+/// A fill or stroke with `effect` added to its own effects.
+fn with_effect(mut item: AppearanceItem, effect: vectorcraft_doc::Effect) -> AppearanceItem {
+    item.effects_mut().push(effect);
+    item
 }
 
-/// A thread keeps the Warps of its frames, beside a shadow too: threaded type isn't compared with its
-/// drawn look.
+/// Type with a Warp on a fill or a stroke of its own is written as type and opens as type with that
+/// Warp on that fill or stroke: on a fill, a stroke, a dashed stroke, a hidden fill, two of them, one
+/// among others, under and over the characters, beside another effect or a Warp on the object, beside a
+/// gradient that it leaves in place and on a pattern fill; and on point type, area type, vertical type,
+/// type on a path and turned type.
+#[test]
+fn type_keeps_a_warp_on_a_fill_or_a_stroke() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let flag = || fx("warp.flag", serde_json::json!({"bend": 25.0, "horizontal": 10.0, "orientation": "vertical"}));
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let stroke = || StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 1.0);
+    let line = || AppearanceItem::Stroke(stroke());
+    let dashed = StrokeLayer { dash: Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false }), ..stroke() };
+    let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(SKY)) });
+    let grown = fx("path.offsetPath", serde_json::json!({"offset": 1.0}));
+    let of = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let rows = || of(vec![with_effect(fill(), arc()), with_effect(line(), flag())]);
+    let stacks = [
+        ("a fill", of(vec![with_effect(fill(), arc())])),
+        ("a stroke", of(vec![with_effect(line(), arc())])),
+        ("a dashed stroke", of(vec![with_effect(AppearanceItem::Stroke(dashed), arc())])),
+        ("a hidden fill", of(vec![with_effect(hidden, arc()), line()])),
+        ("a fill and a stroke", rows()),
+        ("one stroke of three rows", of(vec![fill(), with_effect(line(), arc()), line()])),
+        ("under the characters", Appearance { contents_index: Some(1), ..of(vec![with_effect(line(), arc()), fill()]) }),
+        ("over the characters", Appearance { contents_index: Some(1), ..of(vec![line(), with_effect(fill(), arc())]) }),
+        ("beside another effect", of(vec![with_effect(with_effect(fill(), grown), arc())])),
+        ("beside a Warp on the object", Appearance { effects: vec![flag()], ..rows() }),
+        ("beside a gradient", of(vec![graded_fill(sunset()), with_effect(line(), arc())])),
+        ("a pattern fill", of(vec![with_effect(tiled_fill("Dots", Affine::translate((3.0, 4.0))), arc())])),
+    ];
+    for (what, appearance) in stacks {
+        let mut doc = tiled_document(200.0, 200.0, &["Dots"]);
+        let mut n = label(&mut doc, 60.0, 100.0, "Painted");
+        n.appearance = appearance.into();
+        put(&mut doc, n);
+        assert_type_stays_live(&doc, what);
+    }
+    let point = |text: &str| TextObject::point(craft_geom::Point::new(60.0, 100.0), text, style(18.0, Color::BLACK));
+    let mut area = point("Area type on two lines");
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 120.0)) };
+    area.xf = Affine::IDENTITY;
+    let mut down = point("Down");
+    down.vertical = true;
+    let mut on_path = point("On a path");
+    on_path.kind = TextKind::OnPath { path: shapes::line((40.0, 110.0).into(), (160.0, 80.0).into()), start: 0.0, end: None };
+    on_path.xf = Affine::IDENTITY;
+    let mut turned = point("Turned");
+    turned.xf = Affine::translate((60.0, 60.0)) * Affine::rotate(0.5) * Affine::scale(1.5);
+    for (what, t) in [("area type", area), ("vertical type", down), ("type on a path", on_path), ("turned type", turned)] {
+        let mut doc = one_swatch_document(200.0, 200.0);
+        let mut n = named(text_node(&mut doc, t), what);
+        n.appearance = rows().into();
+        put(&mut doc, n);
+        assert_type_stays_live(&doc, what);
+    }
+}
+
+/// Type with a Calligraphic brush keeps the brush and its Warp, on the brushed stroke or on the whole
+/// object: the comparison with its drawn look, which is the brush's art, draws the type with the
+/// document's brush.
+#[test]
+fn warped_type_keeps_a_calligraphic_brush() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    for brush in ["Nib", "Flat"] {
+        let line = || AppearanceItem::Stroke(brush_line(brush, 0.5));
+        let cases = [
+            ("a Warp on the stroke", Appearance { items: vec![with_effect(line(), arc())], ..Appearance::default() }),
+            ("a Warp on the object", Appearance { items: vec![line()], effects: vec![arc()], ..Appearance::default() }),
+        ];
+        for (what, appearance) in cases {
+            let mut doc = one_swatch_document(200.0, 200.0);
+            vectorcraft_brush::store(&mut doc, &nibs());
+            let mut n = label(&mut doc, 60.0, 100.0, "Brushed");
+            n.appearance = appearance.into();
+            put(&mut doc, n);
+            assert_type_stays_live(&doc, &format!("{brush}: {what}"));
+            assert_eq!(vectorcraft_brush::library(&read_back(&doc)), nibs());
+        }
+    }
+}
+
+/// Type takes one of the reader's checks however many of its fills and strokes have a Warp: beside
+/// envelopes that leave two checks, two such objects stay type.
+#[test]
+fn type_with_a_warp_on_each_row_takes_one_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..limit - 2 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    for text in ["First", "Second"] {
+        let mut n = label(&mut doc, 60.0, 60.0, text);
+        let items = sky_over_type().items.into_iter().map(|i| with_effect(i, arc())).collect();
+        n.appearance = Appearance { items, effects: vec![arc()], ..Appearance::default() }.into();
+        put(&mut doc, n);
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let a = back.layers[0].children().unwrap();
+    let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
+    assert_eq!(typed, [Some("First"), Some("Second")], "{notes:?}");
+}
+
+/// Type with a Warp, on the object or on a fill, and an opacity mask keeps both.
+#[test]
+fn type_with_a_warp_keeps_its_opacity_mask() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let on_fill = vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())];
+    for (what, items, effects) in [("on the object", vec![], vec![arc()]), ("on a fill", on_fill, vec![])] {
+        let mut doc = one_swatch_document(200.0, 200.0);
+        let mut n = label(&mut doc, 60.0, 100.0, "Masked");
+        n.appearance = Appearance { items, effects, ..Appearance::default() }.into();
+        put(&mut doc, n);
+        assert_eq!(mask_each_type(&mut doc), 1);
+        assert_type_stays_live(&doc, what);
+        let back = read_back(&doc);
+        assert!(back.layers[0].children().unwrap()[0].extras().mask.is_some(), "{what}");
+    }
+}
+
+/// A thread keeps the Warps of its frames, on a fill and beside a shadow too: threaded type isn't
+/// compared with its drawn look.
 #[test]
 fn threaded_type_keeps_a_warp_on_a_frame() {
     let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
     let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
     doc.node_mut(ids[0]).unwrap().appearance.effects = vec![arc()];
+    let fill = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
+    doc.node_mut(ids[1]).unwrap().appearance = Appearance { items: vec![fill], ..Appearance::default() }.into();
     doc.node_mut(ids[2]).unwrap().appearance.effects = vec![arc(), drop_shadow()];
-    assert_thread_kept(&doc, &ids, &[], "a Warp on two frames");
+    assert_thread_kept(&doc, &ids, &[], "a Warp on each frame");
 }
 
 /// Type written as its outlines for a shadow beside its Warp, however much there is of it, leaves the
@@ -10604,15 +10727,15 @@ fn type_with_an_effect_keeps_its_variable() {
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
-/// lies at two places or is moved by an effect, a Warp without a map version, beside a shadow, on a
-/// fill or on type too faint to compare, an Art, Scatter or Pattern brush, a brush that
-/// isn't in the document, a Calligraphic brush at settings of the stroke's own, on a stroke with a
-/// gradient, a pattern, dashes, an arrowhead, a width profile or an alignment inside the path, or on a
-/// large canvas, dashes aligned to corners), its story leaves out what it paints (an underline, its
-/// type path's fill, a character's pattern that can't be written as a pattern), it is in a thread
-/// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
-/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
-/// nor a style of its own is left behind.
+/// lies at two places or is moved by an effect, a Warp, on the object or on a fill or a stroke,
+/// without a map version, beside a shadow or a brush that varies at random or on type too faint to
+/// compare, an Art, Scatter or Pattern brush, a brush that isn't in the document, a Calligraphic brush
+/// at settings of the stroke's own, on a stroke with a gradient, a pattern, dashes, an arrowhead, a
+/// width profile or an alignment inside the path, or on a large canvas, dashes aligned to corners),
+/// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
+/// can't be written as a pattern), it is in a thread with a frame whose appearance is one of these, or
+/// it is somewhere a style isn't written on type (in perspective, an opacity mask's art, a symbol, a
+/// large canvas, a clipping object). Neither its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -10626,7 +10749,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
         put(doc, n);
     }
-    let cases: [(&str, Make); 42] = [
+    let cases: [(&str, Make); 46] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10758,9 +10881,28 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({})), drop_shadow()]);
             put(doc, n);
         }),
-        ("a Warp on a fill", |doc| {
-            let bent = FillLayer { effects: vec![fx("warp.arc", serde_json::json!({}))], ..FillLayer::new(solid(SKY)) };
-            let n = with(doc, vec![AppearanceItem::Fill(bent)], vec![]);
+        ("a Warp without a map version on a fill", |doc| {
+            let n = with(doc, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), old_warp())], vec![]);
+            put(doc, n);
+        }),
+        ("a Warp on a fill beside a shadow", |doc| {
+            let bent = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("warp.arc", serde_json::json!({})));
+            let n = with(doc, vec![bent], vec![drop_shadow()]);
+            put(doc, n);
+        }),
+        ("a gradient that a Warp on its fill moves", |doc| {
+            let n = with(doc, vec![with_effect(graded_fill(sunset()), fx("warp.arc", serde_json::json!({})))], vec![]);
+            put(doc, n);
+        }),
+        ("a gradient on a stroke beside a Warp on a fill", |doc| {
+            let bent = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("warp.arc", serde_json::json!({})));
+            let n = with(doc, vec![bent, graded_stroke(sunset(), 2.0)], vec![]);
+            put(doc, n);
+        }),
+        ("a Warp on a stroke with a brush that varies at random", |doc| {
+            vectorcraft_brush::store(doc, &nibs());
+            let bent = with_effect(AppearanceItem::Stroke(brush_line("Loose", 0.5)), fx("warp.arc", serde_json::json!({})));
+            let n = with(doc, vec![bent], vec![]);
             put(doc, n);
         }),
         ("a Warp on type drawn too faintly to compare", |doc| {

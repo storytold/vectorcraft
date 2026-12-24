@@ -629,13 +629,36 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
     Some(NodeKind::Envelope { content, kind: Box::new(kind), fidelity, editing, options, frame: Box::default() })
 }
 
-/// What the import's documents hold that art refers to: the patterns and image blobs.
+/// What the import's documents hold that art refers to: the patterns and image blobs, and the brushes
+/// on the strokes of type compared with its look ([`Brushes`]).
 pub(super) struct Shared<'a> {
     pub(super) patterns: &'a [PatternDef],
     pub(super) images: &'a BTreeMap<String, ImageBlob>,
+    pub(super) brushes: &'a [vectorcraft_brush::Brush],
 }
 
-/// A document of `node` alone, on a layer with id `layer`, with the patterns and images it shows.
+/// The brushes of a document, read the first time type with a brushed stroke is compared with its look.
+#[derive(Debug, Default)]
+struct Brushes(Option<Vec<vectorcraft_brush::Brush>>);
+
+impl Brushes {
+    /// The brushes of `doc`, the same document each time, that the strokes of `text` paint with.
+    fn on(&mut self, doc: &Document, text: &Node) -> Vec<vectorcraft_brush::Brush> {
+        let named = |i: &AppearanceItem| match i {
+            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.brush.clone(),
+            _ => None,
+        };
+        let names: BTreeSet<String> = text.appearance.items.iter().filter_map(named).collect();
+        if names.is_empty() {
+            return vec![];
+        }
+        let all = self.0.get_or_insert_with(|| vectorcraft_brush::library(doc));
+        all.iter().filter(|b| names.contains(&b.name)).cloned().collect()
+    }
+}
+
+/// A document of `node` alone, on a layer with id `layer`, with the patterns and images it shows and
+/// the shared brushes.
 fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     let mut doc = Document::new(1.0, 1.0);
     let mut l = Node::layer(layer, "", LayerColor::Preset(0));
@@ -650,6 +673,9 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
         if let Some(blob) = shared.images.get(&k) {
             doc.images.insert(k, blob.clone());
         }
+    }
+    if !shared.brushes.is_empty() {
+        vectorcraft_brush::store(&mut doc, shared.brushes);
     }
     doc
 }
@@ -835,6 +861,8 @@ pub(crate) struct WarpedTypeSave {
     /// How many more objects of type may be written live: the checks that the envelopes and images
     /// don't take.
     room: usize,
+    /// The document's brushes.
+    brushes: Brushes,
 }
 
 impl WarpedTypeSave {
@@ -861,7 +889,7 @@ impl WarpedTypeSave {
                 spent.set(page, MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
             }
         }
-        Self { pages, spent, tried: None, left: MAX_CHECKED, room }
+        Self { pages, spent, tried: None, left: MAX_CHECKED, room, brushes: Brushes::default() }
     }
 
     /// The object of type last compared was written live.
@@ -894,7 +922,8 @@ impl WarpedTypeSave {
         if !paints(&drawn, 0) {
             return true;
         }
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let brushes = self.brushes.on(doc, text);
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes };
         let on: &[Rect] = if shown { &self.pages } else { &[] };
         let mut spent = self.spent.clone();
         let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
@@ -1194,7 +1223,7 @@ impl WarpedType {
             i += 1;
             let mut envelope = art.clone();
             (envelope.id, envelope.kind) = (id, kind);
-            let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+            let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
             let mut live_one = envelope.clone();
             (live_one.visible, live_one.opacity) = (true, 1.0);
             if drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent) {
@@ -1308,7 +1337,7 @@ impl WarpedType {
         } else {
             look
         };
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
         warped_alike(&live, &drawn, Some(&stroke), layer, &shared, &[], &mut Spent::default())
     }
 
@@ -1331,6 +1360,7 @@ impl WarpedType {
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
         let mut replaced = 0;
+        let mut brushes = Brushes::default();
         for WarpedLook { slot, mut look, left_out } in looks {
             let Some(id) = made(slot).filter(|id| !threaded.contains(id)) else { continue };
             let Some(text) = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && warps(&n.appearance)).cloned() else { continue };
@@ -1341,7 +1371,8 @@ impl WarpedType {
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
-                let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+                let brushes = brushes.on(doc, &text);
+                let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes };
                 let (mut shown, mut plain) = (text.clone(), look.clone());
                 if mask.is_some() {
                     shown.extras_mut().mask = None;
@@ -1452,10 +1483,11 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
     doc.insert_beside(vec![(group, vec![text])], true).is_ok()
 }
 
-/// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes?
+/// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes that paint?
 pub(crate) fn warps(appearance: &Appearance) -> bool {
     let warp = |e: &Effect| e.visible && e.id.starts_with("warp.");
-    appearance.effects.iter().any(warp) || appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(warp))
+    let shows = |i: &&AppearanceItem| i.visible() && !i.paint().is_none();
+    appearance.effects.iter().any(warp) || appearance.items.iter().filter(shows).flat_map(AppearanceItem::effects).any(warp)
 }
 
 /// Do `live` and `drawn` draw alike? Either neither has any paint ([`paints`]), or few of the
@@ -1623,7 +1655,7 @@ mod tests {
     /// 8 or less) aren't taken as alike, nor is one with paint against one without.
     #[test]
     fn art_with_no_paint_draws_alike_and_faint_art_is_still_compared() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
         let alike = |a: &Node, b: &Node| drawn_alike(a, b, NodeId(999), &shared, &[], &mut Spent::default());
         let (none, other_none) = (square_node(1, None), square_node(2, None));
         assert!(alike(&none, &other_none));
@@ -1636,7 +1668,7 @@ mod tests {
     /// art on a page keeps its drawn art, and art on no page needs none.
     #[test]
     fn comparisons_with_pages_stop_at_their_limit() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
         let (live, drawn) = (square_node(1, Some(1.0)), square_node(2, Some(1.0)));
         let (page, other) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 60.0, 60.0));
         let mut spent = Spent { compared: MAX_PAGE_COMPARISONS - 2, ..Default::default() };

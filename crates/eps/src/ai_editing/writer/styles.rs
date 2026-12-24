@@ -15,7 +15,7 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Shape};
 use serde_json::Value;
-use vectorcraft_brush::BrushKind;
+use vectorcraft_brush::{BrushKind, Variation};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{BlendMode, GradientPaint, Paint};
 use vectorcraft_doc::{
@@ -1141,16 +1141,17 @@ impl Writer<'_> {
     }
 
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
-    /// effects go: without a Warp on a fill or a stroke, a Warp drawn with another map than the one the
-    /// reader gives every Warp, dashes aligned to corners and path ends (such type may come in as
-    /// its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic brush written
-    /// live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in perspective:
-    /// its text object is flat. [`Self::warp_reads`] says whether type under a Warp stays type.
+    /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
+    /// map than the one the reader gives every Warp, dashes aligned to corners and path ends (such type
+    /// may come in as its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic
+    /// brush written live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in
+    /// perspective: its text object is flat. [`Self::warp_reads`] says whether type under a Warp stays
+    /// type.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
-        let warp = |e: &Effect| e.id.starts_with("warp.");
-        let other_map = |e: &Effect| warp(e) && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
-        if n.projection().is_some() || ap.effects.iter().any(other_map) || ap.items.iter().flat_map(AppearanceItem::effects).any(warp) {
+        let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
+        let rows = ap.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects);
+        if n.projection().is_some() || ap.effects.iter().chain(rows).any(other_map) {
             return false;
         }
         if brushed(n) {
@@ -1165,19 +1166,30 @@ impl Writer<'_> {
         })
     }
 
-    /// Does the reader keep type `orig`, which is in no thread, under its Warps: does it draw as `n`,
-    /// the type as baking left it, or its outlines? The reader makes that comparison once the type is
-    /// laid out, within what it has for one file ([`crate::import::WarpedTypeSave`],
-    /// [`Writer::checks_left`]), and the drawn look takes the type's place where it fails. True for type
-    /// without a Warp that shows, which isn't compared.
+    /// Does the reader keep type `orig`, which is in no thread, under its Warps, on the object and on
+    /// its fills and strokes: does it draw as `n`, the type as baking left it, or its outlines? The
+    /// reader makes that comparison once the type is laid out, once for each object, within what it has
+    /// for one file ([`crate::import::WarpedTypeSave`], [`Writer::checks_left`]), and the drawn look
+    /// takes the type's place where it fails. True for type without a Warp that shows, which isn't
+    /// compared.
     fn warp_reads(&mut self, n: &Node, orig: &Node) -> bool {
         if !crate::import::warps(&orig.appearance) {
             return true;
         }
         // The drawn look is written without raster effects, so it never draws as type with one.
         let raster = |e: &Effect| e.visible && vectorcraft_effects::is_raster(&e.id);
-        let items = orig.appearance.items.iter().filter(|i| i.visible()).flat_map(AppearanceItem::effects);
-        if self.checks_left == 0 || orig.appearance.effects.iter().chain(items).any(raster) {
+        let shows = |i: &&AppearanceItem| i.visible() && !i.paint().is_none();
+        let rows = orig.appearance.items.iter().filter(shows);
+        if self.checks_left == 0 || orig.appearance.effects.iter().chain(rows.clone().flat_map(AppearanceItem::effects)).any(raster) {
+            return false;
+        }
+        // A brush value that varies at random depends on the exact points of the outline. The reader lays
+        // the type out from rounded numbers, so it can draw another value than the drawn look has.
+        let random = |name: &str| match self.live_brush(name).map(|b| &b.brush.kind) {
+            Some(BrushKind::Calligraphic(c)) => c.modes().iter().zip(c.variation).any(|(m, v)| *m == Variation::Random && v != 0.0),
+            _ => false,
+        };
+        if rows.clone().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.as_deref().is_some_and(random))) {
             return false;
         }
         let doc = self.doc;

@@ -133,18 +133,23 @@ fn type_with_a_calligraphic_brush_stays_type() {
     assert_eq!(vectorcraft_brush::library(&back), nibs());
 }
 
-/// Type with a Warp on the whole object stays type with that Warp in this form too.
+/// Type with a Warp on the whole object, or on a fill and a stroke of its own, stays type with its
+/// Warps in this form too.
 #[test]
 fn type_with_a_warp_stays_type() {
-    let mut doc = one_swatch_document(200.0, 100.0);
-    let mut n = label(&mut doc, 50.0, 60.0, "Bent");
-    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
-    put(&mut doc, n.clone());
-    let (program, back, warnings) = written(&doc);
-    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
-    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
-    assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
-    assert_type_appearance(got, &n, "version 14");
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let rows = sky_over_type().items.into_iter().map(|i| with_effect(i, arc())).collect();
+    for (what, items, effects) in [("on the object", vec![], vec![arc()]), ("on each row", rows, vec![])] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 50.0, 60.0, "Bent");
+        n.appearance = Appearance { items, effects, ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {program}") };
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{what}: {got:?}");
+        assert_type_appearance(got, &n, what);
+    }
 }
 
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
