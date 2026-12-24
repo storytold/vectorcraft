@@ -1214,6 +1214,10 @@ impl<'a> Reader<'a> {
         // Where all of the text was blank, [`Self::end_story`] has counted its last paragraph.
         let counted = usize::from(last.is_none() && self.dropped.paras > 0);
         self.paras.push(last.map_or(self.para, |(para, _)| para));
+        // [`Self::flush`] doesn't count the last paragraph, which no text follows.
+        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
+            return Err(too_much());
+        }
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
         while self.paras.len() > 1
             && let Some(at) = all.rfind('\n')
@@ -1221,10 +1225,6 @@ impl<'a> Reader<'a> {
         {
             all.truncate(at);
             self.paras.pop();
-        }
-        // [`Self::flush`] doesn't count the last paragraph, which no text follows.
-        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
-            return Err(too_much());
         }
         // Each right-aligned marker's paragraph, characters and formatting: its first character's.
         let mut right: Vec<(usize, String, Chars)> = vec![];
@@ -1443,8 +1443,8 @@ mod tests {
         assert_eq!(dropped("", vec![&plain; 3]), (9, 3, 1));
     }
 
-    /// The last paragraph with text counts towards the most paragraphs, after text and after blank
-    /// text boxes, and the last of a document without text counts once.
+    /// The last paragraph counts towards the most paragraphs, after text and after blank text boxes,
+    /// and that of blank text boxes without text around them counts once.
     #[test]
     fn the_last_paragraph_counts_towards_the_most_paragraphs() {
         let places = |n: usize| {
@@ -1458,9 +1458,7 @@ mod tests {
         };
         assert!(places(MAX_PARAGRAPHS));
         assert!(!places(MAX_PARAGRAPHS + 1));
-        let story = |paragraphs: &str| {
-            parse(&format!(r#"<w:txbxContent xmlns:w="{}">{paragraphs}</w:txbxContent>"#, W[0]), "box", "test").unwrap()
-        };
+        let story = |paragraphs: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{paragraphs}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
         let blank = |n: usize| story(&"<w:p/>".repeat(n));
         let half = MAX_PARAGRAPHS / 2;
         let (first, text) = (blank(half), story("<w:p><w:r><w:t>Box</w:t></w:r></w:p>"));
