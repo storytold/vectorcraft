@@ -426,12 +426,13 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    css_rules_with(doc, ids, opts, &|n| n.visual_bounds().map(|b| (b, b)))
+    css_rules_with(doc, ids, opts, &|_| None)
 }
 
 /// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
 /// bounds of the object's picture, and those of its art without brush art, whose center picks the
-/// artboard the rule is positioned from.
+/// artboard the rule is positioned from. An object it gives none for has its visual bounds, a symbol
+/// instance those of its symbol's art.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
     let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
@@ -527,7 +528,11 @@ impl Rules<'_> {
         // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
         // box's center to another artboard than the object's.
         let own = |b: Rect| (b, b);
-        let boxes = if image.is_some() { (self.picture)(n).or_else(|| n.visual_bounds().map(own)) } else { n.geometric_bounds().map(own) };
+        let boxes = if image.is_some() {
+            (self.picture)(n).or_else(|| n.visual_bounds_with(&self.doc.symbol_boxes()).map(own))
+        } else {
+            n.geometric_bounds().map(own)
+        };
         let mut props = boxes.map(|(b, art)| self.box_props(b, art.center())).unwrap_or_default();
         match &image {
             Some(file) => {
@@ -842,7 +847,7 @@ impl Rules<'_> {
         }
         let mut shadows = vec![];
         let mut filter = None;
-        for f in vectorcraft_effects::raster_effects(fx) {
+        for f in vectorcraft_effects::raster_effects_of(fx, n.id.0) {
             match f {
                 RasterFx::DropShadow { darkness: Some(_), .. } => art.unsupported("drop shadows with Darkness"),
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {

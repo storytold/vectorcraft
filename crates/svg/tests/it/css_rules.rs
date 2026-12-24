@@ -475,6 +475,21 @@ fn shadows_and_unsupported_art() {
     assert!(prop(&r, "background-color").is_none());
 }
 
+/// The rule of a rasterized symbol instance has the box of its symbol's art.
+#[test]
+fn a_rasterized_symbol_instance_has_the_box_of_its_art() {
+    let mut d = doc();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), look);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let id = add(&mut d, instance);
+    let r = one(&d, id, &CssOptions { position: true, rasterize: true, ..CssOptions::default() });
+    assert!(r.image.is_some(), "{r:?}");
+    let shown = ["left", "top", "width", "height"].map(|k| prop(&r, k));
+    assert_eq!(shown, [Some("100px"), Some("50px"), Some("60px"), Some("40px")]);
+}
+
 #[test]
 fn groups_stand_for_their_objects_and_hidden_ones_are_left_out() {
     let mut d = doc();
