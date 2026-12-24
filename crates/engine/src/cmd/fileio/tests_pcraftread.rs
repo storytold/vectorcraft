@@ -142,6 +142,36 @@ fn the_full_size_composite_is_placed_rather_than_the_layers_or_the_preview() {
     assert!((width - 144.0).abs() < 0.5, "{width}");
 }
 
+/// A full-size image turned by its EXIF orientation is stored without a profile that is not one of
+/// RGB colors. Opening the document says so when Color Settings' RGB policy converts colors.
+#[test]
+fn a_turned_composite_with_a_damaged_profile_warns_when_the_policy_converts() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+    let mut full = vec![];
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut full);
+    encoder.set_icc_profile(vec![7; 200]).unwrap();
+    // Orientation 3: a half turn.
+    let exif = [b"II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 3, 0, 0, 0], &[0; 4]].concat();
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder.write_image(&[0, 200, 0].repeat(300 * 200), 300, 200, image::ExtendedColorType::Rgb8).unwrap();
+    let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+    b.full = Some(Some(full));
+    let file = b.bytes();
+    for (policy, count) in [(cms::Policy::Off, 0), (cms::Policy::Convert, 1)] {
+        let settings = cms::ColorSettings { rgb_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let mut s = Session::new();
+        let p = json!({"name": "art.pcraft", "dataBase64": vectorcraft_format::base64_encode(&file)});
+        let r = cms::with_active(active, || s.execute("document.open", &p)).unwrap();
+        let says = warnings(&r);
+        assert_eq!(says.len(), count, "{policy:?}: {says:?}");
+        for warning in &says {
+            assert!(warning.contains("isn't a profile of RGB colors"), "{policy:?}: {warning}");
+        }
+    }
+}
+
 #[test]
 fn visible_normal_raster_layers_are_combined_at_the_canvas_size() {
     let file = Bundle::new(vec![

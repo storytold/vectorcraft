@@ -2816,6 +2816,14 @@ fn green_jpeg(icc: &[u8]) -> Vec<u8> {
     vectorcraft_doc::cmyk::jpeg_with_icc(&plain, icc).unwrap()
 }
 
+/// JPEG `jpeg` with an EXIF block whose Orientation turns it a quarter.
+#[allow(clippy::unwrap_used, reason = "a test helper: an EXIF block too long for its segment fails the test")]
+fn turned_jpeg(jpeg: &[u8]) -> Vec<u8> {
+    let exif = [b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+    let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+    [&jpeg[..2], &[0xff, 0xe1], &len, &exif, &jpeg[2..]].concat()
+}
+
 /// The file `name` of `bytes` opened with Color Settings' both policies `policy` → the session and
 /// the reply's warnings.
 #[allow(clippy::unwrap_used, reason = "a test helper: a reply without warnings fails the test")]
@@ -2974,6 +2982,7 @@ fn opening_an_image_with_an_unusable_profile_warns_and_keeps_its_colors() {
         ("damaged.png", green_png(&[7; 200]), "RGB"),
         ("damaged.jpg", green_jpeg(&[7; 200]), "RGB"),
         ("damaged.tif", green_tiff(&[7; 200]), "RGB"),
+        ("turned.jpg", turned_jpeg(&green_jpeg(&[7; 200])), "RGB"),
         ("inks.tif", green_tiff(&cmyk), "RGB"),
         ("other.tif", magenta_cmyk_tiff(Some(&srgb)), "CMYK"),
     ] {
@@ -3129,6 +3138,48 @@ fn an_image_file_read_before_the_color_settings_change_follows_the_new_ones() {
             }
         } else {
             assert!(blob.bytes.as_slice() == png.as_slice(), "{new}: the file's bytes");
+        }
+    }
+}
+
+/// A CMYK TIFF read while the CMYK policy is Preserve Embedded Profiles, and opened after Color
+/// Settings change, shows its inks through its own profile only while that policy stays. Its reply
+/// has only what the settings in force say of its profile, also of one that can't convert.
+#[test]
+fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    const SHOWN: &str = "so its inks show through the working CMYK profile";
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    broken[..4].copy_from_slice(&400u32.to_be_bytes());
+    broken[12..16].copy_from_slice(b"prtr");
+    broken[16..20].copy_from_slice(b"CMYK");
+    broken[20..24].copy_from_slice(b"Lab ");
+    broken[36..40].copy_from_slice(b"acsp");
+    for (name, tiff, usable) in [("tagged.tif", magenta_cmyk_tiff(Some(&icc)), true), ("unusable.tif", magenta_cmyk_tiff(Some(&broken)), false)] {
+        for (new, preserved) in [
+            (json!({"cmykPolicy": "off"}), false),
+            (json!({"cmykPolicy": "preserveNumbers"}), false),
+            (json!({"cmykPolicy": "convert"}), false),
+            // The images are taken in again, under the same CMYK policy.
+            (json!({"rgbPolicy": "off"}), true),
+        ] {
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"}));
+            let read = read_for_open_asking(name, &tiff, None, &json!({}), false, false, false).unwrap();
+            exec(&mut s, "edit.colorSettings", new.clone());
+            let r = open_read(&mut s, read).unwrap();
+            let nodes = image_nodes(&s);
+            assert_eq!(nodes.len(), 1, "{name}, {new}");
+            assert_eq!(nodes[0].extras().embedded_profile, preserved && usable, "{name}, {new}: shown through its own profile");
+            let warnings = r["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
+            for warning in warnings {
+                assert_eq!(warning.as_str().unwrap().contains(SHOWN), preserved, "{name}, {new}: {warning}");
+            }
         }
     }
 }

@@ -1365,7 +1365,7 @@ struct TakenImages {
     policies: ImagePolicies,
     /// The document before that.
     doc: Document,
-    /// What they said of the images.
+    /// What was said of its images: of the profiles they show through, and by the policies.
     notes: Vec<String>,
     /// [`ReadFile::policy_changed`] before that.
     policy_changed: bool,
@@ -1378,6 +1378,8 @@ struct Left {
     low_res_proxy_eps: bool,
     /// Color Settings' policies for the images of a raster image file ([`image_policies`]).
     images: Option<ImagePolicies>,
+    /// What [`show_embedded_cmyk_profiles`] said of those images.
+    shown_notes: Vec<String>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1410,19 +1412,19 @@ fn clear_resolved_link_warnings(loaded: &mut Loaded) {
 fn apply_policies(loaded: &mut Loaded) -> Result<bool> {
     let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
     loaded.warnings.extend(notes);
-    let policy = vectorcraft_color::cms::working_settings().cmyk_policy;
-    let notes = show_embedded_cmyk_profiles(loaded.format.id, policy, &mut loaded.doc);
+    let working = vectorcraft_color::cms::working_settings();
+    let notes = show_embedded_cmyk_profiles(loaded.format.id, working.cmyk_policy, &mut loaded.doc);
     loaded.warnings.extend(notes);
-    let Some(policies) = image_policies(loaded) else { return Ok(changed) };
+    let Some(policies) = image_policies(loaded, &working) else { return Ok(changed) };
     let (notes, images_changed) = policies.open(&mut loaded.doc, loaded.icc_left_out)?;
     loaded.warnings.extend(notes);
     Ok(changed || images_changed)
 }
 
-/// Color Settings' policies for the images of `loaded`, a raster image file, through the profiles
-/// its document has now. `None` for a file of another kind.
-fn image_policies(loaded: &Loaded) -> Option<ImagePolicies> {
-    loaded.format.raster.then(|| ImagePolicies::of(&loaded.doc))
+/// The policies of the working settings `working` for the images of `loaded`, a raster image file,
+/// through the profiles its document has now. `None` for a file of another kind.
+fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettings) -> Option<ImagePolicies> {
+    loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
 #[cfg(test)]
@@ -1607,6 +1609,7 @@ impl ReadFile {
         let read = std::mem::replace(&mut self.loaded.doc, doc);
         self.links = links;
         self.loaded.warnings.extend(notes.iter().cloned());
+        let notes = [left.shown_notes, notes].concat();
         self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
         self.policy_changed |= changed;
         clear_resolved_link_warnings(&mut self.loaded);
@@ -1625,12 +1628,14 @@ impl ReadFile {
     /// Color Settings changed since [`Self::finish_left`] did so that they come in otherwise.
     fn take_images_again(&mut self) -> Result<()> {
         let Some(TakenImages { policies, mut doc, notes: before, policy_changed }) = self.taken.take() else { return Ok(()) };
-        let now = ImagePolicies::of(&doc);
+        let working = vectorcraft_color::cms::working_settings();
+        let now = ImagePolicies::of_settings(&doc, &working);
         if !now.differ_from(&policies) {
             return Ok(());
         }
-        let cmyk_policy = vectorcraft_color::cms::working_settings().cmyk_policy;
-        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, cmyk_policy, &mut doc);
+        // The kept document shows its images as the CMYK policy it was read with says.
+        doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
+        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
         notes.extend(images);
         self.loaded.doc = doc;
@@ -1647,7 +1652,8 @@ impl ReadFile {
         if self.rest.is_none() {
             return Ok(());
         }
-        // One snapshot of the working settings serves the reply and the policies.
+        // One snapshot of the working settings serves the reply and the policies, those of the
+        // images included.
         let working = vectorcraft_color::cms::working_settings();
         // The question the answer was given to, for the reply's `profileChoice`.
         let question = crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &working);
@@ -1661,8 +1667,8 @@ impl ReadFile {
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
-        let notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
-        self.loaded.warnings.extend(notes);
+        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
+        self.loaded.warnings.extend(shown_notes.iter().cloned());
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
             let grays = self.opts.grays;
@@ -1670,8 +1676,8 @@ impl ReadFile {
                 super::super::colormgmt::set_color_mode(doc, mode, true, None, grays);
             });
         }
-        let images = image_policies(&self.loaded);
-        self.left = Some(Left { update_links: rest.update_links, low_res_proxy_eps: rest.low_res_proxy_eps, images });
+        let images = image_policies(&self.loaded, &working);
+        self.left = Some(Left { update_links: rest.update_links, low_res_proxy_eps: rest.low_res_proxy_eps, images, shown_notes });
         Ok(())
     }
 }

@@ -92,7 +92,15 @@ impl ImagePolicies {
 
     /// The policies for an image taken in through the color settings `cms`.
     pub(crate) fn with(cms: Arc<Cms>) -> Self {
-        let working = cms::working_settings();
+        Self::with_settings(cms, &cms::working_settings())
+    }
+
+    /// The policies `working`, read from the working settings, has for an image document `d` takes in.
+    pub(super) fn of_settings(d: &Document, working: &ColorSettings) -> Self {
+        Self::with_settings(crate::cmd::colormgmt::doc_cms(d), working)
+    }
+
+    fn with_settings(cms: Arc<Cms>, working: &ColorSettings) -> Self {
         Self { cms, rgb: working.rgb_policy, cmyk: working.cmyk_policy, cmyk_table: Mutex::default() }
     }
 
