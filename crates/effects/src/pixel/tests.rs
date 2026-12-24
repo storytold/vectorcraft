@@ -92,6 +92,7 @@ fn film_grain_is_monochrome_and_quieter_in_highlights() {
     for tone in [64, 128, 240] {
         let mut out = image(w, h, |_, _| grey(tone));
         grain.apply(&mut out, w, h, &space(w, h));
+        assert_eq!(out.as_chunks::<4>().0.len(), w * h);
         assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
         changes.push(out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0].abs_diff(tone))).sum::<f64>() / (w * h) as f64);
     }
@@ -188,6 +189,7 @@ fn film_grain_keeps_colour_without_an_extra_contrast_curve_and_scales_with_alpha
     let mut out = image(w, h, |_, _| original);
     // Intensity with no highlight area must not silently change colour or clip channels.
     fx("artistic.filmGrain", json!({"grain": 0, "intensity": 10})).apply(&mut out, w, h, &space(w, h));
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().all(|p| *p == original));
     let grain = fx("artistic.filmGrain", json!({"grain": 4}));
     grain.apply(&mut out, w, h, &space(w, h));
@@ -216,6 +218,7 @@ fn film_grain_keeps_colour_without_an_extra_contrast_curve_and_scales_with_alpha
     }
     let mut white = image(w, h, |_, _| grey(255));
     fx("artistic.filmGrain", json!({"grain": 20, "highlightArea": 20, "intensity": 10})).apply(&mut white, w, h, &space(w, h));
+    assert_eq!(white.as_chunks::<4>().0.len(), w * h);
     assert!(white.as_chunks::<4>().0.iter().all(|p| *p == grey(255)), "white stays clean");
 }
 
@@ -247,6 +250,7 @@ fn film_grain_leaves_soft_but_visible_grain_on_light_fills_at_defaults() {
     let changed = cream.as_chunks::<4>().0.iter().filter(|p| **p != colour).count();
     assert!((0.5..3.0).contains(&deviation), "soft grain must remain visible on cream: {deviation}");
     assert!(changed > w * h / 4, "grain should cover the fill, not just a few outliers: {changed}");
+    assert_eq!(cream.as_chunks::<4>().0.len(), w * h);
     assert!(cream.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 }
 
@@ -545,6 +549,7 @@ fn wrong_sizes_and_empty_rasters_are_left_alone() {
         f.apply(&mut d, 3, 3, &space(3, 3));
         f.apply(&mut d, 0, 10, &space(0, 10));
         f.apply(&mut [], 0, 0, &space(0, 0));
+        assert_eq!(d.len(), 40, "{id}");
         assert!(d.iter().all(|v| *v == 200), "{id}");
     }
 }
@@ -604,6 +609,7 @@ fn every_effect_is_deterministic() {
         assert_eq!(a, b, "{id}");
         assert_ne!(a, src, "{id} changes the image");
         // Premultiplied stays premultiplied.
+        assert_eq!(a.as_chunks::<4>().0.len(), w * h, "{id}");
         assert!(a.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "{id}");
     }
 }
@@ -644,6 +650,7 @@ fn glowing_edges_defaults_keep_the_outline_bright_and_use_source_colour() {
     assert_eq!(outside[2], 0, "transparent halo must retain source hue: {outside:?}");
     // The glow outside keeps the edge's colour as it fades, rather than darkening towards grey.
     assert!(outside[3] > 0 && u32::from(outside[0]) * 255 >= 240 * u32::from(outside[3]), "{outside:?}");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
 }
 
@@ -1247,6 +1254,7 @@ fn color_halftone_screens_inks_in_cmyk_documents() {
     // the same in every quarter turn).
     let mut k = image(w, h, |_, _| grey(128));
     halftone.apply(&mut k, w, h, &PixelSpace { channels: Channels::KPlane, ..space(w, h) });
+    assert_eq!(k.as_chunks::<4>().0.len(), w * h);
     assert!(k.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "one grey channel");
     assert!(share(&k, |p| p[0] == 255) > 0.25 && share(&k, |p| p[0] == 0) > 0.25);
     let mut turned = image(w, h, |_, _| grey(128));
@@ -1265,12 +1273,14 @@ fn crystallize_redraws_in_solid_polygons() {
     // beyond it take the transparency there).
     let mut d = image(w, h, |_, _| [200, 100, 50, 255]);
     crystals.apply(&mut d, w, h, &space(w, h));
+    // test-lint: allow all-unguarded the ranges hold 30 rows and 30 columns
     assert!((9..39).all(|y| (9..39).all(|x| at(&d, w, x, y) == [200, 100, 50, 255])));
     // Two halves: every pixel takes one of the colours, and the border between them zigzags.
     let (red, blue) = ([200, 0, 0, 255], [0, 0, 200, 255]);
     let src = image(w, h, |x, _| if x < 24 { red } else { blue });
     let mut d = src.clone();
     crystals.apply(&mut d, w, h, &space(w, h));
+    // test-lint: allow all-unguarded the ranges hold 30 rows and 30 columns
     assert!((9..39).all(|y| (9..39).all(|x| [red, blue].contains(&at(&d, w, x, y)))));
     let crossed = (9..39).flat_map(|y| (9..39).map(move |x| (x, y))).filter(|(x, y)| at(&d, w, *x, *y) != at(&src, w, *x, *y)).count();
     assert!(crossed > 10, "{crossed}");
@@ -2897,6 +2907,7 @@ fn colored_pencil_strokes_change_pixels_and_keep_coverage() {
     let mut out = src.clone();
     fx("artistic.coloredPencil", json!({"strokePressure": 12})).apply(&mut out, w, h, &space(w, h));
     assert_ne!(out, src);
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     let mut mild = src.clone();
     fx("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": 0})).apply(&mut mild, w, h, &space(w, h));
@@ -2998,6 +3009,7 @@ fn underpainting_softens_more_with_a_larger_brush_and_keeps_coverage() {
     assert!(diff(40.0) > diff(2.0) * 2, "large brush {} vs small {}", diff(40.0), diff(2.0));
     let mut out = src.clone();
     fx("artistic.underpainting", json!({})).apply(&mut out, w, h, &space(w, h));
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
 }
 
@@ -3027,6 +3039,7 @@ fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
     let mut out = src.clone();
     fx("artistic.plasticWrap", json!({})).apply(&mut out, w, h, &space(w, h));
     assert!(out != src, "defaults brighten some pixels");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     let mut weak = src.clone();
     let mut strong = src.clone();
@@ -3047,6 +3060,7 @@ fn cutout_paints_a_few_flat_colours_and_keeps_coverage() {
         let opaque: std::collections::BTreeSet<_> = colours(&out).into_iter().filter(|p| p[3] == 255).collect();
         assert!(opaque.len() <= levels * levels * levels && opaque.len() >= 2, "{levels} levels: {} colours", opaque.len());
         assert!(opaque.len() < 64, "flat pieces, not a ramp: {levels} levels, {} colours", opaque.len());
+        assert_eq!(out.as_chunks::<4>().0.len(), w * h);
         assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     }
 }
@@ -3059,6 +3073,7 @@ fn rough_pastels_keeps_coverage_and_longer_strokes_smear_more() {
     let mut long = src.clone();
     fx("artistic.roughPastels", json!({"strokeLength": 8, "strokeDetail": 18, "relief": 12})).apply(&mut short, w, h, &space(w, h));
     fx("artistic.roughPastels", json!({"strokeLength": 32, "strokeDetail": 18, "relief": 12})).apply(&mut long, w, h, &space(w, h));
+    assert_eq!(short.as_chunks::<4>().0.len(), w * h);
     assert!(short.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     let changed = |a: &Vec<u8>, b: &Vec<u8>| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(o, s)| o != s).count();
     assert!(changed(&short, &src) > w * h / 8, "short strokes repaint many pixels");
@@ -3085,6 +3100,7 @@ fn paint_daubs_coarsens_a_ramp_and_keeps_coverage() {
     let mut out = src.clone();
     fx("artistic.paintDaubs", json!({"brushSize": 28, "sharpness": 35})).apply(&mut out, w, h, &space(w, h));
     assert_ne!(out, src, "dabbed art differs from the ramp");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
 }
 
@@ -3172,6 +3188,7 @@ fn neon_glow_lights_the_bright_or_the_dark_areas_in_its_colour() {
     // No brightness: dimmed greys only.
     let mut out = src.clone();
     fx("artistic.neonGlow", json!({"glowBrightness": 0})).apply(&mut out, w, h, &space(w, h));
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
 }
 
@@ -3225,6 +3242,7 @@ fn palette_knife_smears_a_ramp_and_keeps_coverage() {
     let mut out = src.clone();
     fx("artistic.paletteKnife", json!({"strokeSize": 20, "strokeDetail": 1, "softness": 0})).apply(&mut out, w, h, &space(w, h));
     assert_ne!(out, src);
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     let mut gentle = src.clone();
     fx("artistic.paletteKnife", json!({"strokeSize": 20, "strokeDetail": 3, "softness": 0})).apply(&mut gentle, w, h, &space(w, h));

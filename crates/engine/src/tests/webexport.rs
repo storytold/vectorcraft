@@ -109,6 +109,7 @@ fn two_colours_give_a_two_colour_palette() {
         let colors: Vec<&str> = pv["colors"].as_array().unwrap().iter().map(|c| c["color"].as_str().unwrap()).collect();
         assert_eq!(colors.len(), 2, "{format}: {colors:?}");
         assert!(colors.contains(&"#ff0000") && colors.contains(&"#0000ff"));
+        // test-lint: allow all-unguarded colors above holds one entry for each of these rows, and its length is checked
         assert!(pv["colors"].as_array().unwrap().iter().all(|c| c["webSafe"] == true && c["transparent"] == false));
     }
     // PNG-8 of two colours is one bit per pixel.
@@ -1303,6 +1304,7 @@ fn optimize_to_file_size_measures_the_slices_as_use_says() {
     let r = optimize_to(&mut s, merge(&start, json!({"desiredK": (largest * 3 / 4) as f64 / 1024.0, "use": "eachSlice"})));
     let after = sizes(&mut s, &r["settings"]);
     assert_eq!(*after.iter().max().unwrap(), r["bytes"].as_u64().unwrap() as usize, "the largest slice file");
+    assert_eq!(after.len(), layout.len());
     assert!(r["achieved"].as_bool().unwrap() && after.iter().all(|n| *n <= r["targetBytes"].as_u64().unwrap() as usize), "{r}");
     let n = layout[0]["number"].as_u64().unwrap();
     let one_slice = written(&mut s, &merge(&start, json!({"slice": n})));

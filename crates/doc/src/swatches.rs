@@ -854,6 +854,7 @@ mod tests {
         assert_eq!(g.label_styles.ring_rows.unwrap().paint.stroke, Some(linked(blue, "Brand")));
         let mut cleared = |p: &Paint| (*p == linked(blue, "Brand")).then_some(Paint::None);
         assert_eq!(d.map_paints(&mut cleared), 7, "the fill and the graph's six");
+        assert_eq!(graph_paints(d.node(a).unwrap()).count(), 7, "the graph's six and the legend's stroke");
         assert!(graph_paints(d.node(a).unwrap()).all(Paint::is_none));
     }
 
