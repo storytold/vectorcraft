@@ -11285,11 +11285,13 @@ pattern through another pattern, a symbol (an inline graphic in type or a graphi
 design or a brush. New art in the tile is refused the same way when any fill, stroke or effect it takes would paint the
 pattern, directly or through one of these. A fill or stroke picked for new art replaces only the paint of the top fill or
 stroke of a new path. When new art takes its look from a graphic style, or from the selected object with New Art Has
-Basic Appearance off, the brushes, the effects and the lower fills and strokes of that look stay, and new type takes the
-look without the picked paints. `paint.default` with nothing selected goes back to the document's default look (see New
-art). `shape.line` without `fill` leaves out only the top fill, so it is drawn when that fill is all that uses the
-pattern. Art outside the tile can take the pattern. A tile that already paints its own pattern when it is opened can
-still be edited, so the paint can be taken out.
+Basic Appearance off, the brushes, the effects and the lower fills and strokes of that look stay. Type made with
+`text.create` takes that look without the picked paints, but only when it comes from a graphic style or is more than one
+plain fill and stroke; type made with `text.createInPath` never takes it (see [New art](#new-art)). `paint.default` with
+nothing selected goes back to the document's default look. `shape.line` without `fill` leaves out only the top fill, so
+it is drawn when that fill is all that uses the pattern. Art outside the tile can take the pattern. A tile that already
+paints its own pattern when it is opened can still be edited, so the paint can be taken out. Until it is, new
+art that takes the pattern can be drawn in that tile.
 
 `object.pattern.make {name?}`, `object.pattern.saveCopy {name?}` and `pattern.options {newName?}` trim the white space
 around the name they are given. The first two number a name that a pattern, a swatch or a color group has ("Dots 2"),
