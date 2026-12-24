@@ -106,11 +106,12 @@ pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,
-    raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, without_geometry,
+    pin_transforms, raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, valid_stored_raster_effects,
+    without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
-    clipping_text_outline, clipping_text_runs, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
+    clipping_text_outline, clipping_text_runs, drawn_outer_effects, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
     has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
     outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
@@ -158,7 +159,7 @@ pub use catalog::{
     raster_px_range, texture_surface_range,
 };
 pub use distort::transform_translation;
-pub(crate) use geometry::{Budget, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
+pub(crate) use geometry::{Budget, HiddenArt, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
     apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,

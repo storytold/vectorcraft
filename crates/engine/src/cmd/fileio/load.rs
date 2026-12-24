@@ -457,8 +457,8 @@ fn is_page_note(w: &str) -> bool {
 /// them (`textAs: outlines`): the page that would have them has none to give. Threaded type first
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
-/// effects.
-pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+/// effects. Type in a live clipping object that makes too many objects stays type, with a warning.
+pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
@@ -472,8 +472,12 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
             texts.push(n.id);
         }
     });
+    let (mut kept, mut live_clips) = (false, crate::cmd::flatten::LiveClipWork::default());
     for t in texts {
-        crate::cmd::flatten::outline_text_in_place(&mut doc, t, &|_| {});
+        kept |= crate::cmd::flatten::outline_text_in_place(&mut doc, t, &mut live_clips, &|_| {}).is_err();
+    }
+    if kept {
+        warnings.push("type in a clipping path that makes too many objects was not converted to outlines".into());
     }
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)

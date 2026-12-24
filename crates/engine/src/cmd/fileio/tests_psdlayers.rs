@@ -1015,6 +1015,7 @@ fn a_dissolve_knockout_at_part_opacity_clears_whole_pixels() {
     let (s, r) = open(&file(16, 16, &layers, 8, false, false), json!({}));
     let d = &s.doc().unwrap().doc;
     let (_, px) = image_of(&s, &d.layers[0].children().unwrap()[0]);
+    assert_eq!(px.pixels().len(), 256, "{r}");
     assert!(px.pixels().all(|p| p.0 == [255, 0, 0, 255] || p.0[3] == 0), "{r}");
     let red = px.pixels().filter(|p| p.0 == [255, 0, 0, 255]).count();
     assert!((32..=224).contains(&red), "{red} of 256 pixels keep the lower layer: {r}");
@@ -1227,6 +1228,7 @@ fn a_clipping_base_fill_opacity_fades_only_its_own_pixels() {
         let ((x, y), px) = image_of(&s, merged);
         assert_eq!(((x, y), px.dimensions(), px.get_pixel(0, 0).0), ((0.0, 0.0), size, [0, 0, 255, 255]), "{fill}");
         if let Some(c) = corner {
+            // test-lint: allow all-unguarded a pixel is a `[u8; 4]`, never empty
             assert!(px.get_pixel(3, 3).0.iter().zip(c).all(|(&a, b)| a.abs_diff(b) <= 1), "{fill}: {:?}", px.get_pixel(3, 3));
         }
     }
@@ -2816,6 +2818,7 @@ fn merges_keep_pass_through_groups_blending_with_what_is_below() {
         let d = &s.doc().unwrap().doc;
         assert_eq!(d.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Bottom + Pass + Dodge"], "{r}");
         let px = image_of(&s, &d.layers[0]).1.get_pixel(1, 1).0;
+        // test-lint: allow all-unguarded a pixel is a `[u8; 4]`, never empty
         assert!(px.iter().zip([75, 150, 38, 255]).all(|(&a, b)| a.abs_diff(b) <= 1), "{px:?}");
     }
 }
@@ -2861,6 +2864,7 @@ fn placing_with_layers_embeds_the_layers_as_one_group() {
     assert!((kids[3].opacity - 102.0 / 255.0).abs() < 1e-6, "fill opacity: {}", kids[3].opacity);
     // One undo step.
     s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1);
     assert!(s.doc().unwrap().doc.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)));
     // Hidden layers come in hidden when asked for.
     let (s, r) = place(&f, json!({"layers": true, "hiddenLayers": true}));
@@ -2935,6 +2939,7 @@ fn placing_with_layers_never_links_and_refuses_values_it_cant_use() {
     assert!(matches!(placed(&s, &r).kind, NodeKind::Group { .. }));
     let (s, r) = from_path(json!({"layers": true, "link": true}));
     assert!(r.unwrap_err().to_string().contains("a linked PSD file is placed as its flat image"));
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1);
     assert!(s.doc().unwrap().doc.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "nothing is placed");
     // Without `layers` the file is linked as before.
     let (s, r) = from_path(json!({}));
@@ -2978,6 +2983,7 @@ fn placing_with_layers_never_links_and_refuses_values_it_cant_use() {
     ] {
         let (s, r) = place(&f, p.clone());
         assert!(r.unwrap_err().to_string().contains(why), "{p}");
+        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{p}");
         assert!(s.doc().unwrap().doc.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "{p}");
     }
     let mut s = Session::new();
