@@ -426,14 +426,8 @@ fn type_round_trips_through_craft_objects() {
 fn character_paint_opacity_round_trips_through_craft_objects() {
     let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
-    let style = CharStyle {
-        fill: fill.clone(),
-        fill_opacity: 0.3,
-        stroke: stroke.clone(),
-        stroke_width: 2.0,
-        stroke_opacity: 0.6,
-        ..Default::default()
-    };
+    let style =
+        CharStyle { fill: fill.clone(), fill_opacity: 0.3, stroke: stroke.clone(), stroke_width: 2.0, stroke_opacity: 0.6, ..Default::default() };
     let point = TextObject::point(Point::new(200.0, 100.0), "Label", style);
     let clip = Clipboard { nodes: vec![text_node(1, point)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
     let (back, report) = round_trip(&clip);
