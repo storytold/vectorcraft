@@ -58,7 +58,7 @@
 //! - The transforms are `PageItem`'s, with their rules in [`super::transform`].
 //!
 //! The path of area type and type on a path ([`text_path`]) shares the points, `closed`, `area`,
-//! `setEntirePath` and the paint members.
+//! `setEntirePath`, `selectedPathPoints` and the paint members.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2184,10 +2184,12 @@ fn same_layout(a: &[SubPath], b: &[SubPath]) -> bool {
 /// `selected`: `PathPointSelection.ANCHORPOINT` when the point is a selected anchor point
 /// ([`anchor_selected`]), otherwise `PathPointSelection.NOSELECTION`. The point changes waiting in
 /// [`super::State`] are written first when they add or remove points of this path or invalidate
-/// selected segments.
+/// selected segments. The points of a type path are selected together ([`text_path::points_selected`]).
 fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
-    text_path::refuse_point_selection(h, item)?;
+    if let Some(on) = text_path::points_selected(h, item) {
+        return Ok(point_selection(on));
+    }
     let moved = match &*h.dom.pending.borrow() {
         Some((waiting, subs)) if same_path(*waiting, item) => read_path(h, item, |st, _, pd| {
             !same_layout(subs, &pd.subpaths)
@@ -2204,7 +2206,12 @@ fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let on =
         read_path(h, item, |st, _, pd| anchor_selected(&st.selection, item.id, held_selected(&st.doc, &st.selection, item.id), &pd.subpaths, i))?;
-    Ok(Data::String(if on { "PathPointSelection.ANCHORPOINT" } else { "PathPointSelection.NOSELECTION" }.into()))
+    Ok(point_selection(on))
+}
+
+/// The `PathPointSelection` value of a point that is a selected anchor point (`on`) or not selected.
+fn point_selection(on: bool) -> Data {
+    Data::String(if on { "PathPointSelection.ANCHORPOINT" } else { "PathPointSelection.NOSELECTION" }.into())
 }
 
 /// The `PathPointSelection` values that select a point's direction handles.
@@ -2217,7 +2224,8 @@ const HANDLE_SELECTIONS: &[&str] = &["PathPointSelection.LEFTDIRECTION", "PathPo
 /// Direction handles cannot be selected, so `LEFTDIRECTION`, `RIGHTDIRECTION` and
 /// `LEFTRIGHTPOINT` throw an error, and so does `NOSELECTION` on a path selected through a group or
 /// compound path that holds it, and `ANCHORPOINT` on a guide while guides are locked. The setter
-/// writes the waiting point changes first, as every member that is not a point function does.
+/// writes the waiting point changes first, as every member that is not a point function does. On a
+/// type path it selects or deselects the whole path ([`text_path::select_points`]).
 fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     let on = match arg(a, 1) {
         Data::String(s) if s == "PathPointSelection.ANCHORPOINT" => true,
@@ -2228,7 +2236,10 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         _ => return Err(HostError::Type("selected must be a PathPointSelection value".into())),
     };
     let (item, i) = this_point(h, a)?;
-    text_path::refuse_point_selection(h, item)?;
+    if text_path::points_selected(h, item).is_some() {
+        text_path::select_points(h, item, on)?;
+        return Ok(Data::Undefined);
+    }
     let (now, at, selectable, held, guide) = with_doc(h, item.doc, |_, st| {
         let node = st.doc.node(item.id);
         let subs = node.and_then(|n| n.path_data()).map_or(&[][..], |pd| &pd.subpaths[..]);
@@ -2259,10 +2270,14 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
 }
 
 /// `selectedPathPoints`: the points that are selected anchor points ([`anchor_selected`]), in the
-/// order of `pathPoints`.
+/// order of `pathPoints`. A type path gives all its points or none.
 fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
-    let item = this_path(h, a)?;
+    let item = this_outline(h, a)?;
+    let of_type = text_path::points_selected(h, item);
     let picked: Vec<usize> = read_path(h, item, |st, _, pd| {
+        if let Some(on) = of_type {
+            return if on { (0..pd.anchors().count()).collect() } else { Vec::new() };
+        }
         let sel = &st.selection;
         let held = held_selected(&st.doc, sel, item.id);
         if !held && !sel.contains(item.id) {

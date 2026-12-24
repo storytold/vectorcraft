@@ -24,20 +24,28 @@
 //!   the frame does. The height it has already leaves Auto Size on.
 //! - Opening a closed path removes an end bracket at or before the start, which leaves an open path
 //!   no room for text.
-//! - `PathPoint.selected` throws an error that says it is not available yet.
+//! - The points of a type path are selected together: `PathPoint.selected` selects or deselects the
+//!   whole type path, so the last value assigned to any point is the value of all, and
+//!   `selectedPathPoints` gives all its points or none. Selecting it is what a click on one of its
+//!   anchors with the Direct Selection tool does. That tool keeps the corners of a frame picked one
+//!   by one itself, outside the selection, so they read as the whole path.
+//! - The type path fills by the nonzero rule and has no opacity or blend mode of its own, so
+//!   `evenodd`, `opacity` and `blendingMode` read `false`, 100 and `BlendModes.NORMAL`. Assigning
+//!   that value does nothing, and another one throws.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect};
+use serde_json::json;
 use vectorcraft_doc::Node;
 use vectorcraft_js::{Data, HostError, HostMember, MemberInfo, host_ref};
 
 use super::super::{
-    Answer, Coords, Described, Frame, Host, Item, Link, MAX_SIZE, STALE_ITEM, arg, class_text, coordinate, frame, get, handle_of, later, named,
-    node_of, num, number, pair, point, point_get, point_method, point_property, property, returns, typed, with_doc,
+    Answer, BLEND_MODES, Coords, Described, Frame, Host, Item, Link, MAX_SIZE, STALE_ITEM, arg, boolean, class_text, command, coordinate, frame, get,
+    handle_of, later, named, node_of, num, number, on_doc, pair, point, point_get, point_method, point_property, property, returns, typed, with_doc,
 };
-use super::{edit_points_keeping, node_arc, path_class, read_path};
+use super::{edit_points_keeping, held_selected, node_arc, path_class, read_path};
 use crate::{DocState, NodeId, NodeKind};
 
 /// The fewest points a subpath of the type path has.
@@ -91,12 +99,107 @@ pub(in crate::script::dom) fn check(h: &Host, a: &[Data]) -> Result<(), HostErro
     this_text_path(h, a).map(|_| ())
 }
 
-/// `PathPoint.selected` on the path of type, whose points the selection commands do not pick.
-pub(super) fn refuse_point_selection(h: &Host, item: Item) -> Result<(), HostError> {
-    if with_doc(h, item.doc, |_, st| path_class(&st.doc, item.id)) == "TextPath" {
-        return Err(HostError::Error("PathPoint.selected on a TextPath is not available yet".into()));
+/// Whether the points of the type path `item` are selected, all together: its type is selected, as a
+/// type path or as an object, or a group that holds it is. `None` for a `PathItem`, whose points are
+/// selected one by one.
+pub(super) fn points_selected(h: &Host, item: Item) -> Option<bool> {
+    with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        (path_class(&st.doc, item.id) == "TextPath").then(|| sel.contains(item.id) || held_selected(&st.doc, sel, item.id))
+    })
+}
+
+/// `PathPoint.selected` of a point of the type path `item`: `on` selects the type path as a click on
+/// one of its anchors with the Direct Selection tool does (`select.typePath`), next to the other
+/// selected type paths, or adds the type to a selection that holds anything else (`select.add`).
+/// Off deselects it (`select.remove`). The selection it has already runs no command. A type path
+/// that cannot be selected, and taking one out of a selected group, throw an error.
+pub(super) fn select_points(h: &Host, item: Item, on: bool) -> Result<(), HostError> {
+    if points_selected(h, item) == Some(on) {
+        return Ok(());
     }
+    let (held, selectable, type_paths) = with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        let selectable = crate::cmd::select::is_selectable(&st.doc, st.isolation, &st.doc.locked_artboards(), item.id);
+        (held_selected(&st.doc, sel, item.id), selectable, sel.guides.is_empty() && (sel.is_empty() || sel.is_type_paths()))
+    });
+    let id = item.id.0;
+    if held {
+        return Err(HostError::Error(format!(
+            "PathPoint.selected = PathPointSelection.NOSELECTION is not available yet on TextPath {id}: the group that holds it is selected"
+        )));
+    }
+    if on && !selectable {
+        return Err(HostError::Error(format!("Cannot select TextPath {id}")));
+    }
+    let (cmd, params) = match (on, type_paths) {
+        (true, true) => ("select.typePath", json!({"ids": [id], "mode": "add"})),
+        (true, false) => ("select.add", json!({"ids": [id]})),
+        (false, _) => ("select.remove", json!({"ids": [id]})),
+    };
+    on_doc(h, item.doc.uid, false, |h| command(h, cmd, &params))?;
     Ok(())
+}
+
+// ---- the members with one value ----
+
+/// `evenodd`: `false`. The type path fills by the nonzero rule.
+fn tp_evenodd(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    Ok(Data::Bool(false))
+}
+
+fn tp_set_evenodd(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    if boolean(arg(a, 1), "evenodd")? {
+        return Err(HostError::Error("TextPath.evenodd can only be false: the path of type fills by the nonzero rule".into()));
+    }
+    Ok(Data::Undefined)
+}
+
+/// `opacity`: 100. The type path has no opacity of its own, and the text frame's changes the path
+/// with its characters.
+fn tp_opacity(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    Ok(num(100.0))
+}
+
+fn tp_set_opacity(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    let v = number(arg(a, 1), "opacity")?;
+    if !(0.0..=100.0).contains(&v) {
+        return Err(HostError::Range("opacity must be from 0 to 100".into()));
+    }
+    if v != 100.0 {
+        return Err(HostError::Error(
+            "TextPath.opacity can only be 100: set the opacity of the text frame, which changes the path and the characters together".into(),
+        ));
+    }
+    Ok(Data::Undefined)
+}
+
+/// `blendingMode`: `BlendModes.NORMAL`. The type path has no blend mode of its own, as with
+/// [`tp_opacity`].
+fn tp_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    Ok(Data::String("BlendModes.NORMAL".into()))
+}
+
+fn tp_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    check(h, a)?;
+    let mode = match arg(a, 1) {
+        Data::String(s) => s.strip_prefix("BlendModes.").filter(|m| BLEND_MODES.iter().any(|(name, _)| name == m)),
+        _ => None,
+    };
+    match mode {
+        Some("NORMAL") => Ok(Data::Undefined),
+        Some(_) => Err(HostError::Error(
+            "TextPath.blendingMode can only be BlendModes.NORMAL: set the blendingMode of the text frame, which changes the path and the characters \
+             together"
+                .into(),
+        )),
+        None => Err(HostError::Type("blendingMode needs a BlendModes value".into())),
+    }
 }
 
 /// `TextFrame.textPath`.
@@ -264,9 +367,12 @@ pub(super) fn members(l: &Link) -> Vec<Described> {
         ("top", property(l, tp_top, tp_set_top), typed("number")),
         ("width", property(l, tp_width, tp_set_width), typed("number")),
         ("height", property(l, tp_height, tp_set_height), typed("number")),
+        ("selectedPathPoints", get(l, super::path_selected_points), typed("Array")),
+        ("evenodd", property(l, tp_evenodd, tp_set_evenodd), typed("boolean")),
+        ("opacity", property(l, tp_opacity, tp_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
+        ("blendingMode", property(l, tp_blending_mode, tp_set_blending_mode), typed("BlendModes")),
     ]);
     m.extend(super::paint_members(l));
-    let missing = ["blendingMode", "clipping", "evenodd", "guides", "note", "opacity", "polarity", "resolution", "selectedPathPoints"].into_iter();
-    m.extend(missing.map(|n| later(l, "TextPath", n)));
+    m.extend(["clipping", "guides", "note", "polarity", "resolution"].map(|n| later(l, "TextPath", n)));
     m
 }

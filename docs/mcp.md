@@ -5828,6 +5828,15 @@ through `$`:
     the path alone, and the characters keep their size;
   - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
     theirs;
+  - `selectedPathPoints` and `selected` of a point. The points of a type path are selected together. All of them read
+    `ANCHORPOINT` while the type is selected, as a type path or as an object, or a group that holds it is, and
+    `NOSELECTION` otherwise. Assigning `ANCHORPOINT` selects the type path (`select.typePath`) next to other selected type
+    paths, or adds the type (`select.add`) when anything else is selected, and `NOSELECTION` deselects it
+    (`select.remove`). A loop that gives the points different values leaves all of them with the last value it assigned.
+    Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws in a selected group;
+  - `evenodd`, `opacity` and `blendingMode`, which read `false`, `100` and `BlendModes.NORMAL`. A type path fills by the
+    nonzero rule and has no opacity or blend mode of its own. Assigning the value it reads does nothing, and another value
+    throws. The text frame's `opacity` and `blendingMode` change the path and the characters together;
   - `parent` (the frame's), `editable` and `typename`.
 
   These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
@@ -5839,9 +5848,8 @@ through `$`:
   type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
   points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket at or
   before the start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
-  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `blendingMode`, `clipping`,
-  `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error
-  that says they are not available yet, and so does `selected` of a point of a type path.
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `clipping`, `guides`, `note`,
+  `polarity` and `resolution` throw an error that says they are not available yet.
 
   A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has

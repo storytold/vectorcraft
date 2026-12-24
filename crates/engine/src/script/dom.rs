@@ -871,9 +871,9 @@ fn coords_of(d: &Data) -> std::result::Result<Coords, HostError> {
 
 /// Selects `before` again in the active document `doc` with the selection commands, so that the
 /// journal holds the change: a Layers panel target, a dynamic symbol instance's object or an Objects
-/// on Path group's object with its own command, else the objects in their order with their
-/// direct-selected anchors, then the segments, the ruler guides and the key object, guide or anchor.
-/// Objects that are now deleted, hidden or locked are left out.
+/// on Path group's object with its own command, else type paths as type paths or the objects in
+/// their order with their direct-selected anchors, then the segments, the ruler guides and the key
+/// object, guide or anchor. Objects that are now deleted, hidden or locked are left out.
 fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -> std::result::Result<(), HostError> {
     // Slices selected with the Slice Selection tool are the whole selection when there are any.
     let slices: Vec<u64> = before.slices.iter().filter(|i| doc.is_slice(**i)).map(|i| i.0).collect();
@@ -908,10 +908,13 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
     let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
+    let ids = || json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()});
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
+    } else if before.is_type_paths() && done_unless_refused(command(h, "select.typePath", &ids()))? {
+        // Refused when one of them has no type path now; they are then selected as objects below.
     } else if !kept.iter().any(partial) {
-        command(h, "select.set", &json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+        command(h, "select.set", &ids())?;
     } else {
         // One `select.anchorsMany` selects every object in its order: a partly selected path with
         // its anchors, a whole path with all of them and any other object with none. A path with

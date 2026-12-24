@@ -423,12 +423,241 @@ fn locked_and_hidden_frames_refuse_a_change() {
 fn members_without_a_model_say_so() {
     let mut s = new_doc();
     area_type(&mut s);
-    for name in ["blendingMode", "clipping", "evenodd", "guides", "note", "opacity", "polarity", "resolution", "selectedPathPoints"] {
+    for name in ["clipping", "guides", "note", "polarity", "resolution"] {
         refused(&mut s, &format!("{PATH} p.{name};"), &format!("TextPath.{name} is not available yet"));
     }
-    let selected = "PathPoint.selected on a TextPath is not available yet";
-    refused(&mut s, &format!("{PATH} p.pathPoints[0].selected;"), selected);
-    refused(&mut s, &format!("{PATH} p.pathPoints[0].selected = PathPointSelection.ANCHORPOINT;"), selected);
+}
+
+/// Logs how many points are in `selectedPathPoints` and `selected` of the first and last point.
+const SELECTED: &str = "vc.log([p.selectedPathPoints.length, p.pathPoints[0].selected, p.pathPoints[p.pathPoints.length - 1].selected]);";
+const ANCHOR: &str = "PathPointSelection.ANCHORPOINT";
+const NONE: &str = "PathPointSelection.NOSELECTION";
+
+fn selection(s: &Session) -> &vectorcraft_doc::Selection {
+    &s.active().unwrap().selection
+}
+
+/// How many times the run ran each selection command.
+fn select_calls(report: &Value) -> Vec<(String, u64)> {
+    let commands = report["slowestCommands"].as_array().unwrap();
+    commands
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["calls"].as_u64().unwrap()))
+        .filter(|(id, _)| id.starts_with("select."))
+        .collect()
+}
+
+#[test]
+fn the_points_of_a_type_path_read_as_selected_together() {
+    for (make, points) in [(area_type as fn(&mut Session) -> NodeId, 4), (path_type, 3)] {
+        let mut s = new_doc();
+        let id = make(&mut s);
+        let read = format!("{PATH} {SELECTED}");
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(log(&mut s, &read), [json!([0, NONE, NONE])]);
+        for command in ["select.typePath", "select.set"] {
+            s.execute(command, &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(log(&mut s, &read), [json!([points, ANCHOR, ANCHOR])], "{command}");
+            no_step(&mut s, &read);
+        }
+        // Each is the point of `pathPoints` at its place.
+        let same = "for (var i = 0; i < p.pathPoints.length; i++) vc.log(p.selectedPathPoints[i].anchor.join() == p.pathPoints[i].anchor.join());";
+        assert_eq!(log(&mut s, &format!("{PATH} {same}")), vec![json!(true); points]);
+        let group = made(&s.execute("object.group", &json!({"ids": [id.0]})).unwrap());
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        let before = selection(&s).clone();
+        assert_eq!(log(&mut s, &read), [json!([points, ANCHOR, ANCHOR])]);
+        run(&mut s, &format!("{PATH} p.pathPoints[0].selected = {ANCHOR};")).unwrap();
+        assert_eq!(*selection(&s), before);
+        let e = "NOSELECTION is not available yet on TextPath";
+        refused(&mut s, &format!("{PATH} p.pathPoints[0].selected = {NONE};"), e);
+        assert_eq!(*selection(&s), before);
+    }
+}
+
+#[test]
+fn selecting_a_point_selects_the_type_path_as_a_direct_selection_click_does() {
+    // A corner of the frame, and the middle anchor of the path.
+    for (make, at) in [(area_type as fn(&mut Session) -> NodeId, Point::new(10.0, 10.0)), (path_type, Point::new(150.0, 50.0))] {
+        let mut s = new_doc();
+        let id = make(&mut s);
+        s.execute("select.none", &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let all = |to: &str| format!("{PATH} for (var i = 0; i < p.pathPoints.length; i++) p.pathPoints[i].selected = {to};");
+        let r = run(&mut s, &all(ANCHOR)).unwrap();
+        assert_eq!(select_calls(&r), [("select.typePath".to_string(), 1)], "one command selects every point");
+        assert_eq!(selection(&s).objects, [id]);
+        assert!(selection(&s).is_type_paths());
+        assert_eq!(undo_steps(&s), steps);
+        let by_script = selection(&s).clone();
+        let r = run(&mut s, &all(NONE)).unwrap();
+        assert_eq!(select_calls(&r), [("select.remove".to_string(), 1)]);
+        assert!(selection(&s).is_empty() && !selection(&s).is_type_paths());
+        assert_eq!(undo_steps(&s), steps);
+        let r = run(&mut s, &all(NONE)).unwrap();
+        assert!(select_calls(&r).is_empty(), "a value the points have runs no command: {r}");
+        // The last value assigned to any point is the value of all.
+        let mixed = format!("{PATH} p.pathPoints[1].selected = {ANCHOR}; {SELECTED} p.pathPoints[2].selected = {NONE}; {SELECTED}");
+        let points = outline(&s, id).anchors().count();
+        assert_eq!(log(&mut s, &mixed), [json!([points, ANCHOR, ANCHOR]), json!([0, NONE, NONE])]);
+        let v = ViewInfo::default();
+        s.select_tool("directSelection", v).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, at.x, at.y), v).unwrap();
+        }
+        assert_eq!(*selection(&s), by_script);
+    }
+}
+
+#[test]
+fn selecting_a_point_keeps_what_else_is_selected() {
+    let mut s = new_doc();
+    let area = area_type(&mut s);
+    let on_path = path_type(&mut s);
+    let one = |id: NodeId, to: &str| {
+        format!(
+            "var f = app.activeDocument.textFrames; for (var i = 0; i < f.length; i++) if (f[i].kind == TextType.{}) f[i].textPath.pathPoints[1].selected = {to};",
+            if id == area { "AREATEXT" } else { "PATHTEXT" }
+        )
+    };
+    s.execute("select.none", &json!({})).unwrap();
+    // Type paths stay type paths next to each other.
+    run(&mut s, &one(area, ANCHOR)).unwrap();
+    run(&mut s, &one(on_path, ANCHOR)).unwrap();
+    assert_eq!(selection(&s).objects, [area, on_path]);
+    assert!(selection(&s).is_type_paths());
+    run(&mut s, &one(area, NONE)).unwrap();
+    assert_eq!(selection(&s).objects, [on_path]);
+    assert!(selection(&s).is_type_paths());
+    // Next to an anchor of a path, the type is added as an object and the anchor stays picked.
+    let line = made(&s.execute("path.create", &json!({"anchors": [{"x": 300, "y": 300}, {"x": 400, "y": 300}], "closed": false})).unwrap());
+    s.execute("select.anchorsMany", &json!({"items": [{"id": line.0, "anchors": [[0, 1]]}], "mode": "set"})).unwrap();
+    let picked = selection(&s).anchors.clone();
+    assert_eq!(picked.get(&line).map(|a| a.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 1)]));
+    run(&mut s, &one(area, ANCHOR)).unwrap();
+    assert_eq!(selection(&s).objects, [line, area]);
+    assert_eq!(selection(&s).anchors, picked);
+    assert!(!selection(&s).is_type_paths());
+    run(&mut s, &one(area, NONE)).unwrap();
+    assert_eq!(selection(&s).objects, [line]);
+    assert_eq!(selection(&s).anchors, picked);
+}
+
+#[test]
+fn each_threaded_frame_selects_its_own_points() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("text.thread.add", &json!({"from": id.0, "rect": [200, 10, 150, 60]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let source = format!(
+        "var f = app.activeDocument.textFrames; f[1].textPath.pathPoints[2].selected = {ANCHOR};\
+         vc.log([f.length, f[0].textPath.selectedPathPoints.length, f[1].textPath.selectedPathPoints.length]);"
+    );
+    assert_eq!(log(&mut s, &source), [json!([2, 0, 4])]);
+    assert_eq!(selection(&s).len(), 1);
+}
+
+#[test]
+fn a_type_path_that_cannot_be_selected_refuses() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let select = format!("{PATH} p.pathPoints[0].selected = {ANCHOR};");
+    let e = format!("Cannot select TextPath {}", id.0);
+    for lock in [true, false] {
+        change(&mut s, id, |n| (n.locked, n.visible) = (lock, lock));
+        assert_eq!(log(&mut s, &format!("{PATH} {SELECTED}")), [json!([0, NONE, NONE])]);
+        refused(&mut s, &select, &e);
+        no_step(&mut s, &format!("{PATH} p.pathPoints[0].selected = {NONE};"));
+    }
+    change(&mut s, id, |n| (n.locked, n.visible) = (false, true));
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    refused(&mut s, &select, &e);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    for handle in ["LEFTDIRECTION", "RIGHTDIRECTION", "LEFTRIGHTPOINT"] {
+        refused(&mut s, &format!("{PATH} p.pathPoints[0].selected = PathPointSelection.{handle};"), "only anchor points can be selected");
+    }
+    refused(&mut s, &format!("{PATH} p.pathPoints[0].selected = true;"), "selected must be a PathPointSelection value");
+    refused(&mut s, &format!("'use strict'; {PATH} p.selectedPathPoints = [];"), "'selectedPathPoints': it has only a getter");
+    assert!(selection(&s).is_empty());
+}
+
+#[test]
+fn a_point_of_a_changed_or_gone_type_path_is_stale() {
+    let mut s = new_doc();
+    path_type(&mut s);
+    for use_it in ["q.selected".to_string(), format!("q.selected = {ANCHOR}")] {
+        for (change, e) in [
+            ("p.setEntirePath([[0, 0], [90, 0], [90, 90]]);", "Stale path point"),
+            ("p.pathPoints[0].remove();", "Stale path point"),
+            ("t.remove();", "Stale page item"),
+        ] {
+            refused(&mut s, &format!("{PATH} var q = p.pathPoints[2]; {change} {use_it};"), e);
+        }
+    }
+    refused(&mut s, &format!("{PATH} t.remove(); p.selectedPathPoints;"), "Stale page item");
+    assert_eq!(log(&mut s, &format!("{PATH} vc.log(p.pathPoints[3] === undefined);")), [json!(true)]);
+}
+
+/// Making a path selects it for a moment and puts the selection from before back.
+#[test]
+fn a_selected_type_path_stays_one_when_the_selection_is_put_back() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    one_step(&mut s, &format!("{PATH} p.pathPoints[0].selected = {ANCHOR}; app.activeDocument.pathItems.rectangle(300, 200, 20, 30);"));
+    assert_eq!(selection(&s).objects, [id]);
+    assert!(selection(&s).is_type_paths());
+}
+
+/// `selectedPathPoints` counts each point it gives toward the data a run may read.
+#[test]
+fn selected_path_points_are_charged_by_their_number() {
+    let mut s = new_doc();
+    let anchors: Vec<Value> = (0..200).map(|i| json!({"x": 10 + i, "y": 50 + i % 2})).collect();
+    let path = made(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
+    let id = made(&s.execute("text.createInPath", &json!({"path": path.0, "mode": "onPath", "text": "Path"})).unwrap());
+    let mut read = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, &format!("{PATH} for (var i = 0; i < 50; i++) p.selectedPathPoints;"));
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    read("select.none", json!({})).unwrap();
+    let e = read("select.typePath", json!({"ids": [id.0]})).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
+#[test]
+fn even_odd_opacity_and_blend_mode_have_one_value() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    let read = "vc.log([t.opacity, t.blendingMode, p.evenodd, p.opacity, p.blendingMode]);";
+    // The frame's opacity and blend mode are the frame's.
+    let source = format!("{PATH} t.opacity = 40; t.blendingMode = BlendModes.MULTIPLY; {read}");
+    assert_eq!(log(&mut s, &source), [json!([40, "BlendModes.MULTIPLY", false, 100, "BlendModes.NORMAL"])]);
+    let same = "p.evenodd = false; p.opacity = 100; p.blendingMode = BlendModes.NORMAL;";
+    no_step(&mut s, &format!("{PATH} {same}"));
+    for (edit, e) in [
+        ("p.evenodd = true", "TextPath.evenodd can only be false"),
+        ("p.opacity = 50", "TextPath.opacity can only be 100"),
+        ("p.blendingMode = BlendModes.MULTIPLY", "TextPath.blendingMode can only be BlendModes.NORMAL"),
+        ("p.evenodd = 1", "evenodd must be true or false"),
+        ("p.opacity = 101", "opacity must be from 0 to 100"),
+        ("p.opacity = -1", "opacity must be from 0 to 100"),
+        ("p.opacity = NaN", "opacity must be a finite number"),
+        ("p.opacity = '100'", "opacity must be a finite number"),
+        ("p.blendingMode = 'BlendModes.OTHER'", "blendingMode needs a BlendModes value"),
+        ("p.blendingMode = 0", "blendingMode needs a BlendModes value"),
+        ("t.remove(); p.evenodd = false", "Stale page item"),
+        ("t.remove(); p.blendingMode", "Stale page item"),
+    ] {
+        refused(&mut s, &format!("{PATH} {edit};"), e);
+    }
+    change(&mut s, id, |n| n.locked = true);
+    assert_eq!(log(&mut s, &format!("{PATH} {read}")), [json!([40, "BlendModes.MULTIPLY", false, 100, "BlendModes.NORMAL"])]);
+    no_step(&mut s, &format!("{PATH} {same}"));
 }
 
 #[test]
