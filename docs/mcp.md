@@ -23612,7 +23612,8 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 In a clipping path, `object.envelope.expand` clips the art of placed documents in the envelope to their distorted frames,
-by which the path keeps clipping.
+by which the path keeps clipping. A clip group in the envelope keeps its own clipping path, and the art of the placed
+documents that it clips gets no clip group of its own.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
@@ -23633,8 +23634,8 @@ group and the outlined strokes. A clipping path whose only stroke has a brush st
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
 the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
-such an effect makes the type clip to the outline of its characters' strokes, or of a 1 pt stroke when the type is
-scaled unevenly.
+such an effect makes the type clip to the outline of its strokes (those of its characters and those added to the type
+object), or of a 1 pt stroke when it has no stroke or is scaled unevenly.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
