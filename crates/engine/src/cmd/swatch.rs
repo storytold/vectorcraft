@@ -903,10 +903,14 @@ fn edit_brush_library(d: &mut Document, edit: &mut dyn FnMut(&mut vectorcraft_br
 /// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
 /// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
 /// `new` leaves out. An array takes the length of `new`, each element merged with the element at
-/// the same index in `raw`.
+/// the same index in `raw`. An object's automatic layer name under its earlier key is dropped when
+/// `base` holds it: a definition with both keys can't be read.
 pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
     match (raw, new) {
         (Value::Object(mut raw), Value::Object(new)) => {
+            if base.get("auto_layer_name").is_some() {
+                raw.remove("eps_page_layer");
+            }
             let mut out = serde_json::Map::new();
             for (k, v) in new {
                 let v = match raw.remove(&k) {

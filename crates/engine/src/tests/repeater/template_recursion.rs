@@ -118,6 +118,58 @@ fn template_repeater_uses_one_matching_source_per_area_and_survives_reopen() {
     assert_eq!(copies(&opened), placed);
     assert!(s.execute("object.repeater.options", &json!({"templateId": null})).is_err(), "a Template needs its areas");
     assert_eq!(copies(&s), placed, "an incomplete update leaves the layout intact");
+
+    // The area that takes the instance by its symbol's name keeps it when the symbol is renamed.
+    let undo = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Square Tile", "newName": "Badge"})).unwrap();
+    let mut renamed = placed.clone();
+    for (name, _) in renamed.iter_mut().filter(|(name, _)| name == "Square Tile") {
+        *name = "Badge".into();
+    }
+    assert_eq!(copies(&s), renamed, "the renamed symbol fills the same places");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(copies(&s), placed);
+}
+
+/// A symbol renamed to the name of an area that another object fills does not move the art of
+/// either area.
+#[test]
+fn a_symbol_renamed_to_another_areas_name_keeps_the_art_of_both_template_areas() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let square = rect(&mut s, 105.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[square]);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Tile"})).unwrap());
+    let badge = rect(&mut s, 120.0, 0.0, 10.0, 10.0);
+    name(&mut s, badge, "Badge");
+    let left = rect(&mut s, 150.0, 0.0, 10.0, 20.0);
+    name(&mut s, left, "Tile");
+    let right = rect(&mut s, 160.0, 0.0, 10.0, 20.0);
+    name(&mut s, right, "Badge");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0]})).unwrap());
+    // Unclipped: a clipped Repeater expands to one clip group instead of a group per copy.
+    let params = json!({
+        "ids": [boundary.0, symbol.0, badge.0],
+        "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+    });
+    let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    // Whether each copy shows the symbol, and where.
+    let copies = |s: &Session| -> Vec<(bool, Rect)> {
+        let document = &s.doc().unwrap().doc;
+        let symbols = document.symbol_boxes();
+        let shown = |source: &vectorcraft_doc::Node| matches!(source.kind, NodeKind::SymbolInstance { .. });
+        spec(s, id)
+            .expand(Some(document))
+            .iter()
+            .map(|copy| &copy.children().unwrap()[0])
+            .map(|source| (shown(source), source.geometric_bounds_with(&symbols).unwrap()))
+            .collect()
+    };
+    let placed = copies(&s);
+    assert!(placed.iter().any(|(symbol, _)| *symbol) && placed.iter().any(|(symbol, _)| !symbol), "{placed:?}");
+    s.execute("symbol.options", &json!({"name": "Tile", "newName": "Badge"})).unwrap();
+    assert_eq!(copies(&s), placed);
 }
 
 #[test]
