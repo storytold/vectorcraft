@@ -344,20 +344,44 @@ pub fn document_prefix_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> s
     Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"))
 }
 
+/// The input limit of importer plug-ins, when one lists the extension of `name` and the limit is
+/// below `limit`. A file that only the plug-in can read is not read past it.
+pub fn importer_probe(name: &str, limit: usize, mode: Option<Mode>) -> Option<usize> {
+    (import::MAX_INPUT_BYTES < limit && mode.is_some_and(|mode| super::importer::handles_extension(name, mode))).then_some(import::MAX_INPUT_BYTES)
+}
+
+/// Whether the document that starts with `prefix`, already past its importer's limit, is one that
+/// only the importer can read.
+pub fn past_importer_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> bool {
+    matches!(document_prefix_limit(name, prefix, mode), Ok(Some(max)) if prefix.len() > max)
+}
+
 /// Check a command's inline document before allocating its full decoded size.
 /// Stop at the first complete base64 group that could take it over the limit.
 pub(crate) fn check_document_data(name: &str, data: &str, limit: usize) -> Result<()> {
     check_document_data_for(name, data, limit, None)
 }
 
-pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+/// The start of `data` up to the first complete group that takes it past `limit` bytes, when the
+/// data is that long.
+fn decode_past(data: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     let groups = limit / 3 + 1;
     if data.len() / 4 < groups {
-        return Ok(());
+        return Ok(None);
     }
     let mut symbols = data.bytes().enumerate().filter(|(_, b)| !b.is_ascii_whitespace());
-    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(()) };
-    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode).ok_or_else(|| EngineError::Other("bad base64".into()))?;
+    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(None) };
+    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode);
+    prefix.map(Some).ok_or_else(|| EngineError::Other("bad base64".into()))
+}
+
+pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    if let Some(max) = importer_probe(name, limit, mode)
+        && decode_past(data, max)?.is_some_and(|prefix| past_importer_limit(name, &prefix, mode))
+    {
+        return Err(EngineError::Other(import::too_large().to_string()));
+    }
+    let Some(prefix) = decode_past(data, limit)? else { return Ok(()) };
     if prefix.len() > limit
         && let Some(max) = document_prefix_limit(name, &prefix, mode).map_err(|e| EngineError::Other(e.to_string()))?
         && vectorcraft_format::base64_decoded_len(data) > max as u64
@@ -377,7 +401,13 @@ pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize
 pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    stream.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if let Some(max) = importer_probe(name, limit, mode) {
+        stream.by_ref().take(max as u64 + 1).read_to_end(&mut bytes)?;
+        if past_importer_limit(name, &bytes, mode) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
+        }
+    }
+    stream.by_ref().take((limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         if let Some(max) = document_prefix_limit(name, &bytes, mode)? {
             stream.take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
