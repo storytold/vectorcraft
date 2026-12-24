@@ -29,8 +29,8 @@
 //! distance is read in the units the art is read in. Where the art is read at that fraction and drawn
 //! larger once it is read, a blend that would then make another number of steps is its drawn steps
 //! again ([`DrawnSteps`]): VectorCraft counts Smooth Color's steps from the keys' sizes in points
-//! too, so a small blend can make more steps at its own size. In a symbol's definition, whose art is
-//! checked before the layers are read, such a blend is read as its drawn steps to begin with.
+//! too, so a small blend can make more steps at its own size. A blend in a symbol is read live too: its
+//! drawn steps are kept under the ids its art has in the document, and put back in the same way.
 //!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
@@ -65,7 +65,8 @@ const MAX_STEPS: usize = 1000;
 /// drawn steps.
 pub(crate) const MAX_BLEND_OBJECTS: usize = 5_000;
 
-/// How many objects [`keep_rescaled_steps`] lays out for the symbols of a document.
+/// How many objects one pass over the symbols or layers of a document lays out for the steps blends
+/// make themselves ([`keep_rescaled_steps`], [`DrawnSteps::put_back`]); a blend past it stays live.
 pub(crate) const MAX_RESCALED_OBJECTS: usize = 500_000;
 /// How far (pt) a step laid out here may be from where the file draws it.
 const PLACE_TOLERANCE: f64 = 0.5;
