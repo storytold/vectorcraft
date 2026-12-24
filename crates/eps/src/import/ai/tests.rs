@@ -10663,6 +10663,10 @@ fn a_gradient_under_zig_zag_lies_where_the_drawn_look_places_it() {
     let own_pair = format!("*u\n{line}N\n{}*U\n", shaded(20.0, 40.0, "20 40 m\n60 40 L\n"));
     let ridged_pair = format!("*u\n{}{}*U\n", shaded(20.0, 40.0, ridged), shaded(17.0, 46.0, "20 43 m\n40 37 L\n60 43 L\n"));
     let own = shaded(20.0, 40.0, line);
+    // What the look draws, and the object's own path hidden.
+    let shown = shaded(17.0, 46.0, ridged);
+    let unseen_source = format!("1 Xw\n{own}0 Xw\n");
+    let copied_member = format!("*u\n{}*U\n", hidden(&own));
     for (what, art_, x, length) in [
         ("placed as the object's own", object(&shaded(20.0, 40.0, ridged), &own), 20.0, 40.0),
         ("placed elsewhere", object(&shaded(17.0, 46.0, ridged), &own), 17.0, 46.0),
@@ -10672,6 +10676,16 @@ fn a_gradient_under_zig_zag_lies_where_the_drawn_look_places_it() {
         ("a look with a copy", object(&format!("{}{}", hidden(&shaded(25.0, 30.0, ridged)), shaded(17.0, 46.0, ridged)), &own), 17.0, 46.0),
         ("a look of a copy only", object(&hidden(&shaded(17.0, 46.0, ridged)), &own), 20.0, 40.0),
         ("an empty look", object("", &own), 20.0, 40.0),
+        // Nor is the outline of such a copy, or of a hidden path, compared with the live one: here
+        // each has the object's own.
+        ("a look with a copy of the source", object(&format!("{}{shown}", hidden(&own)), &own), 17.0, 46.0),
+        ("a look of a copy of the source only", object(&hidden(&own), &own), 20.0, 40.0),
+        ("a look with a hidden path of the source", object(&format!("{unseen_source}{shown}"), &own), 17.0, 46.0),
+        ("a compound look with a copied member", object(&format!("*u\n{}{shown}*U\n", hidden(&format!("{line}N\n"))), &own), 17.0, 46.0),
+        // The paint of a compound path is that of its last path that is drawn, not a copy's.
+        ("a compound look with a painted copy last", object(&format!("*u\n{shown}{}*U\n", hidden(&own)), &own), 17.0, 46.0),
+        ("a compound look of a copy only", object(&copied_member, &own), 20.0, 40.0),
+        ("a compound path of a copy beside the look's path", object(&format!("{copied_member}{shown}"), &own), 17.0, 46.0),
     ] {
         let r = read(&art_);
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
@@ -10691,9 +10705,13 @@ fn a_gradient_under_zig_zag_lies_where_the_drawn_look_places_it() {
     let two = format!("{}{}", shaded(17.0, 46.0, ridged), shaded(20.0, 40.0, ridged));
     let solid = format!("{RED}{ridged}F\n");
     let unseen = format!("1 Xw\n{}0 Xw\n{solid}", shaded(17.0, 46.0, ridged));
-    for (what, look) in
-        [("a look in a solid color", solid), ("a look with the gradient on a hidden path", unseen), ("a look with two placements", two)]
-    {
+    // A look of hidden paths only draws nothing, and their outline isn't the live one.
+    for (what, look) in [
+        ("a look in a solid color", solid),
+        ("a look with the gradient on a hidden path", unseen),
+        ("a look with two placements", two),
+        ("a look of a hidden path only", unseen_source),
+    ] {
         let r = read(&object(&look, &own));
         assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
         let a = art(&r.doc);

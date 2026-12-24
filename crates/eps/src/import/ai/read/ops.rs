@@ -1580,9 +1580,13 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
     let as_look = zig_zag && draws_as_shown(look, copies);
+    // A copy on `%_` lines, or a compound path of such copies only.
+    let copied = |n: &Node| {
+        copies.contains(&n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copies.contains(&c.id)))
+    };
     // The objects of the look whose paints count: under Zig Zag, those it draws (as `draws_as_shown`
     // has them, a hidden look with every object in it shown).
-    let drawn = |n: &Node| !zig_zag || (!copies.contains(&n.id) && (n.visible || !look.visible));
+    let drawn = |n: &Node| !zig_zag || (!copied(n) && (n.visible || !look.visible));
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
@@ -1689,8 +1693,10 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     };
     let appearance = Appearance { items, effects: st.effects.clone(), contents_index };
     // Zig Zag's ridges are placed by VectorCraft's own rule: on objects other than type it is kept
-    // only where they draw the outline the drawn look has.
-    if zig_zag && !draws_look_outline(object, &appearance, look) {
+    // only where they draw the outline the drawn look has. A look that draws nothing is still
+    // compared by its hidden objects.
+    let compared = |n: &Node| !copied(n) && (!as_look || drawn(n));
+    if zig_zag && !draws_look_outline(object, &appearance, look, &compared) {
         return None;
     }
     heads_placed(object, look, appearance, paints.space)
@@ -1799,20 +1805,27 @@ const OUTLINE_POINT_LIMIT: f64 = OUTLINE_TOLERANCE - 2.0 * OUTLINE_FLATNESS - OU
 const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 
 /// Does path or compound path `object` with `appearance`'s effects draw every outline of its drawn look
-/// `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other)? `false` for
-/// anything else: a look holding other than paths, outlines too detailed to compare.
-fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
-    fn leaves(n: &Node, out: &mut Vec<craft_geom::PathData>, depth: usize) -> bool {
+/// `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other)? The objects of
+/// the look that aren't `compared` are left out, with all they hold. `false` for anything else: a
+/// look holding other than paths, outlines too detailed to compare.
+fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, compared: &dyn Fn(&Node) -> bool) -> bool {
+    fn leaves(n: &Node, out: &mut Vec<craft_geom::PathData>, compared: &dyn Fn(&Node) -> bool, depth: usize) -> bool {
+        if !compared(n) {
+            return true;
+        }
         match &n.kind {
             NodeKind::Path { path, .. } => {
                 out.push(path.clone());
                 true
             }
             NodeKind::Compound { children, .. } => {
-                out.push(craft_geom::PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()));
+                let members = children.iter().filter(|c| compared(c)).filter_map(|c| c.path_data());
+                out.push(craft_geom::PathData::new(members.flat_map(|p| p.subpaths.iter().cloned()).collect()));
                 true
             }
-            NodeKind::Group { clip: false, .. } if depth < MAX_DEPTH => n.children().into_iter().flatten().all(|c| leaves(c, out, depth + 1)),
+            NodeKind::Group { clip: false, .. } if depth < MAX_DEPTH => {
+                n.children().into_iter().flatten().all(|c| leaves(c, out, compared, depth + 1))
+            }
             _ => false,
         }
     }
@@ -1881,7 +1894,11 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         Some(lines.iter().fold(kurbo::Rect::from_points(first, first), |r, l| r.union_pt(l.p0).union_pt(l.p1)))
     }
     let (mut ours, mut theirs) = (vec![], vec![]);
-    if !matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !leaves(object, &mut ours, 0) || !leaves(look, &mut theirs, 0) {
+    // The object is itself on `%_` lines, as copies in its look are: all of it is compared.
+    if !matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || !leaves(object, &mut ours, &|_| true, 0)
+        || !leaves(look, &mut theirs, compared, 0)
+    {
         return false;
     }
     // The object's outline reshaped as it is drawn: its effects from its own bounds.
@@ -2332,7 +2349,7 @@ mod tests {
         // Whether the object draws `look`, and how many distances the check worked out.
         let check = |look: &Node| {
             let before = OUTLINE_PAIRS.get();
-            let drawn = draws_look_outline(&object, &appearance, look);
+            let drawn = draws_look_outline(&object, &appearance, look, &|_| true);
             (drawn, OUTLINE_PAIRS.get() - before)
         };
         let (drawn, two) = check(&look(2));
@@ -2361,8 +2378,8 @@ mod tests {
             let drawn = PathData::single(SubPath::polyline(&[from, to], false));
             Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, Appearance::default()))])
         };
-        assert!(draws_look_outline(&object, &appearance, &look(Point::new(-50.0, -25.0), Point::new(-30.0, -25.0))));
-        assert!(!draws_look_outline(&object, &appearance, &look(Point::new(-5.0, 0.0), Point::new(15.0, 0.0))));
+        assert!(draws_look_outline(&object, &appearance, &look(Point::new(-50.0, -25.0), Point::new(-30.0, -25.0)), &|_| true));
+        assert!(!draws_look_outline(&object, &appearance, &look(Point::new(-5.0, 0.0), Point::new(15.0, 0.0)), &|_| true));
     }
 
     /// The outline check holds for every point of the outlines, not only the points it checks: a
@@ -2381,8 +2398,8 @@ mod tests {
             Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, Appearance::default()))])
         };
         let ends = [[Point::new(0.0, 0.24), Point::new(0.01, 0.24)], [Point::new(0.24, 0.24), Point::new(0.25, 0.24)]];
-        assert!(!draws_look_outline(&object, &appearance, &look(&ends)));
-        assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]])));
+        assert!(!draws_look_outline(&object, &appearance, &look(&ends), &|_| true));
+        assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]]), &|_| true));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.
