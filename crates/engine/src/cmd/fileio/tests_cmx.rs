@@ -224,7 +224,7 @@ fn one_artboard_is_one_page_and_what_cmx_leaves_out_is_named() {
     s.execute("shape.rectangle", &json!({"x": 10, "y": 60, "width": 10, "height": 10})).unwrap();
     s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
     let png = vectorcraft_format::base64_encode(&tiny_png());
-    s.execute("file.place", &json!({"name": "dot.png", "dataBase64": png, "x": 150, "y": 60})).unwrap();
+    s.execute("file.place", &json!({"name": "dot.png", "dataBase64": png, "at": [150, 60]})).unwrap();
     let w = warnings(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
     assert!(w.iter().any(|w| w.contains("gradients are written as one colour")), "{w:?}");
     assert!(w.iter().any(|w| w == "placed images are left out of CMX files"), "{w:?}");

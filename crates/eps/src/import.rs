@@ -40,6 +40,7 @@ mod ate;
 mod cid;
 mod data;
 mod file_fonts;
+mod font_info;
 mod graphics;
 mod interp;
 mod lex;
