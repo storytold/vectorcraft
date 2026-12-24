@@ -38,6 +38,8 @@ mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
+#[cfg(not(target_arch = "wasm32"))]
+mod type1;
 mod unavailable;
 mod wanted;
 
@@ -89,8 +91,8 @@ pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIE
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use unavailable::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts,
-    for_each_text,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
+    UnavailableFonts, for_each_text,
 };
 pub use wanted::{LookedAt, WantedFont, WantedFonts};
 
@@ -158,7 +160,20 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
+    /// ([`type1`]): those its scan reads when it was made for tests or with
+    /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_dirs: Option<Vec<PathBuf>>,
+    /// The last Type 1 search ([`FontDb::unavailable_fonts`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    type1_cache: Mutex<Option<Type1Search>>,
 }
+
+/// A Type 1 search kept: the catalog's completed scans and the changes of VectorCraft's own font
+/// folders then, and the fonts found.
+#[cfg(not(target_arch = "wasm32"))]
+type Type1Search = ((u64, u64), Arc<Vec<type1::Type1Names>>);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 const OUTLINE_CACHE_MAX: usize = 50_000;
