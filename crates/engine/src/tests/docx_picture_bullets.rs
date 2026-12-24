@@ -164,6 +164,30 @@ fn a_picture_bullet_that_cannot_be_placed_is_the_levels_character() {
     assert_eq!(warnings, [as_characters(DAMAGED)]);
 }
 
+/// The picture of a bullet is the first of its drawing that can be placed. The ones before it that can't
+/// be have no warning, and the ones after it aren't placed.
+#[test]
+fn a_picture_bullet_is_the_first_picture_that_can_be_placed() {
+    let shape =
+        |rel: &str, side: u32, more: &str| format!(r#"<v:shape style="width:{side}pt;height:{side}pt{more}"><v:imagedata r:id="{rel}"/></v:shape>"#);
+    let befores = [
+        shape("rIdBad", 9, ""),
+        shape("rIdNone", 9, ""),
+        shape("rIdOut", 9, ""),
+        shape("rId1", 9, ";visibility:hidden"),
+        [shape("rIdBad", 9, ""), shape("rIdOut", 9, "")].concat(),
+    ];
+    for before in befores {
+        let shapes = [before.clone(), shape("rId1", 6, ""), shape("rId1", 8, "")].concat();
+        let bullets = format!(r#"<w:numPicBullet w:numPicBulletId="0"><w:pict>{shapes}</w:pict></w:numPicBullet>"#);
+        let (t, warnings) = place(&mut session(), &document(&item(0, &words("One")), &bullets, &level(0, "\u{F0B7}", 0, "")));
+        assert_eq!((t.plain_text(), warnings), (format!("{ART}\tOne"), vec![]), "{before}");
+        let art = drawn(&t);
+        assert_eq!(art.len(), 1, "{before}");
+        assert_size(art[0].0, (6.0, 6.0));
+    }
+}
+
 /// A picture bullet follows the rules of the markers placed as text: an empty paragraph has none
 /// outside a table, a cell's has a space after it, and a hidden one isn't placed. The picture of one
 /// that no paragraph shows isn't read, so a damaged one has no warning.

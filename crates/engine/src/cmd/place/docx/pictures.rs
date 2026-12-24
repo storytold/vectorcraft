@@ -24,8 +24,8 @@
 //!   §20.1.4.2.10), which can be a picture too. The theme's fills that are not pictures are left out
 //!   with the shape.
 //! - A locked canvas (`lc:lockedCanvas`, §20.3.2.1) is a group whose pictures are `a:pic`.
-//! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing, at the size
-//!   it has there ([`Drawings::bullet`]).
+//! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing that can be
+//!   placed, at the size it has there ([`Drawings::bullet`]).
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
 //!   a text box or a picture that can be read is the one placed, and a form with something hidden, or
 //!   shown in a way that isn't placed, is not replaced by another. When its only pictures fill
@@ -1435,8 +1435,9 @@ mod tests {
     }
 
     /// Picture bullets count apart from the pictures in the text, one for each character they replace,
-    /// and the ones past the limit are characters, whose picture isn't read. Only the first picture of
-    /// a bullet's drawing is kept, once however many paragraphs have it.
+    /// and the ones past the limit are characters, whose picture isn't read. Nothing is read of a
+    /// bullet's drawing after its first picture that can be placed, which is read once however many
+    /// paragraphs have it.
     #[test]
     fn picture_bullets_have_a_limit_of_their_own() {
         let [image, other] = [[9, 9, 9], [7, 7, 7]].map(|color| png(4, 4, color));
