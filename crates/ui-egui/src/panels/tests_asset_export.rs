@@ -2304,7 +2304,10 @@ fn closing_waits_for_the_question_of_a_background_3d_export() {
             assert!(matches!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold), "{case}");
         } else {
             let pending = if by == "client" { REPLACE_FILES } else { "saving" };
-            assert_eq!(app.run(how, json!({})).unwrap(), json!({"pending": pending}), "{case}");
+            // Asking again gives the same reply: the question has no answer yet, or the files are not written.
+            for _ in 0..2 {
+                assert_eq!(app.run(how, json!({})).unwrap(), json!({"pending": pending}), "{case}");
+            }
         }
         app.ui.answering_control = false;
         if by == "prompt" {

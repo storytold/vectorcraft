@@ -374,8 +374,8 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
     dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
-    app.saves.replace_asks.push(doc);
-    app.saves.replace_unanswered += 1;
+    app.saves.replace_unanswered.push(doc);
+    app.saves.replace_asked = true;
 }
 
 /// Ask whether to edit type whose story is drawn in fonts that aren't available, which the Type

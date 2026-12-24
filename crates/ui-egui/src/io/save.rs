@@ -254,10 +254,11 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
-    /// The document (its uid) of each time that question has been asked.
-    pub(crate) replace_asks: Vec<u64>,
-    /// How many of those questions are open or wait for the dialogs before them.
-    pub(crate) replace_unanswered: usize,
+    /// The documents (by uid) those questions are about, in the order asked, while they are open or
+    /// wait for the dialogs before them.
+    pub(crate) replace_unanswered: Vec<u64>,
+    /// One was asked since the frame last read their answers, so it may not have opened yet.
+    pub(crate) replace_asked: bool,
     /// What that OK lets it lose of the file the document was read from.
     replace_losing_ok: LosingOk,
     /// The original snapshot for the export command a confirmation runs again.
@@ -296,8 +297,8 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
-            replace_asks: Vec::new(),
-            replace_unanswered: 0,
+            replace_unanswered: Vec::new(),
+            replace_asked: false,
             replace_losing_ok: LosingOk::default(),
             export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]

@@ -456,13 +456,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
         (host.take::<ReplaceFilesPrompt>(), host.shows_modal())
     });
+    let new = std::mem::take(&mut app.saves.replace_asked);
     let unanswered = &mut app.saves.replace_unanswered;
-    // The frame has opened a question that waited, unless a modal dialog is open: with none, a question left without
-    // an answer went with a window's replaced graphics context.
+    // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
+    // without an answer went with a window's replaced graphics context.
     if files.is_some() {
-        *unanswered = unanswered.saturating_sub(1);
-    } else if !shows_modal {
-        *unanswered = 0;
+        unanswered.drain(..1.min(unanswered.len()));
+    } else if !shows_modal && !new {
+        unanswered.clear();
     }
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
