@@ -1428,8 +1428,10 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         if image && (doc.is_none() || DrawnImages::stays(c)) {
             continue;
         }
-        if image && !DrawnImages::has_room(crate::reshape::image_art_nodes(c)) {
-            crate::reshape::note_inline_art_left(|| true);
+        if image {
+            if let Some(art) = replaced(c, &|| drawn_image(doc, c, masks)) {
+                *c = Arc::new(art);
+            }
             continue;
         }
         if masks
@@ -1454,16 +1456,44 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             }
         });
         match art {
-            Some(a) => {
-                if image {
-                    DrawnImages::take(a.count_with_masks() as u64);
-                }
-                *c = Arc::new(a);
-            }
+            Some(a) => *c = Arc::new(a),
             None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
             None => {}
         }
     }
+}
+
+/// The art of image `n` with its own geometry effects applied ([`crate::reshape::own_effects_art`]),
+/// its linked opacity mask drawn as those of other members are ([`has_undrawn_mask`]). `None`, for an
+/// image that stays as it is with its effects and those in its mask, when that art, its mask included,
+/// would pass the total of [`DrawnImages`]: checked before it is made
+/// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
+/// those in its mask can make more objects. Art that is made counts toward the total even when it does
+/// not fit, so the images after it do not make more. With `masks` off, its mask stays as it is.
+fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+    let fits = |nodes: u64| {
+        let fits = DrawnImages::has_room(nodes);
+        if !fits {
+            crate::reshape::note_inline_art_left(|| true);
+        }
+        fits
+    };
+    if !fits(crate::reshape::image_art_nodes(n)) {
+        return None;
+    }
+    let mut source = std::borrow::Cow::Borrowed(n);
+    if masks
+        && has_undrawn_mask(n)
+        && let Some(mask) = source.to_mut().extras_if_any().and_then(|x| x.mask.as_mut())
+        && let Some(art) = drawn_mask(doc, &mask.art)
+    {
+        mask.art = Arc::new(art);
+    }
+    let art = crate::reshape::own_effects_art(doc, &source)?;
+    let nodes = art.count_with_masks() as u64;
+    let fits = fits(nodes);
+    DrawnImages::take(nodes);
+    fits.then_some(art)
 }
 
 /// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, before the effects of

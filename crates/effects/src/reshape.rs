@@ -3346,7 +3346,7 @@ fn apply_row_effects(doc: Option<&Document>, art: &mut Node) {
 
 /// At least how many objects [`own_effects_art`] makes of image `n`, before the limits on copies: its
 /// frame, the image or the pieces a Warp effect cuts it into, and a path for each fill or stroke that
-/// paints a shape, for each copy that its own Transform effects make.
+/// paints a shape, for each copy that its own Transform effects make, and the art of its opacity mask.
 pub(crate) fn image_art_nodes(n: &Node) -> u64 {
     let mut pieces = 1;
     let mut copies = 1u64;
@@ -3359,7 +3359,8 @@ pub(crate) fn image_art_nodes(n: &Node) -> u64 {
         }
     }
     let rows = n.appearance.items.iter().filter(|i| shapes_image(i)).count() as u64;
-    copies.saturating_mul(pieces + rows + 2)
+    let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
+    copies.saturating_mul(pieces + rows + 2).saturating_add(mask)
 }
 
 /// Is `n` the art of an image with its own geometry effects applied, which [`own_effects_art`] marks?
