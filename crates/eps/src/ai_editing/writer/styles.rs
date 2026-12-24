@@ -470,13 +470,14 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint or a shifted
-    /// profile that cannot be expressed in path coordinates.
+    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint, a shifted
+    /// profile that cannot be expressed in path coordinates, or any profile in version 14 data, which
+    /// is older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -984,10 +985,9 @@ impl Writer<'_> {
 
     /// The story of type `t` of object `id`, added to the text document for the type to be written
     /// with an art style: type that isn't in a thread, which the text document holds
-    /// ([`texts::holds_type`]) with all its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out
-    /// (an underline, a painted frame) show in the drawn look, which the reader replaces with the
-    /// type. Each pattern of its characters needs an art style ([`Self::link_type_paints`]). Dynamic
-    /// Text is written as the sizes its layout draws the type at.
+    /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::link_type_paints`]) and all
+    /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame)
+    /// show in the drawn look, which the reader replaces with the type. Dynamic Text is written as the sizes its layout draws the type at.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
         if self.doc.text_threads.iter().any(|th| th.contains(&id)) {
             return None;
@@ -1125,7 +1125,7 @@ impl Writer<'_> {
             self.warn(super::DYNAMIC_TEXT);
         }
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art);
+        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, !self.v14);
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
