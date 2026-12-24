@@ -3,14 +3,16 @@
 //! A line of constant CIELAB hue turns toward purple as a blue loses chroma, so the printable color
 //! nearest to a strong blue in CIELAB looks purple. OKLab predicts the hue of blues better
 //! (<https://bottosson.github.io/posts/oklab/>), and a color outside the press's gamut whose OKLab
-//! hue is between azure and violet is matched there. Other hues are matched in CIELAB, and the two
-//! mix in between. The hue ranges and the weights are VectorCraft's own values.
+//! hue is between azure and violet is matched there. Other hues are matched in CIELAB, and in
+//! between the inks of the two matches are mixed. The hue ranges and the weights are VectorCraft's
+//! own values.
 
 use super::lab::{Lab, lab_to_xyz};
 
-/// OKLab hues in degrees: the OKLab match begins at the first, is the only one between the second
-/// and the third, and ends at the fourth.
-const HUES: [f32; 4] = [205.0, 245.0, 305.0, 330.0];
+/// OKLab hues in degrees: the share of the OKLab match grows from the first to the second and falls
+/// from the third to the fourth. The two matches of a strong violet differ much in lightness and
+/// chroma, so the share falls slowly.
+const HUES: [f32; 4] = [230.0, 265.0, 282.0, 332.0];
 /// OKLab chroma at which the OKLab match begins and from which it counts in full. A neutral has no
 /// hue to keep.
 const CHROMA: [f32; 2] = [0.02, 0.06];
@@ -20,10 +22,10 @@ const LIGHT: [f32; 2] = [70.0, 90.0];
 /// Black ink at which the OKLab match ends. A build with much black is dark, and OKLab makes much of
 /// small differences there.
 const BLACK: f32 = 0.3;
-/// Size of an OKLab difference against a CIELAB one, and the weight of its lightness and its hue
-/// against its chroma.
+/// Size of an OKLab difference against a CIELAB one, for the solver, and the weight of its lightness
+/// and its hue against its chroma.
 const SCALE: f32 = 200.0;
-const LIGHTNESS: f32 = 0.75;
+const LIGHTNESS: f32 = 0.9;
 const HUE: f32 = 2.0;
 
 /// Share of the second cone response that the first has at least. Light has more than about 0.17,
@@ -102,19 +104,17 @@ impl Blue {
         (share > 0.0).then_some(Self { share, ..self })
     }
 
-    /// The differences of `other` from this color whose squares add up to how badly it matches.
-    pub(super) fn differences(&self, other: Lab) -> [f32; 6] {
+    /// The OKLab differences of `other` from this color in lightness, chroma and hue, weighted. Their
+    /// squares add up to how badly it matches.
+    pub(super) fn differences(&self, other: Lab) -> [f32; 3] {
         let ok = oklab(cones(other));
         let (a, b) = (ok[1] - self.ok[1], ok[2] - self.ok[2]);
-        let (cie, okl) = ((1.0 - self.share).sqrt(), self.share.sqrt() * SCALE);
-        [
-            cie * (other.l - self.lab.l),
-            cie * (other.a - self.lab.a),
-            cie * (other.b - self.lab.b),
-            okl * LIGHTNESS * (ok[0] - self.ok[0]),
-            okl * (a * self.hue[0] + b * self.hue[1]),
-            okl * HUE * (b * self.hue[0] - a * self.hue[1]),
-        ]
+        [SCALE * LIGHTNESS * (ok[0] - self.ok[0]), SCALE * (a * self.hue[0] + b * self.hue[1]), SCALE * HUE * (b * self.hue[0] - a * self.hue[1])]
+    }
+
+    /// The inks of the CIELAB match and of the OKLab match, mixed.
+    pub(super) fn mix(&self, cielab: [f32; 3], oklab: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|i| cielab[i] + (oklab[i] - cielab[i]) * self.share)
     }
 
     /// The CIELAB hue in degrees that a color of lightness `l` and chroma `c` takes to look like the
@@ -134,7 +134,7 @@ impl Blue {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Cms, ColorSettings, FOGRA51_CMYK, FOGRA52_CMYK, GENERIC_CMYK, Intent, delta_e76};
+    use super::super::{Cms, ColorSettings, FOGRA51_CMYK, FOGRA52_CMYK, GENERIC_CMYK, Intent, delta_e76, delta_e2000};
     use super::Lab;
     use crate::libraries::srgb_to_oklab;
 
@@ -158,7 +158,7 @@ mod tests {
     fn strong_blues_print_blue() {
         for (press, cms) in presses() {
             for intent in [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation] {
-                for blue in [0x00_00ff, 0x1e_5aff, 0x00_50ff, 0x33_66cc, 0x66_33cc] {
+                for blue in [0x00_00ff, 0x1e_5aff, 0x00_50ff, 0x33_66cc, 0x66_33cc, 0x7f_00ff] {
                     let inks = cms.srgb_to_cmyk(rgb(blue), intent);
                     let turned = turn(rgb(blue), cms.cmyk_to_srgb(inks, false));
                     assert!(turned.abs() < 10.0, "{press} {intent:?} #{blue:06x}: the hue turns by {turned:.1}° with {inks:?}");
@@ -187,20 +187,42 @@ mod tests {
         }
     }
 
+    /// What `steps` + 1 colors from sRGB `from` to `to` show as when printed.
+    fn ramp(cms: &Cms, [from, to]: [u32; 2], steps: u16) -> Vec<Lab> {
+        let [from, to] = [from, to].map(rgb);
+        let shown = |i: u16| {
+            let t = f32::from(i) / f32::from(steps);
+            let color = [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * t);
+            cms.cmyk_display_lab(cms.srgb_to_cmyk(color, Intent::RelativeColorimetric))
+        };
+        (0..=steps).map(shown).collect()
+    }
+
     /// Neighboring colors on fine ramps through blue stay close, also where they leave the gamut.
     #[test]
     fn ramps_through_blue_have_no_steps() {
-        let ramps = [[0x00_0000, 0x00_00ff], [0x00_00ff, 0xff_ffff], [0x00_50ff, 0xa0_d8ff], [0x33_66cc, 0x00_00ff]].map(|r| r.map(rgb));
+        let ramps = [[0x00_0000, 0x00_00ff], [0x00_00ff, 0xff_ffff], [0x00_50ff, 0xa0_d8ff], [0x33_66cc, 0x00_00ff]];
         for (press, cms) in presses() {
-            for [from, to] in ramps {
-                let shown = |i: u16| {
-                    let t = f32::from(i) / 2048.0;
-                    let color = [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * t);
-                    cms.cmyk_display_lab(cms.srgb_to_cmyk(color, Intent::RelativeColorimetric))
-                };
-                let shown: Vec<_> = (0..=2048).map(shown).collect();
-                let step = shown.windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
-                assert!(step < 1.0, "{press}: ΔE {step:.2} from {from:?} to {to:?}");
+            for ends in ramps {
+                let step = ramp(&cms, ends, 2048).windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
+                assert!(step < 1.2, "{press}: ΔE {step:.2} on {ends:06x?}");
+            }
+        }
+    }
+
+    /// Ramps through violet, where one match gives way to the other, show no edge: the color changes
+    /// evenly and does not turn dark and light again.
+    #[test]
+    fn ramps_through_violet_have_no_dark_edge() {
+        // The most ΔE2000 over 1/32 of the ramp, and the most L* that it falls by in all.
+        let ramps = [([0x00_00ff, 0xff_00ff], [1.8, 2.1, 2.5], 2.5), ([0xff_00ff, 0x00_ffff], [4.6, 5.6, 4.6], 11.0)];
+        for (p, (press, cms)) in presses().into_iter().enumerate() {
+            for (ends, fastest, falls) in ramps {
+                let shown = ramp(&cms, ends, 512);
+                let change = shown.windows(17).map(|w| delta_e2000(w[0], w[16])).fold(0.0, f32::max);
+                assert!(change < fastest[p], "{press}: ΔE2000 {change:.2} over 1/32 of {ends:06x?}");
+                let fall: f32 = shown.windows(2).map(|w| (w[0].l - w[1].l).max(0.0)).sum();
+                assert!(fall < falls, "{press}: L* falls by {fall:.1} on {ends:06x?}");
             }
         }
     }

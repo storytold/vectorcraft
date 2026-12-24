@@ -462,7 +462,8 @@ impl GenericCmyk {
         if error > IN_GAMUT * IN_GAMUT
             && let Some(blue) = blue.and_then(|blue| blue.with_black(k))
         {
-            cmy = Self::least_squares(|[c, m, y]| blue.differences(self.to_lab_rel([c, m, y, k])), cmy, 1e-3).0;
+            let oklab = Self::least_squares(|[c, m, y]| blue.differences(self.to_lab_rel([c, m, y, k])), cmy, 1e-4).0;
+            cmy = blue.mix(cmy, oklab);
         }
         let sum = cmy.iter().sum::<f32>() + k;
         if sum > self.params.tac {
