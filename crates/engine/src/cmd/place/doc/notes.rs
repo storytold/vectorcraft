@@ -13,8 +13,9 @@
 //!   mark of any other note is part of the text in both places; a mark that is a symbol
 //!   (`sprmCSymbol`) is left out, as symbols are anywhere.
 //! - Footnotes are numbered 1, 2, 3 and endnotes i, ii, iii through the whole document, counting
-//!   the ones that are placed. Starting numbers, restarts at pages or sections and other number
-//!   formats (section properties) are not read. This numbering is VectorCraft's own.
+//!   the ones that are placed. An endnote past 3,999 has its number in digits, as numbered lists
+//!   have ([`NumberStyle::format`]). Starting numbers, restarts at pages or sections and other
+//!   number formats (section properties) are not read. This numbering is VectorCraft's own.
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -98,7 +99,8 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// Adds the text of the footnotes and then of the endnotes to `text`, whose first `main` characters
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
-/// characters of `text` and the notes together may be [`text::MAX_TEXT`].
+/// characters of `text` and the notes together may be [`text::MAX_TEXT`], which is checked before the
+/// notes' text is read.
 pub(super) fn append(
     text: &mut Vec<Char>,
     main: usize,
@@ -155,7 +157,9 @@ struct Listed {
 /// a document of the main text `main`, whose notes of this kind are `len` characters long. None
 /// when the lists are damaged.
 fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
-    let n = entries(refs, INDEX)?;
+    // Each note has a character of its own in the main text and in the story, so more notes than
+    // either has characters are damaged, and nothing is kept for them.
+    let n = entries(refs, INDEX).filter(|n| *n <= main.len().min(len as usize))?;
     // A CP for each note, the one the last note ends at, and one that is ignored.
     if txt.len() != CP * (n + 2) {
         return None;
@@ -192,4 +196,19 @@ pub(super) fn places(text: &[Char], cps: &[u32]) -> Option<Vec<usize>> {
         cp = cp.saturating_add(ch.0.len_utf16() as u32);
     }
     (out.len() == cps.len()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endnotes_past_3999_are_numbered_in_digits_at_the_reference_and_in_the_note() {
+        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, number: None };
+        let endnotes = Notes { list: vec![note(4), note(9)], next: 0, count: 3998 };
+        let mut notes = [Notes::default(), endnotes];
+        let marks = [refer(&mut notes, 4), refer(&mut notes, 9)];
+        assert_eq!(marks, [Some("mmmcmxcix".to_string()), Some("4000".to_string())]);
+        assert_eq!([notes[1].number(0), notes[1].number(1)], [Some("mmmcmxcix"), Some("4000")]);
+    }
 }

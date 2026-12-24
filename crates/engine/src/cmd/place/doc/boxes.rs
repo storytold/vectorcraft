@@ -107,32 +107,40 @@ pub(super) fn append(
     cmd: &str,
 ) -> Result<Option<Vec<Start>>> {
     let Some(boxes) = listed(owner, table, pieces, fib, cmd) else { return Ok(None) };
+    if boxes.is_empty() {
+        return Ok(Some(vec![]));
+    }
     let used: u64 = text.iter().map(|c| c.0.len_utf16() as u64).sum();
     let total = boxes.iter().fold(used, |n, b| n + u64::from(b.cps.end - b.cps.start));
     if total > text::MAX_TEXT as u64 {
         return Err(too_long(cmd));
     }
-    let anchors = anchors(owner, places, table, fib, cmd);
-    let mut read = Vec::with_capacity(boxes.len());
-    for b in &boxes {
-        let Ok(chars) = main_text(wd, &clipped(pieces, &b.cps), b.cps.end - b.cps.start, cmd) else { return Ok(None) };
-        // A shape that the list doesn't name has no anchor; one it names with none has one that can't
-        // be read, and so does every shape without a list.
-        let (anchor, unread) = match &anchors {
-            Some(anchors) => match anchors.binary_search_by_key(&b.shape, |a| a.0).ok().and_then(|i| anchors.get(i)) {
-                Some((_, Anchor::At(at))) => (*at, false),
-                Some((_, Anchor::LeftOut)) => continue,
-                Some((_, Anchor::Unread)) => (NO_ANCHOR, true),
-                None => (NO_ANCHOR, false),
-            },
-            None => (NO_ANCHOR, true),
+    let anchors = anchors(owner, places, &boxes, table, fib, cmd);
+    let mut ordered = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        // A shape that the list doesn't name has no anchor. Without a list, every shape has one that
+        // can't be read.
+        let anchor = match &anchors {
+            Some(anchors) => anchors.binary_search_by_key(&b.shape, |a| a.0).ok().and_then(|i| anchors.get(i)?.1),
+            None => Some(Anchor::Unread),
         };
-        read.push((anchor, unread, chars));
+        let at = if let Some(Anchor::At(at)) = anchor { at } else { NO_ANCHOR };
+        ordered.push((at, anchor, b.cps));
     }
-    read.sort_by_key(|(anchor, ..)| *anchor);
-    let mut out = Vec::with_capacity(read.len());
-    for (anchor, unread_anchor, chars) in read {
-        out.push(Start { at: text.len(), anchor, shown: anchor == NO_ANCHOR, unread_anchor });
+    ordered.sort_by_key(|(at, ..)| *at);
+    // One text box is decoded at a time, so the text is the only copy of them all.
+    let before = text.len();
+    let mut out = Vec::with_capacity(ordered.len());
+    for (at, anchor, cps) in ordered {
+        let Ok(chars) = main_text(wd, &clipped(pieces, &cps), cps.end - cps.start, cmd) else {
+            text.truncate(before);
+            return Ok(None);
+        };
+        // One in a header or footer that is not placed is read only to find damage.
+        if anchor == Some(Anchor::LeftOut) {
+            continue;
+        }
+        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, unread_anchor: anchor == Some(Anchor::Unread) });
         text.extend(chars);
     }
     Ok(Some(out))
@@ -171,28 +179,38 @@ fn listed(owner: Owner, table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) ->
     Some(out)
 }
 
-/// The shapes the PlcfSpa of `owner` lists, as each one's identifier (`Spa.lid`) and its anchor
-/// among `places`, ordered by shape. An entry whose character position holds no anchor gives its
-/// shape [`Anchor::Unread`]. None when the PlcfSpa has a wrong size, or is missing or empty though
-/// the text has anchors.
-fn anchors(owner: Owner, places: &[(u32, Option<usize>)], table: &[u8], fib: &Fib, cmd: &str) -> Option<Vec<(u32, Anchor)>> {
+/// The shapes of `boxes`, ordered by their identifiers: each one's anchor among `places`, or None
+/// when the PlcfSpa of `owner` doesn't name the shape (`Spa.lid`). An entry whose character position
+/// holds no anchor gives its shape [`Anchor::Unread`]. None when the PlcfSpa has a wrong size, or is
+/// missing or empty though the text has anchors.
+fn anchors(
+    owner: Owner,
+    places: &[(u32, Option<usize>)],
+    boxes: &[TextBox],
+    table: &[u8],
+    fib: &Fib,
+    cmd: &str,
+) -> Option<Vec<(u32, Option<Anchor>)>> {
     let plc = match fib.part(table, PLCS.get(owner as usize)?.0, cmd).ok()? {
-        Some(plc) if plc.len() > CP => plc,
+        // Any size but the one of a list with no entries, a single CP.
+        Some(plc) if plc.len() != CP => plc,
         // No list, or one with no entries.
         _ if places.is_empty() => return Some(vec![]),
         _ => return None,
     };
     let n = entries(plc, SPA)?;
-    let anchor = |i: usize| {
-        let cp = u32_at(plc, CP * i)?;
-        let place = places.binary_search_by_key(&cp, |p| p.0).ok().and_then(|place| places.get(place));
-        let anchor = place.map_or(Anchor::Unread, |p| p.1.map_or(Anchor::LeftOut, Anchor::At));
-        Some((u32_at(plc, CP * (n + 1) + SPA * i)?, anchor))
-    };
-    let mut out = (0..n).map(anchor).collect::<Option<Vec<(u32, Anchor)>>>()?;
+    // Only the shapes of text boxes are kept, however many the list names.
+    let mut out: Vec<(u32, Option<Anchor>)> = boxes.iter().map(|b| (b.shape, None)).collect();
     out.sort_unstable();
-    // A shape listed twice has the least of its anchors.
-    out.dedup_by_key(|a| a.0);
+    out.dedup();
+    for i in 0..n {
+        let (cp, shape) = (u32_at(plc, CP * i)?, u32_at(plc, CP * (n + 1) + SPA * i)?);
+        let Some((_, first)) = out.binary_search_by_key(&shape, |a| a.0).ok().and_then(|at| out.get_mut(at)) else { continue };
+        let place = places.binary_search_by_key(&cp, |p| p.0).ok().and_then(|at| places.get(at));
+        let anchor = place.map_or(Anchor::Unread, |p| p.1.map_or(Anchor::LeftOut, Anchor::At));
+        // A shape listed twice has the least of its anchors.
+        *first = Some(first.map_or(anchor, |other| other.min(anchor)));
+    }
     Some(out)
 }
 
