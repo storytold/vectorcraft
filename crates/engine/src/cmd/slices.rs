@@ -163,7 +163,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Slices",
             [],
             None,
-            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects → {ids}",
+            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and an object slice inside another one's object moves once, with that object → {ids}",
             has_doc,
             move_slices
         ),
@@ -717,8 +717,10 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     if v == craft_geom::Vec2::ZERO {
         return Ok(json!({ "ids": ids_json(&targets) }));
     }
+    // An object slice inside another object slice's object moves with that object.
+    let moved = super::edit::outermost(&s.doc()?.doc, targets.clone());
     s.edit("Move Slice", |d, _| {
-        for id in &targets {
+        for id in &moved {
             match d.slice_mut(*id) {
                 Some(sl) if slice_rect_ok(sl.rect + v) => sl.rect = sl.rect + v,
                 Some(_) => return Err(bad(C, "the slice would leave the canvas")),

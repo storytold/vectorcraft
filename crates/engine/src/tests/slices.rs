@@ -622,6 +622,38 @@ fn a_slice_left_where_it_was_records_no_undo_step() {
     assert_eq!(undo(&s), n + 1, "a real move is a step");
 }
 
+/// Object slices inside one another (a path, its group and the group around that) each move by the
+/// offset once, whatever the order of the ids and however often one is listed, given or selected.
+#[test]
+fn object_slices_inside_one_another_move_once() {
+    let mut s = session();
+    let group = |s: &mut Session, ids: [u64; 2]| {
+        run(s, "select.set", json!({"ids": ids}));
+        run(s, "object.group", json!({}))["id"].as_u64().unwrap()
+    };
+    let [a, b, c] = [10.0, 40.0, 70.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+    let inner = group(&mut s, [a, b]);
+    let outer = group(&mut s, [inner, c]);
+    let user = user_slice(&mut s, [10.0, 100.0, 50.0, 50.0]);
+    for id in [a, inner, outer] {
+        run(&mut s, "object.slice.make", json!({"ids": [id]}));
+    }
+    let lefts = |s: &Session, ids: &[u64]| ids.iter().map(|id| s.doc().unwrap().doc.slice_bounds(NodeId(*id)).unwrap().x0).collect::<Vec<_>>();
+    let all = [a, inner, outer, user];
+    assert_eq!(lefts(&s, &all), [10.0; 4]);
+    for ids in [vec![outer, inner, a, user], vec![a, user, inner, outer], vec![a, outer, a, user, outer, inner]] {
+        let moved = run(&mut s, "object.slice.move", json!({"slices": ids, "dx": 10, "dy": 0}));
+        assert_eq!(moved["ids"].as_array().unwrap().len(), 4, "{ids:?}");
+        assert_eq!(lefts(&s, &all), [20.0; 4], "{ids:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(lefts(&s, &all), [10.0; 4], "{ids:?} undone");
+    }
+    // With the outer group left out, the path and its group still move once.
+    run(&mut s, "object.slice.select", json!({"slices": [a, inner]}));
+    run(&mut s, "object.slice.move", json!({"dx": 10, "dy": 0}));
+    assert_eq!(lefts(&s, &[a, inner, user]), [20.0, 20.0, 10.0], "the selected slices");
+}
+
 #[test]
 fn invalid_slice_toggle_flags_do_not_change_state_or_selection() {
     for (command, params) in [
