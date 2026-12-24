@@ -857,7 +857,9 @@ pub(crate) struct ObjectCrops<'a> {
 }
 
 impl<'a> ObjectCrops<'a> {
-    /// `drawn` is `doc` without its template sublayers ([`Document::without_template_sublayers`]).
+    /// `doc` is the document with the symbols that appearances read apart
+    /// ([`Document::with_read_symbols_apart`]), and `drawn` is `doc` without its template sublayers
+    /// ([`Document::without_template_sublayers`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
@@ -887,7 +889,8 @@ impl<'a> ObjectCrops<'a> {
 
 /// The layers of [`isolated`] and their crop according to `measure`, which is given each layer and
 /// `ids`. A template layer that holds one of `ids` shows it, so the crop empties template sublayers
-/// once the objects are in their layers.
+/// once the objects are in their layers. An instance whose art an appearance reads is measured by the
+/// copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]).
 fn isolated_art(
     doc: &Document,
     ids: &[NodeId],
@@ -895,9 +898,10 @@ fn isolated_art(
 ) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let mut drawn = layers.clone();
+    let apart = doc.with_read_symbols_apart();
+    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
     Document::empty_template_sublayers(&mut drawn);
-    let filtered = doc.without_template_sublayers();
+    let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| measure(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     (layers, bounds)

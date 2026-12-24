@@ -2989,7 +2989,7 @@ fn symbol_art_effects_are_written_where_they_draw() {
     });
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
     let page = page_of(&d, &opts(&d));
-    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).filter_map(|l| l.split_whitespace().next()?.parse().ok()).collect();
+    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).map(|l| l.split_whitespace().next().unwrap().parse().unwrap()).collect();
     assert!(!starts.is_empty() && starts.iter().all(|x| (110.0..=120.0).contains(x)), "{starts:?}\n{page}");
 }
 
