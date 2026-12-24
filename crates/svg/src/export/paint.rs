@@ -325,12 +325,15 @@ impl Writer<'_> {
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
+        // The tile is its own picture: no knockout mask is around its art.
+        let saved_levels = std::mem::take(&mut self.knockout_levels);
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
             for a in &def.art {
                 self.node(a);
             }
         }
+        self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         self.masks = masks;
         self.filter_context = enclosing_filter;
