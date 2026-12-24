@@ -23,6 +23,131 @@ fn program(doc: &Document) -> String {
     String::from_utf8(export_ai_editing(doc, &opts()).unwrap().program).unwrap().replace("\r\n", "\n")
 }
 
+/// `doc` written carrying its assigned profile: the program as [`program`] gives it, the profile's
+/// bytes when it holds one (checked against the size it states), and what was left out. An image's
+/// samples are raw bytes, which the text doesn't keep.
+fn with_profile(doc: &Document) -> (String, Option<Vec<u8>>, Vec<String>) {
+    let out = export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+    let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+    let bytes = text.split_once("%_/Binary : /ASCII85Decode ,\n").map(|(_, rest)| {
+        let (encoded, rest) = rest.split_once("%_; (AI12 Document Profile Data) ,\n").unwrap();
+        assert!(encoded.ends_with("~>\n") && !encoded.lines().any(|line| line.starts_with("%_")), "a `%_` line is content");
+        let encoded: String = encoded.lines().map(|line| line.strip_prefix('%').unwrap()).collect();
+        let bytes = crate::ps::ascii85_decode(&encoded).unwrap();
+        assert!(rest.starts_with(&format!("%_{} /Int (AI12 Document Profile Size) ,\n", bytes.len())), "{:?}", rest.lines().next());
+        bytes
+    });
+    assert_eq!(bytes.is_some(), text.contains("(AI12 Document Profile Size)"));
+    assert_eq!(bytes.is_some(), text.contains("%_1 /Int (kAIParametersEmbedProfileKey) ,\n"));
+    (text, bytes, out.warnings)
+}
+
+/// The profile assigned to the document for its color mode is written byte for byte, and the art as
+/// it is without it.
+#[test]
+fn assigned_icc_is_embedded_without_changing_art() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, GENERIC_CMYK};
+    use vectorcraft_doc::ColorMode;
+
+    let mut doc = sample();
+    doc.color_profiles.rgb = Some(DISPLAY_P3.into());
+    doc.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    for (mode, name, which) in [(ColorMode::Rgb, DISPLAY_P3, 1), (ColorMode::Cmyk, GENERIC_CMYK, 2)] {
+        doc.color_mode = mode;
+        let (text, bytes, _) = with_profile(&doc);
+        assert_eq!(bytes.as_deref(), Some(&*cms::icc_bytes(name).unwrap()), "{name}");
+        assert!(text.contains(&format!("%_{which} /Int (kAIParametersWhichProfileKey) ,\n")), "{name}");
+        let without = program(&doc);
+        assert!(!without.contains("AI12 Document Profile") && !without.contains("ProfileKey)"), "{name}");
+        assert_eq!(text.split("%%EndSetup").nth(1), without.split("%%EndSetup").nth(1), "{name}");
+    }
+    doc.color_profiles.cmyk = None;
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None, "the profile of the other color mode isn't the document's");
+    assert!(!warnings.iter().any(|w| w.contains("color profile")), "{warnings:?}");
+    doc.color_profiles.cmyk = Some("Missing ICC probe".into());
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None);
+    assert!(warnings.iter().any(|w| w.contains("Missing ICC probe") && w.contains("left out of the editing data")), "{warnings:?}");
+    assert!(!export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w.contains("Missing ICC probe")), "not asked for");
+}
+
+/// A loaded profile replaced under the same name by one of another color space is left out with a
+/// warning, and so is a gray profile.
+#[test]
+fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
+    use vectorcraft_color::cms::{self, GENERIC_CMYK, GRAY, ProfileKind, SRGB};
+    use vectorcraft_doc::ColorMode;
+
+    for (mode, original, replacement, kind) in
+        [(ColorMode::Rgb, SRGB, GENERIC_CMYK, ProfileKind::Cmyk), (ColorMode::Cmyk, GENERIC_CMYK, SRGB, ProfileKind::Rgb)]
+    {
+        let name = format!("AI editing ICC replacement probe {mode:?}");
+        let original_bytes = cms::icc_bytes(original).unwrap();
+        cms::register_icc(&original_bytes, Some(name.clone())).unwrap();
+        let mut doc = sample();
+        doc.color_mode = mode;
+        match mode {
+            ColorMode::Rgb => doc.color_profiles.rgb = Some(name.clone()),
+            ColorMode::Cmyk => doc.color_profiles.cmyk = Some(name.clone()),
+        }
+        let (before, bytes, _) = with_profile(&doc);
+        assert_eq!(bytes.as_deref(), Some(&*original_bytes));
+        let replacement_bytes = cms::icc_bytes(replacement).unwrap();
+        assert_eq!(cms::register_icc(&replacement_bytes, Some(name.clone())).unwrap().kind, kind);
+        let (after, bytes, warnings) = with_profile(&doc);
+        cms::unregister_icc(&name);
+        assert_eq!(bytes, None, "{name}");
+        assert!(warnings.iter().any(|w| w.contains(&name) && w.contains("color space")), "{warnings:?}");
+        assert_eq!(before.split("%%EndSetup").nth(1), after.split("%%EndSetup").nth(1), "{name}");
+    }
+    let mut doc = sample();
+    doc.color_profiles.cmyk = Some(GRAY.into());
+    doc.color_mode = ColorMode::Cmyk;
+    let (_, bytes, warnings) = with_profile(&doc);
+    assert_eq!(bytes, None);
+    assert!(warnings.iter().any(|w| w.contains(GRAY) && w.contains("color space")), "{warnings:?}");
+}
+
+/// An image's RGB samples are written as they are: in another space than the assigned profile's
+/// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
+/// samples and data without a profile aren't.
+#[test]
+fn rgb_images_beside_another_rgb_profile_are_warned_about() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
+
+    let tagged = |name: &str| {
+        let pixels = [200u8, 60, 40].repeat(6);
+        let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
+        let img = img.with_icc(Some(cms::icc_bytes(name).unwrap().to_vec()));
+        let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
+    };
+    let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
+    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("keep their own numbers"));
+    for (png, profile, want) in [
+        (rgb_png(), DISPLAY_P3, true),
+        (rgb_png(), SRGB, false),
+        (tagged(DISPLAY_P3), DISPLAY_P3, false),
+        (tagged(SRGB), SRGB, false),
+        (tagged(WIDE_GAMUT_RGB), SRGB, true),
+        (tagged(WIDE_GAMUT_RGB), DISPLAY_P3, true),
+        (gray, DISPLAY_P3, false),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let im = image_node(&mut doc, ImageBlob::png(png), (3, 2), Affine::scale(10.0), None);
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        doc.color_profiles.rgb = Some(profile.into());
+        cms::with_active(cms::for_document(Some(profile), None), || {
+            let (_, bytes, warnings) = with_profile(&doc);
+            assert!(bytes.is_some());
+            assert_eq!(warned(&warnings), want, "{profile}: {warnings:?}");
+            assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
+        });
+    }
+}
+
 /// `doc` written, then read back from the private data alone.
 fn read_back(doc: &Document) -> Document {
     let (p, _) = private_data(doc, &opts()).unwrap();
@@ -19101,7 +19226,7 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
@@ -19163,6 +19288,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
         ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
+        ("Blend Stroke Edges", Box::new(with_spec(|s| s.stroke_edges = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
