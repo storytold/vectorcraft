@@ -94,6 +94,7 @@ fn symbol_instance_tint_comes_before_a_color_adjustment_when_expanded() {
     assert!(!matches!(node(&s, id).kind, NodeKind::SymbolInstance { .. }));
     let after = render(&s);
     let (b, a) = (before.pixel(100, 100), after.pixel(100, 100));
+    // test-lint: allow all-unguarded a pixel is a `[u8; 4]`, never empty
     assert!(b.iter().zip(a.iter()).all(|(x, y)| x.abs_diff(*y) <= 8), "expanding changed the color from {b:?} to {a:?}");
     assert!(differing(&before, &after, 8) < 200, "expanding changed {} pixels", differing(&before, &after, 8));
 }

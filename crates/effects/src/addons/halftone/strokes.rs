@@ -790,6 +790,7 @@ impl Walk<'_> {
             return;
         }
         let mut object = n.clone();
+        crate::pin_transforms(&mut object);
         for item in &mut object.appearance.items {
             item.effects_mut().retain(|e| crate::is_geometry_only(&e.id));
         }
@@ -802,6 +803,7 @@ impl Walk<'_> {
             return;
         }
         let mut row = n.clone();
+        crate::pin_transforms(&mut row);
         row.appearance.effects.retain(|e| crate::is_geometry_only(&e.id));
         row.appearance.items = vec![item.clone()];
         row.appearance.contents_index = None;

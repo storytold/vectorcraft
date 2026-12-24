@@ -231,6 +231,7 @@ mod tests {
         }
         let slot0: Vec<u32> = got.iter().copied().filter(|k| *k < 10).collect();
         assert_eq!(slot0.last(), Some(&3), "the newest job of a slot is the last done: {got:?}");
+        // test-lint: allow all-unguarded a newer job may replace a queued one of its slot, so only the last is sure to come back
         assert!(slot0.windows(2).all(|p| p[0] < p[1]), "{got:?}");
         assert!(got.contains(&10));
         drop(w);

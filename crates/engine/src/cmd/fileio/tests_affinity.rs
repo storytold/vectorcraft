@@ -197,6 +197,7 @@ fn a_previewless_file_fails_without_replacing_the_active_document() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
+    // test-lint: allow no-assertion a fuzz test: a damaged file may load or fail, but must not panic
     #[test]
     fn bounded_mutations_do_not_panic(edits in prop::collection::vec((0usize..300, any::<u8>()), 0..16)) {
         let mut b = file(&png());

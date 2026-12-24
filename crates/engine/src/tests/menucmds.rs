@@ -234,6 +234,7 @@ fn lock_and_hide_all_artwork_above_take_what_overlaps_a_selected_object_below_in
         sel(&mut s, &[a, c, m, i]);
         let steps = undo_len(&s);
         assert_eq!(s.execute(cmd, &json!({})).unwrap(), json!({"count": 6}), "{cmd}");
+        // test-lint: allow all-unguarded `taken` is an array of six ids
         assert!(taken.iter().all(|id| done(&s, *id)), "{cmd}");
         assert!(!kept.iter().any(|id| done(&s, *id)), "{cmd}");
         assert_eq!((undo_len(&s), selected(&s)), (steps + 1, vec![a, c, m, i]), "{cmd}");
@@ -262,6 +263,8 @@ fn tiles_under_squares() -> (Session, Vec<NodeId>, Vec<NodeId>) {
 #[test]
 fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_take_few_tree_walks() {
     let (mut s, tiles, squares) = tiles_under_squares();
+    assert_eq!(tiles.len(), 1000);
+    assert_eq!(squares.len(), 50_000);
     sel(&mut s, &tiles);
     let before = s.doc().unwrap().doc.clone();
     let (mut s, r) = run_soon(s, "object.lock.above", json!({}));
@@ -1682,6 +1685,7 @@ fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
     // Resampled in 16 bits a channel: within a level of the 8-bit resampling.
     let want = image::imageops::resize(&cut, 15, 10, image::imageops::FilterType::Lanczos3);
     assert_eq!(out.dimensions(), want.dimensions());
+    // test-lint: allow all-unguarded the dimensions asserted above give 15 by 10 pixels
     assert!(out.as_raw().iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
 

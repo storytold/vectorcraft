@@ -1036,6 +1036,7 @@ fn update_links_reads_files_again_inside_symbols_patterns_and_masks() {
     });
     assert!(clipped, "{:?}", s.doc().unwrap().doc.symbols[0].art);
     s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(images(&s).len(), 4, "{:?}", images(&s));
     assert!(images(&s).iter().all(|(_, _, _, size)| *size == (20, 10)), "{:?}", images(&s));
 }
 
@@ -2274,6 +2275,7 @@ fn without_a_file_system_the_saved_preview_shows() {
     let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
     std::fs::remove_file(&pic).unwrap();
     let doc = vectorcraft_format::load(&saved).unwrap();
+    assert_eq!(doc.images.len(), 1);
     assert!(doc.images.values().all(|b| b.is_proxy()));
     assert!(near(centre_colour(&doc), RED), "the preview renders");
     let r = s.execute("document.open", &json!({"name": "poster.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();

@@ -1093,7 +1093,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     // Keep the omitted rows in the library lookup so a recognized silent brush can still be removed.
     let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref).chain(std::iter::once(&area))) else { return Ok(None) };
     if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-        Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
+        let base = Arc::make_mut(base);
+        // Its raster effects go to the replacement below; its Transform effects stay in their places.
+        effects::pin_transforms(base);
+        base.appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
     }
     // The effects left by evaluation act on the composite, so they follow the whole replacement.
     group.appearance.effects = evaluated.appearance.effects.clone();
