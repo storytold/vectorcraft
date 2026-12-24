@@ -17422,6 +17422,22 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
     }
 }
 
+/// The reader takes no axis stroke from a see-through group, so a graph whose painted axis lines are in one
+/// is written as its art, which keeps the group's opacity.
+#[test]
+fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art() {
+    use crate::ai_graph::sample;
+    let doc = sample::faded_axes();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    assert!(!program(&doc).contains("%_Gs"));
+    let read = read_back(&doc);
+    assert!(sample::graphs(&read).is_empty());
+    let mut faded = 0;
+    read.walk(|n| faded += usize::from(n.opacity == 0.5 && matches!(n.kind, NodeKind::Group { .. })));
+    assert_eq!(faded, 1, "the group of the axis lines");
+}
+
 /// A graph with art left out for the object limit is written as the art there is room for, without
 /// records or tags, with the warning; with room for all of it, it is written with its records.
 #[test]

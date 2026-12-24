@@ -1157,10 +1157,10 @@ impl<'a> Reader<'a> {
     /// the design's frame: the art's one object, or a group of its objects. Art drawn around another
     /// frame gets the tile as an unpainted rectangle behind it. `None` past the object limits.
     fn design_from(&mut self, art: &[Arc<Node>], tile: Rect) -> Option<Node> {
-        // The group and the rectangle are two more.
-        let objects = art.iter().map(|n| n.count_with_masks()).fold(2, usize::saturating_add);
-        (objects <= GraphDesign::MAX_NODES && self.nodes.saturating_add(objects) <= MAX_NODES).then_some(())?;
-        self.nodes += objects;
+        let objects = art.iter().map(|n| n.count_with_masks()).fold(0, usize::saturating_add);
+        // A group around several objects is one more.
+        let whole_art = objects.saturating_add(usize::from(art.len() != 1));
+        self.design_room(whole_art)?;
         let mut members: Vec<Arc<Node>> = art
             .iter()
             .map(|n| {
@@ -1176,10 +1176,22 @@ impl<'a> Reader<'a> {
         let id = self.doc.alloc_id();
         let design = whole(members.clone(), id);
         if framed_by(&design, tile) {
+            self.nodes += whole_art;
             return Some(design);
         }
+        // The rectangle is one more, in a group with the art.
+        let with_tile = objects.saturating_add(2);
+        self.design_room(with_tile)?;
+        self.nodes += with_tile;
         members.insert(0, Arc::new(Node::path(self.doc.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::default())));
         Some(whole(members, id)).filter(|design| framed_by(design, tile))
+    }
+
+    /// `None` when `objects` are more than a graph design may have, or the file with them.
+    fn design_room(&mut self, objects: usize) -> Option<()> {
+        let room = self.nodes.saturating_add(objects) <= MAX_NODES;
+        self.design_past_limit |= !room;
+        (room && objects <= GraphDesign::MAX_NODES).then_some(())
     }
 }
 

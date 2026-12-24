@@ -1059,7 +1059,7 @@ impl<'a> Writer<'a> {
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, true)?;
         records.paint_axes(|p| {
             let body = std::mem::take(&mut self.body);
             self.color(p, true);
@@ -1074,7 +1074,7 @@ impl<'a> Writer<'a> {
 
     /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,
     /// each with its name, and the objects they count as: the reader counts the objects of a definition,
-    /// and those of the design it makes of them, which has two more. `None` on a large canvas, when a
+    /// and those of the design it makes of them, up to two more. `None` on a large canvas, when a
     /// pattern of the document has the name of one, when they and the document's patterns are more than the
     /// reader reads, or when a design can't be defined.
     fn design_texts(&mut self, names: &[String]) -> Option<(Vec<(String, String)>, usize)> {

@@ -15966,6 +15966,39 @@ fn a_designs_opacity_mask_art_counts_towards_the_limits() {
     assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{:?}", s.warnings);
 }
 
+/// A design may have 2,000 objects: those of the pattern's art, with a group around several and a
+/// rectangle behind art that isn't framed by the tile, each counted only when the design has it.
+#[test]
+fn a_design_of_the_most_objects_opens_live_and_one_more_does_not() {
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let framed = format!("{}f\n", rect_path(0.0, 0.0, 20.0, 20.0));
+    let inside = format!("{}f\n", rect_path(2.0, 2.0, 18.0, 18.0));
+    let masked = |n: usize| {
+        let mask_art: String = format!("1 g\n{}", framed.repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+        format!("{framed}%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    // Each kind of art, and how many squares of it make a design of 2,000 objects.
+    type Art<'a> = &'a dyn Fn(usize) -> String;
+    let cases: [(&str, usize, Art); 3] = [
+        ("one square, the tile's size, with a mask that holds a group of squares", 1_998, &masked),
+        ("squares the tile's size", 1_999, &|n| framed.repeat(n)),
+        ("squares inside the tile", 1_998, &|n| inside.repeat(n)),
+    ];
+    for (what, most, art) in cases {
+        let open = |n: usize| {
+            let setup = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{}E\n%AI3_EndPattern\n", art(n));
+            pattern_read7(&setup, &layer7("Graph", &graph))
+        };
+        let s = open(most);
+        assert!(!s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{what}: {:?}", s.warnings);
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.art.count_with_masks()).collect::<Vec<_>>(), [2_000], "{what}");
+        assert_eq!(live_graphs(&s.doc).0.len(), 1, "{what}");
+        let s = open(most + 1);
+        assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{what}: {:?}", s.warnings);
+        assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len()), (0, 0), "{what}");
+    }
+}
+
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.
 fn mask_stream7(body: &str) -> String {
     format!(

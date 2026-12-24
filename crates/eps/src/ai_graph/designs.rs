@@ -133,7 +133,7 @@ impl<'a> DesignArt<'a> {
             1 => 1,
             n => n + 1 + usize::from(!framed_by(&Node::group(art.id, members), tile)),
         };
-        Some(Self { tile, layers, objects })
+        (objects <= GraphDesign::MAX_NODES).then_some(Self { tile, layers, objects })
     }
 
     /// How many objects the design the reader makes of a definition of it has.
@@ -153,8 +153,7 @@ fn flatten<'a>(n: &'a Node, layers: &mut Vec<Layer<'a>>) -> Option<()> {
             let (fill, stroke) = if *guide { (None, None) } else { plain_layers(n)? };
             stroke.is_none_or(ai_ops::plain_stroke).then_some(())?;
             layers.push(Layer { path, rule: *rule, fill, stroke, guide: *guide });
-            // The group of the design's objects and its frame are two more.
-            (layers.len() + 2 <= GraphDesign::MAX_NODES).then_some(())
+            (layers.len() <= GraphDesign::MAX_NODES).then_some(())
         }
         _ => None,
     }

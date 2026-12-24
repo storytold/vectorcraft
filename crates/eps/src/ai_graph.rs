@@ -128,8 +128,9 @@ pub(crate) const END: &str = "%_GS";
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
 /// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
 /// them back as the same graph. They take the graph's copies of its designs from what the file's graphs
-/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]).
-pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option<Records> {
+/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `editing`: they go
+/// in the editing data, which keeps the art's opacity.
+pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: bool) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -177,9 +178,11 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option
         None => None,
         Some(rows) => {
             let (paint, width) = kept_axis_line(rows)?;
-            // The version 7 form has no opacity: a drop shadow's lines read back solid.
-            let drawn = axis_stroke(n, r, &|c| c.extras().series_index.is_some(), &|c| c.visible)?;
-            (g.kind != GraphKind::Pie && drawn == (paint.clone(), width)).then_some(())?;
+            // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
+            // current form keeps it, and the reader takes no stroke from a see-through group or line.
+            let kept = (paint.clone(), width);
+            let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(n, r, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
+            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (!editing || drawn(&as_drawn))).then_some(())?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
@@ -601,7 +604,7 @@ pub(crate) fn default_strokes(series: usize, lines: &[Option<(Paint, f64)>], mar
 }
 
 /// Whether path `p`'s strokes have butt caps, miter joins and no dashes, as the lines a graph draws.
-pub(crate) fn default_line_style(p: &Node) -> bool {
+fn default_line_style(p: &Node) -> bool {
     p.appearance.items.iter().all(|item| match item {
         AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
             s.cap == LineCap::Butt && s.join == LineJoin::Miter && s.dash.as_ref().is_none_or(|d| !d.is_dashed())
@@ -1176,6 +1179,15 @@ pub(crate) mod sample {
                     Node::path(doc.alloc_id(), mark, Appearance::basic(Paint::solid(Color::rgb(0.0, 0.5, 1.0)), Paint::None, 0.0))
                 }),
             ),
+            (
+                "a design of the most objects, a group of paths the first of which is its frame",
+                designed(GraphKind::Column, &both(ColumnType::Vertical, 10.0), &|doc| {
+                    let mark = || shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0));
+                    let marks =
+                        (1..GraphDesign::MAX_NODES).map(|_| path(doc, mark(), Paint::solid(Color::rgb(0.0, 0.5, 1.0)), Paint::None)).collect();
+                    Node::group(doc.alloc_id(), marks)
+                }),
+            ),
         ]
     }
 
@@ -1389,6 +1401,21 @@ pub(crate) mod sample {
     /// The stroke [`kept_customizations`] paints axis lines with: magenta, 2 pt wide.
     fn painted_axes() -> LabelRows {
         super::axis_rows(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.25)), 2.0)
+    }
+
+    /// A graph with painted axis lines in a half opaque group: a file that keeps opacity can't hold it as a
+    /// graph, and a file without opacity can.
+    pub(crate) fn faded_axes() -> Document {
+        let mut doc = Document::new(400.0, 300.0);
+        let mut g = spec(GraphKind::Column);
+        g.label_styles.axis_rows = Some(painted_axes());
+        let mut n = graph(&mut doc, g);
+        let axes = n.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index.is_none()).unwrap();
+        assert_eq!(axes.children().map(Vec::len), Some(2), "the group of the two axis lines");
+        Arc::make_mut(axes).opacity = 0.5;
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc
     }
 
     /// Graphs whose series differ in type or axis, or whose axis lines are painted, and whose records read
@@ -1611,7 +1638,7 @@ mod tests {
 
     /// The records of a graph of a document without graph designs.
     fn records(n: &Node, to_art: Affine) -> Option<Records> {
-        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)))
+        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), false)
     }
 
     /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
@@ -1635,7 +1662,7 @@ mod tests {
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc)).unwrap_or_else(|| panic!("{case}: records"));
+            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), false).unwrap_or_else(|| panic!("{case}: records"));
             assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
         }
     }

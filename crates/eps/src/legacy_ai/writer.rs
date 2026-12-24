@@ -137,6 +137,8 @@ pub(super) struct Writer<'a> {
     in_graph: bool,
     /// The document's graph designs, and the definitions of those graphs use, by name.
     designs: crate::ai_graph::Designs<'a>,
+    /// Whether graphs drawn with graph designs keep their records; off, they are written as their art.
+    pub(super) designs_live: bool,
     pub(super) design_definitions: std::collections::BTreeMap<String, String>,
     /// The names of [`Self::gradients`].
     gradient_names: Numbered,
@@ -179,6 +181,7 @@ impl<'a> Writer<'a> {
             whole_images: std::collections::HashMap::new(),
             in_graph: false,
             designs: crate::ai_graph::Designs::new(doc),
+            designs_live: true,
             design_definitions: std::collections::BTreeMap::new(),
             gradient_names: Numbered::default(),
             spot_written: Numbered::default(),
@@ -493,7 +496,7 @@ impl<'a> Writer<'a> {
     /// The records of graph `n`, with the definitions of the graph designs it uses made
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, false)?;
         records.paint_axes(|p| {
             let body = std::mem::take(&mut self.body);
             self.color(p, true);
@@ -511,8 +514,10 @@ impl<'a> Writer<'a> {
     }
 
     /// The definitions of the graph designs `names` that have none yet, each with its name; `None` when
-    /// one can't be made or would be past the count the reader reads.
+    /// one can't be made or would be past the count the reader reads, or designs are off
+    /// ([`Self::designs_live`]).
     fn design_texts(&mut self, names: &[String]) -> Option<Vec<(String, String)>> {
+        (names.is_empty() || self.designs_live).then_some(())?;
         let mut made = vec![];
         for name in names {
             if self.design_definitions.contains_key(name) {

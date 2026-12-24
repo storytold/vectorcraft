@@ -3533,6 +3533,46 @@ fn a_graph_design_past_the_readers_pattern_count_is_written_as_art() {
     }
 }
 
+/// The format has no opacity: painted axis lines in a see-through group read back solid, so the graph keeps
+/// its records, with the warning about transparency.
+#[test]
+fn a_graph_with_painted_axis_lines_in_a_see_through_group_opens_live() {
+    use crate::ai_graph::sample;
+    let doc = sample::faded_axes();
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == TRANSPARENCY), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
+    let graphs = sample::graphs(&crate::import(&out.bytes).unwrap().document);
+    assert_eq!(graphs.len(), 1);
+    assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
+}
+
+/// The reader counts a graph design's definition towards the objects it reads. With room for all of them
+/// the graph is written with its records; with one fewer it is written as all of its art, with the
+/// warning and without the definition.
+#[test]
+fn a_graph_design_past_the_readers_object_limit_is_written_as_art() {
+    let (_, doc) = crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    let o = LegacyAiOptions::default();
+    let all = export_legacy_ai(&doc, &o).unwrap();
+    let read = crate::import::objects_read(&all.bytes).unwrap();
+    for (max, live) in [(read, true), (read - 1, false)] {
+        let out = export_within(&doc, &o, max).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes).into_owned();
+        assert_eq!(!out.warnings.iter().any(|w| w == GRAPHS), live, "{max}: {:?}", out.warnings);
+        assert_eq!((text.contains("%_Gs"), text.contains("%AI3_BeginPattern")), (live, live), "{max}");
+        assert!(crate::import::objects_read(&out.bytes).unwrap() <= max, "{max}");
+        let opened = crate::import(&out.bytes).unwrap();
+        assert_eq!(crate::ai_graph::sample::graphs(&opened.document).len(), usize::from(live), "{max}");
+        let paths = |d: &Document| {
+            let mut count = 0;
+            d.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            count
+        };
+        assert_eq!(paths(&opened.document), paths(&doc), "{max}: the graph's art is kept");
+    }
+}
+
 /// A graph written as its art, because a string of its design's definition would be too long, takes none
 /// of the copies a file's graphs may draw: a graph after it is still written live.
 #[test]

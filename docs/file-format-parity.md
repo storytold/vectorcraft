@@ -423,7 +423,11 @@ private editing data. VectorCraft:
   the series shows it. A design with other art, such as type, gradients, compound paths or transparency, or with a
   name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
   canvas or beside a pattern of the same name. The reader reads 4,096 pattern definitions (VectorCraft's own limit), so
-  a graph whose designs and the document's patterns, used or not, come to more is written as art too. A legend swatch the graph
+  a graph whose designs and the document's patterns, used or not, come to more is written as art too. (A legacy `.ai`
+  defines no patterns, so only the designs count there.) A design may have 2,000 objects and a file 4,000,000, with
+  the objects of the definitions among them (VectorCraft's own limits). In the current format a graph whose designs would take the file past
+  that is written as its art; in a legacy `.ai` every graph with a design is then. In the current format a graph that keeps
+  a stroke for axis lines drawn in a see-through group is written as its art too. A legend swatch the graph
   tools draw has the stroke of its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its

@@ -376,6 +376,14 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether the legacy program `data` reads whole ([`read_program`]) with at most `max_objects` objects,
+/// the graph designs it makes among them.
+pub(crate) fn designs_read_within(data: &[u8], max_objects: usize) -> bool {
+    let mut r = Reader::boxed(data, NameEncoding::default());
+    r.legacy_ai = true;
+    r.run().is_ok() && r.nodes <= max_objects && !r.design_past_limit
+}
+
 /// How many objects [`read`] counts against [`MAX_NODES`] in the editing data `data`.
 #[cfg(test)]
 pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
@@ -867,6 +875,8 @@ struct Reader<'a> {
     /// The design art made of those a graph has named, with how many objects it holds; `None` for a
     /// pattern that makes none.
     built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
+    /// Whether a graph's design was not made because the file's objects would be past [`MAX_NODES`].
+    design_past_limit: bool,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
     /// the document, and how many objects its art holds, the art of its opacity masks included.
     graph_designs: HashMap<String, (String, usize)>,
@@ -1122,6 +1132,7 @@ impl<'a> Reader<'a> {
             v7_patterns: HashSet::new(),
             design_art: HashMap::new(),
             built_designs: HashMap::new(),
+            design_past_limit: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),
             painted_patterns: HashSet::new(),
