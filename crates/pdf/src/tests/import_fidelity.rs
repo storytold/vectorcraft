@@ -284,13 +284,28 @@ fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
     let square = "0 0 0 0 k 40 40 20 20 re f";
     let icc = group(&format!("[/ICCBased {} 0 R]", g + 1), square);
     let filled = group("/DeviceCMYK", &format!("0 0 0 1 k 0 0 100 100 re f {square}"));
-    for (group, backdrop, gray) in [(&icc, "/BC [0 0 0 1]", false), (&icc, "/BC [0 0 0 0.6]", true), (&filled, "", false)] {
-        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity {backdrop} /G {g} 0 R >> >> >>");
-        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &profile]));
+    let covered = group(&format!("[/ICCBased {} 0 R]", g + 1), &format!("0 0 0 0.3 k 0 0 100 100 re f {square}"));
+    // The fills of the mask's art, and whether the document takes the profile: a gray backdrop
+    // counts under a fill that hides it too.
+    for (group, backdrop, fills, tagged) in [
+        (&icc, "/S /Luminosity /BC [0 0 0 1]", 1, false),
+        (&icc, "/S /Luminosity /BC [0 0 0 0]", 1, false),
+        (&icc, "/S /Luminosity /BC [0 0 0 0.6]", 2, true),
+        (&covered, "/S /Luminosity /BC [0 0 0 0.6]", 2, true),
+        (&icc, "/S /Alpha /BC [0 0 0 0.6]", 1, false),
+        (&filled, "/S /Luminosity", 1, false),
+    ] {
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask {backdrop} /G {g} 0 R >> >> >>");
+        let file = one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &profile]);
+        let d = open(&file);
         let (_, m) = the_mask(&d);
-        assert!(gray || m.clip, "{backdrop}");
-        assert_eq!(d.color_profiles.cmyk.is_some(), gray, "{backdrop}: the gray shows through its profile");
-        assert_eq!(mask_fills(&m.art).len(), if gray { 2 } else { 1 }, "{backdrop}");
+        assert!(fills > 1 || m.clip != backdrop.ends_with("[0 0 0 0]"), "{backdrop}");
+        let imported = d.color_profiles.cmyk;
+        assert_eq!(imported.is_some(), tagged, "{backdrop}: the gray shows through its profile");
+        let (mut other, mut notes) = (Document::new(1.0, 1.0), vec![]);
+        open_pdf(&file, None).unwrap().adopt_cmyk_profile(&mut other, &mut notes);
+        assert_eq!(other.color_profiles.cmyk, imported, "{backdrop}: {notes:?}");
+        assert_eq!(mask_fills(&m.art).len(), fills, "{backdrop}");
     }
 }
 

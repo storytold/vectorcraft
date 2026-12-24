@@ -8,11 +8,14 @@
 
 use std::sync::Arc;
 
+use craft::pdf::interpret::{MaskType, SoftMask};
 use kurbo::{Rect, Shape};
 use vectorcraft_color::blend::MASK_LUM;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::node::whiten;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, OpacityMask};
+
+use crate::import_color::backdrop_color;
 
 /// What a soft mask does to what it masks.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,10 +62,19 @@ fn cover(n: &Node, page: Rect) -> Option<(Color, f32)> {
     Some((*color, opacity))
 }
 
-/// Does the backdrop color `backdrop` show as a gray behind the luminosity mask art `art`?
-/// It doesn't behind art that hides all of it: an opaque fill over the whole `area` the mask shows in.
-pub(crate) fn gray_backdrop(art: &[Arc<Node>], backdrop: &Color, area: Rect) -> bool {
-    let hides = |n: &Node| {
+/// The backdrop color of `m` when it is a gray one, which mask art has no option for: only a
+/// luminosity mask has a backdrop. An import and [`crate::import_profile::paints_in_icc_cmyk`]
+/// both count its ink by this, also when the mask's art hides it, as they count a paint that other
+/// art covers.
+pub(crate) fn gray_backdrop(m: &SoftMask<'_>) -> Option<Color> {
+    let color = backdrop_color(&m.background_color());
+    (m.mask_type() == MaskType::Luminosity && is_gray(&color)).then_some(color)
+}
+
+/// Does mask art `art` hide the backdrop: with an opaque fill over the whole `area` the mask shows
+/// in?
+pub(crate) fn hides_backdrop(art: &[Arc<Node>], area: Rect) -> bool {
+    art.iter().any(|n| {
         covering(n, area).is_some_and(|(paint, opacity)| {
             opacity >= 0.999
                 && match paint {
@@ -71,8 +83,7 @@ pub(crate) fn gray_backdrop(art: &[Arc<Node>], backdrop: &Color, area: Rect) -> 
                     _ => false,
                 }
         })
-    };
-    is_gray(backdrop) && !art.iter().any(|n| hides(n))
+    })
 }
 
 /// An opaque white rectangle covering `page`, filled only.

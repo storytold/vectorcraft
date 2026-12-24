@@ -13,8 +13,8 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, is_rectangle, luminance, mask_spec,
-    shading_gradient,
+    Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop, is_rectangle, luminance,
+    mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::in_reading_order;
@@ -1171,11 +1171,11 @@ impl<'p> Builder<'p> {
         self.white_images = saved;
         let spec = match art {
             Some(mut art) => {
-                let color = crate::import_color::backdrop_color(&m.background_color());
-                let backdrop = luminance(&color);
-                if m.mask_type() == MaskType::Luminosity && gray_backdrop(&art, &color, self.seen) {
-                    // Its ink shows through its profile, as the ink of the mask's art does.
-                    self.colors.icc_cmyk |= crate::import_color::paints_icc_cmyk(&m.background_color());
+                let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
+                let gray = gray_backdrop(m);
+                // Its ink counts as painted, as in the check that adopts the profile alone.
+                self.colors.icc_cmyk |= gray.is_some() && crate::import_color::paints_icc_cmyk(&m.background_color());
+                if let Some(color) = gray.filter(|_| !hides_backdrop(&art, self.seen)) {
                     // Blending in the mask's art doesn't reach its backdrop.
                     if Node::children_blend(&art, &mut |n| n.blends_through()) {
                         let mut g = Node::group(self.id(), art);
