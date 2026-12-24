@@ -1118,7 +1118,7 @@ impl Reader {
                 warnings.push(format!("the RTF file's {warning}"));
             }
         }
-        Ok((Story { runs, paras }, warnings))
+        Ok((Story { runs, paras, right_markers: vec![] }, warnings))
     }
 }
 

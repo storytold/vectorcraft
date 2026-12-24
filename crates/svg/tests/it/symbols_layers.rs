@@ -90,6 +90,29 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     }
 }
 
+/// A pattern stays on the page when an instance enlarges the art it paints, and so does the distance
+/// of a contour gradient in its tile.
+#[test]
+fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
+    let mut d = symbol_doc(0.0, &[]);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
+    let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
+    let mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf });
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![Arc::new(mark)]) });
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(art) });
+    instance(&mut d, "Filled", Affine::scale(2.0));
+    let svg = export(&d, &ExportOptions::default());
+    for image in [render_artboard(&d), resvg_render(&svg, 200, 120)] {
+        assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
+        assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
+    }
+}
+
 #[test]
 fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
     let mut d = Document::new(120.0, 120.0);
@@ -709,10 +732,10 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// objects, as on the canvas: of two instances whose art placed through the guides could hold
 /// about 9,009,000 objects each (a gradient square in all nine cells, each copy with a disabled
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
-/// second is left out. With a small mask both are written. One such instance over a square in a
-/// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. The
-/// same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// second is left out. With a small mask both are written. One such instance at half opacity over a
+/// square in a knockout group is written twice, as itself and in the group's knockout mask, which
+/// copies it with the count it was written with: after another such instance, it is left out of
+/// both. The same goes for an instance after one in an opacity mask, which the knockout mask uses again
 /// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
@@ -742,7 +765,9 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         let l = d.layers[0].id;
         if layout == "knockout" {
             let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
-            let top = panel(&mut d, 60.0);
+            let mut top = panel(&mut d, 60.0);
+            // At full opacity it would be drawn over the square without a mask.
+            top.opacity = 0.5;
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
