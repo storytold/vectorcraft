@@ -3015,17 +3015,29 @@ fn an_instance_with_a_mask_in_the_symbol_of_one_in_perspective_takes_part_with_i
 
 /// An instance in perspective whose own linked opacity mask holds an image keeps its effect after that
 /// of the group or repeat around it: the square beside it is halved, and the 100 pt square on the plane
-/// is halved with that plane and then offset by 10 pt, which is 20 pt before it is halved.
+/// is halved with that plane and then offset by 10 pt, which is 20 pt before it is halved. The keys of a
+/// blend do the same. The step between them has no mask, so it is offset by 10 pt first.
 #[test]
 fn an_instance_in_perspective_with_a_mask_of_its_own_takes_part_with_its_effect_last() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
     let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
-    let masked = on_plane(masked_by(with_effect(instance_of(7, "s"), offset_10()), image_node(4), true));
-    let members = Node::group(NodeId(10), vec![Arc::new(square_at_100()), Arc::new(masked)]);
-    for (around, n) in [("group", members.clone()), ("repeat", one_cell(members))] {
+    // The projection depends on x alone, so an instance further down is as wide.
+    let masked = |id: u64, y: f64| {
+        let instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::translate((0.0, y)) });
+        Arc::new(on_plane(masked_by(with_effect(instance, offset_10()), image_node(4), true)))
+    };
+    let members = Node::group(NodeId(10), vec![Arc::new(square_at_100()), masked(7, 0.0)]);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(NodeId(11), NodeKind::Blend { children: vec![masked(7, 0.0), masked(8, 400.0)], spec });
+    let last = (220.0 / 1.22 - 80.0 / 1.08) / 2.0;
+    let first = (210.0 / 1.21 - 90.0 / 1.09) / 2.0;
+    for (around, n, want) in
+        [("group", members.clone(), vec![50.0, last]), ("repeat", one_cell(members), vec![50.0, last]), ("blend", blend, vec![last, first, last])]
+    {
         let widths: Vec<f64> = leaf_boxes(&doc, &with_effect(n, scaled(50.0))).iter().map(|b| b.width()).collect();
-        let [square, offset] = widths[..] else { panic!("{around}: two shapes, not {widths:?}") };
-        for (what, got, want) in [("square", square, 50.0), ("offset", offset, (220.0 / 1.22 - 80.0 / 1.08) / 2.0)] {
-            assert!((got - want).abs() < 1e-3, "{around}, {what}: {got}, not {want}");
+        assert_eq!(widths.len(), want.len(), "{around}: {widths:?}");
+        for (i, (got, want)) in widths.iter().zip(want).enumerate() {
+            assert!((got - want).abs() < 1e-3, "{around}, shape {i}: {got}, not {want}");
         }
     }
 }
