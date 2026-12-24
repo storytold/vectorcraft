@@ -600,7 +600,7 @@ impl TypeTool {
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
         let around = edit::ParagraphEdit::of(&after, a, b);
-        let plain = styled.is_none();
+        let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;

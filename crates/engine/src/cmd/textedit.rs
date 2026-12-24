@@ -344,7 +344,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
             }
             t.set_paragraph_styles(styles);
         }
-        around.follow(t, caret, styled.is_none(), &type_styles);
+        // No runs bring no look of their own.
+        around.follow(t, caret, styled.as_ref().is_none_or(Vec::is_empty), &type_styles);
         if let Some(ruby) = ruby {
             t.ruby = ruby;
             t.normalize_ruby();

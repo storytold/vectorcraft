@@ -142,9 +142,14 @@ impl TypeStyles {
         let def = |name: &str| self.paras.iter().find(|s| s.name == name).map(|s| &s.char_attrs);
         let mut attrs = def(NORMAL_PARA).cloned().unwrap_or_default();
         if let Some(own) = para.filter(|n| *n != NORMAL_PARA).and_then(def) {
-            // Another font keeps none of the first one's versions or Variable Font settings.
-            if FONT.iter().any(|k| own.get(*k).is_some_and(|v| attrs.get(*k) != Some(v))) {
-                attrs.retain(|k, _| !FONT_SETTINGS.contains(&k.as_str()));
+            // Another font keeps none of the first one's versions or Variable Font settings. The
+            // first one is `[Normal Character Style]`'s where `[Normal Paragraph Style]` names none.
+            if FONT.iter().any(|k| own.contains_key(*k)) && FONT_SETTINGS.iter().any(|k| attrs.contains_key(*k)) {
+                let under = self.normal();
+                let mut under = FONT.into_iter().zip([under.font_family, under.font_style]);
+                if under.any(|(k, u)| own.get(k).is_some_and(|v| *attrs.get(k).unwrap_or(&json!(u)) != *v)) {
+                    attrs.retain(|k, _| !FONT_SETTINGS.contains(&k.as_str()));
+                }
             }
             attrs.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
@@ -207,9 +212,10 @@ impl TypeStyles {
 /// What a change of paragraph style, or of a style's definition, gives the characters of one
 /// character style.
 struct Layers {
-    /// Each attribute the old or the new paragraph style sets: its value under the old layers and
-    /// under the new ones (`None`: the default, which the saved form leaves out), and whether the
-    /// character style sets it too, which then decides it.
+    /// Each attribute the old or the new paragraph style sets, and each of the [`FONT_SETTINGS`]
+    /// that their fonts change: its value under the old layers and under the new ones (`None`: the
+    /// default, which the saved form leaves out), and whether the character style sets it too, which
+    /// then decides it.
     values: Vec<(String, Option<Value>, Option<Value>, bool)>,
     /// The document's language, when the old layers set none: a character in it follows them, as one
     /// in the default language does.
@@ -323,7 +329,7 @@ fn set(m: &mut Map<String, Value>, k: &str, v: &Option<Value>) {
 impl Layers {
     fn between(old: &TypeStyles, from: Option<&str>, new: &TypeStyles, to: Option<&str>, name: Option<&str>) -> Self {
         let (was, now) = (old.para_attrs(from), new.para_attrs(to));
-        let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+        let mut keys: BTreeSet<&str> = was.keys().chain(now.keys()).map(String::as_str).collect();
         if keys.is_empty() {
             return Self { values: vec![], old_language: None, old_font: [None, None], font: [None, None], settings: [None, None, None] };
         }
@@ -332,8 +338,12 @@ impl Layers {
         if let Some(l) = new.unstyled_language(&now, name) {
             b.insert(LANGUAGE.into(), l);
         }
+        // A paragraph style's font alone can bring or drop the settings `[Normal Character Style]`
+        // has for its own.
+        keys.extend(FONT_SETTINGS.into_iter().filter(|k| a.get(*k) != b.get(*k)));
         let own = name.and_then(|n| new.char_def(Some(n)));
-        let values = keys.into_iter().map(|k| (k.clone(), a.get(k).cloned(), b.get(k).cloned(), own.is_some_and(|o| o.contains_key(k)))).collect();
+        let values =
+            keys.into_iter().map(|k| (k.to_string(), a.get(k).cloned(), b.get(k).cloned(), own.is_some_and(|o| o.contains_key(k)))).collect();
         Self { values, old_language, old_font: pick(&a, FONT), font: pick(&b, FONT), settings: pick(&b, FONT_SETTINGS) }
     }
 }

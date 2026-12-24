@@ -18,7 +18,7 @@ use vectorcraft_doc::{Artboard, Guide, NodeId, TypeFragment, Unit};
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, SourceLayer, SymbolOptions};
+use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
 use crate::cmd::{Result, bad};
@@ -56,6 +56,9 @@ struct Side {
     colors_converted: bool,
     units: Unit,
     type_range: Option<TypeFragment>,
+    /// Left out by versions that do not write it.
+    #[serde(default)]
+    normal_type: NormalType,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -119,6 +122,7 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
+            normal_type: self.normal_type.clone(),
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -178,6 +182,7 @@ impl Clipboard {
             colors_converted: side.colors_converted,
             units: side.units,
             type_range: side.type_range.map(Arc::new),
+            normal_type: side.normal_type,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))

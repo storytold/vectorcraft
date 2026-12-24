@@ -1926,10 +1926,13 @@ fn char_style_start_only_capture_affinity_controls() {
 #[test]
 fn para_style_range_capture_samples_start_paragraph() {
     for redefine in [false, true] {
-        for (start, end, justify) in [(0, 7, "Left"), (4, 7, "Right"), (4, 0, "Right")] {
+        // 5 to 0: the caret is after the "T", whose size it takes.
+        for (start, end, justify, size) in [(0, 7, "Left", 10.0), (4, 7, "Right", 24.0), (4, 0, "Right", 24.0), (5, 0, "Right", 24.0)] {
             let (mut s, id) = session_with_text("One\nTwo");
             s.execute("text.setStyle", &json!({"id": id, "justify": "left"})).unwrap();
             s.execute("text.setStyle", &json!({"id": id, "start": 4, "end": 7, "justify": "right"})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 4, "size": 10.0})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 7, "size": 24.0})).unwrap();
             if redefine {
                 s.execute("paraStyle.new", &json!({"name": "Captured", "attrs": {"justify": "Center"}})).unwrap();
             }
@@ -1941,6 +1944,7 @@ fn para_style_range_capture_samples_start_paragraph() {
             let st = s.doc().unwrap();
             let def = st.doc.para_styles.iter().find(|d| d.name == "Captured").unwrap();
             assert_eq!(def.attrs["justify"], json!(justify), "paragraph capture still samples start, not the end or a normalized range");
+            assert_eq!(def.char_attrs["size"], json!(size), "{start} to {end}: the characters are those at start too");
             assert_eq!(st.doc.node(NodeId(id)), before.node(NodeId(id)));
             assert_eq!(st.selection, selection);
             assert_eq!(st.history.undo.len(), undo + 1);
