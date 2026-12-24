@@ -279,7 +279,10 @@ impl<'a> Reader<'a> {
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
         } else if let Some(v) = line.strip_prefix("AI9_ColorModel:") {
-            self.set_color_model(Some(v.trim() == "2"));
+            let model = Some(v.trim() == "2");
+            // The data is read again in the mode given.
+            self.done |= self.mode_assumed && self.color_model != model;
+            self.set_color_model(model);
         }
         Ok(())
     }
@@ -995,9 +998,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with whether it
-    /// left out a paint that waited for the color mode and which blacks it set.
+    /// left out a paint that waited for the color mode, which blacks it set and in which modes the
+    /// definitions left out for their clipping paths can be read.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
         self.unset_black_dropped |= sub.unset_black_dropped;
+        self.left_out_shared.merge(sub.left_out_shared);
         self.cmyk_black_set |= sub.cmyk_black_set;
         self.rgb_black_set |= sub.rgb_black_set;
         self.blend_budget = sub.blend_budget;

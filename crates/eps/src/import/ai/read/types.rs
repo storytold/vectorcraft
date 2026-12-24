@@ -94,6 +94,43 @@ pub(super) fn settle_black(paint: &Paint, black: Color) -> Option<Paint> {
     (*paint == Paint::solid(UNSET_BLACK)).then(|| Paint::solid(black))
 }
 
+/// The color modes in which clipping paths too many to nest share a fill, some of them waiting for the
+/// mode's black and the others setting it ([`super::Reader::clip_intersection`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SharedIn {
+    cmyk: bool,
+    rgb: bool,
+}
+
+impl SharedIn {
+    pub(super) fn add(&mut self, mode: ColorMode) {
+        match mode {
+            ColorMode::Cmyk => self.cmyk = true,
+            ColorMode::Rgb => self.rgb = true,
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.cmyk |= other.cmyk;
+        self.rgb |= other.rgb;
+    }
+
+    pub(super) fn has(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.cmyk,
+            ColorMode::Rgb => self.rgb,
+        }
+    }
+
+    /// Whether some share their fill only in the mode that isn't `mode`.
+    pub(super) fn has_other(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.rgb,
+            ColorMode::Rgb => self.cmyk,
+        }
+    }
+}
+
 /// What the color in force was set for ([`GState::fill_for`], [`GState::stroke_for`]): one set for a
 /// clipping path stays after the end of its clipping group ([`super::Reader::end_container`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -292,8 +292,8 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
-    /// The header gives no color mode, some paint waited for its black until everything was read, and
-    /// the data sets that black too ([`with_known_black`]).
+    /// The data compares otherwise once its color mode is known: the header gives none, and some paint
+    /// waited for its black until everything was read ([`with_known_black`]).
     pub unset_black: bool,
     pub warnings: Vec<String>,
 }
@@ -359,17 +359,41 @@ fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncodin
 /// either, the mode is known only once all the colors are read, and the reader has by then compared
 /// paints that wait for its black with those the data sets (the marks of a graph's series, the
 /// strokes of clipping paths, runs of legacy type). Data with such paints that also sets that black
-/// is read again in the mode found, so that they compare as they end up. An EPS file included in
-/// another included one is read once, so that files inside one another don't double the readings at
-/// each level.
-fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, String>) -> Result<Box<Structure>, String> {
-    let structure = read(None)?;
-    if !structure.unset_black || art::included_depth() > 1 {
-        return Ok(structure);
+/// is read again in the mode found, so that they compare as they end up.
+///
+/// Clipping paths too many to nest that share a fill in one mode only are read as one on the layers,
+/// and the data is refused at the end of the reading when it is in the other mode: an error at the
+/// paths would come before the mode is known. A definition with such paths is left out of the first
+/// reading, so that its colors don't count toward a mode in which it can't be read, and the data is
+/// read again when it is in the mode the definition needs, also when the first reading failed at its
+/// end, as it does for art that uses that definition.
+///
+/// An EPS file included in another included one is read once, so that files inside one another don't
+/// double the readings at each level.
+fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, Unread>) -> Result<Box<Structure>, String> {
+    let once = art::included_depth() > 1;
+    let mode = match read(None) {
+        Ok(structure) if once || !structure.unset_black => return Ok(structure),
+        Ok(structure) => structure.doc.color_mode,
+        Err(Unread { again: Some(mode), .. }) if !once => mode,
+        Err(unread) => return Err(unread.error),
+    };
+    // A definition that only the second reading keeps can make it fail: the first one's result then
+    // stands. It isn't held meanwhile, so that two aren't in memory at once.
+    read(Some(mode)).or_else(|_| read(None)).map_err(|unread| unread.error)
+}
+
+/// Why data wasn't read.
+struct Unread {
+    error: String,
+    /// The color mode to read it again in ([`with_known_black`]).
+    again: Option<ColorMode>,
+}
+
+impl From<String> for Unread {
+    fn from(error: String) -> Self {
+        Self { error, again: None }
     }
-    let mode = structure.doc.color_mode;
-    drop(structure);
-    read(Some(mode))
 }
 
 impl<'a> Reader<'a> {
@@ -385,7 +409,7 @@ impl<'a> Reader<'a> {
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
     /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
+    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, Unread> {
         self.large_canvas = large_canvas.then_some(1.0);
         self.page_art = page_art;
         self.run()?;
@@ -394,7 +418,7 @@ impl<'a> Reader<'a> {
 
     /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
     #[inline(never)]
-    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, Unread> {
         (*self).finish().map(Box::new)
     }
 }
@@ -728,6 +752,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// The color mode is that of another document, until the header gives one: reading stops at a
+    /// header that gives the other mode ([`document::read_definitions`]).
+    mode_assumed: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
@@ -781,6 +808,11 @@ struct Reader<'a> {
     /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
     /// the art read because it differed from another ([`Self::clip_union`]).
     unset_black_dropped: bool,
+    /// The modes of the layers' clipping paths read as one ([`Self::clip_intersection`]) before the
+    /// color mode was known.
+    clips_shared: types::SharedIn,
+    /// The modes in which definitions left out for such clipping paths can be read.
+    left_out_shared: types::SharedIn,
     /// The data sets a fill or stroke to the black of a CMYK document ([`types::default_black`]).
     cmyk_black_set: bool,
     /// The data sets a fill or stroke to the black of an RGB document.
@@ -1075,6 +1107,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
+            mode_assumed: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
@@ -1107,6 +1140,8 @@ impl<'a> Reader<'a> {
             mesh: None,
             mixed_inks: false,
             unset_black_dropped: false,
+            clips_shared: types::SharedIn::default(),
+            left_out_shared: types::SharedIn::default(),
             cmyk_black_set: false,
             rgb_black_set: false,
             cmyk_cache: HashMap::new(),

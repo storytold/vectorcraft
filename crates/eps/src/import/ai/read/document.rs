@@ -6,7 +6,7 @@ use super::ops::appearance_from_art_style;
 use super::types::{FLIP, GState, Kind, MAX_DEPTH, STYLES_UNREAD, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Unit, V, obj,
+    Structure, Swatch, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -397,17 +397,28 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
     }
 }
 
-/// A reader of the definitions of the editing data `data`, for a file whose layers aren't read. Data
-/// without `%AI9_ColorModel` is in `mode`, the color mode of the document they go to, from the
-/// start, so that the paints the reader compares are the ones they end up with. Names that aren't
-/// UTF-8 are read in `encoding`.
-fn definitions_reader(data: &[u8], mode: ColorMode, encoding: NameEncoding) -> Reader<'_> {
-    let mut r = Reader::with_names(data, encoding);
-    r.defs_only = true;
-    if crate::import::ai::find(data, b"AI9_ColorModel:").is_none() {
-        r.set_color_model(Some(mode == ColorMode::Cmyk));
+/// A reader that has read the definitions of the editing data `data`, for a file whose layers aren't
+/// read. They come before the art, so an error in the art leaves them read. Data without
+/// `%AI9_ColorModel` is in `mode`, the color mode of the document they go to, from the start, so that
+/// the paints the reader compares are the ones they end up with. Where the reader comes to a header
+/// that gives the other mode, the data is read again in that one. Names that aren't UTF-8 are read in
+/// `encoding`, and `large_canvas` is as [`read`] takes it.
+fn read_definitions(data: &[u8], mode: ColorMode, encoding: NameEncoding, large_canvas: bool) -> Box<Reader<'_>> {
+    let read = |mode: ColorMode, assumed: bool| {
+        let mut r = Reader::boxed(data, encoding, Some(mode));
+        r.defs_only = true;
+        r.mode_assumed = assumed;
+        r.large_canvas = large_canvas.then_some(1.0);
+        let _ = r.run();
+        r
+    };
+    let r = read(mode, true);
+    let given = r.color_mode();
+    if given == mode {
+        return r;
     }
-    r
+    drop(r);
+    read(given, false)
 }
 
 /// The swatches and color groups of the palette of the editing data `data`, for a file whose
@@ -418,11 +429,8 @@ fn definitions_reader(data: &[u8], mode: ColorMode, encoding: NameEncoding) -> R
 /// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
 /// keeps the notes on those the swatches take.
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
-    let mut r = definitions_reader(data, mode, names.encoding);
-    // The palette, the gradients and the patterns it names come before the art, so an error in the
-    // art leaves them read.
-    let _ = r.run();
-    r.settle_definitions(mode, &mut []);
+    let mut r = read_definitions(data, mode, names.encoding, false);
+    r.settle_definitions(&mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     let mut known = patterns.to_vec();
     known.extend(defined.iter().cloned());
@@ -479,11 +487,9 @@ pub struct Brushes {
 pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<Brushes> {
     // Brush objects are plug-in objects: data without one isn't read again.
     memchr::memmem::find(data, b"BeginPluginObject")?;
-    let mut r = definitions_reader(data, mode, names.encoding);
-    // The brushes come before the art, so an error in the art leaves them read.
-    let _ = r.run();
+    let mut r = read_definitions(data, mode, names.encoding, false);
     let (mut lib, unread) = r.brush_library()?;
-    r.settle_definitions(mode, &mut lib);
+    r.settle_definitions(&mut lib);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
         for a in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -555,10 +561,7 @@ pub fn graphic_styles(
     if crate::import::ai::find(data, b"BeginArtStyleList").is_none() {
         return GraphicStyles { canvas_scale: 1.0, ..Default::default() };
     }
-    let mut r = definitions_reader(data, mode, names.encoding);
-    r.large_canvas = large_canvas.then_some(1.0);
-    // The styles come before the art, so an error in the art leaves them read.
-    let _ = r.run();
+    let mut r = read_definitions(data, mode, names.encoding, large_canvas);
     // No layer checks the symbols here: the heads of those defined after the styles.
     r.read_arrowheads();
     let space = match visible_space {
@@ -589,7 +592,7 @@ pub fn graphic_styles(
             }
         }
     }
-    r.settle_definitions(mode, &mut []);
+    r.settle_definitions(&mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), page);
     let mut pending = Vec::new();
     for paint in styles.iter_mut().flat_map(|style| style.appearance.items.iter_mut().map(|item| item.paint_mut())) {
@@ -698,9 +701,7 @@ pub struct Symbols {
 /// `visible`. `names` reads their names and keeps the notes on those it brings in.
 pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
-    let mut r = definitions_reader(data, visible.color_mode, names.encoding);
-    // The symbols come before the art, so an error in the art leaves them read.
-    let _ = r.run();
+    let mut r = read_definitions(data, visible.color_mode, names.encoding, false);
     r.check_symbols();
     r.order_symbols();
     if r.doc.symbols.is_empty() {
@@ -708,7 +709,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     }
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
-    r.settle_definitions(visible.color_mode, &mut []);
+    r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links: HashMap<NodeId, u32> = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
     if !links.is_empty() {
@@ -1592,10 +1593,8 @@ impl<'a> Reader<'a> {
     }
 
     /// [`settle_black`] in the symbols and patterns read and in the art of the brushes `lib`, for a
-    /// file whose layers aren't read. Their colors don't count toward the color mode, so without a
-    /// header that gives it, it is `mode`, that of the document they go to.
-    fn settle_definitions(&mut self, mode: ColorMode, lib: &mut [vectorcraft_brush::Brush]) {
-        self.color_model.get_or_insert(mode == ColorMode::Cmyk);
+    /// file whose layers aren't read, in the color mode [`read_definitions`] read them in.
+    fn settle_definitions(&mut self, lib: &mut [vectorcraft_brush::Brush]) {
         let black = default_black(self.color_mode());
         self.doc.map_paints(&mut |p| settle_black(p, black));
         for n in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -1614,7 +1613,7 @@ impl<'a> Reader<'a> {
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
     }
 
-    pub(super) fn finish(mut self) -> Result<Structure, String> {
+    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
         if self.graph.is_some() {
             self.graph_plain();
             self.graph = None;
@@ -1630,10 +1629,16 @@ impl<'a> Reader<'a> {
         }
         if !self.unsupported.is_empty() {
             let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
+            let error = format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list));
+            // The mode that the colors of the brushes' art count toward, as below.
+            if let Some((lib, _)) = self.brush_library() {
+                self.count_brush_art_colors(&lib);
+            }
+            let again = Some(self.color_mode()).filter(|mode| self.left_out_shared.has(*mode));
+            return Err(Unread { error, again });
         }
         if self.doc.layers.is_empty() {
-            return Err("it has no layers".into());
+            return Err("it has no layers".to_string().into());
         }
         let to_doc = self.ensure_space();
         let artboard = self.first_board();
@@ -1642,7 +1647,7 @@ impl<'a> Reader<'a> {
         self.check_symbols();
         // A large canvas scale given after the first layer: the symbols' instances are already made.
         if self.scales_symbol_type() {
-            return Err("its large canvas scale comes after symbols that hold type".into());
+            return Err("its large canvas scale comes after symbols that hold type".to_string().into());
         }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
@@ -1767,6 +1772,11 @@ impl<'a> Reader<'a> {
         // Before the styles, which objects are linked to by the colors they end up with.
         let black = default_black(doc.color_mode);
         let black_set = if doc.color_mode == ColorMode::Cmyk { self.cmyk_black_set } else { self.rgb_black_set };
+        let left_out = self.left_out_shared.has(doc.color_mode);
+        // In this mode the paths read as one don't share a fill.
+        if self.clips_shared.has_other(doc.color_mode) {
+            return Err(super::containers::CLIPS_TOO_DEEP.to_string().into());
+        }
         let mut unset = doc.map_paints(&mut |p| settle_black(p, black));
         for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
             unset += vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
@@ -1881,7 +1891,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
-            unset_black: self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
+            unset_black: left_out || self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,
         })
     }

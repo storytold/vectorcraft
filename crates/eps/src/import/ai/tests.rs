@@ -4097,8 +4097,69 @@ fn clipping_paths_stroked_before_any_color_share_their_stroke_without_a_header()
         assert_eq!(strokes(&doc.symbols[0].art), [Some(want.clone())], "{mode:?}: in a symbol");
         let mut into = Document::new(1.0, 1.0);
         into.color_mode = mode;
-        let library = super::symbols(stream(&mark).as_bytes(), &into, &mut Names::default()).unwrap();
-        assert_eq!(strokes(&library.symbols[0].0.art), [Some(want)], "{mode:?}: in a symbol read alone");
+        // A name with the header's words in it gives no color mode.
+        for name in ["Mark", "AI9_ColorModel: 0"] {
+            let library = super::symbols(stream(&symbols(&symbol(name, &clips, 5))).as_bytes(), &into, &mut Names::default()).unwrap();
+            assert_eq!(library.symbols[0].0.name, name);
+            assert_eq!(strokes(&library.symbols[0].0.art), [Some(want.clone())], "{mode:?}: in the symbol {name} read alone");
+        }
+        // A header gives it, before the symbol or after it, whatever the mode of the document.
+        let header = format!("%AI9_ColorModel: {}\n", if mode == ColorMode::Cmyk { 2 } else { 1 });
+        for into_mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+            into.color_mode = into_mode;
+            for data in [format!("{header}{mark}"), format!("{mark}{header}")] {
+                let library = super::symbols(stream(&data).as_bytes(), &into, &mut Names::default()).unwrap();
+                assert_eq!(strokes(&library.symbols[0].0.art), [Some(want.clone())], "{mode:?} by a header, into {into_mode:?}");
+            }
+        }
+    }
+}
+
+/// Without a header that gives the color mode, clipping paths too many to nest, the first filled
+/// before any color and the others in a black the data sets, are read as one where that is the black
+/// of the document's color mode, on a layer and in a symbol, and refused where it isn't.
+#[test]
+fn clipping_paths_too_many_to_nest_share_the_black_before_any_color_without_a_header() {
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let (cmyk, rgb) = ("0 0 0 1 k\n", "0 0 0 1 0 0 0 Xa\n");
+    let (red_ink, red) = ("0 1 1 0 k\n", RED);
+    let clips = |black: &str| format!("0 Ae\nq\n{a}h\nW\nf\n{black}{}{square}f\nQ\n", format!("{b}h\nW\nf\n").repeat(40));
+    // The first clipping path keeps its fill, beside a group clipped to the common area.
+    let check = |n: &Node, want: &Paint, what: &str| {
+        let NodeKind::Group { children, clip: true } = &n.kind else { panic!("{what}: {:?}", n.kind) };
+        let [first, inner] = children.as_slice() else { panic!("{what}: {children:?}") };
+        assert_eq!(fill(first), *want, "{what}");
+        let NodeKind::Group { children, clip: true } = &inner.kind else { panic!("{what}: {:?}", inner.kind) };
+        assert_eq!(children.len(), 2, "{what}");
+    };
+    for (mode, black, want) in [(ColorMode::Rgb, rgb, Paint::solid(Color::BLACK)), (ColorMode::Cmyk, cmyk, black_ink())] {
+        let r = read_ok(&layer(&clips(black)));
+        assert_eq!(r.doc.color_mode, mode);
+        assert!(r.warnings.iter().any(|w| w.contains("read as one clipping path")), "{mode:?}: {:?}", r.warnings);
+        check(&art(&r.doc)[0], &want, &format!("{mode:?}: on a layer"));
+        let r = read_ok(&format!("{}{}", symbols(&symbol("Mark", &clips(black), 5)), layer(&format!("{black}{square}f\n"))));
+        assert_eq!((r.doc.color_mode, r.doc.symbols.len()), (mode, 1), "{:?}", r.warnings);
+        let mut clipped = None;
+        r.doc.symbols[0].art.walk(&mut |n| {
+            if clipped.is_none() && matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+                clipped = Some(n.clone());
+            }
+        });
+        check(&clipped.unwrap(), &want, &format!("{mode:?}: in a symbol"));
+        // An instance of the symbol on the layer is live.
+        let placed = format!("{black}{square}f\n{}", instance("Mark", [1.0, 0.0, 0.0, 1.0, 10.0, 10.0]));
+        let doc = read_ok(&format!("{}{}", symbols(&symbol("Mark", &clips(black), 5)), layer(&placed))).doc;
+        assert!(art(&doc).iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })), "{mode:?}: {:?}", art(&doc));
+    }
+    for (mode, black, other) in [(ColorMode::Cmyk, rgb, red_ink), (ColorMode::Rgb, cmyk, red)] {
+        // The art's other colors put the document in the other mode: the first path's black isn't theirs.
+        let others = format!("{other}{square}f\n").repeat(3);
+        let data = stream(&layer(&format!("{}{others}", clips(black))));
+        assert_eq!(read(data.as_bytes()).map(|r| r.doc.color_mode).unwrap_err(), "its clipping masks are nested too deeply", "{black}");
+        // A symbol with such paths is left out, and the file is read.
+        let r = read_ok(&format!("{}{}", symbols(&symbol("Mark", &clips(black), 5)), layer(&others)));
+        assert_eq!((r.doc.color_mode, r.doc.symbols.len()), (mode, 0), "{black}");
     }
 }
 
