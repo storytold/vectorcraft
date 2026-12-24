@@ -1025,13 +1025,13 @@ impl Interp<'_> {
 
     /// The dictionary form of `image` and `imagemask`.
     fn image_dict(&mut self, d: &DictRef, mask: bool) -> Res<Spec> {
-        self.spend_numbers(d)?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let num = |k: &str| get(k).and_then(|o| o.as_num());
         let kind = num("ImageType").unwrap_or(1.0);
         if kind != 1.0 && kind != 4.0 {
             return ps_err("rangecheck", "ImageType");
         }
+        self.spend_numbers(d, if kind == 4.0 { &["Decode", "MaskColor"] } else { &["Decode"] })?;
         let size = |k: &str| num(k).filter(|v| *v >= 1.0 && *v <= 65_535.0).map(|v| v as usize).ok_or(PsError::Ps("rangecheck", k.to_string()));
         let (w, h) = (size("Width")?, size("Height")?);
         let bpc = if mask { 1 } else { num("BitsPerComponent").unwrap_or(8.0) as u8 };
@@ -1425,12 +1425,15 @@ impl Interp<'_> {
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
     /// `paint`, which overprints when `overprint` is on, drawn with hard pixels when `pixelated`.
     fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool, pixelated: bool) -> Res {
-        self.keep(paint_bytes(&paint))?;
+        let bytes = paint_bytes(&paint);
+        self.keep(bytes)?;
         let mut node = self.image_node(blob, w, h, xf, pixelated);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
+        if self.out.push(node, &clips).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 

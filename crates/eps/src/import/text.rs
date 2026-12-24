@@ -1155,12 +1155,13 @@ impl Interp<'_> {
                     if draw == Draw::Path {
                         self.type_path(&t)?;
                     } else {
-                        if kept {
-                            self.mark_kept(&mut t)?;
-                        }
+                        let names = if kept { self.mark_kept(&mut t)? } else { 0 };
                         // `kshow`'s procedure can have changed the paint.
-                        self.keep(style_of_run(&t))?;
-                        self.push_type(t);
+                        let bytes = style_of_run(&t);
+                        self.keep(bytes)?;
+                        if !self.push_type(t) {
+                            self.unalloc(bytes + names);
+                        }
                     }
                 }
                 pen += *d;
@@ -1226,11 +1227,11 @@ impl Interp<'_> {
                 self.unalloc(kept_bytes);
             } else {
                 if kept {
-                    self.mark_kept(&mut t)?;
+                    kept_bytes += self.mark_kept(&mut t)?;
                 }
-                if self.push_type(t)
-                    && let Some(after) = self.out.drawn.get_mut(start..)
-                {
+                if !self.push_type(t) {
+                    self.unalloc(kept_bytes);
+                } else if let Some(after) = self.out.drawn.get_mut(start..) {
                     after.rotate_right(1);
                 }
             }
@@ -1240,11 +1241,12 @@ impl Interp<'_> {
     }
 
     /// Mark type `t` as shown in a font the file carries ([`super::file_fonts::mark`]), with a copy of
-    /// the names of its font.
-    fn mark_kept(&mut self, t: &mut TextObject) -> Res {
-        self.keep(t.runs.first().map_or(0, |r| font_name_bytes(&r.style)))?;
+    /// the names of its font: the bytes counted for them.
+    fn mark_kept(&mut self, t: &mut TextObject) -> Res<usize> {
+        let names = t.runs.first().map_or(0, |r| font_name_bytes(&r.style));
+        self.keep(names)?;
         super::file_fonts::mark(t);
-        Ok(())
+        Ok(names)
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of

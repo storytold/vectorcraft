@@ -117,8 +117,9 @@ fn what_a_program_holds_is_limited() {
 
 /// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which
 /// counts for the program's 1 GiB of memory, as an image mask's or a gradient's copies of the name
-/// of its ink do, once each. Type added to the path and an image mask that paints nothing leave no
-/// copy.
+/// of its ink do, once each. Type added to the path, an image mask that paints nothing, an object
+/// left out because it is far off the page, and a gradient that is replaced or can't be made leave
+/// no copy.
 #[test]
 fn the_paints_of_the_art_drawn_are_counted() {
     // Is less than 2 MB of the memory left?
@@ -141,27 +142,49 @@ fn the_paints_of_the_art_drawn_are_counted() {
     for drawing in [
         "20 { 0 0 9 9 rectfill } repeat",
         "20 { 0 0 9 9 rectstroke } repeat",
-        "20 { S shfill } repeat",
         "20 { (A) show } repeat",
         "20 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
         "20 { 2 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
+        "10 { 0 0 moveto (ab) [1 1] yshow } repeat",
         &tracked,
         &changed,
     ] {
         assert!(nearly_all(&gradient, drawing), "{drawing}");
+        // The same two million points above the page, where all of it is left out.
+        let far = format!("0 2000000 translate 0 0 moveto {drawing}");
+        assert!(!nearly_all(&gradient, &far), "{far}");
     }
+    assert!(nearly_all(&gradient, "20 { S shfill } repeat"));
     // An ink with a name of 60,000 characters.
     let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
     let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
     let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
     // A gradient of two stops has two copies of the name: 120,000 bytes.
     let shfills = |n: usize| format!("{n} {{ {linear} shfill }} repeat");
-    for drawing in ["", &shfills(9)] {
+    let masks = "40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat";
+    let far = format!("0 2000000 translate {masks}");
+    // The second half of its function is no function, which is found after stops of the first half.
+    let broken = "20 { { << /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] \
+        /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> 0] >> >> shfill } stopped \
+        not { broken } if } repeat";
+    for drawing in ["", &shfills(9), &patterns, &far, broken] {
         assert!(!nearly_all(ink, drawing), "{drawing}");
     }
-    for drawing in ["40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat", &patterns, &shfills(20)] {
+    for drawing in [masks, &shfills(20)] {
         assert!(nearly_all(ink, drawing), "{drawing}");
     }
+    // The gradient painted in counts for its two copies of the name until another paint replaces it.
+    let held = |then: &str| {
+        let before = live_bytes();
+        let src = format!("{ink} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{then}");
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    let (gradient, gray) = (held(""), held("0 setgray"));
+    assert!(gradient >= gray + 120_000, "{gradient} and {gray} bytes");
 }
 
 /// A dictionary that a tint transform fills for the colors between two stops is as small as before
@@ -461,6 +484,27 @@ fn dropped_objects_stop_counting() {
     it.release();
     drop(it);
     assert_eq!(live_bytes(), before);
+}
+
+/// `eq` compares files, graphics state objects and `save`s by identity.
+#[test]
+fn files_and_graphics_states_equal_themselves() {
+    for (src, expected) in [
+        ("currentfile currentfile eq", true),
+        ("currentfile dup cvx eq", true),
+        ("<00> /ASCIIHexDecode filter <00> /ASCIIHexDecode filter eq", false),
+        ("currentfile <00> /ASCIIHexDecode filter eq", false),
+        ("gstate dup eq", true),
+        ("gstate gstate eq", false),
+        ("save dup eq", true),
+        ("save save eq", false),
+        ("gstate null eq", false),
+    ] {
+        let (mut it, end) = ran(src);
+        assert_eq!(end, Ok(()), "{src}");
+        assert!(matches!(it.stack.last(), Some(Obj::Bool(same)) if *same == expected), "{src}");
+        it.release();
+    }
 }
 
 /// `currentfile` gives the same file each time, not a new object for each operation.

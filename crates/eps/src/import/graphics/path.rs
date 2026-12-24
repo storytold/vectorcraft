@@ -1,4 +1,4 @@
-use super::paint::{polygon, shading_extent};
+use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
@@ -262,7 +262,10 @@ impl Interp<'_> {
         self.spend_bytes(bytes)?;
         self.keep(bytes)?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
-        self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        if !self.out.fill(bp, rule, paint, overprint, &self.g.clips) {
+            // The object left out took its copy with it.
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -282,20 +285,23 @@ impl Interp<'_> {
         }
         // Not extended, a gradient paints only between its ends, which each mask reads again.
         if let Some((sh, _)) = self.g.shading.clone() {
-            self.spend_numbers(&sh)?;
+            self.spend_numbers(&sh, &EXTENT_ARRAYS)?;
         }
         let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
             return Ok(());
         }
-        self.keep(super::paint_bytes(&paint))?;
+        let bytes = super::paint_bytes(&paint);
+        self.keep(bytes)?;
         if let Some(pts) = extent {
             self.clip_with(polygon(&pts), FillRule::NonZero);
         }
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
         let inside = std::mem::replace(&mut self.g.clips, clips);
-        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+        if self.out.push(node.with_mask(mask.map(Box::new)), &inside).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -304,8 +310,11 @@ impl Interp<'_> {
             return Ok(());
         }
         let st = self.stroke_layer()?;
-        self.keep(super::paint_bytes(&st.paint))?;
-        self.out.stroke(bp, st, &self.g.clips);
+        let bytes = super::paint_bytes(&st.paint);
+        self.keep(bytes)?;
+        if !self.out.stroke(bp, st, &self.g.clips) {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -473,7 +482,7 @@ impl Interp<'_> {
     /// `execform`: the form's `PaintProc` run with its matrix, clipped to its box.
     pub(super) fn exec_form(&mut self) -> Res {
         let d = self.pop_dict()?;
-        self.spend_numbers(&d)?;
+        self.spend_numbers(&d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let m = get("Matrix").and_then(|o| o.items().and_then(|i| crate::import::interp::matrix_of(&i.borrow()))).unwrap_or(Affine::IDENTITY);
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();

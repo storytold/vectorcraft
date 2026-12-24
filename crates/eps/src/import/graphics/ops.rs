@@ -1,4 +1,4 @@
-use super::paint::{is_mesh, polygon, shading_extent};
+use super::paint::{EXTENT_ARRAYS, is_mesh, polygon, shading_extent};
 use super::state::{GState, Space};
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_DASHES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
@@ -549,18 +549,21 @@ impl Interp<'_> {
         if let Some(g) = self.gradient(&d, m)? {
             let area = self.clip_bounds()?;
             // Not extended, it paints only between its ends.
+            self.spend_numbers(&d, &EXTENT_ARRAYS)?;
             let extent = shading_extent(&d, m, area);
             let path = match &extent {
                 Some(pts) if pts.len() < 3 => return Ok(()),
                 Some(pts) => polygon(pts),
                 None => area.to_path(0.1),
             };
-            // `gradient` counted the names of the inks of the stops, which move into the art.
-            let names = super::state::stop_names(&g.gradient.stops);
             let paint = Paint::Gradient(Box::new(g));
-            self.keep(super::paint_bytes(&paint) - names)?;
+            let bytes = super::paint_bytes(&paint);
+            self.keep(bytes)?;
             let clips = self.g.clips.clone();
-            self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips);
+            if !self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips) {
+                self.unalloc(bytes);
+                return Ok(());
+            }
             // Only a fill of the whole clip can stand in for the clip's shape.
             if extent.is_none()
                 && let Some((_, n)) = self.out.drawn.last()

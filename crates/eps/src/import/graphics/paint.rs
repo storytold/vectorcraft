@@ -252,7 +252,7 @@ impl Interp<'_> {
     /// pattern space, one cell of `XStep` × `YStep` from the corner of its `BBox`; `m` maps pattern
     /// space onto the document.
     fn tiling(&mut self, d: &DictRef, under: Option<Paint>, m: Affine) -> Res<Paint> {
-        self.spend_numbers(d)?;
+        self.spend_numbers(d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, y0, x1, y1] = bbox[..] else { return ps_err("rangecheck", "BBox") };
@@ -426,8 +426,18 @@ impl Interp<'_> {
         Ok(nodes)
     }
 
-    /// An axial or radial shading as a gradient, `m` mapping its space onto the document.
+    /// An axial or radial shading as a gradient, `m` mapping its space onto the document. What it
+    /// takes counts only while it is made: the caller counts it for as long as it keeps it.
     pub(super) fn gradient(&mut self, sh: &DictRef, m: Affine) -> Res<Option<GradientPaint>> {
+        let mut names = 0;
+        let g = self.make_gradient(sh, m, &mut names);
+        self.unalloc(names);
+        g
+    }
+
+    /// [`Self::gradient`], which counts the names of the inks of its stops as it copies them and adds
+    /// the bytes counted to `names`.
+    fn make_gradient(&mut self, sh: &DictRef, m: Affine, names: &mut usize) -> Res<Option<GradientPaint>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         if !is_gradient(sh) {
@@ -435,7 +445,7 @@ impl Interp<'_> {
             return Ok(None);
         }
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
-        self.spend_numbers(sh)?;
+        self.spend_numbers(sh, &["Coords", "Domain"])?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
@@ -517,7 +527,9 @@ impl Interp<'_> {
             let kept = stops.len();
             stops.extend(before);
             stops.push(after);
-            self.keep(super::state::stop_names(stops.get(kept..).unwrap_or_default()))?;
+            let copied = super::state::stop_names(stops.get(kept..).unwrap_or_default());
+            *names += copied;
+            self.keep(copied)?;
         }
         let (gk, geom) = if radial {
             let centre = Point::new(c(3), c(4));
@@ -578,9 +590,16 @@ impl Interp<'_> {
             }
             _ => return ps_err("typecheck", "Function"),
         };
-        // Each evaluation reads the function's arrays, whatever their length.
-        self.spend_numbers(&d)?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
+        let kind = get("FunctionType").and_then(|o| o.as_num());
+        // Each evaluation reads the arrays of the function's type, whatever their length.
+        let read: &[&str] = match kind {
+            Some(0.0) => &["Domain", "Range", "Size", "Encode", "Decode"],
+            Some(2.0) => &["Domain", "C0", "C1"],
+            Some(3.0) => &["Domain", "Bounds", "Encode"],
+            _ => &["Domain", "Range"],
+        };
+        self.spend_numbers(&d, read)?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
@@ -590,7 +609,7 @@ impl Interp<'_> {
             [a, b, ..] => clamp_between(t, *a, *b),
             _ => t,
         };
-        match get("FunctionType").and_then(|o| o.as_num()) {
+        match kind {
             Some(0.0) => self.sampled(&d, x),
             Some(2.0) => {
                 let c0 = nums(get("C0"));
@@ -649,6 +668,9 @@ fn is_gradient(sh: &DictRef) -> bool {
 const RING_TOLERANCE: f64 = 0.01;
 /// Most sides of that polygon.
 const MAX_RING: usize = 1024;
+
+/// The arrays of a shading that [`shading_extent`] reads whole.
+pub(super) const EXTENT_ARRAYS: [&str; 2] = ["Extend", "Coords"];
 
 /// The part of `area` (in the document) that axial or radial shading `sh`, mapped into the
 /// document by `m`, paints, as a convex polygon; `None` when it paints all of it. Without
