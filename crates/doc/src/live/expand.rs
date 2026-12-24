@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
@@ -332,68 +333,110 @@ fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     group
 }
 
-/// The ids of the groups marked as type's glyph outlines in `n`, in the art of the symbols, from
-/// `symbols`, whose instances it holds and in the art of its placed documents (`stored`), and of
-/// the type there (`live`). `seen` has what was already looked into: the names of the symbols, each
-/// with its document's address, and the keys of the placed documents, with 0.
-fn outline_marks(
-    n: &Node,
-    symbols: Option<&crate::Document>,
-    seen: &mut HashSet<(usize, String)>,
-    (stored, live): (&mut HashSet<NodeId>, &mut HashSet<NodeId>),
-) {
-    let (mut instances, mut placed) = (vec![], vec![]);
-    crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
-        NodeKind::Text(_) => {
-            live.insert(c.id);
-        }
-        NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
-        NodeKind::PlacedDocument(p) => placed.push(p.clone()),
-        _ if c.extras().type_outlines => {
-            stored.insert(c.id);
-        }
-        _ => {}
-    });
-    if let Some(doc) = symbols {
-        let address = std::ptr::from_ref(doc) as usize;
+/// The marked glyph outlines of type in some art and in the art of the symbols it shows, by the ids
+/// of the document they come from. An id names one object only within its own document, so each
+/// placed document has its own.
+#[derive(Default)]
+struct OutlineMarks {
+    /// The ids of the groups marked as type's glyph outlines.
+    stored: HashSet<NodeId>,
+    /// The ids of the type.
+    live: HashSet<NodeId>,
+    /// The marks in the art of each placed document, by the id of the object that places it.
+    placed: HashMap<NodeId, Rc<OutlineMarks>>,
+}
+
+/// A placed document, under the key it has in the document that shows it, and its file's resources.
+type InFile<'a> = Option<(&'a crate::PlacedDocument, &'a crate::Document)>;
+
+impl OutlineMarks {
+    /// The marks in `n`, art of `doc` or of the file `within` that `doc` shows. `files` has those of
+    /// the placed documents read already, by their keys, and none for one that is being read.
+    fn of(n: &Node, doc: Option<&crate::Document>, within: InFile, files: &mut HashMap<String, Rc<Self>>) -> Self {
+        let mut marks = Self::default();
+        marks.add(n, doc, within, &mut HashSet::new(), files);
+        marks.stored.retain(|id| !marks.live.contains(id));
+        marks
+    }
+
+    /// Add those in `n` and in the symbols it shows. `seen` has the names of the symbols added.
+    fn add(
+        &mut self,
+        n: &Node,
+        doc: Option<&crate::Document>,
+        within: InFile,
+        seen: &mut HashSet<String>,
+        files: &mut HashMap<String, Rc<Self>>,
+    ) {
+        let (mut instances, mut placed) = (vec![], vec![]);
+        crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+            NodeKind::Text(_) => {
+                self.live.insert(c.id);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            _ if c.extras().type_outlines => {
+                self.stored.insert(c.id);
+            }
+            _ => {}
+        });
+        let symbols = within.map(|(_, file)| file).or(doc);
         for name in instances {
-            if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name)
-                && seen.insert((address, name))
+            if let Some(symbol) = symbols.and_then(|d| d.symbols.iter().find(|s| s.name == name))
+                && seen.insert(name)
             {
-                outline_marks(&symbol.art, symbols, seen, (&mut *stored, &mut *live));
+                self.add(&symbol.art, doc, within, seen, files);
+            }
+        }
+        for (id, p) in placed {
+            let marks = match files.get(&p.key) {
+                Some(marks) => Rc::clone(marks),
+                None => {
+                    let (Some(read), _) = p.art_read(doc) else { continue };
+                    files.insert(p.key.clone(), Rc::default());
+                    let marks = Rc::new(Self::of(&read.art, doc, Some((&p, &read.doc)), files));
+                    files.insert(p.key.clone(), Rc::clone(&marks));
+                    marks
+                }
+            };
+            if !marks.is_empty() {
+                self.placed.insert(id, marks);
             }
         }
     }
-    for p in placed {
-        if let (Some(read), _) = p.art_read(symbols)
-            && seen.insert((0, p.key.clone()))
-        {
-            outline_marks(&read.art, Some(&read.doc), seen, (&mut *stored, &mut *live));
+
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() && self.placed.is_empty()
+    }
+
+    /// Take the marks off the groups in `art` that had them. `placed` is the id of the object whose
+    /// placed document has these marks, when `art` is directly in the group of its art: the root of
+    /// the file's art has that id as well.
+    fn remove_from(&self, art: &mut Node, placed: Option<NodeId>) {
+        let (marks, placed) = match self.placed.get(&art.id) {
+            Some(file) if placed != Some(art.id) => (&**file, Some(art.id)),
+            _ => (self, None),
+        };
+        if art.extras().type_outlines && marks.stored.contains(&art.id) {
+            art.extras_mut().type_outlines = false;
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            marks.remove_from(Arc::make_mut(&mut mask.art), None);
+        }
+        for c in art.children_mut().into_iter().flatten() {
+            marks.remove_from(Arc::make_mut(c), placed);
         }
     }
 }
 
 /// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
-/// `art`, made of group, layer or symbol instance `n`, whose ids marked groups in `n` have, or in
-/// the art of the symbols and placed documents it shows: an earlier Expand made those of type. The
-/// outlines that making `art` gave live type keep theirs.
+/// `art`, made of group, layer, symbol instance or placed document `n`, that marked groups in `n`
+/// became, or those in the art of the symbols and placed documents it shows: an earlier Expand made
+/// those of type. The outlines that making `art` gave live type keep theirs.
 fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
-    fn unmark(art: &mut Node, stored: &HashSet<NodeId>) {
-        if art.extras().type_outlines && stored.contains(&art.id) {
-            art.extras_mut().type_outlines = false;
-        }
-        if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            unmark(Arc::make_mut(&mut mask.art), stored);
-        }
-        for c in art.children_mut().into_iter().flatten() {
-            unmark(Arc::make_mut(c), stored);
-        }
-    }
-    let (mut stored, mut live) = (HashSet::new(), HashSet::new());
-    outline_marks(n, symbols, &mut HashSet::new(), (&mut stored, &mut live));
-    stored.retain(|id| !live.contains(id));
-    if !stored.is_empty() {
-        unmark(art, &stored);
+    let marks = OutlineMarks::of(n, symbols, None, &mut HashMap::new());
+    if !marks.is_empty() {
+        marks.remove_from(art, None);
     }
 }
 

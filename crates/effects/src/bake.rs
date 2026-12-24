@@ -1624,7 +1624,11 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
     // The geometry effects of `n` reshape its live members, which are then no live objects that the
     // envelope could bend with what they bend and draw themselves.
     let members = if reshaped { crate::reshape::container_members_as_art(doc, n, visible_only) } else { None };
-    evaluate_container(doc, members.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
+    let mut art = evaluate_container(doc, members.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))?;
+    if members.is_some() {
+        crate::reshape::unmark_symbol_art(&mut art);
+    }
+    Some(art)
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.

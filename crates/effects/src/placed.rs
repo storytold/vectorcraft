@@ -57,6 +57,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art)) {
         return None;
     }
+    // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
+    let _origin = crate::live::Mounted::enter(Vec2::ZERO);
     let host = file.resources(doc);
     let symbols = host.symbol_boxes();
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));

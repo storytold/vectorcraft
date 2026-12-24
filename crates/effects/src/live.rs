@@ -94,10 +94,10 @@ thread_local! {
 
 /// Until it is dropped, the live members of a group or layer being baked rebase the art of symbol
 /// instances to the origin given to [`Self::enter`]. It holds the origin that applied before.
-struct Mounted(Vec2);
+pub(crate) struct Mounted(Vec2);
 
 impl Mounted {
-    fn enter(origin: Vec2) -> Self {
+    pub(crate) fn enter(origin: Vec2) -> Self {
         Self(ORIGIN.replace(origin))
     }
 }
@@ -265,36 +265,43 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 /// [`expand_live_deep`] for a live member of a group or layer being baked, leaving the objects that
 /// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke at 0%
 /// opacity stays a stroke, and one too complex to outline in art that does not draw is not reported
-/// ([`crate::HiddenArt`]).
-pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool) -> Node {
+/// ([`crate::HiddenArt`]). A visible live object inside `n` with effects of its own becomes the art
+/// it draws with them ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or
+/// layer that takes the shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes
+/// on the bent paths, and the art of a symbol instance is marked for the group's own fills and
+/// strokes ([`vectorcraft_doc::NodeExtras::symbol_art`]).
+pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &crate::reshape::SymbolNodes) -> Node {
+    let open = || !crate::reshape::PathShapes::on();
+    let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
     let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
-    let appearance = |n: &Node| crate::HiddenArt::bake(|| crate::bake::bake_appearance_showing(doc, n).or_else(|| container(n)));
-    let type_appearance = |n: &Node| crate::HiddenArt::bake(|| bake_type_appearance(doc, n).or_else(|| container(n)));
-    with_hooks_for(doc, ORIGIN.get(), visible_only, |h| {
-        let hooks = Hooks {
-            appearance: Some(&appearance),
-            type_appearance: Some(&type_appearance),
-            enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
-            ..h
-        };
-        live::expand_deep_hooks(n, hooks)
-    })
-}
-
-/// [`expand_live_deep_showing`] in a group or layer that takes the shapes of its members
-/// ([`crate::reshape::PathShapes`]): symbol instances become their art and bend, and strokes stay
-/// strokes on the bent paths.
-pub(crate) fn expand_live_deep_as_shapes(doc: Option<&Document>, n: &Node, visible_only: bool) -> Node {
+    let appearance = |n: &Node| bake(&|| crate::bake::bake_appearance_showing(doc, n).or_else(|| container(n)));
+    let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n).or_else(|| container(n)));
+    let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
+    let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
     let origin = ORIGIN.get();
-    let outline = |n: &Node| outline_rebased(doc, n, origin);
-    with_distort_hooks(doc, None, |h| {
+    let outline = |n: &Node| {
+        let mut art = outline_rebased(doc, n, origin)?;
+        if !open() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            art.extras_mut().symbol_art = true;
+        }
+        Some(art)
+    };
+    let live_member = |m: &Node, _: usize| {
+        let has_effects = m.appearance.effects.iter().any(|e| e.visible);
+        has_effects.then(|| crate::reshape::bent_member_art(doc, m, visible_only, nodes)).flatten()
+    };
+    with_hooks_for(doc, origin, visible_only, |h| {
+        let tiles = |name: &str, xf: Affine, region: Rect| h.pattern.filter(|_| open()).and_then(|tiles| tiles(name, xf, region));
         let hooks = Hooks {
             outline: Some(&outline),
-            outline_clip: Some(&clipping_text_runs),
-            separate_clip: Some(&separate_type_paint),
+            appearance: Some(&appearance),
+            type_appearance: Some(&type_appearance),
+            clip_appearance: Some(&clip_appearance),
+            separate_clip_paint: Some(&separate_clip_paint),
+            pattern: Some(&tiles),
+            live_member: Some(&live_member),
             enter_member: Some(&crate::reshape::enter_member),
-            visible_appearance_only: visible_only,
-            symbols: doc,
+            enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
             ..h
         };
         live::expand_deep_hooks(n, hooks)

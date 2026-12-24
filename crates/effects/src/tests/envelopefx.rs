@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Homography, Rect, Shape, shapes};
+use craft_geom::{Affine, Homography, Rect, Shape, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
@@ -181,6 +181,210 @@ fn an_effect_on_a_group_keeps_a_symbol_bent_by_an_envelope_in_it() {
     let filled = black(&with_effect(&group));
     let edges = [filled.x0 - plain.x0, filled.x1 - plain.x1, filled.y0 - plain.y0, filled.y1 - plain.y1];
     assert!(edges.iter().all(|e| e.abs() < 1e-3), "a group with its own fill: {filled:?} and {plain:?}");
+}
+
+/// The art that `n` draws in an envelope in `doc`.
+fn bent_in(doc: &Document, n: &Node) -> Node {
+    expand_live_deep(Some(doc), &squeezed(n.clone(), bending()))
+}
+
+/// A document with the symbol "Square", which draws [`stroked`].
+fn doc_with_square() -> Document {
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(stroked()) });
+    doc
+}
+
+/// An instance of the symbol "Square".
+fn instance() -> Node {
+    Node::new(NodeId(108), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY })
+}
+
+/// `members` in a group with a Transform effect with its default settings.
+fn effected_group(id: u64, members: Vec<Node>) -> Node {
+    let mut group = Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    group.appearance.effects.push(fx("distort.transform", json!({})));
+    group
+}
+
+fn repeated(n: Node) -> Node {
+    Node::new(NodeId(112), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 2.0, 2.0)))
+}
+
+/// An envelope in a repeat keeps the effect of its own when the group around the repeat has one too.
+#[test]
+fn an_effect_on_a_group_keeps_the_effects_of_an_envelope_in_a_repeat() {
+    let still = squeezed(stroked(), bending());
+    let mut inner = still.clone();
+    inner.appearance.effects.push(moved(40.0));
+    let doc = Document::new(400.0, 400.0);
+    let plain = bent_in(&doc, &Node::group(NodeId(103), vec![Arc::new(repeated(inner.clone()))]));
+    let unmoved = bent_in(&doc, &Node::group(NodeId(103), vec![Arc::new(repeated(still))]));
+    assert!((painted(&plain)[0].0.x0 - painted(&unmoved)[0].0.x0).abs() > 5.0, "the envelope's own effect moves it");
+    assert_moved(&bent_in(&doc, &effected_group(103, vec![repeated(inner)])), &plain, 0.0, "an envelope with an effect in a repeat");
+}
+
+/// A Pathfinder operation in a repeat unites the paths an envelope in it bends, not the outlines of
+/// their strokes, when the group around the repeat has an effect too.
+#[test]
+fn an_effect_on_a_group_keeps_stroke_outlines_out_of_a_pathfinder_group_in_a_repeat() {
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let above = Node::path(NodeId(106), shapes::rectangle(Rect::new(80.0, 80.0, 120.0, 120.0)), look);
+    let mut united = Node::group(NodeId(103), vec![Arc::new(squeezed(stroked(), bending())), Arc::new(above)]);
+    united.appearance.effects.push(fx("pathfinder.add", json!({})));
+    let doc = Document::new(400.0, 400.0);
+    let bounds = |n: &Node| painted(&bent_in(&doc, n)).into_iter().map(|(b, _)| b).reduce(|a, b| a.union(b)).expect("the united shape");
+    let plain = bounds(&Node::group(NodeId(105), vec![Arc::new(repeated(united.clone()))]));
+    let effected = bounds(&effected_group(105, vec![repeated(united)]));
+    let edges = [effected.x0 - plain.x0, effected.x1 - plain.x1, effected.y0 - plain.y0, effected.y1 - plain.y1];
+    assert!(edges.iter().all(|e| e.abs() < 1.0), "{effected:?} and {plain:?}");
+}
+
+/// The fill of a group paints the shapes of its paths and nothing for a symbol instance in an
+/// envelope, with an effect on the group as without one.
+#[test]
+fn a_groups_own_fill_leaves_out_a_symbol_in_an_envelope() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let doc = doc_with_square();
+    let members = || vec![stroked(), squeezed(instance(), bending())];
+    let filled = |mut group: Node| {
+        group.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone())));
+        let art = bent_in(&doc, &group);
+        let mut shapes = 0;
+        art.walk(&mut |n| shapes += n.appearance.items.iter().filter(|i| *i.paint() == green).count());
+        let mut marks = 0;
+        art.walk(&mut |n| marks += usize::from(n.extras().symbol_art));
+        assert_eq!(marks, 0, "the mark of the symbol's art is taken off");
+        shapes
+    };
+    assert_eq!(filled(Node::group(NodeId(103), members().into_iter().map(Arc::new).collect())), 1, "without an effect");
+    assert_eq!(filled(effected_group(103, members())), 1, "with an effect");
+}
+
+/// An envelope bends the symbol in it when it is the hidden root of an enabled opacity mask, which
+/// draws all the same, and in the opacity mask of a member of a repeat.
+#[test]
+fn an_effect_on_a_group_bends_a_symbol_in_a_mask_that_draws() {
+    let doc = doc_with_square();
+    let masked = |visible| {
+        let mut n = stroked();
+        let mask = Node { visible, ..squeezed(instance(), bending()) };
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        n
+    };
+    for (what, member) in [("a hidden root", masked(false)), ("a repeat", repeated(masked(true)))] {
+        let art = crate::bake_container_appearance(Some(&doc), &effected_group(103, vec![member]), true).unwrap();
+        let (mut masks, mut instances) = (0, 0);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+            masks += usize::from(n.extras().mask.is_some());
+            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        });
+        assert!(masks > 0, "{what}");
+        assert_eq!(instances, 0, "{what}: the instance became art that the envelope bends");
+    }
+}
+
+/// Envelopes and groups with effects inside one another all bend the symbol in the innermost one.
+#[test]
+fn a_symbol_stays_bent_in_five_envelopes_in_groups_with_effects() {
+    let doc = doc_with_square();
+    let nest = |group: &dyn Fn(Node) -> Node| (0..5).fold(instance(), |n, _| group(squeezed(n, bending())));
+    let plain = bent_in(&doc, &nest(&|n| Node::group(NodeId(103), vec![Arc::new(n)])));
+    assert!(painted(&plain).len() >= 2, "the fill and the outlined stroke");
+    assert_moved(&bent_in(&doc, &nest(&|n| effected_group(103, vec![n]))), &plain, 0.0, "five groups with effects");
+}
+
+/// A placed document of 400 by 400 pt that shows `art` with the symbols of `file`, read already.
+fn placed(key: &str, file: Document, art: Node) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/envelope.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 400.0,
+        height: 400.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let read = (file, Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 400.0, 400.0));
+    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    Node::new(NodeId(120), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The stroke of glyph outlines that a placed document already holds is plain art and bends, also
+/// when type in the document that shows it has the id those outlines have in their own file.
+#[test]
+fn an_effect_on_a_group_bends_the_stroke_of_stored_outlines_in_a_placed_document() {
+    let doc = Document::new(400.0, 400.0);
+    let mut outlines = Node::group(NodeId(130), vec![Arc::new(stroked())]);
+    outlines.extras_mut().type_outlines = true;
+    let placed = placed("envelope-stored-outlines", doc.clone(), outlines);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(200.0, 100.0), "I", Default::default());
+    let text = Node::new(NodeId(130), NodeKind::Text(Box::new(text)));
+    for (what, members) in [("alone", vec![placed.clone()]), ("beside type of the same id", vec![placed, text])] {
+        let rows = painted(&bent_in(&doc, &effected_group(103, members)));
+        assert!(rows.len() >= 2, "{what}: the fill and the outlined stroke");
+        assert_eq!(rows.iter().filter(|(_, stroke)| *stroke).count(), 0, "{what}: the stroke bends as its outline");
+    }
+}
+
+/// Flatten Transparency requires complete outlines. A stroke too complex to outline in an envelope
+/// in a group with an effect stops it, and one at 0% opacity, which does not draw, does not.
+#[test]
+fn a_clear_stroke_too_complex_to_outline_does_not_stop_flattening() {
+    let mut path = craft_geom::BezPath::new();
+    for _ in 0..2048 {
+        path.move_to((0.0, 0.0));
+        path.line_to((1.0, 0.0));
+        path.line_to((1.0, 1.0));
+    }
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    for (opacity, completes) in [(1.0, false), (0.0, true)] {
+        let mut complex = Node::path(NodeId(102), craft_geom::PathData::from_bezpath(&path), look.clone());
+        let stroke = complex.appearance.stroke_mut().unwrap();
+        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        stroke.opacity = opacity;
+        let group = effected_group(103, vec![squeezed(complex, bending())]);
+        let art = crate::try_live_outlines(|| crate::bake_container_appearance(None, &group, true));
+        assert_eq!(art.is_ok(), completes, "{opacity}");
+    }
+}
+
+/// The patterns in a symbol's art keep their place on the page when a writer draws a mounted
+/// placement from its own origin: they move with the art, also in a placed document's own symbols.
+#[test]
+fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
+    let mut doc = Document::new(400.0, 400.0);
+    let look = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0);
+    let art = Node::path(NodeId(102), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), look);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    // Pattern fills stay as they are, so the art keeps where their tiles start.
+    let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+    let bent = |n| effected_group(103, vec![squeezed(n, options)]);
+    let file = placed("envelope-mounted-patterns", doc.clone(), effected_group(131, vec![squeezed(bent(instance()), options)]));
+    let origin = Vec2::new(30.0, 7.0);
+    let starts = |art: &Node| {
+        let mut starts = vec![];
+        art.walk(&mut |n| {
+            for item in &n.appearance.items {
+                if let Paint::Pattern { xf, .. } = item.paint() {
+                    starts.push(xf.translation());
+                }
+            }
+        });
+        starts
+    };
+    for (what, member) in [("a symbol", bent(instance())), ("a symbol of a placed document", effected_group(103, vec![file]))] {
+        let envelope = squeezed(member, options);
+        let page = starts(&expand_live_deep(Some(&doc), &envelope));
+        let mut mounted = envelope;
+        mounted.transform(Affine::translate(-origin), false);
+        let mounted = starts(&crate::expand_live_deep_mounted(&doc, &mounted, origin));
+        assert!(!page.is_empty() && page.len() == mounted.len(), "{what}: {page:?} and {mounted:?}");
+        for (page, mounted) in page.iter().zip(&mounted) {
+            assert!((*page - origin - *mounted).hypot() < 1e-6, "{what}: {page:?} on the page, {mounted:?} in the placement");
+        }
+    }
 }
 
 /// A live object in an envelope draws with the effects it draws with outside one: no 3D effect but
