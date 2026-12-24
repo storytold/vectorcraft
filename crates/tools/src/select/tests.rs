@@ -5746,7 +5746,7 @@ fn selection_edge_brushed_masks_keep_uncertain_coverage() {
     ap.stroke_mut().unwrap().brush = Some("unresolved brush".into());
     let mut mask = OpacityMask::new(Node::path(NodeId(50), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0)), ap), true);
     let at = Point::new(180.0, 110.0);
-    let known = vectorcraft_brush::library(&d)[0].name.clone();
+    let known = vectorcraft_brush::find(&d, "3 pt. Round").unwrap().name;
     for name in [known, "unresolved brush".into()] {
         std::sync::Arc::make_mut(&mut mask.art).appearance.stroke_mut().unwrap().brush = Some(name);
         for invert in [false, true] {

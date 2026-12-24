@@ -779,7 +779,7 @@ fn colored_solid_inflate_faces_in_one_order_keep_the_composites_colors_and_seams
     s.execute("file.new", &json!({"width":400,"height":400})).unwrap();
     s.execute("path.create", &json!({"d":"M100 100H300V300H100Z"})).unwrap();
     s.execute("paint.setFill", &json!({"color":"#e0c080"})).unwrap();
-    s.execute("paint.setStroke", &json!({"color":"#204060","width":4})).unwrap();
+    s.execute("paint.setStroke", &json!({"color":"#204060"})).unwrap();
     s.execute(
         "effect.apply",
         &json!({"effect":"threeD.inflate","item":null,"params":{
@@ -838,6 +838,7 @@ fn colored_solid_inflate_faces_in_one_order_keep_the_composites_colors_and_seams
     for y in (110..290).step_by(9) {
         for x in (110..290).step_by(9) {
             let (a, b) = (live.pixel(x, y), roundtrip.pixel(x, y));
+            // test-lint: allow all-unguarded a pixel always has four channels
             assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6), "SVG ({x},{y}): {a:?} vs {b:?}");
         }
     }
