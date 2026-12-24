@@ -1679,6 +1679,8 @@ mod tests {
             let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
             assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), shown, "{room}");
             assert_eq!(files.left_out().is_empty(), shown, "{room}");
+            // The elements of an image left out leave room for others.
+            assert_eq!(files.spent().elements > 0, shown, "{room}");
         }
     }
 
