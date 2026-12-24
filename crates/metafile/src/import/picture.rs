@@ -255,6 +255,21 @@ impl Mapper {
         Some(Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) }))
     }
 
+    /// `path` of a clip with its boxes held to within [`LIMIT`]: a clip to the outside of a shape
+    /// has a rectangle around the whole drawing, however far that reaches. None, with a warning,
+    /// for a clip that reaches too far otherwise or that lies past the limit as a whole.
+    fn within_limit(&mut self, mut path: BezPath) -> Option<BezPath> {
+        if !sane(path.bounding_box()) {
+            craft_metafile::pull_in_boxes(&mut path, LIMIT);
+            let held = path.bounding_box();
+            if !sane(held) || held.width() <= 0.0 || held.height() <= 0.0 {
+                self.warn(FAR_AWAY);
+                return None;
+            }
+        }
+        Some(path)
+    }
+
     /// The clips an item is drawn under, outermost first; None when it shows nowhere.
     fn chain(&mut self, region: Option<Vec<[f32; 4]>>, clips: &[Arc<ClipPath>]) -> Option<Vec<Arc<Clip>>> {
         let mut chain = vec![];
@@ -270,11 +285,7 @@ impl Mapper {
                         bp.extend(shapes::rectangle(Rect::new(f64::from(*x0), f64::from(*y0), f64::from(*x1), f64::from(*y1))).to_bezpath());
                     }
                     bp.apply_affine(self.xf);
-                    craft_metafile::pull_in_boxes(&mut bp, LIMIT);
-                    if !sane(bp.bounding_box()) {
-                        self.warn(FAR_AWAY);
-                        return None;
-                    }
+                    let bp = self.within_limit(bp)?;
                     let made = self.clip(bp, FillRule::NonZero);
                     self.region = Some((rects, made.clone()));
                     made
@@ -287,15 +298,7 @@ impl Mapper {
             let made = match self.paths.get(&key) {
                 Some((_, made)) => made.clone(),
                 None => {
-                    let mut bp = self.path(&c.segs);
-                    // A clip to the outside of a shape has a rectangle around the whole drawing, however far that reaches.
-                    if bp.bounding_box().contains_rect(self.frame) {
-                        craft_metafile::pull_in_boxes(&mut bp, LIMIT);
-                    }
-                    if !sane(bp.bounding_box()) {
-                        self.warn(FAR_AWAY);
-                        return None;
-                    }
+                    let bp = self.within_limit(self.path(&c.segs))?;
                     let made = self.clip(bp, if c.even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
                     self.paths.insert(key, (c.clone(), made.clone()));
                     made
@@ -1250,6 +1253,28 @@ mod tests {
     fn placed(m: &mut Mapper, tile: &Arc<craft_metafile::Tile>) -> (String, Affine) {
         let Some(Paint::Pattern { pattern, xf }) = m.tile_fill(tile).map(|f| f.paint) else { panic!("a pattern") };
         (pattern, xf)
+    }
+
+    /// A clip box of the whole height of the picture, as a region and as a clip path: one from
+    /// inside the picture to far outside it clips, and one that lies far away as a whole shows
+    /// nothing.
+    #[test]
+    fn a_clip_that_reaches_far_outside_the_picture_is_kept_and_one_that_lies_there_is_not() {
+        for (left, kept) in [(50.0, true), (1.0e8, false)] {
+            let right = 1.0e9;
+            let segs = vec![Seg::Move(left, 0.0), Seg::Line(right, 0.0), Seg::Line(right, 100.0), Seg::Line(left, 100.0), Seg::Close];
+            let path = Arc::new(ClipPath { segs, even_odd: false });
+            for (what, region, clips) in [("region", Some(vec![[left, 0.0, right, 100.0]]), vec![]), ("path", None, vec![path])] {
+                let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+                let boxes = m.chain(region, &clips).map(|chain| {
+                    let areas = chain.iter().filter_map(|c| c.region.as_ref());
+                    areas.map(|(area, _)| area.bounding_box()).collect::<Vec<_>>()
+                });
+                let want = kept.then(|| vec![Rect::new(50.0, 0.0, LIMIT, 100.0)]);
+                assert_eq!(boxes, want, "{what} from {left}");
+                assert_eq!(m.warnings.iter().any(|w| w == FAR_AWAY), !kept, "{what} from {left}: {:?}", m.warnings);
+            }
+        }
     }
 
     #[test]
