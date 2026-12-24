@@ -423,6 +423,46 @@ fn dropped_3d_art_leaves_a_limit_on_the_work_its_room_and_has_a_limit_of_its_own
     });
 }
 
+/// The objects in 3D art that is dropped for its number of objects count toward that limit too, so groups
+/// with a count of their own each stop building it. Groups whose 3D art is used leave the limit as it is.
+#[test]
+fn groups_stop_building_3d_art_that_is_dropped_for_its_number_of_objects() {
+    let d = doc();
+    let member = square_with(1, vec![extrude()]);
+    let each = crate::rendered::three_d_art(Some(&d), &member, Build::Vector).unwrap().count_with_masks() as u64;
+    let draw = || drawn_group(&d, vec![member.clone()], scaled(50.0));
+    let flat = format!("{:?}", keeping_three_d_members(draw));
+    // Each group that fails has room for all but one object.
+    with_dropped_room(2 * (each - 1), || {
+        for _ in 0..4 {
+            let (count, art) = built(|| with_three_d_room(each, draw));
+            assert_eq!((count, three_d_left(&art)), (1, 0), "it fits");
+        }
+        for tried in [1, 1, 0] {
+            let (count, art) = built(|| with_three_d_room(each - 1, draw));
+            assert_eq!(count, tried);
+            assert_eq!(format!("{art:?}"), flat);
+        }
+    });
+}
+
+/// The 3D art of a group in a symbol whose evaluation is dropped, and then that of the group around the
+/// instance, counts once.
+#[test]
+fn dropped_3d_art_in_a_dropped_evaluation_counts_once() {
+    let solid = with_effect(Node::group(NodeId(20), vec![Arc::new(square_with(1, vec![extrude()]))]), scaled(50.0));
+    let d = doc_with_symbols(vec![("s", Node::group(NodeId(21), vec![Arc::new(solid)]))]);
+    let member = square_with(2, vec![extrude()]);
+    let each = crate::rendered::three_d_art(Some(&d), &member, Build::Vector).unwrap().count_with_masks() as u64;
+    let draw = || drawn_group(&d, vec![member.clone(), with_effect(instance_of(30, "s"), scaled(90.0))], scaled(50.0));
+    // Each try makes the member's art, and has room for all but one object of the art in the symbol.
+    with_dropped_room(2 * each, || {
+        for tried in [2, 2, 0] {
+            assert_eq!(built(|| with_three_d_room(2 * each - 1, draw)).0, tried);
+        }
+    });
+}
+
 /// A group whose rendered member is hidden, or is in a hidden nested group, shows no faces of it and has no
 /// warning for them.
 #[test]
