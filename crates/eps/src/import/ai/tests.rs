@@ -5116,6 +5116,67 @@ fn a_placed_files_dictionary_it_cant_read_leaves_a_linked_image() {
     }
 }
 
+/// An Image Trace object of a linked image is live; one of a page of a PDF file, which opens as a
+/// placed document, keeps its drawn art.
+#[test]
+fn a_tracing_of_a_linked_image_is_live_and_one_of_a_pdf_page_is_not() {
+    let page = "%_/ArtDictionary :\r%_2 /Int (AI11 PlacedPDFPageIndex) ,\r%_;\r%_\r";
+    for (path, dictionary, live) in [("/pics/photo.png", "", true), ("/art/flyer.pdf", page, false)] {
+        let r = read(&traced_placed_file("[5 0 0 -5 0 200]", path, dictionary)).unwrap();
+        let a = art(&r.doc);
+        assert_eq!((a.len(), r.placed_pages.len()), if live { (1, 0) } else { (2, 1) }, "{path}: {a:#?}");
+        assert_eq!(a.last().unwrap().extras().trace.is_some(), live, "{path}: {:?}", r.warnings);
+    }
+}
+
+/// A file with an Image Trace object whose source is the placed file at `path` by `matrix`, with
+/// `dictionary` after it, its drawn art the rectangle 50 90 70 100.
+fn traced_placed_file(matrix: &str, path: &str, dictionary: &str) -> Vec<u8> {
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    let after = format!(
+        "{dictionary}%_U\r%_/ArtDictionary :\r%_/Dictionary :\r%_0 /Int (adobe/vectorize/mode) ,\r%_; (adobe/vectorize/options) ,\r%_;\r%_9 () XW\r\
+         0 Ae\ru\r{RED}{}f\rU\r(Adobe Vectorized Object) 1 0 0 XP\r9 () XW\r",
+        rect_path(50.0, 90.0, 70.0, 100.0)
+    );
+    let data = hide_placed(&placed(true, matrix, path, Some(&preview), &after));
+    let at = data.windows(17).position(|w| w == b"%_%AI5_BeginPlace").unwrap();
+    [&data[..at], b"%_0 Ae\r%_u\r", &data[at..]].concat()
+}
+
+/// A linked image whose pixels aren't in the data shows a placeholder: a tracing of one keeps its
+/// drawn art, which a new trace of the placeholder would replace.
+#[test]
+fn a_tracing_of_a_linked_image_without_pixels_is_not_live() {
+    for (head, op, tail, live) in [("(a.tif) 0 XG\n", "XF", "", false), ("", "XI", "%FF00000000FFFF00000000FF\n", true)] {
+        let raster: String = raster7(head, "[ 5 0 0 5 0 10 ]", (2, 2), op, tail).lines().map(|l| format!("%_{l}\n")).collect();
+        let body = format!(
+            "%_0 Ae\n%_u\n{raster}%_U\n%_/ArtDictionary :\n%_/Dictionary :\n%_0 /Int (adobe/vectorize/mode) ,\n%_; (adobe/vectorize/options) ,\n%_;\n\
+             %_9 () XW\n0 Ae\nu\n{RED}{}f\nU\n(Adobe Vectorized Object) 1 0 0 XP\n9 () XW\n",
+            rect_path(0.0, 0.0, 10.0, 10.0)
+        );
+        let r = read_ok(&layer(&body));
+        let a = art(&r.doc);
+        assert_eq!(a.last().unwrap().extras().trace.is_some(), live, "{op}: {a:#?} {:?}", r.warnings);
+    }
+}
+
+/// A placed file's pixels start at its box's own corner or at the canvas point of art space's
+/// origin: the source image of a tracing is at the one where its drawn art is.
+#[test]
+fn a_tracings_placed_source_image_is_where_its_drawn_art_is() {
+    let canvas = crate::import::ate::CANVAS_CENTRE;
+    let from_canvas = format!("[5 0 0 -5 {} {}]", 50.0 - 5.0 * (canvas - 100.0), 100.0 + 5.0 * (canvas + 50.0));
+    for matrix in ["[5 0 0 -5 0 200]", from_canvas.as_str()] {
+        let data = traced_placed_file(matrix, "/pics/photo.png", "");
+        let at = data.windows(13).position(|w| w == b"%%EndComments").unwrap();
+        let r = read(&[&data[..at], b"%AI3_TemplateBox: 100 50 100 50\n", &data[at..]].concat()).unwrap();
+        let a = art(&r.doc);
+        let [image, traced] = a[0].children().unwrap().as_slice() else { panic!("{matrix}: {a:#?}") };
+        assert!(near(image.geometric_bounds().unwrap(), traced.geometric_bounds().unwrap()), "{matrix}: {image:#?}");
+        assert!(r.placed_elsewhere.is_empty(), "{matrix}: the page doesn't move it with the other placed files");
+    }
+}
+
 /// The dictionaries of the art in a placed file's opacity mask, read inside its own dictionary,
 /// don't speak for the placed file.
 #[test]

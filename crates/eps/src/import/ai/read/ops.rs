@@ -525,6 +525,8 @@ impl<'a> Reader<'a> {
                     let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
                     if name == crate::import::ai::envelope::PLUGIN {
                         self.end_envelope();
+                    } else if name == super::trace::PLUGIN {
+                        self.end_trace();
                     }
                     if ended {
                         self.plugin_group_ended();
@@ -1130,7 +1132,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        look.name = object.name.clone().or(look.name.take());
+        look.name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);

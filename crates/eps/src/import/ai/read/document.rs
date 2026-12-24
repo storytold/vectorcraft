@@ -1256,6 +1256,7 @@ impl<'a> Reader<'a> {
         self.constraint_art(o);
         self.asset_art(o);
         self.placed_page(o);
+        self.trace_dictionary(o);
         // A blend's key object or spine.
         if let Some(kind) = o.text("ShapeBlendPathType")
             && let Some(id) = self.last_object().map(|n| n.id)
@@ -1348,6 +1349,10 @@ impl<'a> Reader<'a> {
         if slot_of(n.name.as_deref()).is_some() {
             let id = n.id;
             self.slot_names.insert(id, name);
+        } else if n.extras().trace.is_some() {
+            // An Image Trace object keeps the name that makes it one.
+            let id = n.id;
+            self.trace_name = Some((id, name));
         } else {
             n.name = Some(name);
         }
@@ -1795,6 +1800,10 @@ impl<'a> Reader<'a> {
         // Envelopes whose plugin never closed them keep their drawn art.
         for p in std::mem::take(&mut self.envelopes) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
+        }
+        // So does an Image Trace object, and its source image stays hidden.
+        if self.trace.take().is_some() {
+            self.warn(super::trace::DRAWN);
         }
         if !self.unknown.is_empty() {
             let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();

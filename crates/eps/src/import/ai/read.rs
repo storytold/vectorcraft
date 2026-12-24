@@ -35,6 +35,8 @@
 //!   their dictionaries carry, read by [`assets`].
 //! - Objects on Path: a group whose objects' dictionaries carry ids, and a record of the
 //!   `/Document` dictionary naming them, read by [`on_path`].
+//! - Image Trace: a source image on `%_` lines with the tracing's options in its dictionary, the
+//!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
 //!   and the samples after `XI`. 8-bit CMYK samples keep their ink amounts in a CMYK TIFF, and
 //!   an alpha channel that hides part of such an image becomes its opacity mask; other samples
@@ -164,6 +166,7 @@ mod masks;
 mod on_path;
 mod ops;
 mod raster;
+mod trace;
 mod types;
 
 pub(crate) use art::join_and;
@@ -585,6 +588,14 @@ struct Reader<'a> {
     variables: VariableRead,
     /// The Objects on Path records of the `/Document` dictionary and the ids of the objects.
     on_path: on_path::OnPath,
+    /// The Image Trace object whose source image was read last ([`Reader::end_trace`]).
+    trace: Option<trace::PendingTrace>,
+    /// The last live tracing named, and the file's name for it, which goes to its drawn look when
+    /// that stands for it.
+    trace_name: Option<(NodeId, String)>,
+    /// The linked images whose pixels aren't in the data (`XF`), in reading order: they show a
+    /// placeholder.
+    placeholder_images: Vec<NodeId>,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
@@ -1006,6 +1017,9 @@ impl<'a> Reader<'a> {
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
+            trace: None,
+            trace_name: None,
+            placeholder_images: vec![],
             assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),

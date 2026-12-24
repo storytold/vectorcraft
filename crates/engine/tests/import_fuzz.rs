@@ -7369,6 +7369,15 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_/ArtDictionary :\n%_2 /Int (AI11 PlacedPDFPageIndex) ,\n%_4 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_-1e308 /Real (AI11 PlacedPDFPageIndex) ,\n%_99 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_(2) /String (AI11 PlacedPDFPageIndex) ,\n%_5 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
+            // Image Trace objects: a source image on `%_` lines with its options, one with hostile
+            // options, the drawn art's counts, and the plug-in's `XP`.
+            "\n%_u\n%_[1 0 0 1 0 0] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n\
+             %_0 /Int (adobe/vectorize/mode) ,\n%_; (adobe/vectorize/options) ,\n%_;\nu 0 0 m 5 5 L f U\n(Adobe Vectorized Object) 1 0 0 XP\n",
+            "\n%_u\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n%_1e308 /Int (adobe/vectorize/mode) ,\n%_-1 /Real (adobe/vectorize/ip/PathFidelity) ,\n\
+             %_1 /Bool (adobe/vectorize/output/shouldIgnoreColors) ,\n%_/Array :\n%_/Array :\n%_-1e308 /Int ,\n%_; ,\n%_; (adobe/vectorize/output/ignoreColors) ,\n\
+             %_; (adobe/vectorize/options) ,\n%_;\n",
+            "\n%_/ArtDictionary :\n%_/Dictionary : /NotRecorded ,\n%_1e308 /Int (adobe/vectorize/statistics/pathcount) ,\n%_; (adobe/vectorize/statistics) ,\n%_;\n",
+            "\n(Adobe Vectorized Object) 1 0 0 XP\n",
             "\n%AI28_BeginPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(src/)\n%AI28_EndPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(..\\\\..\\\\art\\\\)\n%AI28_EndPlacedRelativePath\n",

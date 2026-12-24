@@ -917,6 +917,7 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
+        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
         self.add_image_colorized(im, None, colorize, hidden)?;
         self.mask_tail = image_mask;
         Ok(())
