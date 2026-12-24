@@ -1584,9 +1584,9 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let copied = |n: &Node| {
         copies.contains(&n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copies.contains(&c.id)))
     };
-    // The objects of the look whose paints count: under Zig Zag, those it draws (as `draws_as_shown`
-    // has them, a hidden look with every object in it shown).
-    let drawn = |n: &Node| !zig_zag || (!copied(n) && (n.visible || !look.visible));
+    // The objects the look draws (as `draws_as_shown` has them, a hidden look with every object in
+    // it shown).
+    let drawn = |n: &Node| !copied(n) && (n.visible || !look.visible);
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
@@ -1599,6 +1599,34 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
     placed_paints(look, &mut placed, &mut moved, stacked, &drawn, 0);
+    // What the look only has on copies and hidden objects is placed as they have it, except under
+    // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
+    // a look doesn't draw, is then placed so.
+    let only_off = as_look || (stacked && draws_as_shown(look, copies));
+    let turned_off: HashSet<String> = st
+        .items
+        .iter()
+        .zip(&st.looks)
+        .filter(|(_, l)| only_off && !l.visible)
+        .filter_map(|(i, _)| match i {
+            StyleItem::Gradient { name: Some(n), .. } => Some(paints.names.get(Global::Gradient, n).to_string()),
+            StyleItem::Pattern { name, .. } => Some(format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name))),
+            _ => None,
+        })
+        .collect();
+    if !only_off || !turned_off.is_empty() {
+        let (mut every, mut every_moved) = (HashMap::new(), HashSet::new());
+        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, 0);
+        for (key, paint) in every {
+            if only_off && !turned_off.contains(&key) {
+                continue;
+            }
+            if every_moved.contains(&key) {
+                moved.insert(key.clone());
+            }
+            placed.entry(key).or_insert(paint);
+        }
+    }
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
