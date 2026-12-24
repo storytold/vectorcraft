@@ -173,13 +173,7 @@ fn changes_kept(
 /// The object of `art` that `path` names, or the last one on the way to it; `None` when the path
 /// names another object once the editing data is read back. `used`: something is kept for the object,
 /// so its place in a clipping group counts ([`moved_in_clip`]). `v14`: the data is version 14's.
-fn kept_part<'n>(
-    art: &'n Node,
-    path: &[u32],
-    used: bool,
-    omissions: &mut HashMap<*const Node, OmissionFacts>,
-    v14: bool,
-) -> Option<&'n Node> {
+fn kept_part<'n>(art: &'n Node, path: &[u32], used: bool, omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> Option<&'n Node> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }

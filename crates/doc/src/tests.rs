@@ -1782,11 +1782,11 @@ fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
 
 /// The template art of a symbol is emptied for the instances that an appearance reads alone. Another
 /// instance that a repeat or blend places by its box is drawn where it was, and those bounds measure
-/// it there.
+/// it there. A Template Repeater finds a changed instance by the symbol its variant is derived from.
 #[test]
 fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
     use vectorcraft_color::{Color, Paint};
-    for holder in ["repeat", "template repeater", "blend"] {
+    for holder in ["repeat", "template repeater", "template repeater of a changed instance", "blend"] {
         for in_symbol in [false, true] {
             let mut d = Document::new(100.0, 100.0);
             let square = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()));
@@ -1799,6 +1799,7 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
             let art = Arc::new(Node::group(d.alloc_id(), art));
             d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
             let source = Arc::new(instance(&mut d, "Art", 0.0));
+            let changed = holder.ends_with("a changed instance");
             let kind = match holder {
                 "repeat" => NodeKind::Repeat(RepeatSpec::radial(vec![source], 3, Some(40.0))),
                 "blend" => {
@@ -1812,7 +1813,8 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                     grid.geometry = repeater::RepeaterGeometry::Template;
                     grid.clipped = false;
                     // The area is named for the symbol, since the source has no name of its own.
-                    let area = repeater_template::TemplateArea { name: "Art".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+                    let name = if changed { "Card" } else { "Art" };
+                    let area = repeater_template::TemplateArea { name: name.into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
                     grid.template = repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
                     NodeKind::Repeat(repeat)
                 }
@@ -1824,6 +1826,12 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                 d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
                 placing = instance(&mut d, "Holder", 0.0);
                 first = "Holder";
+            }
+            if changed {
+                let card = square(&mut d, Rect::new(20.0, 20.0, 30.0, 30.0));
+                d.symbols.push(Symbol { name: "Card".into(), art: card, dynamic: true });
+                d.set_symbol_variant("Art", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+                assert_eq!(d.variant_base("Art"), Some("Card"));
             }
             let mut reading = instance(&mut d, first, 5000.0);
             reading.appearance.set_fill(Paint::solid(Color::BLACK));

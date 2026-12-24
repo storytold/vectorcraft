@@ -10,11 +10,10 @@ use vectorcraft_doc::{SymbolSwap, SymbolVariant, symbol_overrides};
 
 use super::symbols::{art_symbols, rename_everywhere, selected_instances};
 use super::{
-    Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Symbol, SymbolRegistration, Value, bad, brush, dynamic, given,
-    ids_json, json, named_ids, set_natural_size,
+    Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Symbol, SymbolRegistration, Value, bad, brush, dynamic, given, ids_json,
+    json, named_ids, set_natural_size,
 };
 use crate::cmd::clipboard::{SymbolOptions, resources::same_but_ids};
-use crate::cmd::symboledit::holds_symbol;
 
 /// Instances, and the path of a nested instance in their symbol's art: `None` for the command's `path`.
 type NestedTarget = (Vec<NodeId>, Option<Vec<u32>>);
@@ -68,7 +67,7 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&sym.art, &path).map(|n| &n.kind) else {
             return Err(bad(cmd, "the object at path is not a symbol instance in the symbol's art"));
         };
-        if holds(d, name, base) {
+        if d.symbols_hold([name], base) {
             return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
         }
         let mut swaps = d.symbol_variant(symbol).map(|v| v.swaps).unwrap_or_default();
@@ -89,13 +88,6 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         Ok(((), plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(ids) }))
-}
-
-/// Is symbol `name` symbol `of` (or a variant of it), or does its art hold an instance of `of`,
-/// directly or through the symbols it nests?
-fn holds(d: &Document, name: &str, of: &str) -> bool {
-    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
-    holds_symbol(d, &instance, of, &mut Default::default())
 }
 
 /// Make instance `id` draw symbol `name`, of the natural size its own has. Nothing is copied when it
@@ -178,7 +170,7 @@ pub(crate) fn derive_variants(d: &mut Document) {
             dynamic
                 && symbol_overrides::part(&art, &swap.path).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
                 && d.symbols.iter().any(|s| s.name == swap.symbol)
-                && !holds(d, &swap.symbol, &v.of)
+                && !d.symbols_hold([swap.symbol.as_str()], &v.of)
         });
         if v.swaps.len() != kept {
             d.set_symbol_variant(&name, Some(&v));

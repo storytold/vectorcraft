@@ -1146,9 +1146,9 @@ impl<'a> Reader<'a> {
         self.keep_variants(&names);
     }
 
-    /// Make the symbols the file marks as variants of another ones, when their base symbol was read
-    /// and the variant's art draws each new symbol where its replacement puts it in the base symbol's
-    /// art ([`vectorcraft_doc::Document::variant_paths_hold`]). Any other stays an ordinary symbol.
+    /// Make the symbols the file marks as variants of another ones, when their base symbol was read as a
+    /// dynamic symbol and the variant's art draws each new symbol where its replacement puts it in the
+    /// base symbol's art ([`vectorcraft_doc::Document::variant_holds`]). Any other stays an ordinary symbol.
     /// `names` gives the document's name of each symbol of the file.
     fn keep_variants(&mut self, names: &HashMap<String, String>) {
         let shows = |art: &Node, path: &[u32], name: &str| {
@@ -1165,7 +1165,7 @@ impl<'a> Reader<'a> {
                     swap.symbol.clone_from(symbol);
                     shows(own, &swap.path, symbol)
                 })
-                && self.doc.variant_paths_hold(own, &v);
+                && self.doc.variant_holds(own, &v);
             if drawn {
                 self.doc.set_symbol_variant(&named, Some(&v));
             }

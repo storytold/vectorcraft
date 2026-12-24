@@ -229,11 +229,17 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
     v
 }
 
-/// The symbols an instance in `n` (its opacity masks included) places, pushed onto `out`.
+/// The symbols that the objects of `n` (its opacity masks included) show, pushed onto `out`: as an
+/// instance, as an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
 pub(super) fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-            out.push(symbol.clone());
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
+            }
+            _ => {}
         }
         // A graphic on a 3D object draws its symbol's art too.
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
@@ -825,7 +831,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut art = art_of(&s.doc()?.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     // Nor can art that holds an instance of it, directly or through the symbols it nests.
-    if crate::cmd::symboledit::holds_symbol(&s.doc()?.doc, &art, &name, &mut Default::default()) {
+    if s.doc()?.doc.art_holds_symbol(&art, &name) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);

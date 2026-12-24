@@ -1709,9 +1709,9 @@ impl Clipboard {
                         if let Some(o) = options {
                             o.give(d, &name);
                         }
-                        // Its base symbol is this document's own, while the document still has it with
-                        // the replaced objects in their places.
-                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.variant_paths_hold(&def.art, v);
+                        // Its base symbol is this document's own, while the document still has it as a
+                        // dynamic symbol with the replaced objects in their places.
+                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.variant_holds(&def.art, v);
                         if let Some(v) = self.symbol_variants.get(&def.name).filter(of) {
                             d.set_symbol_variant(&name, Some(v));
                         }

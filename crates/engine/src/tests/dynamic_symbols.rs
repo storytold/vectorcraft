@@ -2069,6 +2069,62 @@ fn a_cut_instance_keeps_its_look_when_its_symbols_objects_moved() {
     assert_eq!(d.listed_symbols().count(), 4);
 }
 
+/// Pasting a cut instance after its symbol was made static, or after the replacement symbol was
+/// redefined to hold it, keeps what the instance showed, as an instance of an ordinary symbol.
+#[test]
+fn a_cut_instance_keeps_its_look_when_its_symbol_cannot_have_the_replacement_any_more() {
+    for held in [false, true] {
+        let mut s = session();
+        let (inst, other) = card(&mut s);
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+        s.execute("edit.cut", &json!({})).unwrap();
+        if held {
+            s.execute("symbol.update", &json!({"name": "Star", "ids": [other.0]})).unwrap();
+        } else {
+            s.execute("symbol.options", &json!({"name": "Card", "type": "static"})).unwrap();
+        }
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let pasted = s.doc().unwrap().selection.objects[0];
+        let NodeKind::SymbolInstance { symbol, .. } = node(&s, pasted).kind else { panic!("an instance") };
+        let d = &s.doc().unwrap().doc;
+        assert!(d.symbol_variants().is_empty(), "held: {held}");
+        let art = d.listed_symbols().find(|y| y.name == symbol).unwrap().art.clone();
+        assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol.starts_with("Star")), "held: {held}");
+    }
+}
+
+/// A changed instance's symbol that only a graphic on a type path's 3D effect or an inline graphic of
+/// type still draws stays in the document, and so do the symbols it is made of.
+#[test]
+fn a_variant_that_only_type_draws_stays() {
+    for on_path in [true, false] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+        let area = json!({"x": 100, "y": 50, "area": {"width": 60, "height": 40}, "text": "Ink"});
+        let text = id(&s.execute("text.create", &area).unwrap());
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Dot"})).unwrap();
+        let solid = square(&mut s, 150.0);
+        s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+        s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+        let extruded = (*node(&s, solid).appearance).clone();
+        let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(text).unwrap().kind else { panic!("type") };
+        if on_path {
+            t.type_path_paint = Some(Box::new(extruded));
+        } else {
+            t.runs.iter_mut().find_map(|r| r.inline.as_mut()).unwrap().symbol = "Card [0: Star]".into();
+        }
+        s.execute("edit.clear", &json!({"ids": [solid.0]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [inst.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card", "Card [0: Star]"], "on a type path: {on_path}");
+        assert!(!s.execute("symbol.unused", &json!({})).unwrap()["names"].as_array().unwrap().contains(&json!("Star")));
+        s.execute("edit.clear", &json!({"ids": [text.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card"], "on a type path: {on_path}");
+    }
+}
+
 /// A Template Repeater of [`card`]'s first instance, with Star in Dot's place there, in an area named
 /// Card.
 fn template_of_a_changed_instance(s: &mut Session) -> NodeId {
@@ -2201,6 +2257,56 @@ fn a_changed_instance_fills_the_template_area_of_its_symbol() {
     clip.import_into(&mut src, &Default::default(), false).unwrap();
     assert_eq!(src.patterns.iter().filter(|p| p.name.starts_with("Tiles")).count(), 1);
     assert_eq!(src.symbols.len(), count);
+}
+
+/// Placed as editable art, a file's Template Repeater keeps the copies of an unnamed changed instance,
+/// on the layer, in a symbol and in a pattern: the source takes the name of its dynamic symbol.
+#[test]
+fn a_placed_template_repeater_keeps_the_copies_of_a_changed_instance() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    assert_ne!(copies, 0);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let art = d.node(repeater).unwrap().clone();
+    let held = std::sync::Arc::new(d.reid(&art));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: held, dynamic: false });
+    let tile = std::sync::Arc::new(d.reid(&art));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tiles", vec![tile]));
+    let fill = Paint::Pattern { pattern: "Tiles".into(), xf: Default::default() };
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let filled = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0));
+    let holder = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    for n in [filled, holder] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
+    let place = json!({"name": "changed.vectorcraft", "dataBase64": data, "at": [100, 50], "link": false});
+    // Placed into the document the file was saved from, the art shares its symbols and pattern.
+    s.edit("Hold", |doc, _| {
+        *doc = d.clone();
+        Ok(())
+    })
+    .unwrap();
+    let held = |s: &Session| (symbols(s), s.doc().unwrap().doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+    let own = held(&s);
+    s.execute("file.place", &place).unwrap();
+    assert_eq!(held(&s), own);
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("file.place", &place).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol_variants().is_empty());
+    let mut counts = vec![];
+    let mut count = |n: &Node| {
+        if let NodeKind::Repeat(spec) = &n.kind {
+            counts.push(spec.transforms(Some(d)).len());
+        }
+    };
+    d.layers[0].walk(&mut count);
+    d.symbols.iter().find(|y| y.name == "Holder").unwrap().art.walk(&mut count);
+    d.pattern("Tiles").unwrap().art.iter().for_each(|n| n.walk(&mut count));
+    assert_eq!(counts, [copies; 3]);
 }
 
 /// A graphic on a 3D object that draws a variant follows the variant's name when a symbol of it is

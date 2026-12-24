@@ -8543,11 +8543,14 @@ already walks Image Trace. Short agent entry points:
   the type of the symbol's art once, and a change of one reaches those instances. An instance pasted
   into another document, a symbol library whose symbols hold such an instance, and an `.ai` file opened in another app
   show the replacement through an ordinary symbol of its own. In three cases an instance looks the same but is no longer
-  linked, so later edits of the dynamic symbol do not reach it: when an `.ai` file opened here had an empty path before
-  the replaced instance in the symbol's art, or an empty path anywhere directly in that art when the instance is its
-  only other object, when such a file draws the replacement at another place or size than its record of the
-  replacement gives, and when the last changed instance is cut, the objects of the dynamic symbol's art change order
-  or place, and the instance is pasted back.
+  linked, so later edits of the dynamic symbol do not reach it.
+  First, when an `.ai` file is written from a symbol whose art has an empty path or an empty compound path before the
+  replaced instance (or anywhere directly in that art when the instance is its only other object), or has the instance
+  in a clipping group that the file cannot write with its objects in their places (its clipping object is not a path or
+  compound path, or is one whose fills and strokes are written as paths of their own). Second, when such a file draws
+  the replacement at another place or size than its record of the replacement gives. Third, when the last changed
+  instance is cut and, before it is pasted back, the dynamic symbol is renamed or made static, objects of its art are
+  added, removed or moved, or the replacement symbol is redefined to hold it.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
@@ -8562,8 +8565,8 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's
-  Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
+  Instances in the art (opacity masks included), inline graphics of type, graphics on 3D objects and type paths, graph
+  designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
   is used; a symbol placed only inside an unused symbol is unused too.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the

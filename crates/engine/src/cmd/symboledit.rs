@@ -11,7 +11,7 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
@@ -423,34 +423,6 @@ pub(crate) fn follow_history(st: &mut crate::DocState, was: Option<&SymbolEdit>)
     }
 }
 
-/// Does `n` hold an instance of symbol `name` (opacity masks included), directly or through the art
-/// of the symbols it holds instances of? An instance of a variant of `name` counts as one of `name`.
-pub(crate) fn holds_symbol(d: &Document, n: &Node, name: &str, seen: &mut HashSet<String>) -> bool {
-    let mut found = false;
-    let mut nested = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
-            if symbol == name || d.base_symbol(symbol) == name {
-                found = true;
-            } else if !seen.contains(symbol) {
-                nested.push(symbol.clone());
-            }
-        }
-    });
-    if found {
-        return true;
-    }
-    for symbol in nested {
-        if seen.insert(symbol.clone())
-            && let Some(art) = d.symbols.iter().find(|x| x.name == symbol).map(|x| x.art.clone())
-            && holds_symbol(d, &art, name, seen)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// The object at `path` (child indices, paint order) among `nodes` and the groups they hold.
 fn at_path<'a>(nodes: &'a [Arc<Node>], path: &[u32]) -> Option<&'a Node> {
     let (first, rest) = path.split_first()?;
@@ -817,7 +789,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
             old => (old.unwrap_or_default(), b.group),
         },
     };
-    if art.iter().any(|n| holds_symbol(d, n, &se.symbol, &mut HashSet::new())) {
+    if art.iter().any(|n| d.art_holds_symbol(n, &se.symbol)) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
