@@ -489,7 +489,7 @@ impl Library {
     /// thumbnail only when it is a small PNG, gradients of 2 to [`MAX_STOPS`] stops in range
     /// ([`clean_gradient`]; others are dropped), color themes of 1 to [`THEME_SIZE`] colors
     /// ([`clean_theme`]; others are dropped), and groups holding only items there are, each in
-    /// one group at most. An item that gets another name stays in its group.
+    /// one group at most and named as it is named now.
     fn sanitize(&mut self) {
         clip(&mut self.name);
         self.colors.truncate(MAX_ITEMS);
@@ -504,28 +504,31 @@ impl Library {
         self.graphics.truncate(MAX_ITEMS);
         self.texts.truncate(MAX_ITEMS);
         self.groups.truncate(MAX_GROUPS);
-        // Per kind, the key each item gets for the one it had in the file, by which groups name it.
-        let mut keys: HashMap<ItemKind, HashMap<String, String>> = HashMap::new();
-        keys.insert(ItemKind::Color, uniquify(self.colors.iter_mut().map(|c| &mut c.name), "Color", " ", false));
-        keys.insert(ItemKind::ColorTheme, uniquify(self.color_themes.iter_mut().map(|t| &mut t.name), DEFAULT_THEME, " ", false));
-        keys.insert(ItemKind::Gradient, uniquify(self.gradients.iter_mut().map(|g| &mut g.name), "Gradient", " ", false));
-        keys.insert(ItemKind::Pattern, uniquify(self.patterns.iter_mut().map(|p| &mut p.name), "Pattern", " ", false));
+        // The items as the file names them, for its groups to follow the ones named anew below.
+        let keys: Vec<(ItemKind, String)> =
+            if self.groups.is_empty() { vec![] } else { self.items().map(|(k, key, _)| (k, key.to_string())).collect() };
+        uniquify(self.colors.iter_mut().map(|c| &mut c.name), "Color", " ", false, false);
+        uniquify(self.color_themes.iter_mut().map(|t| &mut t.name), DEFAULT_THEME, " ", false, false);
+        uniquify(self.gradients.iter_mut().map(|g| &mut g.name), "Gradient", " ", false, false);
+        // A document's patterns and styles are looked up by the item's name, which older versions
+        // did not cut when they numbered it.
+        uniquify(self.patterns.iter_mut().map(|p| &mut p.name), "Pattern", " ", false, true);
         for p in &mut self.patterns {
             if !thumbnail_ok(&p.thumbnail) {
                 p.thumbnail.clear();
             }
         }
-        keys.insert(ItemKind::Text, uniquify(self.texts.iter_mut().map(|t| &mut t.name), DEFAULT_TEXT, " ", false));
+        uniquify(self.texts.iter_mut().map(|t| &mut t.name), DEFAULT_TEXT, " ", false, false);
         for t in &mut self.texts {
             if !thumbnail_ok(&t.thumbnail) {
                 t.thumbnail.clear();
             }
         }
-        keys.insert(ItemKind::CharStyle, uniquify(self.char_styles.iter_mut().map(|t| &mut t.name), "Character Style", " ", false));
-        keys.insert(ItemKind::ParaStyle, uniquify(self.para_styles.iter_mut().map(|t| &mut t.name), "Paragraph Style", " ", false));
-        uniquify(self.graphics.iter_mut().map(|g| &mut g.name), "Graphic", " ", false);
-        keys.insert(ItemKind::Graphic, uniquify(self.graphics.iter_mut().map(|g| &mut g.id), "graphic", "-", false));
-        uniquify(self.groups.iter_mut().map(|g| &mut g.name), "Group", " ", true);
+        uniquify(self.char_styles.iter_mut().map(|t| &mut t.name), "Character Style", " ", false, true);
+        uniquify(self.para_styles.iter_mut().map(|t| &mut t.name), "Paragraph Style", " ", false, true);
+        uniquify(self.graphics.iter_mut().map(|g| &mut g.name), "Graphic", " ", false, false);
+        uniquify(self.graphics.iter_mut().map(|g| &mut g.id), "graphic", "-", false, false);
+        uniquify(self.groups.iter_mut().map(|g| &mut g.name), "Group", " ", true, false);
         for g in &mut self.graphics {
             for v in [&mut g.width, &mut g.height] {
                 if !(v.is_finite() && *v >= 0.0) {
@@ -538,11 +541,17 @@ impl Library {
         }
         let mut groups = std::mem::take(&mut self.groups);
         let present: HashSet<(ItemKind, &str)> = self.items().map(|(k, key, _)| (k, key)).collect();
+        // Of the items with one name in the file, a group means the first.
+        let mut now: HashMap<(ItemKind, &str), &str> = HashMap::new();
+        for ((kind, old), (_, key, _)) in keys.iter().zip(self.items()) {
+            now.entry((*kind, old.as_str())).or_insert(key);
+        }
         let mut seen = HashSet::new();
         for g in &mut groups {
             for r in &mut g.items {
-                if let Some(key) = keys.get(&r.kind).and_then(|k| k.get(&r.item)) {
-                    r.item.clone_from(key);
+                let key = now.get(&(r.kind, r.item.as_str())).copied();
+                if let Some(key) = key.filter(|key| *key != r.item) {
+                    r.item = key.to_string();
                 }
             }
             g.items.retain(|r| present.contains(&(r.kind, r.item.as_str())) && seen.insert(r.clone()));
@@ -551,24 +560,20 @@ impl Library {
     }
 }
 
-/// Make `c` a library color: a spot ink's name clipped, a blank one none, and a tint in range for a
-/// spot color only.
+/// Make `c` a library color: a spot ink's blank name none, and a tint in range for a spot color only.
+/// An ink's name is not clipped: it is the name of the document's swatch, which may be longer.
 fn clean_color(c: &mut LibraryColor) {
-    if let Some(ink) = &mut c.spot {
-        clip(ink);
-    }
     c.spot = c.spot.take().filter(|ink| !ink.trim().is_empty());
     c.tint = if c.spot.is_some() && c.tint.is_finite() { c.tint.clamp(0.0, 1.0) } else { 1.0 };
 }
 
-/// Make the colors of `t` library colors ([`clean_color`]), their names clipped. False when it has
-/// none or more than [`THEME_SIZE`], or one with an infinite component.
+/// Make the colors of `t` library colors ([`clean_color`]), each with its swatch's whole name. False
+/// when it has none or more than [`THEME_SIZE`], or one with an infinite component.
 fn clean_theme(t: &mut LibraryTheme) -> bool {
     if !(1..=THEME_SIZE).contains(&t.colors.len()) || !t.colors.iter().all(|c| super::color_is_finite(&c.color)) {
         return false;
     }
     for c in &mut t.colors {
-        clip(&mut c.name);
         clean_color(c);
         // Registration is the same color in every document.
         if c.spot.as_deref() == Some(REGISTRATION)
@@ -620,43 +625,43 @@ fn clip(name: &mut String) {
     }
 }
 
-/// `base` followed by `suffix`, with `base` cut so that the name has at most [`MAX_NAME`] characters.
+/// `base` then `suffix`, with `base` cut so that the name has at most [`MAX_NAME`] characters.
 fn with_suffix(base: &str, suffix: &str) -> String {
     base.chars().take(MAX_NAME.saturating_sub(suffix.chars().count())).chain(suffix.chars()).collect()
 }
 
 /// Clip each of `names` ([`clip`]) and make it unique among them (ignoring case when `fold`): an
-/// empty one becomes `fallback`, a repeated one gets a number after `sep` (`Blue 2`), cut to make
-/// room for it ([`with_suffix`]). Returns the name that each one given became, the first's for a
-/// repeated one.
-fn uniquify<'a>(names: impl Iterator<Item = &'a mut String>, fallback: &str, sep: &str, fold: bool) -> HashMap<String, String> {
+/// empty one becomes `fallback`, a repeated one gets a number after `sep` (`Blue 2`). The number is
+/// within the [`MAX_NAME`] characters, so that the names stay as they are when the file is read
+/// again in another order; with `whole` it follows the uncut name.
+fn uniquify<'a>(names: impl Iterator<Item = &'a mut String>, fallback: &str, sep: &str, fold: bool, whole: bool) {
     let key = |n: &str| if fold { n.to_lowercase() } else { n.to_string() };
-    let mut became = HashMap::new();
+    let numbered = |base: &str, n: usize| {
+        let suffix = format!("{sep}{n}");
+        if whole { format!("{base}{suffix}") } else { with_suffix(base, &suffix) }
+    };
+    // What the numbered names of a base begin with: bases that a number cuts to one name count on
+    // together. A separator and a number have at most 8 characters.
+    let stem = |base: &str| if whole { base.to_string() } else { base.chars().take(MAX_NAME - 8).collect() };
     let mut seen = HashSet::new();
     // Per repeated name, the number to try next: a run of one name counts on instead of from 2.
-    // Names alike up to where a number may cut them share it, since their numbered names can meet.
     let mut next: HashMap<String, usize> = HashMap::new();
     for name in names {
-        let given = name.clone();
         clip(name);
         if name.trim().is_empty() {
             *name = fallback.to_string();
         }
         if seen.contains(&key(name)) {
-            let start: String = name.chars().take(MAX_NAME - 8).collect();
-            let n = next.entry(key(&start)).or_insert(2);
-            let mut numbered = with_suffix(name, &format!("{sep}{n}"));
-            while seen.contains(&key(&numbered)) {
+            let base = name.clone();
+            let n = next.entry(key(&stem(&base))).or_insert(2);
+            while seen.contains(&key(&numbered(&base, *n))) {
                 *n += 1;
-                numbered = with_suffix(name, &format!("{sep}{n}"));
             }
-            *name = numbered;
+            *name = numbered(&base, *n);
             *n += 1;
         }
         seen.insert(key(name));
-        became.entry(given).or_insert_with(|| name.clone());
     }
-    became
 }
 
 /// Whether `b64` is empty or a PNG of at most [`MAX_THUMBNAIL_SIDE`] pixels a side, judged by its
@@ -840,7 +845,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, added fills and strokes, a type path's paint) are not kept, which `warning` says: add it as a graphic to keep them; type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object); colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color (swatch and ink names are cut to 256 characters), a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (an appearance that a text item does not keep)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, added fills and strokes, a type path's paint) are not kept, which `warning` says: add it as a graphic to keep them; type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object); colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (an appearance that a text item does not keep)}",
             has_doc,
             add
         ),

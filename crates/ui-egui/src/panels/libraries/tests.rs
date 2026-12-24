@@ -1154,6 +1154,14 @@ fn a_color_theme_thumbnail_shows_its_colors_in_order() {
     assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
 }
 
+/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
+/// longer.
+#[test]
+fn a_color_theme_tip_shortens_long_swatch_names() {
+    let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
+    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
+}
+
 /// The middle of the box around `vertices`.
 fn middle(vertices: &[egui::epaint::Vertex]) -> Pos2 {
     let (min, max) =

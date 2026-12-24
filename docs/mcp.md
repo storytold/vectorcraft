@@ -11016,8 +11016,9 @@ reused only under the item's name, the pattern's name in the item, or a numbered
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
 or after the group without it: Add to Library in the group's context menu and in the Swatches panel menu (with that group
-alone selected) runs it. A taken name gets a number, and the reply's `name` is the theme's. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
-as a spot color item does. The names of a theme's swatches and inks are cut to 256 characters. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
+alone selected) runs it. The stored name can differ: it is cut to 256 characters, and a name that another theme of the
+library has gets a number (`Client 2`), so select the theme by the `name` that `library.add` returns. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
+as a spot color item does. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
 color or with more than five is an error, and a theme with the same colors, inks and tints in the same order is reported
 as `existing`, whatever its swatches are named. `library.get` lists them as `colorThemes: [{name, colors}]`, each color
 as in `colors`.
@@ -11077,7 +11078,7 @@ items in the order the panel shows them.
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
-items of each kind and 1,000 groups, names cut to 256 characters (the number a repeated one gets included) and made unique, thumbnails kept only when they are small PNGs,
+items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets is within the 256 characters, but follows the whole name of a pattern or a style), thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
 range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
 written before groups, color themes or text items load as they are. Using a
