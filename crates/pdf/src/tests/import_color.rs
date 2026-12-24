@@ -1274,6 +1274,46 @@ fn colors_kept_apart_have_the_same_8_bit_values() {
     }
 }
 
+/// Art that isn't put in a profile loses a stop that only its numbers in the file's profile set apart,
+/// where its opacity is on the line between its neighbors. A bend, a hard change and a gentle curve
+/// of opacity keep the stops that make them.
+#[test]
+fn a_stop_that_changes_nothing_goes_when_colors_move_back() {
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let mut c = Colors::new(&pdf, vec![]);
+    c.rgb_apart = true;
+    let colors = [0.25, 0.75].map(|v| c.interpreted(Space::Profiled, &[v, 0.5, 0.5], [0.5, 0.25, 0.75]));
+    assert_ne!(colors[0], colors[1]);
+    let numbers = c.srgb_but(|| None).unwrap();
+    let moved_back = |opacity: &[(f32, f32)]| {
+        let stops = opacity.iter().enumerate().map(|(k, &(offset, opacity))| GradientStop { opacity, ..GradientStop::new(offset, colors[k % 2]) });
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.collect()))));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut node = Node::path(NodeId(1), square, Appearance::basic(paint, Paint::None, 0.0));
+        numbers.move_back(&mut node);
+        let fill = node.appearance.items.iter().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f.paint.clone()) } else { None });
+        let Some(Paint::Gradient(g)) = fill else { panic!("{node:?}") };
+        assert!(g.gradient.stops.iter().all(|s| s.color == g.gradient.stops[0].color), "{:?}", g.gradient.stops);
+        g.gradient
+    };
+    for (what, opacity, want) in [
+        ("even", vec![(0.0, 1.0), (0.5, 1.0), (1.0, 1.0)], 2),
+        ("on the line", vec![(0.0, 0.0), (0.3, 0.3), (0.6, 0.6), (1.0, 1.0)], 2),
+        ("rounded", vec![(0.0, 0.0), (0.5, 0.501), (1.0, 1.0)], 2),
+        ("a bend", vec![(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)], 3),
+        ("a hard change", vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)], 4),
+    ] {
+        assert_eq!(moved_back(&opacity).stops.len(), want, "{what}");
+    }
+    // Each stop is within the slack of the line between its neighbors.
+    let curve: Vec<(f32, f32)> = (0..=40u8).map(|k| f32::from(k) / 40.0).map(|t| (t, t * t)).collect();
+    let kept = moved_back(&curve);
+    assert!(kept.stops.len() < curve.len());
+    for (offset, opacity) in curve {
+        assert!((kept.sample(offset).1 - opacity).abs() < 0.003, "{offset}: {kept:?}");
+    }
+}
+
 /// The stop that a mask adds to a gradient in an ICC profile has the numbers in that profile halfway
 /// between those of its neighbors, and a color with the same sRGB numbers keeps its own.
 #[test]
