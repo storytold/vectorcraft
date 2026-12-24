@@ -6,12 +6,12 @@ use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
-use super::pixels::FilterReach;
+use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -1285,10 +1285,8 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
+                let size = (f64::from(ctx.width()), f64::from(ctx.height()));
+                let window = split_window(f.visible, reach, after, line, f.own_px(), size, crop_budget(f.opts.dragging));
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
