@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attributes",
             [],
             None,
-            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30], symbolPart: bool} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path). While an object of a dynamic symbol instance's art is selected, without ids or id, symbolPart is true, ids is the instance, imageMap, url and note are the instance's (attributes.set changes them), and overprintFill, overprintStroke, showCenter, fillRule and reversed are null",
+            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30], symbolPart: bool} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path). While an object of a dynamic symbol instance's art is selected, without ids or id, symbolPart is true, ids is the instance, imageMap, url and note are the instance's (attributes.set changes them), overprintFill and overprintStroke are the selected object's own (attributes.set refuses them), and showCenter, fillRule and reversed are null",
             has_doc,
             |s, p| Ok(attributes(s, p)?.to_json())
         ),
@@ -46,6 +46,10 @@ pub struct AttributesInfo {
     pub overprint_fill: Option<bool>,
     /// Overprint Stroke; `None` where the targets differ or have no stroke.
     pub overprint_stroke: Option<bool>,
+    /// Whether the targets' Overprint Fill values differ; `false` when they have no fill.
+    pub overprint_fill_differs: bool,
+    /// Whether the targets' Overprint Stroke values differ; `false` when they have no stroke.
+    pub overprint_stroke_differs: bool,
     /// The rest of the panel ([`super::attributes`]); `None` where the targets differ.
     pub show_center: Option<bool>,
     pub image_map: Option<ImageMap>,
@@ -58,12 +62,25 @@ pub struct AttributesInfo {
     /// [`Session::recent_urls`].
     pub recent_urls: Vec<String>,
     /// An object of a dynamic symbol instance's art is selected ([`super::brushsym::selected_part`]): the targets
-    /// are its instance, whose image map, URL and note these are, and the values that belong to the selected
-    /// object itself (overprint, Show Center, the fill rule and the path direction) are `None`.
+    /// are its instance, whose image map, URL and note these are. The overprint values are the selected object's
+    /// own, and Show Center, the fill rule and the path direction are `None`.
     pub symbol_part: bool,
 }
 
 impl AttributesInfo {
+    /// Sets the Overprint Fill (`fill`) or Overprint Stroke values from the targets' `flags`.
+    fn set_overprint(&mut self, fill: bool, flags: impl IntoIterator<Item = bool>) {
+        let mut flags = flags.into_iter();
+        let first = flags.next();
+        let differs = first.is_some_and(|first| flags.any(|on| on != first));
+        let same = first.filter(|_| !differs);
+        if fill {
+            (self.overprint_fill, self.overprint_fill_differs) = (same, differs);
+        } else {
+            (self.overprint_stroke, self.overprint_stroke_differs) = (same, differs);
+        }
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "ids": self.ids.iter().map(|id| id.0).collect::<Vec<_>>(),
@@ -235,24 +252,25 @@ fn attributes(s: &Session, p: &Value) -> Result<AttributesInfo> {
         let mut info = AttributesInfo { ids: vec![instance], recent_urls: s.recent_urls.clone(), symbol_part: true, ..Default::default() };
         super::attributes::fill_info(d, &mut info);
         (info.show_center, info.fill_rule, info.reversed) = (None, None, None);
+        if let Some(part) = s.active().and_then(crate::DocState::selected_symbol_part) {
+            // The Appearance panel's active row is of the instance's own stack, so only a given `item` aims at a row.
+            let item = if p.get("item").is_some() { item_target(s, p, C)? } else { ItemTarget::Top };
+            for fill in [true, false] {
+                if let Ok(index) = item.resolve(&part.appearance, fill, C) {
+                    info.set_overprint(fill, flags(&part, fill, index));
+                }
+            }
+        }
         return Ok(info);
     }
     let mut info = AttributesInfo { ids: targets(s, p)?, recent_urls: s.recent_urls.clone(), ..Default::default() };
     super::attributes::fill_info(d, &mut info);
     for (fill, targets) in aims(s, p, C, [true, false], false)? {
-        let mut all = targets
-            .into_iter()
-            .filter_map(|(id, item)| {
-                let n = d.node(id)?;
-                Some(flags(n, fill, item.resolve(&n.appearance, fill, C).ok()?))
-            })
-            .flatten();
-        let same = all.next().and_then(|first| all.all(|b| b == first).then_some(first));
-        if fill {
-            info.overprint_fill = same;
-        } else {
-            info.overprint_stroke = same;
-        }
+        let all = targets.into_iter().filter_map(|(id, item)| {
+            let n = d.node(id)?;
+            Some(flags(n, fill, item.resolve(&n.appearance, fill, C).ok()?))
+        });
+        info.set_overprint(fill, all.flatten());
     }
     Ok(info)
 }

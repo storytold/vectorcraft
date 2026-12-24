@@ -41,8 +41,6 @@ const HIDDEN_GLYPH_FONT: &str = "AdobeInvisFont";
 /// The hidden characters that font shows: each whitespace character and the glyph it shows as.
 const HIDDEN_GLYPHS: [(&str, &str); 7] =
     [(" ", "1"), ("\r", "6"), ("\t", "0"), ("\u{2029}", "5"), ("\u{3}", "5"), ("\u{3000}", "1"), ("\u{ad}", "3")];
-/// Most characters a line of ASCII85 holds.
-const LINE: usize = 100;
 
 /// A value of the text document.
 enum V {
@@ -260,12 +258,18 @@ pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
     t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
 
-/// Can the text document hold type `t` of object `n` as it is: point type that isn't mirrored, or
-/// area type or type on a path that is only moved ([`shape`]); characters other than inline graphics
-/// and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
-/// [`TextDoc::patterns_held`]); no fills, strokes, effects or opacity mask of the object's
-/// own; some text. Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
+/// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
+/// no fills, strokes, effects or opacity mask of the object's own?
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
+    plain(n) && holds_type(t, wrap_held)
+}
+
+/// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
+/// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
+/// inline graphics and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
+/// [`TextDoc::patterns_held`]); some text? Area type with wrap shapes only when `wrap_held`
+/// ([`wraps_held`]).
+pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
         TextKind::Point => xf.iter().all(|v| v.is_finite()) && t.xf.determinant() > 1e-12,
@@ -284,7 +288,6 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
         && !t.stacks_warichu()
         && t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
         && runs_held(t)
-        && plain(n)
         && within_reader(t, story_scale(t))
 }
 
@@ -1667,21 +1670,9 @@ impl TextDoc {
             let _ = write!(Bytes(&mut bytes), "/{k} ");
             v.write(&mut bytes);
         }
-        let packed: String = ps::ascii85(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
         let mut s = String::from("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n");
-        // Each line starts with `%`, no line's data starts with `_` (a `%_` line is content), and the
-        // end marker `~>` stays on one line (earlier versions of the reader look for it before they join the lines).
-        let mut col = 0;
-        s.push('%');
-        for ch in packed.chars() {
-            if col >= LINE && ch != '_' && !(ch == '>' && s.ends_with('~')) {
-                s.push_str("\n%");
-                col = 0;
-            }
-            s.push(ch);
-            col += 1;
-        }
-        s.push_str("\n;\n%AI11_EndTextDocument\n");
+        ps::push_ascii85_comments(&mut s, &bytes);
+        s.push_str(";\n%AI11_EndTextDocument\n");
         s
     }
 
