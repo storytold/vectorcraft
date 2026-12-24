@@ -100,7 +100,13 @@ impl Interp<'_> {
         use Op::*;
         match op {
             Gsave => self.gsave()?,
-            Grestore => self.grestore(),
+            Grestore => {
+                let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                self.grestore();
+                if let Some(path) = unpainted {
+                    self.out.push(path, &self.g.clips);
+                }
+            }
             GrestoreAll => {
                 if let Some(g) = self.saved.first().cloned() {
                     self.saved.clear();
