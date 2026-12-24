@@ -185,13 +185,75 @@ fn a_random_part_of_a_full_turn_keeps_its_reference_point() {
     }
 }
 
+/// A Transform effect keeps its reference point in art that a placement turned after it stretched
+/// one axis billions of times more than the other: the map has a small determinant and an inverse.
+#[test]
+fn a_reference_point_stays_in_art_turned_after_an_extreme_stretch() {
+    let file = triangle(10.0);
+    let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
+    for (x, y) in [(1e-10, 1.0), (1.0, 1e-10), (1e-14, -1.0)] {
+        let a = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale_non_uniform(x, y);
+        for reference in 0..9 {
+            let effects = [transform(json!({"rotate": 180, "reference": reference}))];
+            let mut placed = effects.clone();
+            follow(&mut placed, a);
+            let want = draw(&effects, &file).transformed(a);
+            assert_same_paths(&[draw(&placed, &file.transformed(a))], &[want], &format!("{x} by {y}, reference {reference}"));
+        }
+    }
+}
+
+/// An object that takes a look whose Transform effects are in another order keeps the map that its
+/// placement gave each of them. An effect that also changed takes the map of the one it was, unless
+/// it is about another point now.
+#[test]
+fn transform_effects_in_another_order_keep_their_maps() {
+    let (turned, skewed) = (json!([0.8, 0.6, -0.6, 0.8]), json!([1.0, 0.0, 0.7, 1.0]));
+    // Each effect is its angle, its reference point and its map.
+    let look = |effects: &[(i32, usize, Option<&Value>)]| {
+        let effect = |(rotate, reference, map): &(i32, usize, Option<&Value>)| {
+            let mut params = json!({"rotate": rotate, "reference": reference});
+            if let Some(map) = map {
+                params["referenceMap"] = (*map).clone();
+            }
+            transform(params)
+        };
+        Appearance { effects: effects.iter().map(effect).collect(), ..Default::default() }
+    };
+    // Effects B and A are about one point, and only A has a map.
+    let (a, b, c) = ((10, 0, Some(&turned)), (20, 0, None), (30, 8, Some(&skewed)));
+    for (was, now, want) in [
+        (vec![a, c], vec![(30, 8), (10, 0)], vec![Some(&skewed), Some(&turned)]),
+        (vec![a, b, c], vec![(30, 8), (10, 0), (20, 0)], vec![Some(&skewed), Some(&turned), None]),
+        (vec![a, b, c], vec![(20, 0), (10, 0), (30, 8)], vec![None, Some(&turned), Some(&skewed)]),
+        // One of them turns by another angle too.
+        (vec![a, b, c], vec![(30, 8), (15, 0), (20, 0)], vec![Some(&skewed), Some(&turned), None]),
+        // Two effects are about other points now: one about the point that the other was about.
+        (vec![a, c], vec![(10, 8), (30, 2)], vec![None, None]),
+        (vec![a, c], vec![(10, 0), (30, 0)], vec![Some(&turned), None]),
+        // One of them is gone.
+        (vec![a, b, c], vec![(30, 8), (20, 0)], vec![Some(&skewed), None]),
+    ] {
+        let mut taken = look(&now.iter().map(|(rotate, at)| (*rotate, *at, None)).collect::<Vec<_>>());
+        // The new look may write the same numbers as decimals, and defaults out.
+        for (e, (rotate, _)) in taken.effects.iter_mut().zip(&now) {
+            e.params["rotate"] = json!(f64::from(*rotate));
+            e.params["copies"] = json!(0);
+        }
+        crate::keep_reference_maps(&look(&was), &mut taken);
+        let got: Vec<_> = taken.effects.iter().map(|e| e.params.get("referenceMap")).collect();
+        assert_eq!(got, want, "{was:?} to {now:?}");
+    }
+}
+
 /// A map for the reference point that a file brings and that has no inverse is left out.
 #[test]
 fn a_reference_map_without_an_inverse_is_left_out() {
     let file = triangle(10.0);
     let draw = |params: Value| crate::apply_geometry(&[transform(params)], &file, file.bounds().unwrap());
     let want = draw(json!({"rotate": 30, "reference": 0}));
-    for map in [json!([1, 1, 1, 1]), json!([0, 0, 0, 0]), json!([1, 2]), json!("x")] {
+    // The products of [0.1, 0.2, 0.3, 0.6] differ by rounding only.
+    for map in [json!([1, 1, 1, 1]), json!([0.1, 0.2, 0.3, 0.6]), json!([0, 0, 0, 0]), json!([1, 2]), json!("x")] {
         let got = draw(json!({"rotate": 30, "reference": 0, "referenceMap": map}));
         assert_same_paths(&[got], std::slice::from_ref(&want), &map.to_string());
     }
