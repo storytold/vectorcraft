@@ -874,6 +874,10 @@ fn with_open_parts(d: &mut Document, l: &Node, drawn: &Node, mut art: Node) -> N
     if let Some(b) = from.geometric_bounds() {
         fills.pin_gradients(b);
     }
+    // The copy gets an id of its own, and Random goes by the id.
+    for item in &mut fills.items {
+        vectorcraft_render::effects::settle_random(item.effects_mut(), from.id.0);
+    }
     let open = with_path(from, path);
     let mut open = styled_copy(d, &open, fills.items);
     open.set_clipping_path(false);

@@ -219,6 +219,47 @@ fn the_closed_subpaths_of_a_path_take_an_effect_as_in_the_whole_path() {
     }
 }
 
+/// The same for a fill with a Transform effect that scales its strokes and effects, which makes the
+/// fill a path of its own: Roughen and Tweak after it move the closed subpath by its place in the whole path.
+#[test]
+fn the_closed_subpaths_of_a_transformed_fill_keep_their_places_for_later_effects() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let turn = fx("distort.transform", json!({"rotate": 30, "strokes": true}));
+    let copies = fx("distort.transform", json!({"moveH": 200, "copies": 2}));
+    let roughen = fx("distort.roughen", json!({"size": 10, "detail": 5}));
+    let tweak = fx("distort.tweak", json!({"h": 10, "v": 10}));
+    // The effects, and the places of the closed subpaths in what they make of the whole path.
+    let cases = [
+        (vec![turn.clone(), roughen.clone()], vec![1]),
+        (vec![turn.clone(), tweak.clone()], vec![1]),
+        (vec![turn, copies, roughen, tweak], vec![1, 3, 5]),
+    ];
+    for (effects, at) in cases {
+        let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();
+        let made = |parted: bool| {
+            let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let row = n.appearance.items[0].effects_mut();
+            row.extend(parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null)));
+            row.extend(effects.iter().cloned());
+            let mut subpaths = vec![];
+            crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
+                subpaths.extend(crate::reshape::leaf_geometry(c).into_iter().flat_map(|(path, _)| path.subpaths));
+            });
+            subpaths
+        };
+        let (whole, parted) = (made(false), made(true));
+        assert_eq!((whole.len(), parted.len()), (2 * at.len(), at.len()), "{ids:?}");
+        for (&i, got) in at.iter().zip(&parted) {
+            let want = &whole[i];
+            assert_eq!((got.closed, got.anchors.len()), (want.closed, want.anchors.len()), "{ids:?}, subpath {i}");
+            let near =
+                got.anchors.iter().zip(&want.anchors).all(|(a, b)| [a.p - b.p, a.h_in - b.h_in, a.h_out - b.h_out].iter().all(|d| d.hypot() < 1e-6));
+            assert!(near, "{ids:?}, subpath {i}: {got:?} for {want:?}");
+        }
+    }
+}
+
 fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
 }

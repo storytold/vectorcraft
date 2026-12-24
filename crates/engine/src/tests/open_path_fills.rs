@@ -724,6 +724,37 @@ fn expand_keeps_the_open_subpaths_of_a_gradient_path() {
     assert_eq!([IN_SQUARE, IN_CORNER].map(|p| shows(&r, p)), [true, true]);
 }
 
+/// The fill that stays on the open subpaths keeps the move that a Transform effect with Random on gave
+/// it, though the path that has it gets an id of its own.
+#[test]
+fn expand_keeps_where_random_put_the_fill_of_the_open_subpaths() {
+    use vectorcraft_render::effects::{GeomContext, apply_geometry_with};
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    let random = transform(json!({"moveH": 400, "moveV": 400, "random": true}));
+    fill_effect(&mut s, id, random.clone());
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
+    let mut open = vec![];
+    doc(&s).walk(|n| {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && path.subpaths.iter().any(|sp| !sp.closed)
+        {
+            open.push((n.id, path.clone(), n.appearance.items[0].effects().to_vec()));
+        }
+    });
+    let [(copy, path, effects)] = &open[..] else { panic!("{open:?}") };
+    let placed = |effects: &[Effect], seed: NodeId| {
+        let ctx = GeomContext { seed: seed.0, ..Default::default() };
+        apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx).bounds().unwrap().origin()
+    };
+    let want = placed(std::slice::from_ref(&random), id);
+    assert!((placed(&[random], *copy) - want).hypot() > 1.0, "the id of the copy moves it elsewhere");
+    let got = placed(effects, *copy);
+    assert!((got - want).hypot() < 1e-6, "{got:?}, not {want:?}");
+}
+
 /// A blend expands into the steps it draws: the closed ones have the closed key's color, with none of
 /// the hidden fill of the open key mixed in. The open paths keep fills.
 #[test]

@@ -3810,7 +3810,10 @@ fn a_groups_fill_follows_the_closed_subpath_of_a_member_with_an_open_one() {
             assert_eq!(closed.len(), count, "{what}, member named {name:?}: the squares alone");
             let (whole, closed) = (lefts(&whole), lefts(&closed));
             let near = |(a, b): (&(f64, f64, f64), &(f64, f64, f64))| [a.0 - b.0, a.1 - b.1, a.2 - b.2].iter().all(|d| d.abs() < 1e-3);
-            assert!(whole.len() == count && whole.iter().zip(&closed).all(near), "{what}, member named {name:?}: {closed:?} for {whole:?}");
+            assert!(
+                whole.len() == count && closed.len() == count && whole.iter().zip(&closed).all(near),
+                "{what}, member named {name:?}: {closed:?} for {whole:?}"
+            );
         }
     }
 }

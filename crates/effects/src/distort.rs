@@ -304,8 +304,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 /// Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
-    // The share (0..1) of value `k` applied.
-    let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
+    let share = |k: u64| if random { random_share(seed, k) } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
@@ -315,6 +314,33 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
         * Affine::scale_non_uniform(scale("scaleH", 0) * reflect("reflectX"), scale("scaleV", 1) * reflect("reflectY"))
         * Affine::translate(-o)
+}
+
+/// The share (0..1) of value `k` that a Transform effect with Random on applies to the object `seed`
+/// names.
+fn random_share(seed: u64, k: u64) -> f64 {
+    (noise(seed, k, 0, 0) + 1.0) / 2.0
+}
+
+/// Give the params `p` of a Transform effect with Random on the values that it applies to the object
+/// `seed` names ([`transform_affine`]), and turn Random off.
+pub(crate) fn settle_shares(p: &mut Value, seed: u64) {
+    if !flag(p, "random", false) {
+        return;
+    }
+    let scale = |key: &str, k: u64| 100.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) - 100.0) * random_share(seed, k);
+    let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * random_share(seed, k);
+    let settled = [
+        ("scaleH", scale("scaleH", 0)),
+        ("scaleV", scale("scaleV", 1)),
+        ("moveH", moved("moveH", 2)),
+        ("moveV", moved("moveV", 3)),
+        ("rotate", num(p, "rotate", 0.0) * random_share(seed, 4)),
+    ];
+    for (key, value) in settled {
+        p[key] = value.into();
+    }
+    p["random"] = false.into();
 }
 
 /// Tweak: random displacement of anchors and/or control points.

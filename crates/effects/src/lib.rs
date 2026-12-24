@@ -106,8 +106,8 @@ pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,
-    pin_transforms, raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, valid_stored_raster_effects,
-    without_geometry,
+    pin_transforms, raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, settle_random, stage_maps, staged_effects,
+    valid_stored_raster_effects, without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,

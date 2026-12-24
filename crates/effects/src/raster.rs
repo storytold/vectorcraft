@@ -916,6 +916,19 @@ fn store_before(e: &mut Effect, before: &[Effect]) {
     e.params[RASTER_BEFORE] = json!(before);
 }
 
+/// Give each Transform effect of `effects` with Random on, those they store ([`RASTER_BEFORE`])
+/// included, the values that it applies to the object `seed` names, with Random off: for a copy of the
+/// object with an id of its own, which would take other shares.
+pub fn settle_random(effects: &mut [Effect], seed: u64) {
+    for e in effects.iter_mut().filter(|e| e.id == "distort.transform") {
+        if let Some(mut stored) = stored_before(e) {
+            settle_random(&mut stored, seed);
+            store_before(e, &stored);
+        }
+        crate::distort::settle_shares(&mut e.params, seed);
+    }
+}
+
 /// `e` without the effects it stores ([`RASTER_BEFORE`]) and without the image of its loaded
 /// texture, which does not change how far it paints and is slow to decode.
 fn without_stored(e: &Effect) -> Effect {
