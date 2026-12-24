@@ -779,6 +779,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
         return charged_to_repeaters(|| bake_object(d, n));
     }
+    if crate::group::keeps_member_images(n) {
+        return crate::group::drawing_member_images(|| bake_object(d, n));
+    }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = n.separate_type_path()
     {
@@ -806,7 +809,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if let Some(m) = crate::addons::halftone::halftone_art(d, n) {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
+    if let Some(m) = crate::rendered::three_d_art(Some(d), n, crate::group::object_build()) {
         let m = evaluate_container(Some(d), &m).unwrap_or(m);
         return Some(bake_pieces(d, m));
     }
@@ -924,7 +927,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(m);
         }
         if let Some(m) = region_and_paint(n) {
-            return Some(bake_pieces(d, m));
+            return Some(crate::group::baking_clip_paint(ch.first().map(|c| c.id), || bake_pieces(d, m)));
         }
         let mut m = n.clone();
         // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
@@ -1034,10 +1037,16 @@ fn region_and_paint(n: &Node) -> Option<Node> {
 /// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
 /// canvas clips by it ([`crate::clip::with_clip_effects_applied`]), and one that draws art outside
 /// its region is separated from that art ([`region_and_paint`]).
-fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
+fn bake_pieces(d: &mut Document, m: Node) -> Node {
     if let Some(separated) = region_and_paint(&m) {
-        m = separated;
+        let clip = m.children().and_then(|ch| ch.first()).map(|c| c.id);
+        return crate::group::baking_clip_paint(clip, || bake_members(d, separated));
     }
+    bake_members(d, m)
+}
+
+/// [`bake_pieces`] for `m` as it is, its clipping path not separated from the art it draws.
+fn bake_members(d: &mut Document, mut m: Node) -> Node {
     let mut seen = std::collections::HashSet::from([m.id]);
     let clip = usize::from(m.clips() && !m.children().and_then(|ch| ch.first()).is_some_and(|c| matches!(c.kind, NodeKind::Text(_))));
     let children = m.children().cloned().unwrap_or_default();
@@ -1800,6 +1809,13 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
 }
 
+/// [`bake_document`] of art taken out of the groups and layers it is in: the 3D effects in the art of
+/// the layers `faces` draw their shaded faces ([`crate::drawing_three_d_faces`]), as under effects around
+/// that art that leave images unchanged ([`crate::has_paths_only_effects_around`]).
+pub fn bake_document_drawing_faces(doc: &Document, faces: &[NodeId]) -> Option<Document> {
+    bake_drawing_faces(doc, None, faces)
+}
+
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
 /// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
 /// `None` when there is nothing to do.
@@ -1901,6 +1917,11 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
+    bake_drawing_faces(doc, placing, &[])
+}
+
+/// [`bake`], with the `faces` of [`bake_document_drawing_faces`].
+fn bake_drawing_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, faces: &[NodeId]) -> Option<Document> {
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
@@ -1934,8 +1955,13 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
-    d.layers =
-        crate::drawing_three_d_members(false, || layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect());
+    let mut bake_layer = |l: &Arc<Node>| {
+        let mut bake = || bake_node(&mut d, l);
+        let baked = if faces.contains(&l.id) { crate::drawing_three_d_faces(bake) } else { bake() };
+        baked.map_or_else(|| l.clone(), Arc::new)
+    };
+    let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
+    d.layers = layers;
     Some(d)
 }
 

@@ -395,6 +395,45 @@ fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_ef
     }
 }
 
+/// Export of art taken out of its layers gives a rendered object its shaded faces in the layers marked for
+/// them, and its image in the others, in a group with a fill of its own and a blend, whose members keep
+/// their 3D effects, and as a clipping path, which the effects around it do not reshape.
+#[test]
+fn export_draws_faces_in_the_layers_marked_for_them() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let member = |id| square_with(id, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let mut painted = Node::group(NodeId(12), vec![Arc::new(member(13))]);
+    painted.appearance = square_at_100().appearance;
+    let mut d = doc();
+    let first = d.layers[0].id;
+    let mut second = (*d.layers[0]).clone();
+    second.id = NodeId(20);
+    d.layers.push(Arc::new(second));
+    d.insert(Some(first), 0, member(10)).unwrap();
+    d.insert(Some(NodeId(20)), 0, member(11)).unwrap();
+    d.insert(Some(NodeId(20)), 1, painted).unwrap();
+    let children = vec![Arc::new(member(15)), Arc::new(member(16))];
+    d.insert(Some(NodeId(20)), 2, Node::new(NodeId(14), NodeKind::Blend { children, spec: Default::default() })).unwrap();
+    let mut content = square_at_100();
+    content.id = NodeId(19);
+    let clipped = NodeKind::Group { children: vec![Arc::new(member(18)), Arc::new(content)], clip: true };
+    d.insert(Some(NodeId(20)), 3, Node::new(NodeId(17), clipped)).unwrap();
+    d.fix_next_id();
+    let images = |n: &Node| {
+        let mut images = 0;
+        n.walk(&mut |c| images += usize::from(matches!(c.kind, NodeKind::Image(_))));
+        images
+    };
+
+    for (faces, expected) in [(vec![], [1, 1, 1, 2, 1]), (vec![NodeId(20)], [1, 0, 1, 2, 1])] {
+        let baked = crate::bake_document_drawing_faces(&d, &faces).unwrap();
+
+        let objects: Vec<usize> = baked.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| images(n))).collect();
+        assert_eq!(objects, expected, "faces in {faces:?}");
+        assert_eq!(baked.layers.iter().map(|l| three_d_left(l)).sum::<usize>(), 0);
+    }
+}
+
 /// When a limit on the work refuses the copies of the 3D art, the group draws as it does with its members' 3D
 /// effects after its own, in the room that the dropped copies give back. Once the dropped evaluations have
 /// made too many objects, the next group builds no 3D art.

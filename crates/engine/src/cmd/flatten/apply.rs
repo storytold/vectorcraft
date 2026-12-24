@@ -7,9 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
-    draws_faces, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_live_type, masked, outline_text_in_place,
-    outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
+    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, around_draws_faces, clip_outline_path, clips_nothing_shown,
+    clips_unpainted_art, draws_faces, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_live_type, image_keepers,
+    masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing,
+    shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -245,6 +246,40 @@ fn plan_noting(
     }
 }
 
+/// `doc`, which has the objects being flattened in its only layer, with their geometry effects baked
+/// ([`effects::bake_document`]). The 3D effects in those that `faces` marks give their shaded faces,
+/// for the groups and layers around them ([`around_draws_faces`]).
+fn bake_roots(mut doc: Document, faces: &[bool]) -> Document {
+    if !faces.contains(&true) {
+        return effects::bake_document(&doc).unwrap_or(doc);
+    }
+    let Some(layer) = doc.layers.first().cloned() else { return doc };
+    let marked = |i: usize| faces.get(i).copied().unwrap_or_default();
+    let part = |wanted: bool| {
+        let mut part = (*layer).clone();
+        if let Some(children) = part.children_mut() {
+            *children = std::mem::take(children).into_iter().enumerate().filter(|(i, _)| marked(*i) == wanted).map(|(_, c)| c).collect();
+        }
+        part
+    };
+    let (images, mut in_faces) = (part(false), part(true));
+    in_faces.id = doc.alloc_id();
+    let id = in_faces.id;
+    doc.layers = vec![Arc::new(images), Arc::new(in_faces)];
+    let mut baked = effects::bake_document_drawing_faces(&doc, &[id]).unwrap_or(doc);
+    // The objects go back into one layer, in their order.
+    let mut parts = baked.layers.iter().map(|l| l.children().cloned().unwrap_or_default().into_iter());
+    let (mut images, mut in_faces) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let count = layer.children().map_or(0, Vec::len);
+    let children = (0..count).filter_map(|i| if marked(i) { in_faces.next() } else { images.next() }).collect();
+    let mut layer = Arc::unwrap_or_clone(layer);
+    if let Some(slot) = layer.children_mut() {
+        *slot = children;
+    }
+    baked.layers = vec![Arc::new(layer)];
+    baked
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -265,7 +300,8 @@ fn plan_keeping(
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
-    let baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let faces: Vec<bool> = roots.iter().map(|id| around_draws_faces(src, *id)).collect();
+    let mut baked = bake_roots(tmp, &faces);
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -277,15 +313,31 @@ fn plan_keeping(
     sc.alias_swatches = true;
     sc.placed_swatches = placed_swatches;
     sc.painted_clips = painted_clips(src, roots);
+    if faces.contains(&true) {
+        sc.image_keepers = image_keepers(src, roots);
+    }
     let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
-        .zip(roots)
-        .map(|(n, &id)| {
-            let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
+        .zip(roots.iter().zip(&faces))
+        .map(|(n, (&id, &faces))| {
+            let plain = sc.plain_root(n, src, (id, faces), regions.map(|rs| OutlineOutput::new(rs, src, id)));
             (plain, (sc.outline_error.take(), std::mem::take(&mut sc.live_refused)))
         })
         .unzip();
     let (mut outline_errors, live_refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
+    // The rasters draw 3D effects in symbols and placed documents as the plan converts them.
+    let mut raster_art = std::borrow::Cow::Borrowed(&art);
+    if render && faces.contains(&true) {
+        let mut shown = art.clone();
+        if sc.show_faces(&mut shown, &faces) {
+            raster_art = std::borrow::Cow::Owned(shown);
+            for (key, image) in &sc.doc.images {
+                if !baked.images.contains_key(key) {
+                    baked.images.insert(key.clone(), image.clone());
+                }
+            }
+        }
+    }
     // From here on, tiles are only looked at: the rasters draw `baked`.
     sc.inspect_patterns();
     drop(reads);
@@ -446,7 +498,7 @@ fn plan_keeping(
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
                 // around its art.
-                let drawn = shown(&art);
+                let drawn = shown(&raster_art);
                 let failed = vectorcraft_render::decode_failures();
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
@@ -3251,7 +3303,8 @@ fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> b
     if !o.shows_transparency(d, n) || !effects::needs_bake(n) {
         return o.shows_transparency(d, n);
     }
-    effects::bake_document(&isolated_doc(d, vec![n.clone()])).is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l)))
+    effects::bake_document(&isolated_doc(d, vec![n.clone()]))
+        .is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l) || shows_see_through_pixels(l, o)))
 }
 
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
@@ -5590,6 +5643,129 @@ mod tests {
                 assert_eq!((images > 0, paths > 0), (image, !image), "{what} in a {holder}");
             }
         }
+    }
+
+    /// A blue square with Extrude & Bevel, drawn in Rendered mode with `background`, or as its shaded
+    /// faces without one.
+    fn extruded(d: &mut Document, background: Option<&str>) -> Node {
+        let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.3, 0.9)), Paint::None, 0.0);
+        let mut solid = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)), look);
+        let mut params = json!({"depth": 60, "position": "isometricTop"});
+        if let Some(background) = background {
+            params["render"] = json!({"mode": "rendered", "quality": "low", "background": background});
+        }
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+        solid
+    }
+
+    /// A 3D object in Rendered mode over a path counts as transparent by the pixels around it in its
+    /// image, on its own and in a group, where the file has no transparency. An image with a white
+    /// background is opaque, and see-through pixels do not count without that option.
+    #[test]
+    fn flatten_counts_the_see_through_pixels_of_a_rendered_3d_object() {
+        for (background, option, grouped, counts) in [
+            ("transparent", true, false, true),
+            ("transparent", true, true, true),
+            ("white", true, false, false),
+            ("transparent", false, false, false),
+        ] {
+            let what = format!("{background} background, option {option}, grouped {grouped}");
+            let mut d = Document::new(200.0, 200.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0);
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), look);
+            let mut solid = extruded(&mut d, Some(background));
+            if grouped {
+                solid = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
+            }
+            let roots = [below.id, solid.id];
+            let layer = d.layers[0].id;
+            for (i, n) in [below, solid].into_iter().enumerate() {
+                d.insert(Some(layer), i, n).unwrap();
+            }
+            let o = FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() };
+
+            let plan = plan(&d, &roots, &o, false, None).unwrap();
+
+            assert_eq!(plan.transparent, if counts { vec![roots[1]] } else { vec![] }, "{what}");
+            let flattened: Vec<_> = plan.flat.iter().map(|f| f.roots.clone()).collect();
+            assert_eq!(flattened, if counts { vec![roots.to_vec()] } else { vec![] }, "{what}");
+        }
+    }
+
+    /// The raster of a 3D object in Rendered mode, on its own and in a symbol, has its shaded faces
+    /// under a layer whose effects leave images as they are, as it has without Rendered mode, and its
+    /// image, here with a white background, in a layer without effects. A symbol in a group with a
+    /// fill of its own has its image in both layers.
+    #[test]
+    fn flatten_rasters_a_rendered_3d_object_as_its_layer_draws_it() {
+        use vectorcraft_doc::Effect;
+
+        let raster = |rendered: bool, offset: bool, (symbol, painted): (bool, bool)| {
+            let mut d = Document::new(200.0, 200.0);
+            let mut root = extruded(&mut d, rendered.then_some("white"));
+            if symbol {
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 5}), visible: true });
+                d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(group), dynamic: false });
+                root = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Solid".into(), xf: Default::default() });
+            }
+            if painted {
+                root = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                root.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            root.opacity = 0.5;
+            let (id, layer) = (root.id, d.layers[0].id);
+            d.insert(Some(layer), 0, root).unwrap();
+            if offset {
+                let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+                d.node_mut(layer).unwrap().appearance.effects.push(offset);
+            }
+            let o = FlattenOptions { balance: 0.0, preserve_alpha: true, ..Default::default() };
+            let plan = plan(&d, &[id], &o, true, None).unwrap();
+            let raster = plan.flat[0].raster.as_ref().expect("a balance of 0 rasterizes the object");
+            image::load_from_memory_with_format(&raster.blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8()
+        };
+        // The largest difference between two rasters in a channel. Rasters of different sizes differ.
+        let difference = |a: &image::RgbaImage, b: &image::RgbaImage| {
+            if a.dimensions() != b.dimensions() { u8::MAX } else { a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(u8::MAX) }
+        };
+        for symbol in [false, true] {
+            let faces = raster(false, false, (symbol, false));
+
+            let under_effect = difference(&raster(true, true, (symbol, false)), &faces);
+            assert!(under_effect <= 8, "in a symbol {symbol}: {under_effect} from the shaded faces");
+
+            let alone = difference(&raster(true, false, (symbol, false)), &faces);
+            assert!(alone > 100, "in a symbol {symbol}: only {alone} from the shaded faces");
+        }
+        let painted = difference(&raster(true, true, (true, true)), &raster(true, false, (true, true)));
+        assert!(painted <= 8, "in a painted group: {painted} from the image");
+    }
+
+    /// Baked together, the objects under a layer's effects have their shaded faces, the others their
+    /// images, all in one layer in their order.
+    #[test]
+    fn bake_roots_draws_faces_for_the_marked_objects() {
+        let mut d = Document::new(200.0, 200.0);
+        let solids: Vec<Node> = (0..3).map(|_| extruded(&mut d, Some("transparent"))).collect();
+
+        let baked = bake_roots(isolated_doc(&d, solids), &[false, true, false]);
+
+        assert_eq!(baked.layers.len(), 1);
+        let kinds: Vec<(bool, bool)> = baked.layers[0]
+            .children()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                let (mut image, mut path) = (false, false);
+                n.walk(&mut |c| {
+                    image |= matches!(c.kind, NodeKind::Image(_));
+                    path |= matches!(c.kind, NodeKind::Path { .. });
+                });
+                (image, path)
+            })
+            .collect();
+        assert_eq!(kinds, [(true, false), (false, true), (true, false)]);
     }
 
     #[test]

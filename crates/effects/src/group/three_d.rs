@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{DRAWN, DRAWN_IMAGES, DRAWN_PLACED, has_own_paint, has_pathfinder, is_container};
 use crate::solids::Build;
@@ -26,6 +26,8 @@ struct State {
     /// Do effects around the members reshape paths and leave images unchanged? A rendered image would
     /// stay as it was, so the 3D art is then the shaded faces.
     paths_only: bool,
+    /// The clipping path whose paint is baked as art of its own ([`baking_clip_paint`]).
+    clip_paint: Option<NodeId>,
     /// Do members keep their 3D effects, with their 3D art beside them for the reference boxes of the
     /// effects around them ([`evaluate_container_unprojected`])?
     beside: bool,
@@ -69,6 +71,7 @@ thread_local! {
             kept: false,
             attempt: false,
             paths_only: false,
+            clip_paint: None,
             beside: false,
             build: Build::Vector,
             dropped: None,
@@ -109,6 +112,56 @@ pub fn drawing_three_d_members<T>(draft: bool, f: impl FnOnce() -> T) -> T {
 /// [`drawing_three_d_members`] have their size and no pixels ([`crate::three_d_bounds_art_in`]).
 pub fn measuring_three_d_members<T>(f: impl FnOnce() -> T) -> T {
     with_state(|s| s.build = Build::Bounds, f)
+}
+
+/// Run `f`, which bakes or evaluates art without the groups and layers around it, whose effects reshape
+/// paths and leave images unchanged: the 3D effects in Render Settings › Rendered give their shaded
+/// faces, as those of the members of such a group or layer do ([`has_paths_only_effects_around`]).
+pub fn drawing_three_d_faces<T>(f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.paths_only = true, f)
+}
+
+/// What the 3D art of an object that is baked on its own is built for: the art it draws, or its shaded
+/// faces under effects that leave images unchanged ([`drawing_three_d_faces`]).
+pub(crate) fn object_build() -> Build {
+    if STATE.get().paths_only { Build::Vector } else { Build::Draw }
+}
+
+/// Do the members of `n` keep their 3D effects past the effects of the groups and layers around it, and so
+/// draw their images ([`has_paths_only_effects_around`])? For a group or layer that does not take those
+/// effects to its members, a blend, a repeat, and an object with crop marks or a Vector Halftone, whose own
+/// 3D effects are kept too. Not for another object with a 3D effect of its own, nor for a distorted Repeater
+/// whose boundary has effects that leave images unchanged.
+pub fn keeps_members_three_d(n: &Node) -> bool {
+    let keeps = match &n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Repeat(r) => match &r.kind {
+            vectorcraft_doc::RepeatKind::Repeater(grid) if r.distorted() => {
+                !grid.boundary_distortion.as_ref().is_some_and(|d| crate::rendered::reshapes_paths_only(&d.effects))
+            }
+            _ => true,
+        },
+        _ => is_container(n) && !reshapes_three_d_members(n),
+    };
+    is_marked(n) || keeps && !has_three_d(n)
+}
+
+/// Is `n` baked in art that draws its shaded faces ([`drawing_three_d_faces`]), and either
+/// [`keeps_members_three_d`] or the paint of a clipping path, which the effects around it do not reshape?
+pub(crate) fn keeps_member_images(n: &Node) -> bool {
+    let State { paths_only, clip_paint, .. } = STATE.get();
+    paths_only && (clip_paint == Some(n.id) || keeps_members_three_d(n))
+}
+
+/// Run `f`, which bakes a clip group or clipping layer whose clipping path `clip` was separated into its
+/// region and pieces of its paint with its id.
+pub(crate) fn baking_clip_paint<T>(clip: Option<NodeId>, f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.clip_paint = clip, f)
+}
+
+/// Run `f` for an object that [`keeps_member_images`].
+pub(crate) fn drawing_member_images<T>(f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.paths_only = false, f)
 }
 
 /// Run `f`, whose limits count the work ([`vectorcraft_doc::live::counts_work`]). A dropped evaluation
@@ -432,7 +485,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
 
 /// Does `n`, a member with a 3D effect, draw its shaded faces for the effects of a group or layer around it
 /// in `doc`, which reshape paths and leave images unchanged?
-pub(crate) fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
+pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
     let up = doc.ancestry(n.id).unwrap_or_default();
     let (mut around, mut kept) = (false, false);
     for p in up.iter().rev().skip(1).filter_map(|id| doc.node(*id)) {
