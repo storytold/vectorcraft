@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use vectorcraft_doc::PlacedDocument;
 use vectorcraft_doc::symbol_overrides::instance_art;
 
 use super::nodes::opaque_paint;
@@ -10,8 +11,8 @@ use super::paint::writes_tiling;
 use super::{AppearanceItem, BlendMode, Exporter, GradientKind, Node, NodeKind, Paint, StrokeLayer, TextObject};
 
 /// The most objects looked at to tell whether an object paints once. One that holds more is drawn
-/// as a group.
-const MAX_LOOKED_AT: usize = 1 << 12;
+/// as a group, and counts as one that overprints.
+const MAX_LOOKED_AT: usize = 1 << 16;
 
 /// The most objects inside each other looked at, as [`MAX_LOOKED_AT`]. A symbol can hold itself.
 const MAX_DEPTH: usize = 32;
@@ -101,10 +102,11 @@ impl Exporter<'_> {
                     self.member_parts(c, parts);
                 }
             }
+            NodeKind::PlacedDocument(p) => self.placed_parts(p, parts),
             // Drawn as several objects, or as patches that readers paint one by one.
             _ => {
                 parts.several = true;
-                parts.overprints |= n.colorize_overprints() || matches!(n.kind, NodeKind::PlacedDocument(_));
+                parts.overprints |= n.colorize_overprints();
                 for c in n.children().into_iter().flatten() {
                     self.member_parts(c, parts);
                 }
@@ -124,6 +126,24 @@ impl Exporter<'_> {
                 self.held_parts(&Box::new(instance_art(&symbol.art, n)), parts);
             }
             None => self.held_parts(&symbol.art, parts),
+        }
+    }
+
+    /// Adds what the art of placed document `p` paints to `parts`. One that isn't mounted is
+    /// expanded when it is drawn, and can be several objects.
+    #[inline(never)]
+    fn placed_parts(&self, p: &PlacedDocument, parts: &mut Parts) {
+        let Some(read) = self.doc.mounted_placement(p) else {
+            parts.several = true;
+            return;
+        };
+        // The art is copied to name its resources as this document does.
+        if read.art.count_with_masks() > parts.left {
+            (parts.several, parts.overprints) = (true, true);
+            return;
+        }
+        if let Some((art, ..)) = p.mounted_art(self.doc) {
+            self.held_parts(&Box::new(art), parts);
         }
     }
 
@@ -168,7 +188,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.opacity > 0.0 => {
                     parts.paint();
-                    parts.several |= self.in_pieces(&f.paint);
+                    self.paint_parts(&f.paint, parts);
                 }
                 AppearanceItem::Stroke(st) if st.visible && st.opacity > 0.0 => {
                     if !self.stroke_parts(st, parts) {
@@ -190,7 +210,8 @@ impl Exporter<'_> {
         parts.paint();
         // Brush art, or the slices of a gradient along or across the stroke. A line and its arrowheads
         // are one outline, or a group of their own ([`Self::stroke_path`]).
-        parts.several |= st.path_gradient().is_some() || self.in_pieces(&st.paint) || self.brushes.stroke(self.doc, st).is_some();
+        parts.several |= st.path_gradient().is_some() || self.brushes.stroke(self.doc, st).is_some();
+        self.paint_parts(&st.paint, parts);
         true
     }
 
@@ -211,7 +232,7 @@ impl Exporter<'_> {
             }
             if !c.fill.is_none() {
                 parts.paint();
-                parts.several |= self.in_pieces(&c.fill);
+                self.paint_parts(&c.fill, parts);
                 parts.overprints |= c.overprint_fill;
             }
             if c.has_stroke() {
@@ -219,21 +240,29 @@ impl Exporter<'_> {
                 parts.overprints |= c.overprint_stroke;
             }
         }
-        // Color glyphs are art of several layers. Only the layout tells which characters have them.
+        // Color glyphs are art of several layers, or an image each. Only the layout tells which
+        // characters have them.
         if !parts.several {
             let (_, layout) = super::text_layout(self.doc, t);
-            parts.several = layout.glyphs.iter().any(|g| g.colour.is_some());
+            parts.several = layout.glyphs.iter().any(|g| g.colour.is_some() || (g.image.is_some() && layout.glyphs.len() > 1));
         }
     }
 
-    /// Whether an area of paint `p` is painted in pieces: a diamond gradient is four linear ones
-    /// ([`Self::diamond`]; one with translucent stops is an image), and a pattern that can't be a PDF
-    /// pattern is its tiles.
-    fn in_pieces(&self, p: &Paint) -> bool {
+    /// Adds the pieces that an area of paint `p` is painted in to `parts`: a diamond gradient is four
+    /// linear ones ([`Self::diamond`]; one with translucent stops is an image), and a pattern that
+    /// can't be a PDF pattern is the art of its tiles.
+    fn paint_parts(&self, p: &Paint, parts: &mut Parts) {
         match p {
-            Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
-            Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_some_and(|def| !writes_tiling(def, *xf, self.pattern_depth)),
-            _ => false,
+            Paint::Gradient(g) => parts.several |= g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
+            Paint::Pattern { pattern, xf } => {
+                if let Some(def) = self.doc.pattern(pattern).filter(|def| !writes_tiling(def, *xf, self.pattern_depth)) {
+                    parts.several = true;
+                    for art in &def.art {
+                        self.held_parts(art, parts);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -160,3 +160,58 @@ fn an_object_that_overprints_is_no_isolated_group() {
         assert!(!t.contains("/Itrue"), "in a symbol: {in_symbol}: {t}");
     }
 }
+
+/// A blending object in a placed document meets the page once, as on the canvas: the placed
+/// document's Multiply group is isolated, so the page isn't in it.
+#[test]
+fn a_blending_object_in_a_blended_placed_document_multiplies_with_the_page_once() {
+    use vectorcraft_doc::placed_document::prime;
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    let mut inner = square(solid(YELLOW), false);
+    (inner.id, inner.blend) = (NodeId(1), BlendMode::Multiply);
+    let placed = PlacedDocument {
+        link: LinkInfo::new("blended-placed-document.vectorcraft"),
+        key: "blended-placed-document".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![1, 4, 6, 7, 2]);
+    let art = Node::group(NodeId(0), vec![Arc::new(inner)]);
+    prime(&placed, blob.bytes.clone(), (page(), art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let mut d = page();
+    d.images.insert(placed.key.clone(), blob);
+    let d = over_page(d, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))), BlendMode::Multiply);
+    let t = text(&d);
+    assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (1, false), "{t}");
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let (canvas, file) = (render_artboard(&d).over_white(50, 50), render_artboard(&back).over_white(50, 50));
+    // Yellow times the light green of the page.
+    let off = [0, 1, 2].map(|i| canvas[i].abs_diff(file[i]));
+    assert!(off.into_iter().max() <= Some(3) && canvas[0] > 170, "{file:?}, on the canvas {canvas:?}");
+}
+
+/// The tiles of a pattern that can't be a PDF pattern are drawn one by one, so an overprint in them
+/// keeps the inks below the object, as it does in the art of a symbol.
+#[test]
+fn an_overprint_in_tiles_drawn_one_by_one_is_in_no_isolated_group() {
+    for overprints in [false, true] {
+        let mut tile = square(solid(YELLOW), false);
+        if let Some(f) = tile.appearance.fill_mut() {
+            f.overprint = overprints;
+        }
+        let mut d = page();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(tile)]));
+        if let Some(def) = d.patterns.last_mut() {
+            // A period past the coordinates a file holds.
+            (def.tile.x1, def.tile.y1) = (2e9, 2e9);
+        }
+        let n = square(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }, false);
+        let t = text(&over_page(d, n, BlendMode::Difference));
+        assert_eq!((t.contains("/OPtrue"), t.contains("/Itrue")), (overprints, !overprints), "{t}");
+    }
+}

@@ -723,16 +723,18 @@ impl Exporter<'_> {
         let in_mask = mask.is_some() && masked.as_ref().is_none_or(|i| i.image.is_none());
         let mut whole = if container { Whole::Isolated } else { self.drawn_whole(n, in_mask) };
         // An instance that draws nothing opens no group.
-        let mut placed = None;
+        let (mut placed, charged) = (None, self.symbol_nodes);
         if whole != Whole::No
             && let NodeKind::SymbolInstance { symbol, xf } = &n.kind
         {
             placed = self.symbol_art(n, symbol, *xf);
             whole = if placed.is_some() { whole } else { Whole::Empty };
         }
+        let charged = self.symbol_nodes - charged;
         let (mut pushes, isolated_children) = transparency(s, n, page, whole, knockout);
         if let Some(m) = mask.filter(|_| in_mask) {
             if !self.push_soft_mask(s, m, page) {
+                self.symbol_nodes -= charged;
                 self.knockout = enclosing;
                 for _ in 0..pushes {
                     s.pop();
