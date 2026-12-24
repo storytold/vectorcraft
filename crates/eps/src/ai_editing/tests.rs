@@ -12987,6 +12987,22 @@ fn same_appearance_tells_appearances_apart() {
     let mut other = base();
     other.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
     assert!(same(&other, &base()));
+    // A width profile draws unless the stroke's brush doesn't follow it.
+    let profiled = |brush: Option<&str>, follows: bool, profile: bool| {
+        let mut st = StrokeLayer::new(black_fill(), 4.0);
+        st.brush = brush.map(str::to_owned);
+        st.brush_uses_width_profile = follows;
+        if profile {
+            st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.5, 1.0)] });
+            st.profile_start = 0.25;
+        }
+        let mut ap = base();
+        ap.items.push(AppearanceItem::Stroke(st));
+        ap
+    };
+    assert!(same(&profiled(Some("Nib"), false, true), &profiled(Some("Nib"), false, false)));
+    assert!(!same(&profiled(Some("Nib"), true, true), &profiled(Some("Nib"), true, false)));
+    assert!(!same(&profiled(None, false, true), &profiled(None, false, false)));
     type Change = Box<dyn Fn(&mut Appearance)>;
     let change: Vec<Change> = vec![
         Box::new(|a| a.effects[0].params["x"] = json!(10.01)),
