@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind,
+    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject,
 };
 use vectorcraft_text::test_fonts::wedge_type;
 
@@ -130,6 +130,129 @@ fn type_that_an_instance_strokes_counts_only_outside_a_clip() {
         assert_eq!(reach > 0.0, counts, "{what}: {reach}");
         let outline = placed_type_reach(&symbols, &n, |_, _| None);
         assert!(outline > 0.0, "{what}, in outline: {outline}");
+    }
+}
+
+/// 40 pt point type at (40, 100) with its layout bounds kept, their ink, and its one underline or
+/// strikethrough bar, in text space.
+fn barred(text: &str, style: CharStyle) -> (TextObject, Option<Rect>, Rect) {
+    let db = vectorcraft_text::FontDb::global();
+    let mut t = TextObject::point(Point::new(40.0, 100.0), text, CharStyle { size: 40.0, ..style });
+    let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
+    let bars = vectorcraft_text::decorations(&laid, db, &t);
+    assert_eq!(bars.len(), 1, "{text:?}");
+    t.cached_bounds = Some(laid.bounds);
+    (t, ink, bars[0].1.bounding_box())
+}
+
+/// The box of type's glyphs holds its underline and strikethrough bars, which follow a baseline
+/// shift out of the layout bounds. With the ink kept it lays nothing out, and type without bars
+/// keeps its layout bounds.
+#[test]
+fn the_box_of_types_glyphs_holds_its_bars() {
+    let d = Document::new(200.0, 200.0);
+    let symbols = d.symbol_boxes();
+    let lowered = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
+    let raised = CharStyle { strikethrough: true, baseline_shift: 80.0, ..Default::default() };
+    let cases = [
+        ("a lowered underline", "nnn", lowered.clone(), true),
+        ("a lowered underline of scaled letters", "nnn", CharStyle { h_scale: 50.0, v_scale: 200.0, ..lowered.clone() }, true),
+        ("a raised strikethrough", ".", raised, true),
+        ("a lowered underline of turned letters", "nnn", CharStyle { rotation: 20.0, ..lowered }, false),
+        ("an underline of trailing spaces", "n   ", CharStyle { underline: true, ..Default::default() }, false),
+    ];
+    for (what, text, style, outside) in cases {
+        let (mut t, ink, bar) = barred(text, style);
+        let bounds = t.cached_bounds.unwrap();
+        if outside {
+            assert!(!bounds.contains_rect(bar), "{what}: {bar:?} is outside the layout bounds {bounds:?}");
+        }
+        let drawn = t.xf.transform_rect_bbox(bar);
+        for cached in [None, Some((bounds, ink))] {
+            t.cached_ink = cached;
+            let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+            let b = glyphs_box(&symbols, &t, 0.0).unwrap();
+            let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+            assert!(b.inflate(1e-6, 1e-6).contains_rect(drawn), "{what}, {cached:?}: {b:?} holds {drawn:?}");
+            assert!(cached.is_none() || layouts == 0, "{what}: {layouts} layouts with the ink kept");
+        }
+        // The same letters without the bar.
+        t.runs[0].style.underline = false;
+        t.runs[0].style.strikethrough = false;
+        t.cached_ink = None;
+        let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        assert_eq!(glyphs_box(&symbols, &t, 0.0), Some(t.xf.transform_rect_bbox(bounds)), "{what}, without the bar");
+        assert_eq!(vectorcraft_text::test_fonts::layouts_on_this_thread(), before, "{what}: type without bars is not laid out");
+    }
+}
+
+/// An underline below its type's layout bounds counts in the type, in a group and in an instance
+/// that scales it.
+#[test]
+fn the_reach_of_type_holds_an_underline_below_its_lines() {
+    let (t, _, bar) = barred("nnn", CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() });
+    let drawn = t.xf.transform_rect_bbox(bar);
+    let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))));
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let twice = Affine::scale(2.0);
+    let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Type".into(), xf: twice });
+    let symbols = d.symbol_boxes();
+    let cases = [
+        ("type", (*text).clone(), drawn),
+        ("a group", Node::group(NodeId(5), vec![text]), drawn),
+        ("a symbol instance", instance, twice.transform_rect_bbox(drawn)),
+    ];
+    for (what, n, drawn) in cases {
+        let visual = n.visual_bounds_with(&symbols).unwrap();
+        assert!(visual.y1 < drawn.y0, "{what}: the bar {drawn:?} is below {visual:?}");
+        let reach = type_reach_within(&symbols, &n);
+        assert!(visual.y1 + reach > drawn.y1 - 1e-6, "{what}: {reach} pt past {visual:?} holds {drawn:?}");
+    }
+}
+
+/// Type clips by its glyphs without their bars, so an underline below its lines counts for a clip
+/// group only when a stroke of its characters or of the type paints the bar over the clipped art. The
+/// type in a clipping group paints nothing.
+#[test]
+fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
+    let black = || Paint::solid(Color::BLACK);
+    let shifted =
+        |stroke| CharStyle { underline: true, baseline_shift: -80.0, stroke, stroke_width: 1.0, stroke_miter_limit: 1.0, ..Default::default() };
+    let node = |t: TextObject| Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    let plain = node(barred("nnn", shifted(Paint::None)).0);
+    let characters = node(barred("nnn", shifted(black())).0);
+    let mut own = plain.clone();
+    own.appearance = Appearance::basic(Paint::None, black(), 1.0).into();
+    // Only the characters without the underline have a stroke.
+    let mut beside = barred("nnn", shifted(Paint::None)).0;
+    let mut run = beside.runs[0].clone();
+    (run.style.underline, run.style.baseline_shift, run.style.stroke) = (false, 0.0, black());
+    beside.runs.push(run);
+    beside.cached_bounds = None;
+    let (laid, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &beside);
+    (beside.cached_bounds, beside.cached_ink) = (Some(laid.bounds), Some((laid.bounds, ink)));
+    let grouped = Node::group(NodeId(5), vec![Arc::new(characters.clone())]);
+    let cases = [
+        ("no stroke", plain, false),
+        ("stroked characters", characters, true),
+        ("a stroke of the type's own", own, true),
+        ("stroked characters beside the underline", node(beside), false),
+        ("a group of stroked type", grouped, false),
+    ];
+    for (which, clip, counts) in cases {
+        let text = Arc::new(clip);
+        let mut d = Document::new(400.0, 400.0);
+        let group = clip_group(vec![text.clone(), square()]);
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let symbols = d.symbol_boxes();
+        assert!(type_reach_within(&symbols, &text) > 2.0, "{which}: the art on its own draws its bar more than 2 pt below the letters");
+        for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
+            let reach = type_reach_within(&symbols, &n);
+            // The strokes reach half a point.
+            assert!(if counts { reach > 2.0 } else { reach < 1.0 }, "{what} by {which}: {reach}");
+        }
     }
 }
 

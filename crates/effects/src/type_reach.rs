@@ -1,26 +1,52 @@
 //! How far type can paint past its visual bounds ([`Node::visual_bounds_with`]), which hold the
 //! weight of its characters' strokes but not their miter spikes, nor the glyphs outside a type area
-//! or off a type path. The canvas and the exporters leave this room around an object before they
-//! decide that none of it shows.
+//! or off a type path, nor the underline and strikethrough bars outside its lines. The canvas and
+//! the exporters leave this room around an object before they decide that none of it shows.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::symbol_overrides::changed_parts;
-use vectorcraft_doc::{BlendOrientation, Node, NodeKind, RepeatKind, SymbolBoxes, TextObject, live};
+use vectorcraft_doc::{AppearanceItem, BlendOrientation, Node, NodeKind, RepeatKind, SymbolBoxes, TextKind, TextObject, TextRun, live};
 use vectorcraft_text::FontDb;
 
 /// Measures the art type in perspective draws, for the functions here that take it.
 pub type ProjectedBounds = fn(&SymbolBoxes, &Node) -> Option<Rect>;
 
-/// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, the strokes in its inline graphics
+/// Whether type `t` can draw underline or strikethrough bars: type on a path and vertical type draw
+/// none ([`vectorcraft_text::decorations`]).
+pub fn has_bars(t: &TextObject) -> bool {
+    !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| r.style.underline || r.style.strikethrough)
+}
+
+/// The box of type `t`'s glyphs and lines in text space (its layout bounds, else laid out now),
+/// with its underline and strikethrough bars. The bars follow a baseline shift and run under
+/// trailing spaces, so they can stand outside the layout bounds: they come from the cached ink
+/// ([`TextObject::ink`]), and type that has bars and no cached ink is laid out.
+fn laid_box(t: &TextObject) -> Rect {
+    let db = FontDb::global();
+    if !has_bars(t) {
+        return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds);
+    }
+    let (bounds, ink) = match (t.cached_bounds, t.ink()) {
+        (Some(bounds), Some(ink)) => (bounds, ink),
+        (cached, _) => {
+            let (laid, ink) = vectorcraft_text::layout_and_ink(db, t);
+            (cached.unwrap_or(laid.bounds), ink)
+        }
+    };
+    ink.map_or(bounds, |ink| bounds.union(ink))
+}
+
+/// The box of type `t`'s glyphs as laid out, with its underline and strikethrough bars, grown by
+/// its characters' strokes, miter spikes included, the strokes in its inline graphics
 /// ([`SymbolBoxes::inline_outset`]), and by `outset`: on a path they stand above it and run past its
 /// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
 /// doesn't.
 pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
-    let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(FontDb::global(), t).bounds);
+    let b = laid_box(t);
     let o = outset.max(t.char_paint_reach()).max(symbols.inline_outset(t));
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }
@@ -34,13 +60,67 @@ fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
 }
 
 /// How far the glyphs of type `n` and their strokes can paint past its visual bounds, which leave
-/// out the strokes' miter spikes and the glyphs outside a type area or off a type path
-/// ([`glyphs_box`]). Type in perspective is measured by its outlines (`projected`). 0 for any other
-/// kind of object.
+/// out the strokes' miter spikes, the glyphs outside a type area or off a type path, and the
+/// underline and strikethrough bars outside its lines ([`glyphs_box`]). Type in perspective is
+/// measured by its outlines (`projected`). 0 for any other kind of object.
 pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
     let NodeKind::Text(t) = &n.kind else { return 0.0 };
     let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(symbols, t, n.appearance.outset()) };
     past_box(drawn, n.visual_bounds_with(symbols))
+}
+
+/// Clipping path `n` to measure for what the clip shows ([`type_reach_past`]). Type clips by its
+/// glyphs alone ([`crate::clip_outline`]), so of its underline and strikethrough bars only those
+/// that a stroke paints count, as strokes are not clipped ([`Node::clip_paint`]): every bar when the
+/// type has a stroke of its own, else those of the characters with one. The type in a clipping group
+/// or layer paints nothing, so none of its bars count. Any other clipping path as it is.
+pub fn clipping_type(n: &Node) -> Cow<'_, Node> {
+    let own_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0);
+    match &n.kind {
+        NodeKind::Text(_) if n.appearance.items.iter().any(own_stroke) => Cow::Borrowed(n),
+        NodeKind::Text(_) => bars_kept(n, |r| r.style.has_stroke()),
+        _ => without_bars(n),
+    }
+}
+
+/// `n` without the underline and strikethrough bars of its type, that in groups and layers included.
+pub fn without_bars(n: &Node) -> Cow<'_, Node> {
+    bars_kept(n, |_| false)
+}
+
+/// `n` with the bars of its type only in the runs that `keep` holds for ([`without_bars`]).
+fn bars_kept(n: &Node, keep: fn(&TextRun) -> bool) -> Cow<'_, Node> {
+    fn dropped(r: &TextRun, keep: fn(&TextRun) -> bool) -> bool {
+        (r.style.underline || r.style.strikethrough) && !keep(r)
+    }
+    fn holds(n: &Node, keep: fn(&TextRun) -> bool) -> bool {
+        match &n.kind {
+            NodeKind::Text(t) => t.runs.iter().any(|r| dropped(r, keep)),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds(c, keep)),
+            _ => false,
+        }
+    }
+    fn drop_bars(n: &mut Node, keep: fn(&TextRun) -> bool) {
+        match &mut n.kind {
+            NodeKind::Text(t) => {
+                for r in t.runs.iter_mut().filter(|r| dropped(r, keep)) {
+                    (r.style.underline, r.style.strikethrough) = (false, false);
+                }
+                // The ink measured with every bar.
+                t.cached_ink = None;
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.iter_mut().filter(|c| holds(c, keep)).for_each(|c| drop_bars(Arc::make_mut(c), keep));
+            }
+            _ => {}
+        }
+    }
+    if !holds(n, keep) {
+        return Cow::Borrowed(n);
+    }
+    let mut n = n.clone();
+    drop_bars(&mut n, keep);
+    Cow::Owned(n)
 }
 
 /// The objects in `n` whose type counts: the source art of a Repeat, and with `clips` only the
@@ -194,6 +274,9 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             let reach = members(children).max(blend_type_reach(n, clips));
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => {
+            children.first().map_or(0.0, |c| placed_type_reach_inner(symbols, &clipping_type(c), counting))
+        }
         _ => members(counted_children(n, clips)),
     }
 }
@@ -211,6 +294,9 @@ pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
         NodeKind::Text(_) => return type_reach_past(symbols, n, projected),
         NodeKind::SymbolInstance { .. } => return placed(),
         _ if live::is_live(n) => return placed(),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            return children.first().map_or(0.0, |c| type_reach_within(symbols, &clipping_type(c)));
+        }
         _ => counted_children(n, true),
     };
     members.iter().map(|c| type_reach_within(symbols, c)).fold(0.0, f64::max)
