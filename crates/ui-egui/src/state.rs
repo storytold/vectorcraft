@@ -660,6 +660,9 @@ pub struct UiState {
     pub find_font_in: String,
     #[serde(skip)]
     pub(crate) font_studio: Option<crate::font_studio::Studio>,
+    /// The tab the Create Font window shows, kept while the app runs.
+    #[serde(skip)]
+    pub(crate) font_studio_view: crate::font_studio::View,
     #[serde(skip)]
     pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Import creates a drawing, so picker errors belong to the window instead of a drawing draft.
@@ -1785,6 +1788,7 @@ impl Default for UiState {
             color_settings_scroll: false,
             find_font_in: String::new(),
             font_studio: None,
+            font_studio_view: Default::default(),
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
