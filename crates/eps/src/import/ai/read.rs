@@ -836,6 +836,9 @@ struct Reader<'a> {
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
+    /// are one clipping path ([`Self::group_linked_type`]).
+    linked_clips: HashMap<NodeId, NodeId>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -846,7 +849,8 @@ struct Reader<'a> {
     ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
-    /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
+    /// Groups replaced by their clipping text slots, or by the frames of linked type that doesn't clip (the last frame),
+    /// for remapping XML ids and asset members in one pass each.
     legacy_slot_ids: HashMap<NodeId, NodeId>,
     /// The empty groups that stand for legacy text with no art until the container they are in closes
     /// ([`Reader::pop_frame`]), and the empty groups in them.
@@ -1131,6 +1135,7 @@ impl<'a> Reader<'a> {
             symbol_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            linked_clips: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

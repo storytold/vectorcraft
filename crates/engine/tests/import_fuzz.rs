@@ -7106,8 +7106,51 @@ fn the_linked_areas_fixture_opens_as_threaded_frames() {
     assert_eq!(format!("{first}{second}"), "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen");
 }
 
+/// The linked areas as a mask (rendering mode 7, §5.7) of a square in a clipping group.
+fn linked_mask() -> String {
+    format!("q\n{}0.5 g\n100 0 m\n100 100 L\n200 100 L\n200 0 L\nf\nQ\n", LINKED_AREAS.replace("0 Tr\n", "7 Tr\n"))
+}
+
+/// The linked areas used as a mask open as the clipping path of the square: a group of both frames, with the story flowing
+/// from the first into the second, so the letters in both clip.
+#[test]
+fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
+    use vectorcraft_doc::NodeKind;
+    let l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&linked_mask()).as_bytes()).unwrap();
+    let [thread] = &l.doc.text_threads[..] else { panic!("one thread: {:?} {:?}", l.doc.text_threads, l.warnings) };
+    let kids = l.doc.layers[0].children().unwrap();
+    let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("a clipping group: {kids:?}") };
+    let [clip, _square] = group.children().unwrap().as_slice() else { panic!("the type and the square: {group:?}") };
+    let texts: Vec<_> = clip
+        .clip_objects()
+        .into_iter()
+        .rev()
+        .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((n.id, t.plain_text())) } else { None })
+        .collect();
+    assert_eq!(texts.iter().map(|(id, _)| *id).collect::<Vec<_>>(), *thread);
+    let [(_, first), (_, second)] = texts.as_slice() else { panic!("two frames: {texts:?}") };
+    assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
+    /// the frames of every thread in the document, or refused.
+    #[test]
+    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
+        let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
+        let mut threads = vec![];
+        survive("PostScript-form .ai with a damaged mask of linked areas", || {
+            let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
+            let is_type = |id| matches!(doc.node(id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Text(_)));
+            threads = doc.text_threads.iter().map(|t| (t.len(), t.iter().filter(|id| is_type(**id)).count())).collect();
+            Some(doc)
+        })?;
+        for (listed, found) in threads {
+            prop_assert!(listed >= 2 && found == listed, "a thread of {listed} frames with {found} in the document");
+        }
+    }
 
     /// That `.ai` with its linked areas damaged (their text paths, frames and characters): read, or
     /// refused.

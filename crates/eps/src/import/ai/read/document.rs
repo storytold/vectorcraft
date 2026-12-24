@@ -1828,6 +1828,8 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
+        self.unclip_deep_linked_type();
+        self.name_legacy_assets();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
         self.paint_symbol_frames();

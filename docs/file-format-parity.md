@@ -442,9 +442,11 @@ private editing data. VectorCraft:
   Burasagari when off, which is VectorCraft's own mapping; the repeat character, line breaking (`TG`) and
   Japanese layout rules (`Xu`, `Tu`) are not read.
   Legacy `.ai` type set in rendering modes 4 to 7 (`Tr`, text used as a mask) is a clipping path of its
-  clipping group, as a `W` path is, and the mode lasts into later text objects. Type in linked areas, in
-  wraparound text or in a compound path doesn't clip, with a warning. A `Tr` operand that is not a whole number
-  from 0 to 9 leaves the mode as it was.
+  clipping group, as a `W` path is, and the mode lasts into later text objects. The frames of type in linked
+  areas are one clipping path, a group that clips to the letters in all of them. Type in wraparound text or in a
+  compound path doesn't clip, with a warning, and neither does type in linked areas that is painted (modes 4 to 6, or
+  a painted frame), past VectorCraft's limits, or in the art of an opacity mask, a symbol or a pattern. A `Tr`
+  operand that is not a whole number from 0 to 9 leaves the mode as it was.
   Legacy `.ai` placed EPS files in the version 7 form (`` ` `` … `~` with no `%AI5_BeginPlace`) are read like
   other placed files without a preview: as the page's art in their box. Graphs (`%_Gs` … `%_GS`) come in as their
   drawn art. A grouped column, stacked column, line or area graph also keeps its table, type, axes and settings

@@ -135,7 +135,8 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
         if n.extras().mask.as_ref().is_some_and(|m| nested_deeper(std::slice::from_ref(&m.art), depth + 1)) {
             n.extras_mut().mask = None;
         }
-        if depth < MAX_DEPTH {
+        // An object at the cap that holds none fits once its mask is left out.
+        if depth < MAX_DEPTH || n.children().is_none_or(|c| c.is_empty()) {
             if let Some(ch) = n.children_mut() {
                 limit(ch, depth + 1);
             }
@@ -581,6 +582,21 @@ mod tests {
             }
         });
         assert_eq!(leaves, [false], "the clipping path is gone, what it clipped is still hidden");
+        assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
+    }
+
+    /// An object at the cap whose opacity mask's art is a level deeper stays, without its mask.
+    #[test]
+    fn an_object_at_the_cap_stays_when_its_mask_is_left_out() {
+        let mut masked = Node::path(NodeId(8000), Default::default(), Default::default());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*nested(0)).clone(), true)));
+        let mut art = Arc::new(masked);
+        for i in 0..MAX_DEPTH - 2 {
+            art = Arc::new(Node::group(NodeId(9000 + i as u64), vec![art]));
+        }
+        let mut d = doc(art);
+        assert!(d.limit_depth());
+        assert!(!d.too_deep(None));
         assert!(d.node(NodeId(8000)).is_some_and(|n| n.extras().mask.is_none()));
     }
 
