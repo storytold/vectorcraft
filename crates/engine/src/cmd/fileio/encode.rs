@@ -498,8 +498,13 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
     }
 }
 
+/// Set beside `useArtboards: false` for a document whose first artboard is the page of its art
+/// already, as a selection's is ([`super::export::selection_page_params`]).
+pub(super) const ART_PAGE_IS_ARTBOARD: &str = "_artPageIsArtboard";
+
 /// With `useArtboards: false` in `p`: `doc` without its opacity-mask or symbol editing layer and
-/// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
+/// with one artboard, the bounds of its visible art (or its first artboard, with
+/// [`ART_PAGE_IS_ARTBOARD`]), and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
 /// other visible art is refused. The bounds hold brush art unless the format measures its page by
@@ -510,10 +515,16 @@ pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let bounds = bounds_without(doc, format, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let mut bounds = bounds_without(doc, format, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    if p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
+        && let Some(artboard) = doc.artboards.first()
+    {
+        bounds = artboard.rect;
+    }
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
+        o.remove(ART_PAGE_IS_ARTBOARD);
     }
     Ok(Some((single_artboard(doc, bounds, "Art"), q)))
 }
@@ -539,7 +550,11 @@ pub(super) fn page_uses_paths(format: &str) -> bool {
 /// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
 /// page uses paths.
 fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
+    if page_uses_paths(format) {
+        vectorcraft_render::encode::plain_art_bounds_as_held(doc)
+    } else {
+        vectorcraft_render::encode::output_bounds_as_held(doc)
+    }
 }
 
 /// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden

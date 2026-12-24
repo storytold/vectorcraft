@@ -718,15 +718,22 @@ pub(super) fn without_artboards(p: &Value) -> Value {
 }
 
 /// `p` for encoding a selection, which has one artboard of its own ([`selection_doc`]) and is written
-/// on it, whatever artboards or bounds of the art `p` asks for. An EPS is written on its artboard
+/// on it, whatever artboards or bounds of the art `p` asks for. A PDF or `.ai` file with
+/// `useArtboards: false` still carries no editing data. An EPS is written on its artboard
 /// only when asked to. A `useArtboards` that is not true or false is an error of command `cmd`.
 pub fn selection_page_params(cmd: &str, f: &Format, p: &Value) -> Result<Value> {
-    for options in std::iter::once(p).chain(p.get("svg")) {
-        super::encode::use_artboards(cmd, options)?;
+    if let Some(svg) = p.get("svg") {
+        super::encode::use_artboards(cmd, svg)?;
     }
+    // A legacy `.ai` file has no editing data to leave out.
+    let art_page = super::encode::use_artboards(cmd, p)? == Some(false) && matches!(f.id, "pdf" | "ai") && !super::save::legacy_file(cmd, f, p);
     let mut q = without_artboards(p);
     if let Some(o) = q.as_object_mut() {
-        o.remove("useArtboards");
+        if art_page {
+            o.insert(super::encode::ART_PAGE_IS_ARTBOARD.into(), json!(true));
+        } else {
+            o.remove("useArtboards");
+        }
         if let Some(svg) = o.get_mut("svg").and_then(Value::as_object_mut) {
             svg.remove("useArtboards");
         }
@@ -838,12 +845,12 @@ fn art_crop(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>) -> Option<c
 /// [`art_crop`] by plain paths and strokes, without brush art, as HP-GL measures a page
 /// ([`page_uses_paths`]): it cuts what clipping paths clip.
 fn plot_crop(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>) -> Option<craft_geom::Rect> {
-    crop_of(n, keep, &|n| vectorcraft_render::effect_bounds(symbols, n))
+    vectorcraft_render::bounds_without_brush_art_each(symbols, |measure| crop_of(n, keep, measure))
 }
 
 /// [`plot_crop`] for DXF and DWG, which write clipped objects whole.
 fn drawing_crop(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>) -> Option<craft_geom::Rect> {
-    unclipped_crop_of(n, keep, &|n| vectorcraft_render::effect_bounds(symbols, n))
+    vectorcraft_render::bounds_without_brush_art_each(symbols, |measure| unclipped_crop_of(n, keep, measure))
 }
 
 /// The [`export_crop`]s of many single objects of one document. The members of each layer or group

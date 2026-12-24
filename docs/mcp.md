@@ -2869,6 +2869,8 @@ is in VectorCraft Default), the export comes back with a warning that says so. A
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
 bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` or `aiVersion: "14"` it is refused, whatever
 `editingData` says. A legacy version 7 `.ai` (`aiVersion: "7"`) of the art's bounds is written as before.
+`document.exportSelection` with `useArtboards: false` follows the same rules, and its page is the selection's crop.
+`file.exportAs` with `exportSelection: true` does not use the option.
 Export As PDF continues in the Save PDF dialog with Use Artboards on or off; with it off, the dialog has no
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
 params or `{}` (a shortcut, or an automation call) opens the save panel, and the picked format's options dialog

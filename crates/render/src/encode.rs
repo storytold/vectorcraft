@@ -265,6 +265,13 @@ pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
+/// [`art_bounds_as_held`] without the brush art of the objects in live objects and symbols either:
+/// each brushed stroke is measured by its width, as [`crate::effect_bounds_without_brush_art`]
+/// measures it. The page of a file that writes plain paths.
+pub fn plain_art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::brush_fx::without_brush_art(|| art_bounds_as_held(doc))
+}
+
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
 /// the size of its art. `None` when nothing would be drawn.
 pub fn output_bounds(doc: &Document) -> Option<Rect> {

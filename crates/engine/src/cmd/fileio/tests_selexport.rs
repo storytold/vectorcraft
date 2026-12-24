@@ -363,6 +363,46 @@ fn the_page_of_a_clipped_member_is_its_crop_in_every_format() {
     }
 }
 
+/// `useArtboards: false` keeps the page of a selection's PDF or `.ai` file on its crop and leaves out
+/// the editing data, so an `.ai` file without PDF content is refused.
+#[test]
+fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for format in ["pdf", "ai"] {
+        for (asked, carried) in [(Value::Null, true), (json!(true), true), (json!(false), false)] {
+            let mut p = json!({"format": format, "useArtboards": asked});
+            if format == "pdf" {
+                p["preserveEditing"] = json!(true);
+            }
+            let r = run(&mut s, "document.exportSelection", p);
+            let bytes = b64(&r);
+            assert_eq!(vectorcraft_pdf::editing(&bytes).is_some(), carried, "{format}, useArtboards {asked}: {}", r["warnings"]);
+            let page = vectorcraft_pdf::import(&bytes).unwrap().artboards[0].rect;
+            assert_eq!((page.width().round(), page.height().round()), (10.0, 10.0), "{format}, useArtboards {asked}");
+        }
+    }
+    let p = json!({"format": "ai", "useArtboards": false, "pdfCompatible": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("pdfCompatible: false needs the artboards"), "{e}");
+    // A version 7 file has no editing data to leave out, so it is written on its artboard as any other format.
+    let ai = writable_format(Some("ai"), None).unwrap();
+    for (version, kept) in [("7", false), ("14", true)] {
+        let p = selection_page_params("document.exportSelection", ai, &json!({"useArtboards": false, "aiVersion": version})).unwrap();
+        assert_eq!(p.get("useArtboards").is_some(), kept, "{version}: {p}");
+    }
+    // A selected layer that the PDF leaves out has nothing to show.
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "layer.setProps", json!({"id": layer, "printable": false}));
+    run(&mut s, "select.set", json!({"ids": [layer]}));
+    let p = json!({"format": "pdf", "useArtboards": false, "createLayers": false, "includeNonPrinting": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("nothing to export"), "{e}");
+}
+
 /// DXF writes clipped art whole, so its drawing is measured without the clips; HP-GL cuts it.
 #[test]
 fn drawing_exports_measure_clipped_members_whole() {

@@ -32,9 +32,15 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// under effects too: each brushed stroke is measured by its width. The dots of a Vector Halftone
 /// still count where the brush art they are made from puts them.
 pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    bounds_without_brush_art_each(symbols, |measure| measure(n))
+}
+
+/// What `f` returns, given the measure of [`effect_bounds_without_brush_art`]. Objects measured one by
+/// one share what the measure keeps of the symbols' art.
+pub fn bounds_without_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     // `symbols` may have kept measures of symbol art with its brush art.
     let symbols = symbols.unmeasured();
-    brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
+    brush_fx::without_brush_art(|| f(&|n| effect_bounds(&symbols, n)))
 }
 
 /// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the

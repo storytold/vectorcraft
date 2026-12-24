@@ -271,3 +271,75 @@ fn a_cad_page_leaves_out_brush_art() {
         }
     }
 }
+
+/// The same with the brushed line in a blend, an envelope or a repeat, and with the blend in a clip
+/// group whose clip is larger than its brush art.
+#[test]
+fn a_cad_page_leaves_out_the_brush_art_of_live_objects() {
+    use vectorcraft_doc::{EnvelopeKind, RepeatKind, RepeatSpec};
+    let (s, top, at) = nib_session();
+    let mut base = Document::clone(&s.doc().unwrap().doc);
+    let layer = base.layers[0].id;
+    let look = Appearance::clone(&base.node(top).unwrap().appearance);
+    base.remove(top).unwrap();
+    let line = |doc: &mut Document, x: f64| {
+        Arc::new(Node::path(doc.alloc_id(), shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0)), look.clone()))
+    };
+    let blend = |doc: &mut Document| {
+        let children = vec![line(doc, 50.0), line(doc, 60.0)];
+        Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+    };
+    let envelope = |doc: &mut Document| {
+        let content = vec![line(doc, 50.0), line(doc, 60.0)];
+        let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
+        let (options, frame) = (Default::default(), Box::default());
+        Node::new(doc.alloc_id(), NodeKind::Envelope { content, kind, fidelity: 100.0, editing: false, options, frame })
+    };
+    let repeat = |doc: &mut Document| {
+        let kind = RepeatKind::Mirror { angle: 90.0, center: Point::new(at.x + 55.0, at.y + 50.0) };
+        let source = vec![line(doc, 50.0)];
+        Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source }))
+    };
+    let clipped = |doc: &mut Document| {
+        let area = shapes::rectangle(Rect::new(at.x + 5.0, at.y + 5.0, at.x + 95.0, at.y + 95.0));
+        let mut clip = Node::path(doc.alloc_id(), area, Appearance::basic(Paint::None, Paint::None, 0.0));
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let member = blend(doc);
+        Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })
+    };
+    let cases = [
+        ("a blend", blend(&mut base)),
+        ("an envelope", envelope(&mut base)),
+        ("a repeat", repeat(&mut base)),
+        ("a clipped blend", clipped(&mut base)),
+    ];
+    for (what, n) in cases {
+        let mut d = base.clone();
+        let mut picked = n.id;
+        // The blend in the clip group is selected; the page of the whole group is its clip.
+        let in_clip = matches!(n.kind, NodeKind::Group { .. });
+        if in_clip {
+            picked = n.children().unwrap()[1].id;
+        }
+        d.insert(Some(layer), 0, n).unwrap();
+        // The lines end at x 50 and 60, plus the reach of a 1 pt stroke, up to 5 pt with its miter
+        // limit. The 20 pt nib would reach 10 pt.
+        let plain = |b: Rect| b.x0 >= at.x + 44.5 && b.x1 <= at.x + 65.5 && b.y0 >= at.y + 34.5 && b.y1 <= at.y + 65.5;
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.set", &json!({"ids": [picked]})).unwrap();
+        let st = s.doc().unwrap();
+        for format in ["hpgl", "dxf", "dwg"] {
+            if !in_clip {
+                let b = export_art_bounds(&st.doc, format).unwrap();
+                assert!(plain(b), "{format} of {what}: {b:?}");
+            }
+            let (_, b) = selection_doc(st, "document.exportSelection", format).unwrap();
+            assert!(plain(b), "{format} of {what} selected: {b:?}");
+        }
+        let (_, b) = selection_doc(st, "document.exportSelection", "png").unwrap();
+        assert!(b.x0 <= at.x + 40.5 && b.x1 >= at.x + 69.5, "a PNG of {what} holds the nib: {b:?}");
+    }
+}
