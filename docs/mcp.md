@@ -17447,7 +17447,8 @@ their part is missing, damaged or too large. The main text's part, the footnotes
 unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
-of the 16 MiB.
+of the 16 MiB. A reference in deleted text, or in a run with its own hidden formatting, doesn't count as one here; a
+reference that a style hides or that is in a field's instructions does.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
@@ -17476,8 +17477,9 @@ crop, turn and flip, and the transparency of the picture in the document (`a:alp
 symbol's art: one below 0% or above 100% is read as 0% or 100%, and a picture at 0% is placed and takes its room. Its
 outline, its other effects, those on its transparency included, and its recoloring are not read. Each picture
 in a group, a drawing canvas or a locked canvas is an inline graphic of its own, with the size, turn and flip its groups
-give it; where it is in its group is not read. The
-picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+give it; where it is in its group is not read. A turned picture in a stretched group is stretched along its own sides and
+is not skewed, as ECMA-376 Part 1 §L.4.7.5 describes. The picture stands on the baseline, its line's leading makes room
+for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
