@@ -246,6 +246,9 @@ pub struct Background {
     displaced_status: Option<(u64, String, u64)>,
     /// Lookups started with [`look_up`] that have not reported.
     lookups: Vec<(Receiver<Lookup>, Lost)>,
+    /// Work started with [`look_up_to_the_end`] that has not reported. [`wait_all`] waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaited: Vec<(Receiver<Lookup>, Lost)>,
 }
 
 /// What a [`look_up`] found, applied to the app on the UI thread.
@@ -282,6 +285,10 @@ impl Background {
 
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.awaited.is_empty() {
+            return true;
+        }
         !self.lookups.is_empty()
     }
 
@@ -441,6 +448,19 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
 /// returns is applied on the UI thread by the first [`poll`] after it ends. [`wait_all`] does not wait
 /// for it. When it panics, or the host drops its job without running it, `lost` is applied instead.
 pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) {
+    let rx = spawn_lookup(app, name, work);
+    app.background.lookups.push((rx, lost));
+}
+
+/// [`look_up`] for work the user asked for, which quitting must not cut short: [`wait_all`] waits for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn look_up_to_the_end(app: &mut VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) {
+    let rx = spawn_lookup(app, name, work);
+    app.background.awaited.push((rx, lost));
+}
+
+/// Starts `work` on a job of its own → where its result arrives.
+fn spawn_lookup(app: &VectorcraftApp, name: &'static str, work: impl FnOnce() -> Lookup + Send + 'static) -> Receiver<Lookup> {
     let (tx, rx) = channel();
     let scope = ScopeHandle::capture();
     app.jobs().spawn(
@@ -452,7 +472,18 @@ pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, 
             }
         }),
     );
-    app.background.lookups.push((rx, lost));
+    rx
+}
+
+/// Takes the results that arrived out of `pending`.
+fn arrived(pending: &mut Vec<(Receiver<Lookup>, Lost)>, ended: &mut Vec<Lost>) {
+    for (rx, lost) in std::mem::take(pending) {
+        match rx.try_recv() {
+            Ok(found) => ended.push(found),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lost),
+            Err(std::sync::mpsc::TryRecvError::Empty) => pending.push((rx, lost)),
+        }
+    }
 }
 
 /// Apply the results that arrived (each frame).
@@ -461,13 +492,9 @@ pub fn poll(app: &mut VectorcraftApp) {
         finish(app, done);
     }
     let mut ended: Vec<Lost> = vec![];
-    for (rx, lost) in std::mem::take(&mut app.background.lookups) {
-        match rx.try_recv() {
-            Ok(found) => ended.push(found),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lost),
-            Err(std::sync::mpsc::TryRecvError::Empty) => app.background.lookups.push((rx, lost)),
-        }
-    }
+    arrived(&mut app.background.lookups, &mut ended);
+    #[cfg(not(target_arch = "wasm32"))]
+    arrived(&mut app.background.awaited, &mut ended);
     for f in ended {
         f(app);
     }
@@ -476,6 +503,8 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// Apply every [`look_up`]'s result, waiting for those still running.
 #[cfg(test)]
 pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
     while !app.background.lookups.is_empty() {
         let (rx, lost) = app.background.lookups.remove(0);
         match rx.recv() {
@@ -489,6 +518,20 @@ pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
 /// of a document a job is reading).
 pub fn wait_all(app: &mut VectorcraftApp) {
     wait_until(app, |_| false);
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
+}
+
+/// Applies the result of all work started with [`look_up_to_the_end`], waiting for what still runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_awaited(app: &mut VectorcraftApp) {
+    while !app.background.awaited.is_empty() {
+        let (rx, lost) = app.background.awaited.remove(0);
+        match rx.recv() {
+            Ok(found) => found(app),
+            Err(_) => lost(app),
+        }
+    }
 }
 
 #[cfg(test)]

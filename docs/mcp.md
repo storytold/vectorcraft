@@ -485,6 +485,36 @@ If a browser save fails, the panel shows the error. Automation can set
 `format` to `web` in `document.exportFont`; the result lists the archive's
 file names in `files`.
 
+### Install the font
+
+On the desktop, click **Install** beside **Export** in **Create Font** to build the font with the checks of an
+export and install it in the font store the Craft apps share. The font is in VectorCraft's font lists at once, and
+in the other apps that read the store. It is a TTF, or an OTF when the drawing keeps CFF bearings from an import.
+**Install** then becomes **Update**, which replaces the installed font with the drawing as it is now.
+
+- **Keep installed font up to date** installs the font again one second after the last change of the settings or
+  the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
+  Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
+  that has not written the font yet. The checkbox belongs to one family name and style: after a change of either it is
+  off. An update replaces only the build that this drawing installed: when another drawing or app has replaced or
+  removed the font since, the checkbox turns off and the store stays as it is.
+- **Remove Installed Font** takes the font out of the store.
+- Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
+  marking the document as changed.
+- A font that does not pass the checks is not installed, and the font installed before stays.
+- A family name that another installed font has is refused.
+- Each drawing installs one style of its family, and the family's other installed styles stay. After a change of
+  the family name or the style, **Install** adds another font, and the first one stays until you remove it.
+
+`document.installFont {family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?}` does the same for the
+active drawing and saves no settings. It returns `family`, `style`, `format`, `glyphs` and `changed`, which is false
+when the installed font already matches. `document.removeInstalledFont {family?, style?}` removes one style and
+returns `installed: false`. Both fail under automation roots, because the store is outside them, and neither runs in
+a script. A font that you made available to other programs can only be removed by your own click in Create Font, and
+an install by automation leaves those programs' copy as it was: the result then has a `warning`, and your own click
+on **Update** brings the copy up to date.
+Neither command needs a download setting: nothing is fetched or sent.
+
 ### Import font outlines
 
 Open **Type > Create Font** with or without a drawing. Under
@@ -6278,8 +6308,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
-`view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
+`text.rescanFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
+`color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document

@@ -477,6 +477,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         // Language packs need a font store, which the web build has none of.
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
+        // Installed fonts need one too.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::font_install::specs());
         v.extend(svgfilter::specs());
         v.extend(svg_source::specs());
         v.extend(newart::specs());

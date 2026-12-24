@@ -94,17 +94,7 @@ impl Studio {
     /// The settings the preview reads, for a job.
     fn preview_settings(&self) -> Studio {
         let family = if self.family.trim().is_empty() { UNNAMED.to_owned() } else { self.family.clone() };
-        Studio {
-            family,
-            features: self.features.clone(),
-            sequence: self.sequence.clone(),
-            pairs: self.pairs.clone(),
-            sample: self.sample.clone(),
-            baseline: self.baseline,
-            auto_space: self.auto_space,
-            margin: self.margin,
-            ..Default::default()
-        }
+        Studio { family, sample: self.sample.clone(), ..self.font_settings() }
     }
 
     /// The preview and mapped characters of these settings for `doc`.

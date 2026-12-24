@@ -224,13 +224,12 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let active = s.active;
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
-    let font_selection = if cmds.iter().any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles")))
-        && super::super::font_reflow_selection(s).is_some()
-    {
-        Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
-    } else {
-        None
-    };
+    let font_selection =
+        if cmds.iter().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)) && super::super::font_reflow_selection(s).is_some() {
+            Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
+        } else {
+            None
+        };
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
@@ -479,15 +478,11 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
-    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+    let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
         || preview.as_ref().is_some_and(|(id, params)| {
-            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+            crate::refreshes_fonts(id)
                 || (*id == "command.batch"
-                    && params["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)))
         });
     let font_selection =
         refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));

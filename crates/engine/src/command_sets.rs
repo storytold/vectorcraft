@@ -167,6 +167,8 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFontSpecimen",
     "document.exportFontFeatures",
     "document.exportFontCollection",
+    "document.installFont",
+    "document.removeInstalledFont",
     "script.run",
     "command.batch",
     "document.find",
@@ -191,6 +193,11 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
 /// its own state (the active artboard) applies them first itself.
 pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
+}
+
+/// Does command `id` scan the fonts again, so that type may be laid out again and the reply may hold the scan's warning?
+pub fn refreshes_fonts(id: &str) -> bool {
+    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "document.installFont" | "document.removeInstalledFont")
 }
 
 /// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
