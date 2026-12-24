@@ -13,7 +13,9 @@
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
-//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`.
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
+//! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
+//! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -385,7 +387,8 @@ fn half_widths(c: char) -> usize {
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
 /// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
 /// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
-/// column. Another control character draws nothing and ends no block, whatever its direction. A Kumi
+/// column. So a space set vertically parts two blocks, while one set horizontally between their
+/// characters is part of a single block and counts toward its length. Another control character draws nothing and ends no block, whatever its direction. A Kumi
 /// block that a horizontal block touches is part of it, since the layout sets the two as one block,
 /// and one across a space or a control character is not.
 ///
@@ -660,6 +663,9 @@ pub(super) struct TypeState {
     font: Option<String>,
     /// How strings in that font decode, when it is a composite font ([`composite_font`]).
     cmap: Option<Arc<CMapCodes>>,
+    /// The encoding strings in that font are in, when it is a plain Chinese font
+    /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
+    multibyte: Option<&'static encoding_rs::Encoding>,
     /// The predefined CMaps read so far, by name (`None` when one couldn't be read).
     cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
@@ -687,6 +693,7 @@ impl Default for TypeState {
             paired_fonts: vec![],
             font: None,
             cmap: None,
+            multibyte: None,
             cmaps: vec![],
             tabs: None,
             chars: 0,
@@ -717,6 +724,20 @@ impl TypeState {
     fn decode(&self, bytes: &[u8]) -> String {
         if let Some(cmap) = &self.cmap {
             return cmap.decode(bytes);
+        }
+        if let Some(encoding) = self.multibyte {
+            let (text, errors) = encoding.decode_without_bom_handling(bytes);
+            // A string with bytes that aren't valid in the encoding and no character of more than
+            // one byte decodes byte by byte, below. Bytes that do make a pair are read as that character.
+            // GBK's euro sign is also the single byte 0x80, the one such byte outside ASCII; Big5 has none.
+            let paired = || {
+                let single_euros = if encoding == encoding_rs::GBK { bytes.iter().filter(|&&b| b == 0x80).count() } else { 0 };
+                text.chars().any(|c| !c.is_ascii() && c != '€' && c != char::REPLACEMENT_CHARACTER) || text.matches('€').count() > single_euros
+            };
+            if !errors || paired() {
+                // `\r` ends a paragraph, as below; it is one byte in GBK and Big5.
+                return text.replace('\r', "\n");
+            }
         }
         let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
         let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
@@ -752,6 +773,9 @@ struct FontName {
     /// A composite font's base name, as [`font_name`] reads it, and its CMap's name
     /// ([`composite_font`]). They come from the whole name, since the CMap is at its end.
     composite: Option<(String, String)>,
+    /// A plain Chinese system font's encoding ([`chinese_font_encoding`]), from the whole name too,
+    /// since its end says which fonts have none.
+    chinese: Option<&'static encoding_rs::Encoding>,
 }
 
 impl FontName {
@@ -759,6 +783,7 @@ impl FontName {
         Self {
             name: font_name(name).to_string(),
             composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string())),
+            chinese: chinese_font_encoding(name),
         }
     }
 }
@@ -779,6 +804,31 @@ fn font_alias(name: &str) -> Cow<'_, str> {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut hash);
     Cow::Owned(format!("{} {:016x}", font_name(name), hash.finish()))
+}
+
+/// The encoding of a plain Chinese system font, by its PostScript name: GBK for the Simplified
+/// Chinese families (SimSun, SimHei, Microsoft YaHei and their kin), Big5 for the Traditional ones
+/// (MingLiU, DFKaiShu, Microsoft JhengHei, LiGothic and their kin). Such a font sets the bytes of
+/// a string in its own encoding, two to a character outside ASCII, so they aren't one character
+/// each in `TE`'s encoding or Windows-1252 (#9375). `None` for any other font, for the Extension B
+/// and G faces (`SimSun-ExtB`), whose characters lie outside both encodings, and for a name that
+/// ends in a CMap [`composite_font`] doesn't read (`SimSun-Identity-H`), whose codes are the CMap's.
+fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    const GBK: [&str; 10] = ["simsun", "nsimsun", "simhei", "simkai", "kaiti", "simfang", "fangsong", "microsoftyahei", "dengxian", "stsong"];
+    // `STSongti-TC` is the Traditional face of a family whose other names start with a GBK one.
+    const BIG5: [&str; 9] = ["mingliu", "pmingliu", "dfkaishu", "dfkaisb", "microsoftjhenghei", "ligothic", "lisung", "biaukai", "stsongtitc"];
+    let extension = |part: &str| part.eq_ignore_ascii_case("ExtB") || part.eq_ignore_ascii_case("ExtG");
+    if name.split(|c: char| !c.is_ascii_alphanumeric()).any(extension) || name.ends_with("-H") || name.ends_with("-V") {
+        return None;
+    }
+    let key: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+    if BIG5.iter().any(|f| key.starts_with(f)) {
+        Some(encoding_rs::BIG5)
+    } else if GBK.iter().any(|f| key.starts_with(f)) {
+        Some(encoding_rs::GBK)
+    } else {
+        None
+    }
 }
 
 /// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
@@ -1062,11 +1112,15 @@ impl Reader<'_> {
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.iter().any(|new| *new == alias);
-                    let (name, cmap) = match full.composite.as_ref().filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap)),
-                        None => (full.name.as_str(), None),
+                    // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
+                    // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
+                    let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| *n == alias && !te);
+                    let (name, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
+                        Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
+                        None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
                     };
                     st.cmap = cmap;
+                    st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
                     // Without one, a family and style that are another installed font's keep the name.

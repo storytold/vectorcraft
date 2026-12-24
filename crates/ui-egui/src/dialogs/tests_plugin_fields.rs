@@ -142,6 +142,98 @@ fn visible_when_shows_a_parameter_only_while_its_condition_holds() {
     remove(&mut h, id);
 }
 
+#[test]
+fn a_hosted_plug_in_dialog_applies_a_saved_parameter_preset() {
+    let id = "test.ui.fields.preset";
+    let mut h = harness(id);
+    let values = Map::from_iter([("pattern".into(), json!("dots"))]);
+    h.state_mut().ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Dots".into(), values);
+    // Reopen so the host builds the picker from the preferences.
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    h.run_steps(2);
+    assert_eq!(fields(h.state())["pattern"], "lines");
+    set(&mut h, "preset", json!("Dots")).unwrap();
+    assert_eq!(fields(h.state())["pattern"], "dots");
+    assert_eq!(fields(h.state())["preset"], "Dots");
+    remove(&mut h, id);
+}
+
+/// A saved preset whose values the current manifest rejects is not applied, and the row menu in the open Preset list
+/// still renames and deletes it.
+#[test]
+fn an_incompatible_parameter_preset_is_renamed_and_deleted_from_the_preset_list() {
+    use crate::tests::panel_harness::Panel;
+    let id = "test.ui.fields.preset_stale";
+    let _guard = LayoutFixtureGuard::new(id);
+    let key = format!("plugin/{id}");
+    for (command, left) in [("Rename…", vec!["Fresh"]), ("Delete", vec![])] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let wasm = wat::parse_str(tpl::module(&manifest(id), tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+        let stale = Map::from_iter([("pattern".into(), json!("removed"))]);
+        app.ui.plugin_presets.entry(key.clone()).or_default().insert("Old Dots".into(), stale.clone());
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 800.0));
+        panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+        panel.frame();
+        panel.click("Preset");
+        panel.secondary_click("Old Dots");
+        panel.click_menu_item(command);
+        if command == "Rename…" {
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("Fresh");
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        }
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(fields(&app)["pattern"], "lines", "{command}: the rejected values are not applied");
+        let saved: Vec<_> = app.ui.plugin_presets.get(&key).into_iter().flatten().map(|(name, values)| (name.as_str(), values)).collect();
+        let left: Vec<_> = left.into_iter().map(|name| (name, &stale)).collect();
+        assert_eq!(saved, left, "{command} reaches the saved presets and keeps their values");
+    }
+}
+
+/// New… keeps a color as the hex the dialog shows, not in the numbers of the RGB space active then, and the Preset field
+/// names the new preset, also when the picked color was finer than the 8 bits a channel that were saved.
+#[test]
+fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
+    use crate::tests::panel_harness::Panel;
+    let id = "test.ui.fields.preset_color";
+    let _guard = LayoutFixtureGuard::new(id);
+    let manifest =
+        format!(r##"{{"id":"{id}","name":"Tint Test","version":"1","kind":"filter","params":{{"tint":{{"type":"color","default":"#000000"}}}}}}"##);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 800.0));
+    panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+    panel.frame();
+    super::tests_export::set(&mut panel.app(), "tint", json!([0.5037, 0.2, 0.0]));
+    panel.click("New…");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Rust");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let app = panel.app();
+    let saved = Map::from_iter([("tint".to_owned(), json!("#803300"))]);
+    assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved));
+    assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one");
+}
+
+#[test]
+fn a_declared_preset_parameter_keeps_its_existing_field() {
+    let id = "test.ui.fields.preset_key";
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Preset Key","version":"1","kind":"filter","params":{{"preset":{{"type":"bool","default":false}}}}}}"#);
+    let mut h = harness_of(id, &manifest);
+    set(&mut h, "preset", json!(true)).unwrap();
+    assert_eq!(fields(h.state())["preset"], true);
+    remove(&mut h, id);
+}
+
 /// The URLs the last frame asked egui to open.
 fn opened(h: &Harness) -> Vec<String> {
     // PLAN: assumed `Harness::output()` gives the last frame's `FullOutput`.
