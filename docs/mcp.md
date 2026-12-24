@@ -11845,6 +11845,50 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
+A Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
+its own takes part as the shapes that effect leaves, before the group's geometry effects. A member's own geometry effects
+reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
+and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
+fill only, or when copies carry their own stroke weight, pattern or shadow, the member takes part as its path and the
+result keeps the effects of each fill and stroke. A member that its effects leave nothing of takes part as a shape
+without area, so Intersect with it is empty. A compound shape takes a member group's Pathfinder result too, and
+leaves out the effects on its members' fills and strokes, which it does not draw.
+A compound shape with a visible Pathfinder effect of its own takes part as the shapes that effect leaves of its area,
+each painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
+part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
+take part filled, a hole in the area included, as on the canvas. A hidden Pathfinder
+effect, or a Trap effect, does not change how the group, layer or compound shape takes part, except that a clipping layer
+with a Trap effect takes part without its clip (below): a compound shape with only those takes part as its area, whose
+holes stay open.
+The own fills and strokes of a nested group or layer take part on the shapes they paint on the canvas, below or above
+the members as the group's Contents row says. With `removeUnpainted`, Divide and Outline therefore keep the pieces that
+such a fill paints. They paint each member's own path. When a geometry effect of the member or of its fills and strokes,
+or a Pathfinder effect of a group inside, gives the member another shape, that shape takes part with the member's paint
+and the member's own path takes part with the nested group's fill. A stroke of the nested group takes part only on a
+member's shape or with that fill, so a stroke alone adds no area to the operation, and one with a geometry effect takes
+part only when the nested group has a fill. When that fill has a geometry effect, it takes part where the effect draws
+it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
+without a fill are behind those with one, so that a stroke does not replace the fill of a member. When a nested
+group has fills or strokes of its own, its opacity and blend mode apply to them and to its members together. Hard Mix
+and Soft Mix take the color of that fill, not the fill's own opacity and blend mode: a face has the opacity and blend
+mode of the object in front, combined with those of the painted groups that hold it. Where that fill is in front on a
+shape of its own, which an effect gives it as above, the face has only those of the painted groups. Trap also traps the
+shapes that such a fill paints.
+Crop still cuts to the frontmost member that has a shape: it skips one that its effects or its clip leave nothing of. A
+nested clipping group or clipping layer takes part, in these effects and in a compound shape, as what its clipping path
+shows of its visible members. A fill of the clipping path takes part behind them when the path is visible. A stroke of
+the path adds no area, and a path that is hidden or has no fill is no shape of its own. Without such a fill, a group whose
+path shows nothing of the shapes of its visible members takes part without area, and one whose visible members have no
+shapes (a group that clips only an image, for example) or that has no visible members takes no part. A
+clipping layer with a Pathfinder effect of its own takes part without its clip: as all the shapes that the effect leaves,
+or with Trap as all its members. Making a compound shape takes the paint of the frontmost shape that such a group shows.
+The own fills and strokes of a nested clipping group paint the region of its clipping path, so in these effects its own
+fill takes part there even when no member shows. The art of a symbol instance keeps its own paint, and the own fills and
+strokes of the nested group around it do not paint it, except where an envelope holds the nested group with the instance. An unplaced gradient spans the whole nested group. The
+area of a compound shape takes only the paths of a member group without a Pathfinder effect, not where such a fill
+paints. The region that a clipping path with a Pathfinder effect clips to takes only the members' shapes too, so with
+`removeUnpainted` it leaves out the pieces that only a nested group's fill paints.
+
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
 ```

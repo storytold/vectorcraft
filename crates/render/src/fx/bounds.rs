@@ -934,8 +934,8 @@ fn measured_cull_bounds_in(
                 .skip(usize::from(painted_results && n.extras().shaper.is_some()))
                 .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
-            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
-            // and a placed document's file art can reach past its box.
+            // its members: Outline strokes the edges of filled paths, and a placed document's file art
+            // can reach past its box.
             if effects::has_pathfinder(n)
                 && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
             {

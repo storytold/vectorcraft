@@ -227,6 +227,33 @@ fn make(s: &mut Session, mode: &str) -> NodeId {
     NodeId(run(s, "object.compoundShape.make", json!({"mode": mode}))["id"].as_u64().unwrap())
 }
 
+/// A compound shape made with another in front takes that one's fills and strokes, without the
+/// stroke that an Outline effect on the front one gives its outlines. When a Crop effect leaves
+/// nothing of the front one, the square behind it gives the paint.
+#[test]
+fn a_compound_shape_takes_the_paint_of_a_member_shape_with_a_pathfinder_effect() {
+    let paints = |effect: Option<&str>| {
+        let (mut s, _, _) = two_squares();
+        let inner = make(&mut s, "add");
+        if let Some(id) = effect {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().appearance.effects.push(effect);
+        }
+        let back = square(&mut s, 200.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, inner.0]}));
+        let outer = make(&mut s, "add");
+        [outer, inner, back].map(|id| node(&s, id).appearance.items.clone())
+    };
+    for effect in [None, Some("pathfinder.outline")] {
+        let [outer, front, back] = paints(effect);
+        assert_eq!(outer, front, "{effect:?}");
+        assert_ne!(outer, back, "{effect:?}");
+    }
+    let [outer, _, back] = paints(Some("pathfinder.crop"));
+    assert_eq!(outer, back);
+}
+
 /// The area compound shape `id` draws, symbol instances among its members as their symbols' art.
 fn drawn(s: &Session, id: NodeId) -> f64 {
     let d = &s.doc().unwrap().doc;
@@ -526,6 +553,167 @@ fn a_group_of_a_blend_or_an_instance_gives_its_paint() {
     run(&mut s, "select.set", json!({"ids": [bar.0, group.0]}));
     let id = make(&mut s, "add");
     assert_eq!(node(&s, id).appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "the instance's paint");
+}
+
+/// A clip group gives the compound shape the paint of the frontmost member that its clipping path
+/// shows a part of, not that of one the path hides, and the paint of a filled clipping path when it
+/// hides them all. A hidden clipping path gives none, so the object behind gives its own. The members
+/// can be in a group inside the clip group, and the clip group in a symbol that an instance shows.
+#[test]
+fn a_clip_group_gives_the_paint_its_clip_shows() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    // (what gives the paint, the left edge of the green square, the clipping path has a fill, it is hidden, the paint)
+    let cases = [
+        ("a member it shows", 120.0, false, false, green),
+        ("its own fill", 260.0, true, false, yellow),
+        ("the object behind", 260.0, true, true, red),
+    ];
+    for (what, shown_x, fill, hide, want) in cases {
+        for (nested, in_symbol) in [(false, false), (true, false), (false, true)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+            let bar = square(&mut s, 0.0, "#ff0000");
+            let shown = square(&mut s, shown_x, "#00ff00");
+            let hidden = square(&mut s, 250.0, "#0000ff");
+            let mut ids = vec![shown.0, hidden.0];
+            if nested {
+                run(&mut s, "select.set", json!({"ids": ids}));
+                ids = vec![run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap()];
+            }
+            let clip = rect(&mut s, 100.0, 0.0, 100.0, 100.0);
+            ids.push(clip.0);
+            run(&mut s, "select.set", json!({"ids": ids}));
+            let mut group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
+            if fill {
+                run(&mut s, "paint.setFill", json!({"ids": [clip.0], "color": "#ffff00"}));
+            }
+            if hide {
+                std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(clip).unwrap().visible = false;
+            }
+            if in_symbol {
+                run(&mut s, "select.set", json!({"ids": [group]}));
+                let instance = run(&mut s, "symbol.new", json!({"name": "Clipped"}))["id"].as_u64().unwrap();
+                run(&mut s, "select.set", json!({"ids": [instance]}));
+                group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+            }
+            run(&mut s, "select.set", json!({"ids": [bar.0, group]}));
+            let id = make(&mut s, "add");
+            assert_eq!(node(&s, id).appearance.fill_paint().color(), Some(want), "{what}, nested {nested}, in a symbol {in_symbol}");
+        }
+    }
+}
+
+/// A layer in a member gives the paint of the shapes that it takes part as. A clipping layer with a Trap
+/// effect takes part whole, its filled clipping path included, and a layer whose first object is a
+/// ruler guide does not clip. A hidden object inside a member gives no paint.
+#[test]
+fn a_layer_that_does_not_clip_its_members_gives_the_paint_of_the_frontmost_one() {
+    let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let yellow = Color::rgb(1.0, 1.0, 0.0);
+    // (the layer, it has a Trap effect, the number of its members, the blue square is hidden, the paint)
+    let cases = [
+        ("Trap on two squares", true, 3, false, blue),
+        ("Trap on two squares, the front one hidden", true, 3, true, green),
+        ("Trap on the clipping path", true, 1, false, yellow),
+        ("a ruler guide", false, 2, false, green),
+    ];
+    for (what, trap, count, hide, want) in cases {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let bar = square(&mut s, 0.0, "#ff0000");
+        // The yellow clipping path covers 100 to 200 and does not reach the blue square.
+        let ids = [square(&mut s, 100.0, "#ffff00"), square(&mut s, 120.0, "#00ff00"), square(&mut s, 250.0, "#0000ff")];
+        run(&mut s, "select.set", json!({"ids": ids.map(|i| i.0)}));
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(ids[2]).unwrap().visible = !hide;
+            let (layer, guide) = (d.alloc_id(), d.alloc_id());
+            let mut layer = Node::layer(layer, "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            let members = d.node_mut(group).unwrap().children_mut().unwrap();
+            let mut children = std::mem::take(members);
+            children.truncate(count);
+            if trap {
+                std::sync::Arc::make_mut(&mut children[0]).set_clipping_path(true);
+                layer.appearance.effects.push(vectorcraft_doc::Effect { id: effects::TRAP.into(), params: json!({}), visible: true });
+            } else {
+                let guide = Node::new(guide, vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 50.0, angle: 0.0, artboard: None });
+                children[0] = std::sync::Arc::new(guide);
+            }
+            *layer.children_mut().unwrap() = children;
+            let vectorcraft_doc::NodeKind::Layer { clip, .. } = &mut layer.kind else { panic!("a layer") };
+            *clip = true;
+            members.push(std::sync::Arc::new(layer));
+        }
+        run(&mut s, "select.set", json!({"ids": [bar.0, group.0]}));
+        let id = make(&mut s, "add");
+        assert_eq!(node(&s, id).appearance.fill_paint().color(), Some(want), "{what}");
+    }
+}
+
+/// The frontmost member that a clip shows gives the paint, wherever it is among the members that the
+/// clip hides.
+#[test]
+fn a_clip_group_gives_the_paint_of_its_frontmost_shown_member() {
+    for shown in 0..5 {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 800, "height": 300}));
+        let bar = square(&mut s, 0.0, "#ff0000");
+        // Blue squares behind the green one are in the clip too, and those in front of it are outside.
+        let mut ids: Vec<u64> = (0..5)
+            .map(|i| {
+                let (x, color) = if i == shown { (120.0, "#00ff00") } else { (if i < shown { 110.0 } else { 300.0 }, "#0000ff") };
+                square(&mut s, x, color).0
+            })
+            .collect();
+        ids.push(rect(&mut s, 100.0, 0.0, 100.0, 100.0).0);
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [bar.0, group]}));
+        let id = make(&mut s, "add");
+        assert_eq!(node(&s, id).appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "member {shown}");
+    }
+}
+
+/// A gradient fitted to a member that a clip shows a part of is fitted to the compound shape, for the
+/// art of a symbol instance as for a path.
+#[test]
+fn a_clip_group_gives_a_fitted_gradient_that_fits_the_compound_shape() {
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+    fn fill(n: &mut Node, paint: &Paint) {
+        match n.children_mut() {
+            Some(children) => children.iter_mut().for_each(|c| fill(std::sync::Arc::make_mut(c), paint)),
+            None => n.appearance.set_fill(paint.clone()),
+        }
+    }
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    for in_symbol in [false, true] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let bar = square(&mut s, 0.0, "#ff0000");
+        let mut member = square(&mut s, 150.0, "#00ff00");
+        if in_symbol {
+            run(&mut s, "select.set", json!({"ids": [member.0]}));
+            member = NodeId(run(&mut s, "symbol.new", json!({"name": "Fitted"}))["id"].as_u64().unwrap());
+        }
+        let clip = rect(&mut s, 100.0, 0.0, 100.0, 100.0);
+        run(&mut s, "select.set", json!({"ids": [member.0, clip.0]}));
+        let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
+        {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            if in_symbol {
+                let Some(symbol) = d.symbols.iter_mut().find(|x| x.name == "Fitted") else { panic!("the symbol Fitted") };
+                fill(std::sync::Arc::make_mut(&mut symbol.art), &gradient);
+            } else {
+                fill(d.node_mut(member).unwrap(), &gradient);
+            }
+        }
+        run(&mut s, "select.set", json!({"ids": [bar.0, group]}));
+        let id = make(&mut s, "add");
+        assert!(node(&s, id).appearance.has_unplaced_gradient(), "in a symbol {in_symbol}");
+    }
 }
 
 /// A topmost blend, envelope or group with its own opacity and blend mode gives them to the
@@ -888,7 +1076,7 @@ fn lines_that_add_no_area_are_reported() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, mode, the other member, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 13] = [
+    let cases: [Case; 14] = [
         ("an open evenodd square traced twice", "add", twice_around_of, false, true, Some(10_000.0)),
         ("two open evenodd squares on one another", "add", two_open_squares_of, false, true, Some(10_000.0)),
         ("an open evenodd square on the same closed square", "add", open_over_closed_of, false, true, Some(10_000.0)),
@@ -917,6 +1105,18 @@ fn lines_that_add_no_area_are_reported() {
             false,
             true,
             Some(20_000.0),
+        ),
+        (
+            "a line in a clip group",
+            "add",
+            |s| {
+                let ids = [line_of(s), square(s, 150.0, "#00ff00")];
+                run(s, "select.set", json!({"ids": ids.map(|i| i.0)}));
+                NodeId(run(s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap())
+            },
+            false,
+            true,
+            Some(10_000.0),
         ),
         ("an open path that encloses an area", "add", vee_of, false, false, None),
         ("an open bow tie, whose signed area is zero", "add", bow_tie_of, false, false, None),

@@ -830,30 +830,34 @@ fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
     assert!(painted.is_some_and(|b| b.union(placed_box) == b), "the painted bounds contain the unread placed box: {painted:?}");
 }
 
-/// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,
-/// as files are read: Add takes the art the clip hides, which draws below the box, also in a view
-/// that shows only that art.
+/// A group whose Add effect unites a placed document draws the file's art below the box, also in a
+/// view that shows only that art. When the file's art is clipped to its artboard, as files are read,
+/// Add takes what that clip shows, and nothing draws below the box.
 #[test]
-fn a_group_uniting_a_placed_document_draws_the_art_its_file_clips_below_the_box_in_view() {
+fn a_group_uniting_a_placed_document_draws_the_art_its_file_shows_below_the_box_in_view() {
     let _serial = serial();
-    // The box is (10, 10)–(90, 50), and the file's black art reaches down to (10, 50)–(30, 90).
-    let mut d = doc_with("below-add-1", b"tall add clipped");
-    let placed = d.remove(NodeId(50)).unwrap();
-    let mut group = Node::group(NodeId(80), vec![placed]);
-    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, group).unwrap();
-    // Exporting the document as PDF, SVG or EPS reads the file.
-    d.with_placed_art();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
-    // A view 55 points lower shows only the art below the box.
-    let lower = Affine::translate((0.0, -55.0));
-    let mut r = Renderer::new();
-    let whole = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
-    assert_eq!(whole.pixel(20, 70), [0, 0, 0, 255], "Add draws the file's art below the box");
-    let fresh = Renderer::new().render(&d, 100, 100, lower, &opts);
-    assert_eq!(fresh.pixel(20, 15), [0, 0, 0, 255], "a new renderer draws it in a view that shows only that art");
-    assert!(r.render(&d, 100, 100, lower, &opts).pixels == fresh.pixels, "after a pan it draws as a new renderer draws it");
+    // The box is (10, 10)–(90, 50), and the file's black art reaches down to (10, 50)–(30, 90).
+    let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+    for (key, bytes, below) in [("below-add-1", b"tall add".as_slice(), black), ("below-add-2", b"tall add clipped", white)] {
+        let mut d = doc_with(key, bytes);
+        let placed = d.remove(NodeId(50)).unwrap();
+        let mut group = Node::group(NodeId(80), vec![placed]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        // Exporting the document as PDF, SVG or EPS reads the file.
+        d.with_placed_art();
+        // A view 55 points lower shows only the art below the box.
+        let lower = Affine::translate((0.0, -55.0));
+        let mut r = Renderer::new();
+        let whole = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(whole.pixel(20, 30), black, "{key}: Add draws the file's art in the box");
+        assert_eq!(whole.pixel(20, 70), below, "{key}: below the box");
+        let fresh = Renderer::new().render(&d, 100, 100, lower, &opts);
+        assert_eq!(fresh.pixel(20, 15), below, "{key}: a new renderer in a view that shows only the art below the box");
+        assert!(r.render(&d, 100, 100, lower, &opts).pixels == fresh.pixels, "{key}: after a pan it draws as a new renderer draws it");
+    }
 }
 
 /// A renderer that drew a placed document before its file was read measures the art again once
@@ -867,7 +871,9 @@ fn a_renderer_measures_a_placed_documents_art_again_once_its_file_is_read() {
     // A view 55 points lower shows only the art below the box (10, 10)–(90, 50).
     let lower = Affine::translate((0.0, -55.0));
     for (i, (effect, symbol)) in [("pathfinder.add", false), ("pathfinder.add", true), ("path.offsetPath", false)].into_iter().enumerate() {
-        let mut d = doc_with(&format!("read-later-{i}"), b"tall later clipped");
+        // The offset moves the clip of a file's art below the box. Add takes only what a clip shows.
+        let bytes = if effect == "pathfinder.add" { b"tall later".as_slice() } else { b"tall later clipped" };
+        let mut d = doc_with(&format!("read-later-{i}"), bytes);
         if effect == "pathfinder.add" {
             let placed = d.remove(NodeId(50)).unwrap();
             let placed = if symbol {
@@ -900,7 +906,7 @@ fn a_renderer_measures_a_placed_documents_art_again_once_its_file_is_read() {
 #[test]
 fn artboard_bounds_refresh_a_transformed_pathfinder_layer_once_its_placed_file_is_read() {
     let _serial = serial();
-    let mut d = doc_with("artboard-read-later-transform", b"tall artboard clipped");
+    let mut d = doc_with("artboard-read-later-transform", b"tall artboard");
     let layer = Arc::make_mut(&mut d.layers[0]);
     layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
     layer.appearance.effects.push(vectorcraft_doc::Effect {

@@ -1877,7 +1877,9 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// [`Self::charge`] for `count` objects, or as many segments that the clip groups of an operation
+    /// compare.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
@@ -1890,7 +1892,7 @@ impl SymbolNodes {
     }
 
     /// Mark the symbol art allowance as exceeded so this counter refuses further art.
-    fn spend(&self) {
+    pub(crate) fn spend(&self) {
         self.0.set(u64::MAX);
     }
 }
@@ -1914,6 +1916,18 @@ pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNo
     resolved(None, art, outline, nodes, &[symbol.to_string()])
 }
 
+/// Take [`vectorcraft_doc::NodeExtras::instance_art`] off `n` and the groups in it.
+fn unmark_instances(n: &mut Node) {
+    if n.extras().instance_art {
+        n.extras_mut().instance_art = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.children().is_some() {
+            unmark_instances(Arc::make_mut(c));
+        }
+    }
+}
+
 /// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first. A placed
 /// document whose file shows symbol instances or effects gives the art they draw at the file's
 /// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
@@ -1924,7 +1938,11 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
             Some(Cow::Owned(t)) => outline_text(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
             _ => outline_text(m),
         },
-        _ => art_of(doc, m, outline, nodes, shown),
+        // An envelope maps the instances in it as plain art, which the groups in it paint.
+        _ => art_of(doc, m, outline, nodes, shown).map(|mut art| {
+            unmark_instances(&mut art);
+            art
+        }),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
     let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };

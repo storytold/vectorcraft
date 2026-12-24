@@ -1357,6 +1357,28 @@ fn a_pathfinder_effect_past_its_limit_leaves_the_clipping_group_as_it_is() {
     assert_extent(extent(&exported_clip(&clip).1), innermost, "exported");
 }
 
+/// The own fill of a group in a clipping path with a Pathfinder effect adds nothing to the region,
+/// where an effect moves the member that the fill paints: at any depth of groups.
+#[test]
+fn a_nested_groups_own_fill_adds_nothing_to_a_pathfinder_clip_region() {
+    let NodeKind::Group { children, .. } = overlapping_squares().kind else { panic!("a group") };
+    let [back, front] = children.as_slice() else { panic!("two squares") };
+    let mut moved = (**front).clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveV": 100})));
+    let mut filled = Node::group(NodeId(5), vec![Arc::new(moved)]);
+    filled.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    let deeper = Node::group(NodeId(6), vec![Arc::new(filled.clone())]);
+    for n in [filled, deeper] {
+        let mut clip = Node::group(NodeId(2), vec![back.clone(), Arc::new(n)]);
+        clip.appearance.effects.push(fx("pathfinder.add", json!({})));
+        // The squares from (50, 50) to (150, 150) and from (100, 150) to (200, 250), without the one
+        // from (100, 50) to (200, 150) that the fill paints.
+        let want = (Rect::new(50.0, 50.0, 200.0, 250.0), 20_000.0);
+        assert_extent(extent(&clip), want, "on the canvas");
+        assert_extent(extent(&exported_clip(&clip).1), want, "exported");
+    }
+}
+
 /// A Pathfinder operation that leaves nothing leaves nothing to clip by.
 #[test]
 fn an_empty_pathfinder_result_clips_everything_away() {

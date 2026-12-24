@@ -232,20 +232,90 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
 /// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
-/// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// that has a shape. A clip group gives those of its frontmost member that its clipping path shows a
+/// part of, and otherwise those of a clipping path with a fill. A shape taken from inside a group, or
+/// from the art of a blend, an envelope or a warped group, also takes that object's opacity and blend
+/// mode.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
+    top_style_in(d, n, hook, &[])
+}
+
+/// The frontmost of the shapes `n` takes part as ([`effects::member_leaves`]) that the clipping paths
+/// `clips` show a part of. They are those of clip groups around `n`, outermost first.
+fn frontmost(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Arc<Node>]) -> Option<Node> {
+    let shapes = |member: Option<Node>| -> Vec<Node> {
+        let nested = clips.iter().rev().fold(member, |member, clip| {
+            let children = std::iter::once(Arc::clone(clip)).chain(member.map(Arc::new)).collect();
+            Some(Node::new(n.id, NodeKind::Group { children, clip: true }))
+        });
+        let mut lv = nested.map(|g| effects::member_leaves(Some(d), &g, Some(hook))).unwrap_or_default();
+        lv.retain(|l| l.geometric_bounds().is_some());
+        lv
+    };
+    let mut lv = shapes(Some(n.clone()));
+    // The fills of the clipping paths are shapes too.
+    if lv.len() > shapes(None).len() { lv.pop() } else { None }
+}
+
+/// [`top_style`] of `n` inside clip groups with the clipping paths `clips`, outermost first. The
+/// hidden members of a group give none.
+fn top_style_in(d: &Document, n: &Node, hook: effects::OutlineHook, clips: &[&Arc<Node>]) -> Option<Style> {
+    if !clips.is_empty() && frontmost(d, n, hook, clips).is_none() {
+        return None;
+    }
+    // A compound shape gives its own paint, not that of the pieces its Pathfinder effects leave, and
+    // none when they leave nothing.
+    let area;
+    let n = if n.is_compound_shape() && n.appearance.effects.iter().any(|e| effects::is_pathfinder(&e.id)) {
+        if effects::member_leaves(Some(d), n, Some(hook)).is_empty() {
+            return None;
+        }
+        let mut plain = n.clone();
+        plain.appearance.effects.retain(|e| !effects::is_pathfinder(&e.id));
+        area = plain;
+        &area
+    } else {
+        n
+    };
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
-        let mut lv = vec![];
-        pf_leaves(d, &art, &mut lv);
+        let mut clipped = !clips.is_empty();
+        art.walk(&mut |c| clipped |= c.clips());
+        let front = if clipped {
+            frontmost(d, &art, hook, clips)
+        } else {
+            let mut lv = vec![];
+            pf_leaves(d, &art, &mut lv);
+            lv.pop()
+        };
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();
-        return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
+        return front.map(|l| if inside { style_of(&l).within(n) } else { style_of(&l) });
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+            let clipping = children.first().filter(|_| n.clips());
+            // A clipping layer with a Pathfinder effect, Trap included, takes part without its clip.
+            let cuts = clipping.filter(|_| !effects::has_pathfinder(n));
+            let inside: Vec<&Arc<Node>> = clips.iter().copied().chain(cuts).collect();
+            let members = children.get(usize::from(cuts.is_some())..).unwrap_or_default();
+            // With clips, a search by halves passes over the members in front that they hide, so that the
+            // clips are not measured for each one: the members from one on show something only when it is
+            // not in front of the frontmost member shown.
+            let shows = |from: &usize| {
+                let rest = members.get(*from..).unwrap_or_default().to_vec();
+                frontmost(d, &Node::group(n.id, rest), hook, &inside).is_some()
+            };
+            let shown = if inside.is_empty() { members.len() } else { (0..members.len()).collect::<Vec<_>>().partition_point(shows) };
+            // A type path's frame is painted apart from its characters.
+            let filled = || {
+                let paint = clipping.filter(|c| c.visible && effects::clip_fills(c))?.clip_paint();
+                let mut path = if paint.fill.is_some() { Node::clone(clipping?) } else { paint.background? };
+                path.set_clipping_path(false);
+                top_style_in(d, &path, hook, clips)
+            };
+            let style = members.iter().take(shown).rev().filter(|c| c.visible).find_map(|c| top_style_in(d, c, hook, &inside));
+            style.or_else(filled).map(|s| s.within(n))
         }
-        NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
+        NodeKind::SymbolInstance { .. } => frontmost(d, n, hook, clips).as_ref().map(style_of),
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);
