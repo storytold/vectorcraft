@@ -372,6 +372,116 @@ fn instances_cut_away_leave_no_others_out() {
     assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 3);
 }
 
+/// Brushed strokes that a clipping object cuts away whole don't use up the pieces that may be made: a
+/// stroke in plain view after 40 of them is written, and nothing is left out.
+#[test]
+fn brushed_strokes_cut_away_leave_no_others_out() {
+    // GUARDS: the pieces of strokes cut away whole counted as made, so the last stroke was left out.
+    let mut doc = Document::new(400.0, 100.0);
+    let mut dots = |x: f64, y: f64| {
+        let line = shapes::line((x, y).into(), (x + 150.0, y).into());
+        let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+        line.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+        line
+    };
+    let away: Vec<Node> = (0..40).map(|i| dots(200.0, 10.0 + f64::from(i))).collect();
+    let shown = dots(20.0, 80.0);
+    let away = group(&mut doc, away, false);
+    let cut = cut_by_a_group(&mut doc, &[Rect::new(0.0, 0.0, 40.0, 40.0)], away);
+    put(&mut doc, cut);
+    put(&mut doc, shown);
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap()));
+    let whole = written(writer::MAX_COPIED_ANCHORS);
+    let limit = 2 * whole.0.iter().sum::<usize>();
+    assert!(limit > 100 && !whole.1, "{whole:?}");
+    assert_eq!(written(limit), whole);
+}
+
+/// The pieces of a brush made of an image hold no anchors, so they are all made without room for any.
+#[test]
+fn pieces_of_an_image_brush_need_no_room_for_anchors() {
+    // GUARDS: the room for anchors held an image brush to one piece.
+    let mut doc = Document::new(400.0, 100.0);
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(3.0), None);
+    let scatter = vectorcraft_brush::Scatter {
+        art,
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    };
+    vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Photos".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+    let line = shapes::line((20.0, 50.0).into(), (180.0, 50.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Photos".into());
+    put(&mut doc, line);
+    let made = |limit: usize| {
+        writer::PIECES_MADE.with(|c| c.set(0));
+        with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        writer::PIECES_MADE.with(std::cell::Cell::get)
+    };
+    let whole = made(writer::MAX_COPIED_ANCHORS);
+    assert!(whole > 1, "{whole} pieces");
+    assert_eq!(made(0), whole);
+}
+
+/// The fill and the stroke of one path too large to fit count as one path left out, so a small copy
+/// after it is still written.
+#[test]
+fn a_fill_and_stroke_that_can_not_fit_leave_the_room_to_others() {
+    // GUARDS: the two counted as twice the limit, after which no copy was written.
+    let mut doc = Document::new(400.0, 100.0);
+    let mut huge = polygon(&mut doc, 150);
+    huge.appearance = Appearance::basic(solid(Color::BLACK), solid(Color::BLACK), 1.0).into();
+    let art = cut_by_a_group(&mut doc, &[Rect::new(-5.0, -5.0, 45.0, 45.0)], huge);
+    add_symbol(&mut doc, "Huge", art);
+    let dot = polygon(&mut doc, 10);
+    add_symbol(&mut doc, "Dot", dot);
+    for (symbol, at) in [("Huge", 0.0), ("Dot", 100.0)] {
+        let n = isolated(&mut doc, symbol, at);
+        put(&mut doc, n);
+    }
+    let (anchors, left_out) = anchors_written(&with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert!(anchors.contains(&10) && left_out, "{anchors:?}, left out: {left_out}");
+}
+
+/// A symbol that doesn't fit with the art of another in it is defined once that other is, since it
+/// then takes little room.
+#[test]
+fn a_symbol_is_written_again_once_one_it_uses_is_defined() {
+    // GUARDS: only the room at the first try counted, so the outer symbol was never defined.
+    let mut doc = Document::new(400.0, 100.0);
+    let parts = (0..3).map(|_| squares(&mut doc)).collect();
+    let part = group(&mut doc, parts, false);
+    add_symbol(&mut doc, "Part", part);
+    let part = instance(&mut doc, "Part", Affine::IDENTITY);
+    let whole = group(&mut doc, vec![part], false);
+    add_symbol(&mut doc, "Whole", whole);
+    // The mask holds 40 objects before the outer symbol, which it has no room for.
+    let members = vec![squares(&mut doc), squares(&mut doc), instance(&mut doc, "Whole", Affine::IDENTITY)];
+    let mask = group(&mut doc, members, false);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    put(&mut doc, masked);
+    for symbol in ["Part", "Whole"] {
+        let n = instance(&mut doc, symbol, Affine::translate((50.0, 0.0)));
+        put(&mut doc, n);
+    }
+    let mut both = 0;
+    for objects in (40..200).step_by(2) {
+        let out = export_within(&doc, &opts(), objects).unwrap();
+        let defined = |name: &str| String::from_utf8_lossy(&out.program).replace("\r\n", "\n").contains(&format!("%AI14_BeginSymbol\n({name}"));
+        let room = objects - crate::import::objects_read(&out.program).unwrap();
+        if defined("Part") && room >= 10 {
+            assert!(defined("Whole"), "with room for {objects} objects, {room} left");
+            both += 1;
+        }
+    }
+    assert!(both > 0);
+}
+
 /// A gradient mesh holds no anchors that count, so a copy of one is written when the copies of a path
 /// have taken all the room for anchors.
 #[test]

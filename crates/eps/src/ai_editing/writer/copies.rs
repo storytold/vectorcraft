@@ -58,7 +58,15 @@ pub(super) fn copied_anchor_limit() -> usize {
 pub(super) struct Shortfall {
     objects: Option<usize>,
     anchors: Option<usize>,
+    /// The objects of the definitions written by then ([`Writer::definition_objects`]). A definition
+    /// takes less room once one it uses is written.
+    defined: usize,
+    /// How many times its art was written.
+    tries: u32,
 }
+
+/// How many times the art of a definition is written, in all, for others written since it fell short.
+const MAX_TRIES: u32 = 8;
 
 /// The anchors of `subpaths`.
 pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) -> usize {
@@ -250,9 +258,10 @@ impl Writer<'_> {
     }
 
     /// How many objects and anchors of copies are worth making for one stroke: one more than fit, or
-    /// than may still be made ([`Self::made_room`]).
-    pub(super) fn copies_worth_making(&self) -> usize {
-        self.object_room().saturating_add(self.copied_anchor_room()).min(self.made_room()).saturating_add(1)
+    /// than may still be made ([`Self::made_room`]) when the art holds `anchors`.
+    pub(super) fn copies_worth_making(&self, anchors: bool) -> usize {
+        let made = if anchors { self.made_room() } else { usize::MAX };
+        self.object_room().saturating_add(self.copied_anchor_room()).min(made).saturating_add(1)
     }
 
     /// Whether `count` more objects with paths of `anchors` anchors stay within the limits. The
@@ -266,7 +275,8 @@ impl Writer<'_> {
     pub(super) fn take_art(&mut self, count: usize, anchors: usize) -> bool {
         let anchors = if self.copied == 0 { 0 } else { anchors };
         if anchors > self.copied_anchor_room() {
-            // One path counts as no more than the limit, so it can't stop the copies that fit alone.
+            // One path counts as no more than the limit, so it can't stop the copies that fit alone, nor
+            // can its fills and strokes together ([`Writer::shape`]).
             self.refused_anchors = self.refused_anchors.saturating_add(anchors.min(self.max_copied_anchors));
             self.leave_out(true);
             return false;
@@ -297,12 +307,12 @@ impl Writer<'_> {
     }
 
     /// [`Self::path_left_out`] for the art `n`, which is a copy already made. Its own opacity mask is
-    /// no part of the copy and doesn't count.
+    /// no part of the copy and doesn't count. Art cut away whole isn't left out.
     pub(super) fn made_art_left_out(&mut self, n: &Node) -> bool {
         let Some(room) = self.last_room() else { return false };
         let mut held = Held::new(room, usize::MAX);
         held.art(n);
-        self.path_left_out(held.charged)
+        held.charged > room && !self.cut_away(n) && self.path_left_out(held.charged)
     }
 
     /// The anchors and mesh points that a copy of `art` holds ([`Held`]), up to the limit on the anchors
@@ -323,14 +333,15 @@ impl Writer<'_> {
         Some(held.made().min(all))
     }
 
-    /// Whether the copies made hold as many anchors as may be written. From then on, copies that a
-    /// clipping object or the filled shape cuts away whole are looked for, and not made.
+    /// Whether the copies made hold as many anchors as may be written, or copies that hold more than
+    /// fit are no longer tried ([`Self::last_room`]). From then on, art that a clipping object or the
+    /// filled shape cuts away whole is looked for. It is neither made nor counted as left out.
     pub(super) fn made_many(&self) -> bool {
-        self.made_anchors >= self.max_copied_anchors
+        self.made_anchors >= self.max_copied_anchors || self.last_room().is_some()
     }
 
-    /// Whether the region the art is cut to cuts instance `n` away whole ([`Self::made_many`]).
-    pub(super) fn instance_cut_away(&mut self, n: &Node) -> bool {
+    /// Whether the region the art is cut to cuts `n` away whole ([`Self::made_many`]).
+    pub(super) fn cut_away(&mut self, n: &Node) -> bool {
         if !self.made_many() {
             return false;
         }
@@ -367,12 +378,13 @@ impl Writer<'_> {
     }
 
     /// Whether a definition that fell short as `short` still can't fit: there is no more room than
-    /// there was then. Its art then counts as left out again, without being written.
+    /// there was then, and no other definition has been written since (or its art was already written
+    /// [`MAX_TRIES`] times). Its art then counts as left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors }) = short else { return false };
+        let Some(Shortfall { objects, anchors, defined, tries }) = short else { return false };
         let objects = objects.is_some_and(|room| self.object_room() <= room);
         let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
-        if !objects && !anchors {
+        if (!objects && !anchors) || (self.definition_objects != defined && tries < MAX_TRIES) {
             return false;
         }
         self.leave_out(!objects);
@@ -388,6 +400,8 @@ impl Writer<'_> {
         Shortfall {
             objects: if objects > 0 { Some(self.object_room()) } else { earlier.objects },
             anchors: if anchors > 0 { Some(self.copied_anchor_room()) } else { earlier.anchors },
+            defined: self.definition_objects,
+            tries: earlier.tries + 1,
         }
     }
 }

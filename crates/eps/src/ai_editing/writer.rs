@@ -246,7 +246,7 @@ pub(super) struct Writer<'a> {
     /// The anchors of the copies made, and the objects of the pieces of brushes among them, written or
     /// not ([`Self::copy_left_out`]).
     made_anchors: usize,
-    /// The boxes of the symbols' art, once instances are measured ([`Self::instance_cut_away`]).
+    /// The boxes of the symbols' art, once objects are measured ([`Self::cut_away`]).
     symbol_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// The most anchors of copies written ([`copies::MAX_COPIED_ANCHORS`]).
     max_copied_anchors: usize,
@@ -1046,7 +1046,7 @@ impl<'a> Writer<'a> {
                 }
                 if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
-                    && !self.instance_cut_away(n)
+                    && !self.cut_away(n)
                     && !self.copy_left_out([&*sym.art])
                 {
                     #[cfg(test)]
@@ -1696,9 +1696,17 @@ impl<'a> Writer<'a> {
     /// a plain stroke over it where it can be, else a group of an object for each (in paint order).
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule, xy: Xy) {
         // A copy there is no more room for is left out before its strokes are outlined and it is cut.
-        if path.is_empty() || (self.copied > 0 && self.path_left_out(copies::anchor_count(&path.subpaths))) {
+        if path.is_empty() || self.cut_away(n) || (self.copied > 0 && self.path_left_out(copies::anchor_count(&path.subpaths))) {
             return;
         }
+        // All its fills and strokes that don't fit count as one path of the most anchors at most.
+        let refused = self.refused_anchors.saturating_add(self.max_copied_anchors);
+        self.painted_shape(n, path, rule, xy);
+        self.refused_anchors = self.refused_anchors.min(refused);
+    }
+
+    /// [`Self::shape`] for a path that isn't empty.
+    fn painted_shape(&mut self, n: &Node, path: &PathData, rule: FillRule, xy: Xy) {
         let items = self.items(n, &path.to_bezpath());
         if items.iter().any(|i| i.opacity() < 1.0 || i.blend() != BlendMode::Normal) {
             self.warn(ITEM_TRANSPARENCY);
@@ -1748,11 +1756,14 @@ impl<'a> Writer<'a> {
         if !b.has_art() {
             return Some(vectorcraft_brush::stroke_pieces(self.doc, b, &path.to_bezpath(), st));
         }
-        self.copy_in_room(b.art())?;
-        let most = self.copies_worth_making();
+        let anchors = self.copy_in_room(b.art())? > 0;
+        let most = self.copies_worth_making(anchors);
         let mut left = most;
         let art = vectorcraft_brush::stroke_pieces_within(self.doc, b, &path.to_bezpath(), st, &mut left);
-        self.made_anchors = self.made_anchors.saturating_add(most - left);
+        // Pieces without anchors are bounded by the room for objects.
+        if anchors {
+            self.made_anchors = self.made_anchors.saturating_add(most - left);
+        }
         #[cfg(test)]
         PIECES_MADE.with(|c| c.set(c.get() + art.len()));
         if left == 0 {
@@ -2102,7 +2113,7 @@ impl<'a> Writer<'a> {
         for c in under {
             self.node(c);
         }
-        if let Some(t) = resolved.as_ref().filter(|_| self.nest < MAX_NEST) {
+        if let Some(t) = resolved.as_ref().filter(|_| self.nest < MAX_NEST && !self.cut_away(n)) {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
