@@ -4,12 +4,12 @@
 //! status bar shows it, and opens in a new tab once it is ready, as it would at once: the same notes,
 //! recent files and errors. When Color Settings changed meanwhile so that the color policies do
 //! otherwise with the images of a raster image file, or with the profiles a document is tagged with,
-//! they are applied again on such a thread first. A file that takes
-//! longer than [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF of several
-//! pages, the pages read and "Page n of N"; else a bar that moves while it is read), Cancel (also Esc, `file.cancelOpen`:
-//! the file doesn't open, and a PDF's import stops before its next page)
-//! and Continue in Background (`file.openInBackground`: it goes on, shown in the status bar). On
-//! wasm (no threads) and in unit tests it opens at once ([`available`]).
+//! they are applied again on such a thread first. A file that takes longer than
+//! [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF
+//! of several pages, the pages read and "Page n of N"; else a bar that moves while it is read),
+//! Cancel (also Esc, `file.cancelOpen`: the file doesn't open, and a PDF's import stops before its
+//! next page) and Continue in Background (`file.openInBackground`: it goes on, shown in the status
+//! bar). On wasm (no threads) and in unit tests it opens at once ([`available`]).
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -463,7 +463,8 @@ pub(crate) fn drain_activations(app: &mut VectorcraftApp) -> bool {
 /// a tool is busy with a drag of its own while the pointer button is held: a document that opens
 /// cancels it. A tool that is busy while the button is not held and no interaction is open is
 /// waiting between its clicks (the Dimension tool after its first point): the file opens, and the
-/// tool starts afresh, as when the user switches documents.
+/// tool starts afresh, as when the user switches documents. A file sent back to a job
+/// ([`continue_read`]) opens in a later frame, even when that job has ended by now.
 pub fn poll(app: &mut VectorcraftApp) {
     if !drain_activations(app) {
         return;
@@ -503,7 +504,11 @@ pub fn poll(app: &mut VectorcraftApp) {
         }
     }
     let mut i = 0;
-    while let Some(p) = app.opening.pending.get(i) {
+    // The reads at the end of the list past this many were sent back to a job below.
+    let mut listed = app.opening.pending.len();
+    while i < listed
+        && let Some(p) = app.opening.pending.get(i)
+    {
         let r = match p.done.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => {
@@ -513,6 +518,7 @@ pub fn poll(app: &mut VectorcraftApp) {
             Err(TryRecvError::Disconnected) => Err("the file stopped being read (please report this bug)".to_string()),
         };
         let p = app.opening.pending.remove(i);
+        listed -= 1;
         // The status bar no longer says it is opening.
         if app.ui.status == format!("{}…", p.label) {
             app.ui.status.clear();
@@ -530,9 +536,9 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// The progress window's Cancel: the files being read, and the files picked with them that wait
 /// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
 /// A PDF page import stops before its next page, reading linked files stops, and converting the
-/// colors of an image file stops. An importer
-/// plug-in stops between two slices of its budget. Other built-in readers and conversions run to
-/// completion, and their results are dropped. Returns `{cancelled: n}`.
+/// colors of an image file stops. An importer plug-in stops between two slices of its budget. Other
+/// built-in readers and conversions run to completion, and their results are dropped. Returns
+/// `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
     let converting = std::mem::take(&mut app.opening.converting);

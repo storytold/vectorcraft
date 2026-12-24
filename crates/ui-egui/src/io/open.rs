@@ -1154,6 +1154,17 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
         assert!(app.opening.pending.is_empty());
         assert_eq!(app.session.doc().unwrap().doc, before);
     }
+    // Picked in File › New from Template…, it is reported as a file that File › Open can't open.
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::asks(&mut app, "file.newFromTemplate");
+    picker.answer(&["renamed.bin"]);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(
+        dialogs::confirm::open_message(&app),
+        Some(("Can't open “renamed.bin”.".into(), "the FreeHand file is larger than can be read".into()))
+    );
+    assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
 #[test]
@@ -1230,8 +1241,11 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
                 Ok(Value::Null)
             }
             picked => {
-                let path = picked.first_path().ok_or("cancelled")?;
-                new_from_path(app, &path.to_string_lossy(), crate::opening::available())
+                let path = picked.first_path().ok_or("cancelled")?.to_string_lossy().into_owned();
+                Ok(new_from_path(app, &path, crate::opening::available()).unwrap_or_else(|error| {
+                    report_open_error(app, &fileio::file_name(&path), &error);
+                    Value::Null
+                }))
             }
         }));
     };

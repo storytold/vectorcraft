@@ -922,6 +922,28 @@ fn an_image_read_before_color_settings_change_is_converted_again_off_the_ui_thre
     });
 }
 
+/// A file sent back to a job opens in the frame after, also when the job ends before the frame that
+/// sent it does, as each job here does.
+#[test]
+fn a_read_sent_back_to_a_job_waits_for_the_next_frame() {
+    if !crate::testing::in_own_process("opening::tests::a_read_sent_back_to_a_job_waits_for_the_next_frame") {
+        return;
+    }
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.run("edit.colorSettings", json!({"rgb": vectorcraft_color::cms::SRGB, "rgbPolicy": "convert"})).unwrap();
+        start(&mut app, "/art/Wide.png", crate::placing::tests::wide_gamut_png());
+        app.run("edit.colorSettings", json!({"rgbPolicy": "off"})).unwrap();
+        poll(&mut app);
+        assert_eq!(app.opening.pending.len(), 1, "converted again, and listed until the next frame");
+        assert!(app.session.documents().is_empty());
+        poll(&mut app);
+        assert!(app.opening.pending.is_empty());
+        assert_eq!(app.session.documents().len(), 1);
+    });
+}
+
 /// A PDF read off the UI thread takes the Import PDF Text As preference: with Outlines its text opens as
 /// outlines, with Editable as type.
 #[test]
