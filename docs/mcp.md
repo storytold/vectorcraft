@@ -11219,7 +11219,8 @@ and repeats make too many objects". The symbol art in the opacity masks
 of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
 effects and the objects that effects such as Transform add to the masks. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
-(for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output that flattens
+(for the clipping path of a clip group, an effect that changes shapes). Nor does the mask of an object that the
+clipping paths around it hide completely. In EPS, PDF and print output that flattens
 transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
 effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
 file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
@@ -23437,7 +23438,7 @@ Distort Pattern Fills bends a pattern fill of the path: Expand then gives the br
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
 the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
 such an effect makes the type clip to the outline of its characters' strokes, or of a 1 pt stroke when the type is
-scaled unevenly.
+scaled unevenly, and in the envelope its characters' fills cover the same area.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
