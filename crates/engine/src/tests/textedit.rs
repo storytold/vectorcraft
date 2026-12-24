@@ -3398,7 +3398,7 @@ fn convert_to_area_keeps_tabs_in_place_beside_a_right_aligned_paragraph() {
     for tabs in [json!([]), json!([{"position": 50}])] {
         let id = text(&mut s, "a\tb\nWaves");
         s.execute("text.setStyle", &json!({"id": id.0, "start": 4, "end": 9, "justify": "right"})).unwrap();
-        s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 3, "tabs": tabs})).unwrap();
+        s.execute("text.tabs.set", &json!({"id": id.0, "start": 0, "end": 3, "stops": tabs})).unwrap();
         let origins = |t: &TextObject| -> Vec<Point> { laid(t).glyphs.iter().map(|g| t.xf * g.origin).collect() };
         let before = origins(&obj(&s, id));
         s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
@@ -3422,7 +3422,7 @@ fn conversions_keep_default_tab_stops_at_different_distances_in_place() {
     for tabs in [json!([]), json!([{"position": 15}])] {
         let id = text(&mut s, "a\tb\nc\tdWaves\te\nWaves");
         s.execute("text.setStyle", &json!({"id": id.0, "start": 15, "end": 20, "justify": "right"})).unwrap();
-        s.execute("text.setFormat", &json!({"id": id.0, "start": 4, "end": 14, "tabs": tabs})).unwrap();
+        s.execute("text.tabs.set", &json!({"id": id.0, "start": 4, "end": 14, "stops": tabs})).unwrap();
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
         let mut styles = t.paragraph_styles();
