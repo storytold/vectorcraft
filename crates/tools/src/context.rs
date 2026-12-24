@@ -421,6 +421,9 @@ pub struct ToolContext<'a> {
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with
     /// placeholder text, selected.
     pub placeholder_text: bool,
+    /// The character settings chosen with no type selected (`text.newTypeStyle`), which the type the
+    /// Type tools place starts with: the `attrs` of `text.create`. `None` when none is chosen.
+    pub new_type_attrs: Option<&'a serde_json::Map<String, serde_json::Value>>,
     /// Type → Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list ([`crate::text::TypeTool`]).
     pub typed_lists: bool,
