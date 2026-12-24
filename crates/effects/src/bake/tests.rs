@@ -694,6 +694,7 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
     let w = widths(&m);
     assert_eq!(w.len(), 2, "{w:?}");
     assert!((w[1] - 102.0).abs() < 0.5 && (w[0] - 204.0).abs() < 0.5, "the original on top: {w:?}");
+    assert_eq!(baked_paths(&m).len(), 2);
     assert!(baked_paths(&m).iter().all(|p| p.appearance.stroke().is_none()), "the strokes are outlined");
 }
 

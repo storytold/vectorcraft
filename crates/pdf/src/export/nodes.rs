@@ -7,7 +7,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
 
-use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, ctm, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
@@ -1463,7 +1463,8 @@ impl Exporter<'_> {
         if let Paint::Pattern { pattern, xf } = &st.paint
             && let Some(def) = self.doc.pattern(pattern).filter(|def| super::paint::writes_tiling(def, *xf, self.pattern_depth))
         {
-            let paint = Paint::Pattern { pattern: pattern.clone(), xf: super::paint::near_placement(*xf, def.period()) };
+            let xf = self.near_tiling(ctm(s) * text_xf, *xf, def.period());
+            let paint = Paint::Pattern { pattern: pattern.clone(), xf };
             near = Some((def, StrokeLayer { paint, ..st.clone() }));
         }
         let st = near.as_ref().map_or(st, |(_, st)| st);

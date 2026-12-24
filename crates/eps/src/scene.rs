@@ -666,8 +666,9 @@ impl<'a> Scene<'a> {
     /// Append the operator that draws what follows through `a` ([`Self::places`]). A small scale keeps
     /// its digits, and so does any scale in enlarged art.
     fn push_matrix(&mut self, a: Affine) {
-        if self.places() > ps::PLACES || a.determinant().abs() < 1e-6 {
-            ps::push_placement(&mut self.body, a);
+        let places = self.places();
+        if places > ps::PLACES || a.determinant().abs() < 1e-6 {
+            ps::push_placement(&mut self.body, a, places);
             self.line(" cm");
             return;
         }
@@ -1206,7 +1207,8 @@ impl<'a> Scene<'a> {
             let m = paint_xf * def.instance_xf(o);
             let was = self.body.len();
             self.line("q");
-            ps::push_placement(&mut self.body, m);
+            // In the space around it, which another tile can have enlarged.
+            ps::push_placement(&mut self.body, m, ps::places_at(max_stretch(placed)));
             self.line(" cm");
             self.region = m.inverse().transform_rect_bbox(region);
             self.placed = placed * m;
@@ -1483,7 +1485,8 @@ impl<'a> Scene<'a> {
             self.text_items(below, bp, tb);
         }
         self.line("q");
-        ps::push_placement(&mut self.body, t.xf);
+        let places = self.places();
+        ps::push_placement(&mut self.body, t.xf, places);
         self.line(" cm");
         // Color glyphs' art and the tiles of character patterns are placed in text space.
         let (region, placed) = (self.region, self.placed);
@@ -1921,7 +1924,7 @@ impl<'a> Scene<'a> {
                 self.diamond_quadrants(&geom, area, space, &stops, smooth);
             }
             GradientKind::Radial => {
-                let r = geom.length().max(1e-6);
+                let r = geom.length().max(1e-6 / max_stretch(self.placed).max(1.0));
                 let squash = geom.radial_squash();
                 let inv = squash.inverse();
                 let (f, c) = (inv * geom.focal_point(), geom.start);
@@ -1942,7 +1945,7 @@ impl<'a> Scene<'a> {
             }
             _ => {
                 let (s, mut e) = (geom.start, geom.end);
-                if s.distance(e) < 1e-9 {
+                if s.distance(e) * max_stretch(self.placed).max(1.0) < 1e-9 {
                     e = s + Vec2::new(1.0, 0.0);
                 }
                 if let Some(spans) = &spans {

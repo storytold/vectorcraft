@@ -648,6 +648,7 @@ fn a_rotated_image_keeps_its_place() {
         }
     });
     let back = found.unwrap();
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(back.as_coeffs().iter().zip(xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
 }
 
@@ -1338,6 +1339,7 @@ fn a_lab_fill_reads_back_as_the_same_color_in_a_wide_gamut_working_space() {
     };
     for (got, w, what) in [(got, lab.to_rgb(), "Lab fill"), (avg, average, "freeform gradient's average")] {
         let g = got.to_rgb();
+        // test-lint: allow all-unguarded g and w are [f32; 3]
         assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {w:?}");
     }
 }

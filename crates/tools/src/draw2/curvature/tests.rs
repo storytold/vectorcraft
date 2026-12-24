@@ -287,6 +287,7 @@ fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     let (d, id) = doc_with_rect();
     let mut sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (4, 4));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
 }
@@ -467,6 +468,7 @@ fn a_point_inserted_on_a_line_takes_the_chord_rule_and_drags_smooth() {
     assert!(curvature_move(&mut sp, i, q));
     let m = sp.anchors[i];
     assert_eq!(Some((m.h_in, m.h_out)), smooth_handles(prev, q, next));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (5, 5));
     assert!((2..sp.segment_count()).all(|s| sp.segment_is_line(s)));
 }
 
