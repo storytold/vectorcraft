@@ -1087,7 +1087,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    let offsets = if invertible(*xf) { def.offsets_covering(xf.inverse().transform_rect_bbox(area)) } else { vec![] };
+                    let offsets = def.offsets_placed(*xf, area);
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                         self.dense_pattern(def, bounds, area);
                     }

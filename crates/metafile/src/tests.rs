@@ -1337,6 +1337,28 @@ fn the_strokes_of_a_scaled_pattern_take_its_scale() {
     assert!(strokes.iter().any(|(b, _)| (b.x0 - 20.0).abs() < 1e-9) && strokes.iter().any(|(b, _)| (b.x0 - 60.0).abs() < 1e-9));
 }
 
+/// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
+#[test]
+fn a_pattern_at_a_very_small_scale_is_written_as_its_tiles() {
+    let line = path(shapes::line(Point::new(5e7, 0.0), Point::new(5e7, 1e8)), Paint::None, red(), 2e7);
+    let paint = Paint::Pattern { pattern: "huge".into(), xf: Affine::scale(4e-7) };
+    let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0)]);
+    let mut def = PatternDef::new("huge", vec![Arc::new(line)]);
+    def.tile = Rect::new(0.0, 0.0, 1e8, 1e8);
+    d.patterns.push(def);
+    let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+    for x in [20.0, 60.0] {
+        let drawn = |op: &crate::scene::Op| match op {
+            crate::scene::Op::Stroke { path, pen } => {
+                let b = craft_geom::kurbo::Shape::bounding_box(path);
+                (b.x0 - x).abs() < 1e-6 && b.y0.abs() < 1e-6 && (b.y1 - 40.0).abs() < 1e-6 && (pen.width - 8.0).abs() < 1e-6
+            }
+            _ => false,
+        };
+        assert!(ops.iter().any(drawn), "the line at {x}: {ops:?}");
+    }
+}
+
 /// No pen draws a stroke that is wider in one direction than in another, so one in a tile that is
 /// stretched is its outline, filled.
 #[test]

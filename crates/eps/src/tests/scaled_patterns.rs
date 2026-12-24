@@ -323,6 +323,22 @@ fn tiny_art_in_an_enlarged_tile_keeps_its_place_on_the_page() {
     }
 }
 
+/// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
+#[test]
+fn a_huge_tile_at_a_very_small_scale_is_written() {
+    let mut d = tiled(stroked, Affine::scale(4e-7));
+    let mut line = stroked(&mut Document::new(1.0, 1.0));
+    line.transform(Affine::scale(1e7), true);
+    line.appearance.stroke_mut().unwrap().width = 2e7;
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e8, 1e8), vec![Arc::new(line)]);
+    let page = page_of(&d, &opts(&d));
+    for text in ["[0.0000004 0 0 0.0000004 ", "50000000 0 m\n", "20000000 w "] {
+        assert!(page.contains(text), "{text:?}: {page}");
+    }
+    assert_wide_lines(&legacy(&d), "the legacy file");
+}
+
 /// A hidden object at the top of a tile's art is not drawn, as on the canvas.
 #[test]
 fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
