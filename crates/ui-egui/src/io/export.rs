@@ -800,8 +800,8 @@ pub(crate) fn exports_in_background(app: &VectorcraftApp) -> bool {
 /// Before any file is written, it asks whether to replace those that are there, as a save asks
 /// ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`, or comes once the export gets its turn.
 /// 3D assets are made before that question, since their files' names come from the meshes, and are
-/// written together: Cancel leaves none of their files, or comes once the first is there and stops
-/// nothing.
+/// written together: a Cancel seen by the last check, just before the first file is put in place,
+/// leaves none of their files, and a later one stops nothing.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
     export_files_then(app, id, params, None, None)
 }
