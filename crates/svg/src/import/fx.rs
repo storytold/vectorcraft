@@ -24,6 +24,24 @@ use vectorcraft_doc::Effect;
 /// (filters composite normally; the mode comes back on import).
 pub(crate) const BLEND: &str = "data-vc-blend";
 
+/// How our export's Feather fades an object in from its outline. Each step blurs the object's
+/// silhouette by a share of the feather's σ (the first number) and maps the blurred alpha to how
+/// much of the object shows: none up to one half, where the outline is, then these values in equal
+/// steps up to full. The three are laid over each other. On a straight edge that is the canvas's fade,
+/// `3t² - 2t³` at `t` radii inside the outline. In corners and in strokes narrower than two radii it is
+/// fainter than the canvas's, which follows the distance to the outline. The small blurs keep some ink there.
+#[rustfmt::skip]
+pub(crate) const FEATHER_STEPS: [(f64, [f32; 21]); 3] = [
+    (0.25, [0.0, 0.0, 0.001, 0.002, 0.003, 0.005, 0.007, 0.009, 0.012, 0.016, 0.02, 0.025, 0.031, 0.038, 0.046, 0.054, 0.065, 0.076, 0.087, 0.097, 0.098]),
+    (0.5, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.002, 0.007, 0.014, 0.027, 0.047, 0.075, 0.111, 0.151, 0.197, 0.247, 0.298, 0.315]),
+    (1.0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.004, 0.015, 0.038, 0.08, 0.146, 0.243, 0.371, 0.523, 0.69, 0.865, 0.998, 1.0]),
+];
+
+/// The `tableValues` of a step of [`FEATHER_STEPS`].
+pub(crate) fn feather_table(shown: &[f32; 21]) -> impl Iterator<Item = f32> {
+    std::iter::repeat_n(0.0, shown.len() - 1).chain(shown.iter().copied())
+}
+
 /// The blend modes our export recorded ([`BLEND`]), by filter id. `markers` is the text with its
 /// data URLs left out ([`super::depth::prescan`]).
 pub(super) fn blends(xml: &roxmltree::Document, markers: &str) -> HashMap<String, String> {
@@ -202,6 +220,8 @@ enum V {
     },
     /// The source inside its own blurred silhouette (σ).
     Feathered(f64),
+    /// The silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
+    Fade(f64, usize),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
     /// Only fixed subtraction and the black endpoint map to live Darkness.
@@ -292,6 +312,8 @@ impl V {
             (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() => V::Paint { shape, color, opacity, clipped: true },
             (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted => V::Feathered(s.sd),
             (f @ V::Feathered(_), V::Alpha(s)) if s.plain() => f,
+            (V::Blurred(sd, false), V::Stack(steps)) if fades(&steps, sd) => V::Feathered(sd),
+            (V::Graphic, V::Stack(steps)) if fades(&steps, 0.0) => V::Feathered(0.0),
             _ => return None,
         })
     }
@@ -316,6 +338,12 @@ impl V {
             clipped: false,
         })
     }
+}
+
+/// Are `layers` the [`FEATHER_STEPS`] of a feather of σ `sd`, each σ as rounded in the file?
+fn fades(layers: &[V], sd: f64) -> bool {
+    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && (s - share * sd).abs() < 1.1e-3);
+    layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)
 }
 
 /// Is `f` a color matrix that makes everything white and keeps its alpha? The cairo graphics library
@@ -406,7 +434,11 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
         [Some(r), Some(g), Some(b)] if r == g && g == b && (srgb || r == 0.0 || r == 1.0) => Some(r),
         _ => None,
     };
-    let solid = matches!(a,TransferFunction::Linear {slope,intercept} if *slope>=255.0 && *intercept==0.0);
+    let solid = match a {
+        TransferFunction::Linear { slope, intercept } => *slope >= 255.0 && *intercept == 0.0,
+        TransferFunction::Discrete(t) => t.as_slice() == [0.0, 1.0],
+        _ => false,
+    };
     let subtract = |f: &TransferFunction| match f {
         TransferFunction::Linear { slope, intercept } if *slope == 1.0 && (-1.0..=0.0).contains(intercept) => Some(-*intercept),
         _ => None,
@@ -420,6 +452,15 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
         && let (Some(d), Some(opacity)) = (darkness, opacity)
     {
         return Some(V::Shade { sd: 0.0, linear: false, dx: 0.0, dy: 0.0, keep: 1.0, subtract: d, opacity });
+    }
+    let fade = match a {
+        TransferFunction::Table(t) => FEATHER_STEPS.iter().position(|(_, shown)| feather_table(shown).eq(t.iter().copied())),
+        _ => None,
+    };
+    if let (V::Alpha(s), Some(step), true) = (&v, fade, identity)
+        && *s == (Shape { sd: s.sd, ..Shape::default() })
+    {
+        return Some(V::Fade(s.sd, step));
     }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),

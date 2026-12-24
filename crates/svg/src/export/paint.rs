@@ -1029,7 +1029,10 @@ impl Writer<'_> {
                 }
             }
             let fid = self.fresh_id("filter");
-            let region_attr = match region {
+            // An Inner Glow from the edge blurs the area around the object inwards: the region has as
+            // much of it as an Outer Glow's ([`RasterFx::outset`]).
+            let around = if let RasterFx::InnerGlow { blur, center: false, .. } = f { 1.5 * blur } else { 0.0 };
+            let region_attr = match region.map(|r| r.inflate(around, around)) {
                 Some(r) => format!(
                     " filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
                     self.num(r.x0),
@@ -1039,7 +1042,6 @@ impl Writer<'_> {
                 ),
                 None => String::new(),
             };
-            let sd = |blur: f64| fmt_num((blur / 2.0).max(0.0), 3);
             if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
                 self.note_color(color, None);
             }
@@ -1085,10 +1087,7 @@ impl Writer<'_> {
                         flood(color, *opacity)
                     )
                 }
-                RasterFx::Feather { radius } => format!(
-                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
-                    sd(*radius)
-                ),
+                RasterFx::Feather { radius } => feather_filter(*radius, blurred_solid(n, fx.get(..k).unwrap_or_default())),
                 RasterFx::GaussianBlur { radius, linear } => {
                     let space = if *linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
                     format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(*radius))
@@ -1176,6 +1175,54 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
         }
         _ => None,
     }
+}
+
+/// The `stdDeviation` of a blur of `blur` points.
+fn sd(blur: f64) -> String {
+    fmt_num((blur / 2.0).max(0.0), 3)
+}
+
+/// The primitives of a Feather: the blurred object, faded out to nothing at its outline as the canvas
+/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette, so faint art doesn't
+/// fade out whole: all that has any alpha or, of `blurred` solid art, what has at least half, which
+/// ends at the outline it had.
+fn feather_filter(radius: f64, blurred: bool) -> String {
+    let solid = if blurred { "<feFuncA type=\"discrete\" tableValues=\"0 1\"/>" } else { "<feFuncA type=\"linear\" slope=\"255\"/>" };
+    let mut xml = format!("<feComponentTransfer in=\"SourceAlpha\" result=\"shape\">{solid}</feComponentTransfer>");
+    let mut steps = String::new();
+    for (i, (share, shown)) in crate::import::FEATHER_STEPS.iter().enumerate() {
+        let table: Vec<String> = crate::import::feather_table(shown).map(|v| v.to_string()).collect();
+        xml.push_str(&format!(
+            "<feGaussianBlur in=\"shape\" stdDeviation=\"{}\"/><feComponentTransfer result=\"fade{i}\"><feFuncA type=\"table\" tableValues=\"{}\"/></feComponentTransfer>",
+            sd(radius * share),
+            table.join(" ")
+        ));
+        steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
+    }
+    xml.push_str(&format!(
+        "<feMerge result=\"fade\">{steps}</feMerge><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
+        sd(radius)
+    ));
+    xml
+}
+
+/// Whether the effects `before` a Feather only blur `n`, and `n` is solid, so that its outline is where
+/// the blur left half its alpha. The inside of images and symbol art is not looked at.
+fn blurred_solid(n: &Node, before: &[vectorcraft_effects::RasterFx]) -> bool {
+    use vectorcraft_effects::RasterFx;
+    let spreads = |f: &&RasterFx| matches!(f, RasterFx::DropShadow { .. } | RasterFx::OuterGlow { .. } | RasterFx::GaussianBlur { .. });
+    let mut spreading = before.iter().filter(spreads).peekable();
+    if spreading.peek().is_none() || !spreading.all(|f| matches!(f, RasterFx::GaussianBlur { .. })) {
+        return false;
+    }
+    let mut art = n.clone();
+    (art.opacity, art.blend) = (1.0, BlendMode::Normal);
+    art.extras_mut().mask = None;
+    art.appearance.effects.clear();
+    art.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    let mut unknown = false;
+    art.walk(&mut |c| unknown |= matches!(c.kind, vectorcraft_doc::NodeKind::Image(_) | vectorcraft_doc::NodeKind::SymbolInstance { .. }));
+    !unknown && !art.shows_transparency()
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?

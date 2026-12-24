@@ -854,6 +854,10 @@ fn exported_effects_import_as_the_same_effects() {
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#ffffff", "source": "edge", "mode": "normal"}))],
         vec![fx("stylize.innerGlow", json!({"blur": 6.0, "color": "#00ff00", "source": "center", "mode": "multiply"}))],
         vec![fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.0}))],
+        vec![fx("stylize.feather", json!({"radius": 0.03}))],
+        vec![fx("stylize.feather", json!({"radius": 237.31}))],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.feather", json!({"radius": 4.0}))],
         // Stacked: the first innermost.
         vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0}))],
     ];
@@ -867,6 +871,55 @@ fn exported_effects_import_as_the_same_effects() {
         assert!(w.is_empty(), "{w:?}");
         let got = vectorcraft_effects::raster_effects(&art(&back)[0].appearance.effects);
         assert_eq!(got, vectorcraft_effects::raster_effects(&effects), "{effects:?}");
+    }
+}
+
+/// A Feather filter as earlier versions wrote it.
+#[test]
+fn an_older_exports_feather_filter_becomes_the_effect() {
+    let (d, w) = open(
+        r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="5" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in" result="f"/><feComposite in="f" in2="SourceAlpha" operator="in"/></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#f)"/>"##,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let fx = vectorcraft_effects::raster_effects(&art(&d)[0].appearance.effects);
+    assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius }] if *radius == 10.0), "{fx:?}");
+}
+
+/// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
+/// there, in the file as on the canvas.
+#[test]
+fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
+    let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
+    let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
+    // The square's width, its fill's opacity, its effects and how far its colors may be off.
+    for (what, width, opacity, effects, off) in [
+        ("a feather", 80.0, 1.0, vec![feather(20.0)], 20),
+        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 20),
+        ("a feather on a blur", 80.0, 1.0, vec![blur(10.0), feather(5.0)], 20),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 20),
+        ("an inner glow", 80.0, 1.0, vec![glow], 20),
+        // Narrow art fades out more than on the canvas, but not whole.
+        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 40),
+    ] {
+        let mut d = Document::new(200.0, 120.0);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 20.0, 50.0 + width, 100.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), Paint::None, 0.0),
+        );
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n.appearance.effects = effects;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
+        for x in 45..95 {
+            let (c, e) = (canvas.over_white(x, 60), exported.over_white(x, 60));
+            let most = (0..3).map(|i| c[i].abs_diff(e[i])).max().unwrap();
+            assert!(most <= off, "{what}, {x} pt: canvas {c:?}, file {e:?}");
+        }
     }
 }
 
