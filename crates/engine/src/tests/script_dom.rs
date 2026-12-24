@@ -3396,6 +3396,60 @@ fn layer_properties_round_trip_and_reject_bad_values() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// `Layer.sliced` makes the layer an object slice and releases it, each as one undo step, and keeps
+/// the selection.
+#[test]
+fn layer_sliced_makes_and_releases_the_layers_slice() {
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; vc.log(l.sliced); l.sliced = true; vc.log(l.sliced); vc.log('sliced' in l);");
+    assert_eq!(out, [json!(false), json!(true), json!(true)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.slice_bounds(layer), doc.bounds_of(&[a, b], true));
+    assert!(!doc.is_slice(a) && !doc.is_slice(b));
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    // The value it has runs no command.
+    run(&mut s, "app.activeDocument.layers[0].sliced = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(failure(&mut s, "app.activeDocument.layers[0].sliced = 1;").contains("true or false"));
+    run(&mut s, "app.activeDocument.layers[0].sliced = false;").unwrap();
+    assert_eq!(undo_steps(&s), steps + 2);
+    assert!(!s.active().unwrap().doc.is_slice(layer));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.is_slice(layer));
+}
+
+#[test]
+fn layer_sliced_is_refused_on_a_hidden_or_locked_layer() {
+    let (mut s, _, _) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": layer.0})).unwrap()["id"].as_u64().unwrap());
+    for (on, off) in [(json!({"locked": true}), json!({"locked": false})), (json!({"visible": false}), json!({"visible": true}))] {
+        let set = |s: &mut Session, id: NodeId, props: &Value| {
+            let mut p = props.clone();
+            p["ids"] = json!([id.0]);
+            s.execute("layer.setProps", &p).unwrap();
+        };
+        // The sublayer itself, then the layer it is in.
+        for id in [sub, layer] {
+            set(&mut s, id, &on);
+            let steps = undo_steps(&s);
+            let e = failure(&mut s, "app.activeDocument.layers[0].layers[0].sliced = true;");
+            assert!(e.contains(&format!("Cannot edit Layer {}", sub.0)) && e.contains("hidden or locked"), "{on}: {e}");
+            // Reading it, and the value it has, are taken.
+            assert_eq!(log(&mut s, "var l = app.activeDocument.layers[0].layers[0]; l.sliced = false; vc.log(l.sliced);"), [json!(false)]);
+            assert_eq!(undo_steps(&s), steps, "{on}");
+            assert!(!s.active().unwrap().doc.is_slice(sub));
+            set(&mut s, id, &off);
+        }
+    }
+    run(&mut s, "app.activeDocument.layers[0].layers[0].sliced = true;").unwrap();
+    assert!(s.active().unwrap().doc.is_slice(sub));
+}
+
 #[test]
 fn layer_move_and_z_order_keep_ids() {
     let (mut s, _, _) = doc();
