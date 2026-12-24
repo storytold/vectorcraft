@@ -39,9 +39,9 @@ pub(crate) struct Kept {
     /// Where the effects after the split take the content from: the visible area grown by how
     /// far they paint.
     pub(super) window: Rect,
-    /// The view and pixel size of the split's frame, when the image is over
+    /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
-    pub(super) frame: Option<(Affine, f64)>,
+    pub(super) frame: Option<(Affine, f64, f64)>,
     /// The kept pixels in live draws and in those that plan Rasterize bands for coverage
     /// ([`crate::RenderOptions::plans_coverage`]), respectively.
     images: [std::cell::RefCell<Option<KeptImage>>; 2],
@@ -122,7 +122,7 @@ pub(super) struct KeptBands {
 
 impl Kept {
     /// Keep an image for the passes that draw the effects after a split.
-    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64)>) -> Self {
+    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64, f64)>) -> Self {
         Self { window, frame, ..Self::empty(false) }
     }
 

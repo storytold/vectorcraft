@@ -56,7 +56,7 @@ impl Writer<'_> {
     /// and the map from text space to user space, which character gradients resolve against
     /// (as on the canvas).
     fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine)) -> Props {
-        let decimals = self.opts.decimals;
+        let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
         let unit = if self.styling() == Styling::PresentationAttributes { "" } else { "px" };
@@ -412,6 +412,17 @@ impl Writer<'_> {
                 self.warn("type on a path with Tsume is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // The font size, which carries the Vertical Scale, widens the characters as well: type
+            // whose Horizontal Scale differs keeps its look as outlines.
+            if t.runs.iter().any(|r| !r.text.is_empty() && uneven_scale(&r.style)) {
+                self.warn("type on a path with different Horizontal and Vertical Scale is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // So does type whose characters are turned on their own.
+            if t.runs.iter().any(|r| !r.text.is_empty() && r.style.rotation != 0.0) {
+                self.warn("type on a path with Character Rotation is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // Justification…'s Desired word and letter spacing and glyph scaling do too.
             if (0..t.paragraph_count()).any(|i| !t.layout_justification(t.para_at(i)).desired_is_default()) {
                 self.warn("type on a path with Justification spacing or glyph scaling is outlined to keep its look");
@@ -569,8 +580,8 @@ impl Writer<'_> {
         self.suppress_identity = suppressed;
     }
 
-    /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment
-    /// (only the first of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
+    /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment with
+    /// characters in the file (only the first such segment of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
     /// the style changes nested in it, positioned again only after tabs and inline graphics.
     /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted.
     /// `positioned`: false when the caller already positioned the line (an outer `<tspan>`).
@@ -580,7 +591,6 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan x=\"{}\" y=\"{}\">", self.num(start.0), self.num(start.1)));
         }
         let mut place = !fewer && positioned;
-        let mut first = true;
         // The baseline shift the current text position carries.
         let mut shift = 0.0;
         for seg in line {
@@ -593,20 +603,22 @@ impl Writer<'_> {
                 run_style
             };
             let mut attrs = String::new();
-            if place {
-                let (x, y) = if first { start } else { (seg.x, seg.y) };
-                attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
-                shift = 0.0;
-            }
-            first = false;
-            if st.baseline_shift != shift {
-                attrs.push_str(&format!(" dy=\"{}\"", self.num(shift - st.baseline_shift)));
-                shift = st.baseline_shift;
+            let text = xml_text(&seg.text);
+            // A reader takes a position or a `dy` with a character: a segment without one can't carry
+            // them, and the next segment with one takes the position.
+            if !text.is_empty() {
+                if place {
+                    let (x, y) = if base.anchored { start } else { (seg.x, seg.y) };
+                    attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
+                    shift = 0.0;
+                    place = false;
+                }
+                attrs.push_str(&self.shift_dy(&mut shift, st));
             }
             // After a tab, an inline graphic or a justified word space, and before a character that a
             // reader would draw elsewhere, the next segment is placed.
-            place = seg.brk || (!fewer && !base.anchored && positioned);
-            if (st.h_scale - st.v_scale).abs() > 1e-9 || seg.scale != 1.0 {
+            place |= seg.brk || (!fewer && !base.anchored && positioned);
+            if uneven_scale(st) || seg.scale != 1.0 {
                 let length = seg.advance * seg.scale + seg.repeat_widen;
                 attrs.push_str(&format!(" textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"", self.num(length)));
             }
@@ -618,7 +630,6 @@ impl Writer<'_> {
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
-            let text = xml_text(&seg.text);
             if attrs.is_empty() && fewer {
                 s.push_str(&text);
             } else {
@@ -628,6 +639,18 @@ impl Writer<'_> {
         if fewer {
             s.push_str("</tspan>");
         }
+    }
+
+    /// The `dy` that takes text from baseline shift `shift` to that of `st`; empty where they are the
+    /// same at the file's precision. On a path, `dy` moves the text off the path. `shift` becomes
+    /// what the file has written, so rounding doesn't add up over many changes.
+    fn shift_dy(&self, shift: &mut f64, st: &CharStyle) -> String {
+        let dy = self.num(*shift - st.baseline_shift);
+        if dy == "0" {
+            return String::new();
+        }
+        *shift -= dy.parse::<f64>().unwrap_or(0.0);
+        format!(" dy=\"{dy}\"")
     }
 
     /// Record the characters of laid-out type `t` under the faces that supply them, for
@@ -748,17 +771,32 @@ impl Writer<'_> {
     fn text_on_path(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, path: &PathData, start: f64) {
         let id = self.id_attr(n);
         let pid = self.fresh_id("text-path");
-        let d = self.path_d(path, self.xf * t.xf);
+        // The path is written in the <text> element's user space: the document's when the type is only
+        // moved or turned. Otherwise it is text space, and the <text> carries the transform, which
+        // scales the type as well as the path and keeps reflected type on its side of the path.
+        let m = self.xf * t.xf;
+        let scale = stroke_scale(m);
+        let moved = scale.is_none() && m.determinant() > 0.0;
+        let to_user = if moved { m } else { Affine::IDENTITY };
+        let tr = if moved { String::new() } else { format!(" transform=\"{}\"", super::paint::exact_matrix(m)) };
+        // Enlarged text space takes more decimals, so the path, the type's sizes and spacing and its
+        // `dy` and `dx` are as close as at the file's precision in the document.
+        let decimals = self.decimals;
+        self.decimals = decimals.saturating_add(scale.map_or(0, |s| s.extra_decimals));
+        let d = self.path_d(path, to_user);
         self.def(1, &format!("<path id=\"{pid}\" d=\"{d}\"/>"));
-        // The <text> element's user space is the document's; gradients span the laid-out text.
+        // Gradients span the laid-out text.
         let mut again = None;
         let lay = handed(t, lay, &mut again);
         self.note_fonts(t, lay);
         // The styles the layout draws the text in: Dynamic Text scales its sizes, leading and baseline shifts.
         let fitted = (lay.fit_scale != 1.0).then(|| vectorcraft_text::scaled(t, lay.fit_scale));
         let drawn = fitted.as_ref().unwrap_or(t);
-        let space = (lay.bounds, self.xf * t.xf);
-        let Some(first_run) = drawn.runs.iter().find(|r| !r.text.is_empty()) else { return };
+        let space = (lay.bounds, to_user);
+        let Some(first_run) = drawn.runs.iter().find(|r| !r.text.is_empty()) else {
+            self.decimals = decimals;
+            return;
+        };
         let mut base = self.char_props(&first_run.style, space);
         // As for straight text, decorations belong to individual runs, not their ancestor.
         base.retain(|(k, _)| *k != "text-decoration");
@@ -793,23 +831,31 @@ impl Writer<'_> {
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);
-        let mut s = format!("<text{id} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
+        let mut s = format!("<text{id}{tr} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
-        let first = drawn.runs.iter().position(|r| !r.text.is_empty());
-        for (i, run) in drawn.runs.iter().enumerate().filter(|(_, r)| !r.text.is_empty()) {
+        // The space before the first character (`kerningBefore`) moves the text along the path.
+        let mut before = vectorcraft_text::line_start_space(&plain, 0, &first_run.style, false);
+        // The baseline shift the current text position carries.
+        let mut shift = 0.0;
+        for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
             let mut diff = run_diff(&base, self.char_props(&run.style, space));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
-            // The space before the first character (`kerningBefore`) moves it along the path.
-            let before = if first == Some(i) { vectorcraft_text::line_start_space(&plain, 0, &run.style, false) } else { 0.0 };
-            if before != 0.0 && before.is_finite() {
-                a.push_str(&format!(" dx=\"{}\"", fmt_num(before, self.opts.decimals)));
+            let text = xml_text(&shown_text(&run.text.replace('\n', " "), &run.style));
+            // As for straight text, only a run with characters in the file carries the space and its shift.
+            if !text.is_empty() {
+                let before = std::mem::take(&mut before);
+                if before != 0.0 && before.is_finite() {
+                    a.push_str(&format!(" dx=\"{}\"", self.num(before)));
+                }
+                a.push_str(&self.shift_dy(&mut shift, &run.style));
             }
-            s.push_str(&format!("<tspan{a}>{}</tspan>", xml_text(&run.text.replace('\n', " "))));
+            s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
         s.push_str("</textPath></text>");
+        self.decimals = decimals;
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }
@@ -824,6 +870,19 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     let svg = vectorcraft_text::layout(db, &svg_text);
     let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
+}
+
+/// The characters `text` is drawn as in style `st`: the style's Digits, capitals for All Caps, and no
+/// soft hyphens.
+fn shown_text(text: &str, st: &CharStyle) -> String {
+    let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
+    if st.all_caps { shown.to_uppercase() } else { shown }
+}
+
+/// Does a character style scale its glyphs by different amounts across and up? The font size carries
+/// the Vertical Scale, so equal scales need nothing more.
+fn uneven_scale(st: &CharStyle) -> bool {
+    (st.h_scale - st.v_scale).abs() > 1e-9
 }
 
 /// Does a character style stroke inside or outside its glyphs (not centred)?
@@ -1125,10 +1184,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let repeat = shown_repeat(lay, line.glyph_start + k, g);
             let src: String = match repeat {
                 Some(c) => c.to_string(),
-                None => source(line.glyph_start + k, g).chars().filter(|c| *c != '\u{ad}').map(|c| run.style.digits.map(c)).collect(),
+                None => source(line.glyph_start + k, g).to_string(),
             };
             let widen = if repeat.is_some() { repeat_widen(g, source(line.glyph_start + k, g)) } else { 0.0 };
-            let piece = if run.style.all_caps { src.to_uppercase() } else { src };
+            let piece = shown_text(&src, &run.style);
             // The character a repeat mark is drawn as takes the mark's width on the canvas, which a
             // reader does not know: the text after it is placed anew.
             let brk = piece == "\t" || (split_words && !piece.is_empty() && piece.chars().all(char::is_whitespace)) || repeat.is_some();
@@ -1184,7 +1243,7 @@ fn end_segment(
     unkerned: &mut Option<HashMap<usize, (f64, f64)>>,
 ) {
     let Some((byte, advance)) = tail else { return };
-    if seg.scale == 1.0 && t.runs.get(seg.run).is_none_or(|r| (r.style.h_scale - r.style.v_scale).abs() <= 1e-9) {
+    if seg.scale == 1.0 && t.runs.get(seg.run).is_none_or(|r| !uneven_scale(&r.style)) {
         return;
     }
     if let Some(&(alone, _)) = unkerned.get_or_insert_with(|| reader_advances(t, lay, false)).get(&byte) {

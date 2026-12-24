@@ -301,13 +301,13 @@ fn places_share_the_images_in_them_that_charge_nothing() {
 /// is drawn again once nothing moves.
 #[test]
 fn a_kept_image_made_from_moved_rasters_counts_as_moved() {
-    use crate::fx::Kept;
+    use crate::fx::{Kept, TileId};
 
     let mut r = Renderer::new();
     for moved in [1, 0] {
         let kept = Kept::for_placements();
         r.stats.moved = 0;
-        r.charge_image_once(Some(&kept), false, |r| r.stats.moved += moved);
+        r.charge_image_once(Some(&kept), TileId { art: 1, coverage: false }, |r| r.stats.moved += moved);
         r.charge_kept_image(&kept, false);
         assert_eq!(r.stats.moved, 2 * moved);
     }

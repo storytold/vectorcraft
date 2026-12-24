@@ -31,6 +31,15 @@ const PLACEMENT_SLOT_SHIFT: u32 = 20;
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
+/// What the placements of a [`effects::placed_image_group`] share while they are drawn, if anything.
+#[derive(Default)]
+struct GroupImages {
+    /// The image that a Rasterize effect of the group makes.
+    image: Option<std::rc::Rc<Kept>>,
+    /// The images placed in it.
+    inside: Option<PlacedImages>,
+}
+
 /// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
@@ -152,7 +161,8 @@ impl Renderer {
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
-        let inputs = self.raster_inputs(f, n, reads);
+        // The least stroke width in the silhouette follows the full-size frame's pixels.
+        let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let exact = |e: &ShadowEntry| {
@@ -194,7 +204,7 @@ impl Renderer {
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
                 let grow = if matches!(fx, RasterFx::OuterGlow { .. }) { 18.0 / doc_raster_ppi(f.doc) } else { 0.0 };
-                let spread = (blur.max(0.0) * 1.5 + grow) / f.px + 2.0;
+                let spread = (blur.max(0.0) * 1.5 + grow) / f.own_px() + 2.0;
                 let reach = reach + Vec2::new(dx, dy);
                 let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
                 // The raster's region and scale within `budget` pixels: `None` when over the limits.
@@ -202,7 +212,7 @@ impl Renderer {
                     let (x0, y0) = (r.x0.floor(), r.y0.floor());
                     let (w, h) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
                     let scale = if coarser { (w * h / budget).sqrt().ceil().max(1.0) } else { 1.0 };
-                    if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.px / scale < 2.0 {
+                    if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.own_px() / scale < 2.0 {
                         return None;
                     }
                     let (w, h) = ((w / scale).ceil(), (h / scale).ceil());
@@ -223,7 +233,7 @@ impl Renderer {
                 let ((x0, y0, w, h, scale), cropped) = match full {
                     Some(r) => (r, None),
                     None => {
-                        let m = spread + around / f.px;
+                        let m = spread + around / f.own_px();
                         let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
                         let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
@@ -255,7 +265,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
@@ -287,7 +297,7 @@ impl Renderer {
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
                 let (wu, hu) = (w as usize, h as usize);
-                let sigma = blur / 2.0 / f.px / scale;
+                let sigma = blur / 2.0 / f.own_px() / scale;
                 if darkness.is_some() {
                     // The object's own colors, blurred, with the black Darkness adds (premultiplied).
                     let mut planes: [Vec<f32>; 4] = [
@@ -309,7 +319,7 @@ impl Renderer {
                     // An Outer Glow blurs a solid silhouette: wherever the art has any alpha, as AI files draw a glow round a glow.
                     let solid = matches!(fx, RasterFx::OuterGlow { .. });
                     let mut a: Vec<f32> = pm.data().iter().map(|p| if solid && p.a > 0 { 255.0 } else { p.a as f32 }).collect();
-                    effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.px / scale);
+                    effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.own_px() / scale);
                     effects::pixel::blur_plane(&mut a, wu, hu, sigma);
                     let [cr, cg, cb] = effect_rgb(f, color);
                     let tint = |v: f32, ch: f32| (v * ch).round().clamp(0.0, 255.0) as u8;
@@ -477,7 +487,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
         let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
@@ -917,8 +927,8 @@ impl Renderer {
         // One of several placements of the image that a group's Rasterize effect makes
         // ([`Self::draw_placed_group`]). What the group holds is not one of them, but holds the
         // images that they share.
-        let placement = self.fx_placement.take();
-        let images = self.fx_placed.take().filter(|_| placed);
+        let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
+        let images = placed.then_some(GroupImages { image, inside });
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
@@ -959,6 +969,12 @@ impl Renderer {
                 art = made;
             }
         }
+        self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
+    }
+
+    /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With
+    /// `placed`, `a` is a [`effects::placed_image_group`].
+    fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>, placed: Option<GroupImages>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
         let original = f.unseparated.and_then(|symbols| {
@@ -980,7 +996,7 @@ impl Renderer {
         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
         let f = &frame;
         // Art the cache did not keep is made again in the next frame.
-        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
+        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         let outer = self.made_again;
         self.made_again = outer || !kept;
         // With Crop Marks, the object inside the art paints its own raster effects; Vector
@@ -997,20 +1013,21 @@ impl Renderer {
             .any(|x| matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask));
         // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
         // of those images.
-        let measured = placed.then(|| self.placed_reach(f.symbols, a, cache, clipped));
-        let (reach, image) = match &measured {
-            Some((reach, _, image)) => (*reach, image.clone()),
-            None => (cull_bounds(f.symbols, &art), None),
+        let measured = placed.is_some().then(|| self.placed_reach(f.symbols, a, cache, clipped));
+        let (reach, outline) = match &measured {
+            Some((reach, _, outline)) => (*reach, outline.clone()),
+            None => (cull_bounds(f.symbols, art), None),
         };
+        let GroupImages { image, inside } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = image.or_else(|| clipped.then(|| self.clip_of(&art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.clip_of(art)).flatten());
                 // A symbol's art can change while the instance doesn't: no cached shadows.
                 let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
-                let bounds = match (&measured, rasterizes.then(|| self.three_d_art_bounds(f.symbols, &art)).flatten()) {
+                let bounds = match (&measured, rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten()) {
                     (Some((_, bounds, _)), _) => bounds.filter(|_| rasterizes),
                     (None, Some(b)) => b,
                     (None, None) => rasterize_bounds(f.symbols, a, &rfx),
@@ -1024,17 +1041,17 @@ impl Renderer {
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
                     bounds,
-                    kept: placement.as_deref().filter(|_| rasterizes),
+                    kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
                 };
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
-                    r.fx_placed = images.clone();
-                    r.draw_fx_art(c, fr, a, &art);
+                    r.fx_placed = inside.clone();
+                    r.draw_fx_art(c, fr, a, art);
                     r.fx_placed = None;
                 });
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_fx_art(ctx, f, a, &art),
+            _ => self.draw_fx_art(ctx, f, a, art),
         }
         self.made_again = outer;
     }
@@ -1224,6 +1241,9 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
+        let symbols = placed_symbols.as_ref().unwrap_or(symbols);
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
@@ -1422,7 +1442,7 @@ impl Renderer {
                     let o = fx.outset(w);
                     w.inflate(o, o)
                 });
-                let frame = last_over.then_some((f.view, f.px));
+                let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);
@@ -1480,7 +1500,7 @@ impl Renderer {
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
-                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px))));
+                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px, f.coarser))));
                             recolored.push((drawn, image.clone()));
                             image
                         }
@@ -1612,7 +1632,7 @@ impl Renderer {
                 if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
-                        let pad = blur * 2.0 + 4.0 * fr.px;
+                        let pad = blur * 2.0 + 4.0 * fr.own_px();
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1626,7 +1646,7 @@ impl Renderer {
                     c.fill_path(g);
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
-                    let pad = blur * 2.0 + 4.0 * fr.px;
+                    let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let around = g.bounding_box().inflate(pad, pad);
                     let subpaths = g.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
                     if rule == FillRule::NonZero && subpaths > 1 {
@@ -1889,6 +1909,7 @@ mod tests {
             view: Affine::IDENTITY,
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
+            coarser: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
             ink: crate::Ink::Display,

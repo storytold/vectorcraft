@@ -215,6 +215,8 @@ impl Renderer {
             proof_source_art: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
+            mounted_proof_art: None,
+            mounted_proof_source_art: None,
             hairline: 1.0,
             stacks: None,
             stacked: None,
@@ -344,6 +346,10 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
+        if !proof::overprints(opts) {
+            self.mounted_proof_art = None;
+            self.mounted_proof_source_art = None;
+        }
         let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
         let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
@@ -395,6 +401,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: screen,
@@ -1091,6 +1098,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: Ink::Display,

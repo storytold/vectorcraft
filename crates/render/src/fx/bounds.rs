@@ -4,7 +4,8 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
 };
-use vectorcraft_doc::symbol_overrides::{changed_parts, dynamic_art};
+use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_effects::glyphs_box;
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;
@@ -1417,103 +1418,16 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds(symbols, c)))
 }
 
-/// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
-    let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
-    (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
-}
-
-/// How far `outer` reaches past `inner` on its farthest side: 0 when either has no box, and for
-/// differences that only rounding makes.
-fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
-    let (Some(o), Some(i)) = (outer, inner) else { return 0.0 };
-    let past = [i.x0 - o.x0, i.y0 - o.y0, o.x1 - i.x1, o.y1 - i.y1].into_iter().fold(0.0, f64::max);
-    if past > 1e-6 { past } else { 0.0 }
-}
-
-/// How far the glyphs of type `n` and their strokes can paint past its visual bounds, which leave
-/// out the strokes' miter spikes and the glyphs outside a type area or off a type path
-/// ([`glyphs_box`]). Type in perspective is measured by its outlines. 0 for any other kind of
-/// object.
+/// How far the glyphs of type `n` and their strokes can paint past its visual bounds
+/// ([`effects::type_reach_past`]), with type in perspective measured by its [`cull_bounds`].
 fn type_reach_past(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let NodeKind::Text(t) = &n.kind else { return 0.0 };
-    let drawn = if n.projection().is_some() { cull_bounds(symbols, n) } else { glyphs_box(t, n.appearance.outset()) };
-    past_box(drawn, n.visual_bounds_with(symbols))
+    effects::type_reach_past(symbols, n, cull_bounds)
 }
 
-/// Bounds the character strokes of interpolated type using the largest weight, stroke shape
-/// factor, contour margin and transform stretch among the keys.
-fn blend_type_reach(n: &Node) -> f64 {
-    let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut stroked = false;
-    n.walk_art(&mut |c| {
-        let NodeKind::Text(t) = &c.kind else { return };
-        stretch = stretch.max(vectorcraft_doc::image_quad::max_stretch(t.xf));
-        for r in &t.runs {
-            stroked |= r.style.has_stroke();
-            let mut stroke = r.style.stroke_layer();
-            weight = weight.max(stroke.width);
-            contour = contour.max(stroke.paint.contour_outset());
-            stroke.width = 1.0;
-            stroke.paint = vectorcraft_color::Paint::None;
-            factor = factor.max(stroke.reach());
-        }
-    });
-    // The interpolated scale and shear stretch at most as much as the largest key stretch.
-    // Rotation preserves that stretch, and the glyphs' square margin extends √2 times its radius.
-    if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
-}
-
-/// How far type in `n` can paint past its own geometric bounds when it paints past its visual
-/// bounds ([`type_reach_past`]), else 0. The reach of type in symbol art is cached per symbol,
-/// enlarged to include type changed by the instance's overrides, and stretched as the instance
-/// places it ([`SymbolBoxes::placed_stretch`]). Repeat copies stretch it as they are placed
-/// ([`vectorcraft_doc::RepeatSpec::reach_of_copies`]). Copies, spine-aligned steps and instances
-/// that don't keep the axes can turn it, which takes the corners of its box up to √2 as far. The
-/// copies are laid out but not made.
+/// How far type in `n` can paint past its own geometric bounds ([`effects::placed_type_reach`]),
+/// with type in perspective measured by its [`cull_bounds`].
 fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let members = |nodes: &[std::sync::Arc<Node>]| nodes.iter().map(|c| placed_type_reach(symbols, c)).fold(0.0, f64::max);
-    match &n.kind {
-        NodeKind::Text(_) => {
-            let past = type_reach_past(symbols, n);
-            // The visual bounds hold the strokes' weight, which the copies of a Repeat stretch as well.
-            if past > 0.0 { past + past_box(n.visual_bounds_with(symbols), n.geometric_bounds_with(symbols)) } else { 0.0 }
-        }
-        NodeKind::SymbolInstance { symbol, xf } => {
-            let measure = || symbols.measure_art(symbol, |art| placed_type_reach(symbols, art));
-            let reach = symbols.measured_width("type reach", symbol, measure).unwrap_or(0.0);
-            let overrides = &n.extras().symbol_overrides;
-            let reach = if overrides.is_empty() {
-                reach
-            } else {
-                // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
-                symbols
-                    .measure_art(symbol, |art| {
-                        changed_parts(art, overrides)
-                            .filter(|part| matches!(part.kind, NodeKind::Text(_)))
-                            .map(|part| placed_type_reach(symbols, &part))
-                            .fold(reach, f64::max)
-                    })
-                    .unwrap_or(0.0)
-            };
-            let [a, b, c, d, _, _] = xf.as_coeffs();
-            let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 }
-        }
-        NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach(symbols, c)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
-        }
-        NodeKind::Blend { children, spec } => {
-            let reach = members(children).max(blend_type_reach(n));
-            if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
-        }
-        _ => n.children().map_or(0.0, |c| members(c)),
-    }
+    effects::placed_type_reach(symbols, n, cull_bounds)
 }
 
 /// How far the content of live object `n` (a blend, envelope or repeat) can paint past its visual
