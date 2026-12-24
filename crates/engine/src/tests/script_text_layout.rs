@@ -221,11 +221,15 @@ fn t_values_place_the_ends_of_type_on_an_open_path_by_its_segments() {
     ] {
         refused(&mut s, &format!("{FRAME} {source}"), part);
     }
-    // Type that starts before the path reads 0, and setting 0 brings it to the path's start.
-    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": -0.25})).unwrap();
-    assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
-    one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
-    assert_eq!(places(&s, id), (0.0, None));
+    // Type that starts before the path reads 0, and setting 0 brings it to the path's start, from
+    // less than a rounding before it too.
+    for before in [-0.25, -1e-10] {
+        s.execute("type.pathOptions", &json!({"ids": [id.0], "start": before})).unwrap();
+        assert_eq!(places(&s, id).0, before);
+        assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
+        one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
+        assert_eq!(places(&s, id), (0.0, None));
+    }
 }
 
 /// A curve's T value is its own parameter, which is not the share of its length.
@@ -349,6 +353,29 @@ fn an_end_just_past_the_start_of_a_closed_path_is_a_full_turn() {
     s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 1e-12, "end": null})).unwrap();
     assert_eq!(numbers(&mut s, &both)[0], 0.0);
     no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 3;"));
+}
+
+/// A path whose last anchor is at its first ends in a side with no length. A place a rounding before
+/// the end of the path is the end of the path there too: the start of a closed path, and the number
+/// of segments for an end.
+#[test]
+fn a_place_just_before_a_last_side_with_no_length_is_the_paths_end() {
+    let anchors = json!([{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}, {"x": 0, "y": 0}]);
+    let both = format!("{FRAME} vc.log([t.startTValue, t.endTValue]);");
+    let mut s = new_doc();
+    let id = on_path(&mut s, &json!({"anchors": anchors, "closed": true}));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 1e-12, "end": null})).unwrap();
+    assert_eq!(numbers(&mut s, &both), [0.0, 4.0]);
+    no_step(&mut s, &format!("{FRAME} t.startTValue = 0; t.startTValue = 3; t.startTValue = 4;"));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 0.5, "end": 1.0 - 1e-12})).unwrap();
+    assert_eq!(numbers(&mut s, &both)[1], 4.0);
+
+    // The same points on an open path, with a repeated last anchor for the side with no length.
+    let mut s = new_doc();
+    let open = json!([{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}, {"x": 400_000, "y": 0}]);
+    let id = on_path(&mut s, &json!({"anchors": open, "closed": false}));
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 0, "end": 1.0 - 1e-12})).unwrap();
+    assert_eq!(numbers(&mut s, &both), [0.0, 3.0]);
 }
 
 /// Every place on a closed path with no length is its start.

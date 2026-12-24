@@ -239,9 +239,10 @@ impl Segments {
         let t = if along <= near {
             0.0
         } else if along >= l - near {
-            // The end of a segment is the start of the next one that has a length.
-            let next = self.parts.iter().skip(i + 1).position(|(_, _, l)| *l > 0.0);
-            float(next.unwrap_or_default() as u64) + 1.0
+            // The end of a segment is the start of the next one that has a length, and the end of the
+            // last one that has a length is the end of the path.
+            let Some(next) = self.parts.iter().skip(i + 1).position(|(_, _, l)| *l > 0.0) else { return self.count() };
+            float(next as u64) + 1.0
         } else {
             match seg {
                 PathSeg::Line(_) => along / l,
@@ -352,7 +353,8 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
             (to, t) = (0.0, 0.0);
         }
     }
-    if segments.same_place(to, b.start) || (b.start >= 0.0 && same(t, segments.start_t(&b))) {
+    // Type that starts before its path moves to the path's start, however little that is.
+    if b.start >= 0.0 && (segments.same_place(to, b.start) || same(t, segments.start_t(&b))) {
         return Ok(Data::Undefined);
     }
     edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "start": to}))?;

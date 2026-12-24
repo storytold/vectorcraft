@@ -417,6 +417,25 @@ fn a_scaled_frame_is_limited_on_the_page() {
     }
 }
 
+/// A bounding box resize that would take a frame past either limit is an error. The type is not
+/// scaled in its place, also when it is not selected and its copy is resized.
+#[test]
+fn a_frame_resized_out_of_reach_leaves_the_type_as_it_is() {
+    // 4,800,000 pt wide on the page, and 2,400,000,000 pt wide in the type's own space.
+    for (by, wider) in [(1000.0, 40.0), (1e-5, 2e7)] {
+        for copy in [false, true] {
+            let (mut s, id) = scaled_area(by, "Area");
+            s.execute("select.none", &json!({})).unwrap();
+            let (n, before) = (undo_len(&s), s.doc().unwrap().doc.clone());
+            let p = json!({"ids": [id.0], "matrix": [wider, 0, 0, 1, 0, 0], "typeAreas": true, "copy": copy});
+            let e = s.execute("object.transform", &p).unwrap_err().to_string();
+            assert!(e.contains("would reach past the canvas"), "{by} {copy}: {e}");
+            assert_eq!(undo_len(&s), n, "{by} {copy}");
+            assert_eq!(s.doc().unwrap().doc, before, "{by} {copy}");
+        }
+    }
+}
+
 /// Auto Size fits a scaled frame wherever it is on the page, and stops at the page's coordinate limit.
 #[test]
 fn auto_size_of_a_scaled_frame_is_limited_on_the_page() {
