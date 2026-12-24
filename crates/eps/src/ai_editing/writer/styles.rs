@@ -1211,7 +1211,7 @@ impl Writer<'_> {
         }
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
-        let (checks, bound, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
+        let (checks, bound_before, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         let root_entries = copied.then(|| self.root_entries.clone());
@@ -1314,7 +1314,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             // The warnings stay: definitions its mask's art wrote first are kept.
             self.give_back(charges, &lines);
-            self.bound.truncate(bound);
+            self.bound.truncate(bound_before);
             self.assets_back(assets);
             self.brush_set.live_written = live_brushes;
             (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
