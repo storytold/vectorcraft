@@ -47,9 +47,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_input: 512 << 20,
+            // A web page has at most 4 GiB of memory, and running out of it closes every document.
+            max_input: if cfg!(target_arch = "wasm32") { 64 << 20 } else { 512 << 20 },
             max_decompressed: 256 << 20,
-            max_stream: 2 << 30,
+            max_stream: if cfg!(target_arch = "wasm32") { 256 << 20 } else { 2 << 30 },
             max_records: 1_000_000,
             max_dict: 8_192,
             max_entries: 16_000_000,

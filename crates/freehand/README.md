@@ -163,7 +163,8 @@ Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 M
 1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries and a separate cap of 2_000_000 path nodes,
 2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
-times its compressed size and at most 2 GiB. Memory grows with the bytes that are really there, and
+times its compressed size and at most 2 GiB. The web build reads at most 64 MiB of input and 256 MiB
+decompressed. Memory grows with the bytes that are really there, and
 the pieces of stored pictures are read in place instead of being copied. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend

@@ -729,11 +729,15 @@ impl<'a> Builder<'a> {
         if let Some(file) = self.joined_before(&pieces, size) {
             return Ok(file);
         }
-        if size > self.image_budget {
+        let mut joined = Vec::new();
+        if size > self.image_budget || joined.try_reserve_exact(size).is_err() {
             return Err("placed images past the safety limit were left out");
         }
         self.image_budget -= size;
-        let file: Arc<[u8]> = pieces.concat().into();
+        for piece in pieces {
+            joined.extend_from_slice(piece);
+        }
+        let file: Arc<[u8]> = joined.into();
         self.files.entry(size).or_default().push(Arc::clone(&file));
         Ok(file)
     }
