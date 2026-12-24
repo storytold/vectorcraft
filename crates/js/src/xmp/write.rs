@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use super::alias::{Alias, AliasForm, Aliases};
-use super::{MAX_ATTRS, MAX_BYTES, Meta, Out, Prop, RDF, Registry, Value, WRAPPER_ID, X, XMP, XmpError};
+use super::{MAX_ATTRS, MAX_BYTES, MAX_NODES, Meta, Out, Prop, RDF, Registry, Value, WRAPPER_ID, X, XMP, XmpError};
 
 /// The most characters of an indent or a newline.
 pub(crate) const MAX_SPACING: usize = 64;
@@ -220,6 +220,24 @@ fn alias_comment(ns: &str, name: &str, alias: &Alias, registry: &Registry) -> Re
     Ok(comment)
 }
 
+/// The nodes a read of the written `element` counts toward [`MAX_NODES`]: its elements and the
+/// stretches of text between their tags. A written text or attribute escapes `<` and `>`, and a comment
+/// leaves the text around it in one stretch.
+pub(crate) fn nodes(element: &str) -> usize {
+    let (mut count, mut text) = (0, false);
+    let mut rest = element;
+    while let Some((before, from_tag)) = rest.split_once('<') {
+        let Some((tag, after)) = from_tag.split_once('>') else { break };
+        text |= !before.is_empty();
+        if !tag.starts_with("!--") {
+            count += usize::from(text) + usize::from(!tag.starts_with('/'));
+            text = false;
+        }
+        rest = after;
+    }
+    count
+}
+
 /// `meta` as an XMP packet: the `x:xmpmeta` element, inside a packet wrapper when `layout` asks for
 /// one. A compact packet gives the simple values that are not URIs first, as attributes, as many as
 /// one element may have.
@@ -252,6 +270,7 @@ pub(crate) fn write(meta: &Meta, registry: &Registry, aliases: &Aliases, layout:
         w.out.push(&format!("<?xpacket begin=\"\u{FEFF}\" id=\"{WRAPPER_ID}\"?>"))?;
         w.end()?;
     }
+    let element = w.out.0.len();
     w.line(0, &format!("<x:xmpmeta xmlns:x=\"{X}\">"))?;
     w.line(1, &format!("<rdf:RDF xmlns:rdf=\"{RDF}\">"))?;
     w.start(2)?;
@@ -288,6 +307,10 @@ pub(crate) fn write(meta: &Meta, registry: &Registry, aliases: &Aliases, layout:
     w.line(1, "</rdf:RDF>")?;
     w.start(0)?;
     w.out.push("</x:xmpmeta>")?;
+    // The indents and the newlines between elements are nodes too.
+    if nodes(w.out.0.get(element..).unwrap_or_default().trim_start()) > MAX_NODES {
+        return Err(XmpError::TooLarge);
+    }
     if layout.wrapper {
         w.end()?;
         let trailer = if layout.read_only { "<?xpacket end=\"r\"?>" } else { "<?xpacket end=\"w\"?>" };

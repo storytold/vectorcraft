@@ -2,8 +2,8 @@
 
 use super::{PACKET, realm, string, thrown, truth};
 use crate::xmp::alias::{Alias, AliasForm, Aliases};
-use crate::xmp::write::{DEFAULT_PADDING, Layout, Padding, THUMBNAIL_BYTES, write};
-use crate::xmp::{self, Meta, PACKET_BYTES_WRITTEN, Prop, Registry, Value, XmpError};
+use crate::xmp::write::{DEFAULT_PADDING, Layout, Padding, THUMBNAIL_BYTES, nodes, write};
+use crate::xmp::{self, Form, Item, Meta, PACKET_BYTES_WRITTEN, Prop, Registry, Value, XmpError};
 use crate::{JsValue, LimitKind, Limits, RunErrorKind};
 
 /// `m` is empty metadata, `NS` a registered namespace with the prefix `ex`, and `OMIT`, `READ` …
@@ -65,6 +65,9 @@ fn every_layout_reads_back_the_same_metadata() {
             assert_eq!(out.contains("<!--"), layout.alias_comments, "{out}");
             let found = xmp::find_packet(out.as_bytes()).map(|span| (span.start, span.end, span.writeable));
             assert_eq!(found, layout.wrapper.then_some((0, out.len(), !layout.read_only)), "{layout:?}");
+            let element = &out[out.find("<x:xmpmeta").unwrap()..out.find("</x:xmpmeta>").unwrap() + "</x:xmpmeta>".len()];
+            let read = craft_xml::Options { drop_blank_text: false, ..Default::default() }.strict().parse(element.as_bytes()).unwrap();
+            assert_eq!(nodes(element), read.node_count(), "{element}");
             assert_eq!(xmp::pad_size(&out), if layout.wrapper { 150 + newline.len() } else { 0 }, "{layout:?}");
         }
     }
@@ -186,6 +189,22 @@ fn the_default_padding_leaves_a_long_packet_within_the_limit() {
     assert_eq!(written(&meta, thumbnail()), Ok(xmp::MAX_BYTES));
     let meta = of_length(xmp::MAX_BYTES - around - THUMBNAIL_BYTES + 1);
     assert_eq!(written(&meta, thumbnail()), Err(XmpError::TooLarge));
+}
+
+/// The line ends between elements count toward the nodes a read takes, so a packet they make too
+/// large is not written.
+#[test]
+fn a_packet_with_more_nodes_than_a_read_takes_is_refused() {
+    let mut registry = Registry::default();
+    registry.register("http://n/", "n").unwrap();
+    let items = vec![Item { text: "x".into(), lang: None }; 400_000];
+    let value = Value::Array { form: Form::Bag, items };
+    let meta = Meta { props: vec![Prop { ns: "http://n/".into(), name: "p".into(), value }], ..Meta::default() };
+    let layout = |newline: &str| Layout { padding: Padding::Add(0), indent: String::new(), newline: newline.into(), ..Layout::default() };
+    // Each item is an element and its text, and a line end after it makes three nodes.
+    let out = write(&meta, &registry, &Aliases::default(), &layout("")).unwrap();
+    assert_eq!(xmp::parse(&out, &mut registry), Ok(meta.clone()));
+    assert_eq!(write(&meta, &registry, &Aliases::default(), &layout("\n")).map(|out| out.len()), Err(XmpError::TooLarge));
 }
 
 /// The exact length counts the packet's bytes in UTF-8.

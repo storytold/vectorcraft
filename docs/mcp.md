@@ -6879,7 +6879,8 @@ rules for these objects:
   before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
   or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
   An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
-  comments count toward the script's fuel and heap limits before the packet is written, and the packet holds at most 8 MiB.
+  comments count toward the script's fuel and heap limits before the packet is written. The packet holds at most 8 MiB and
+  1,048,576 elements and stretches of text, the indents and line ends between elements included, which is what a read takes.
 - The `XMPConst.SERIALIZE_…` options combine with `|`. `OMIT_PACKET_WRAPPER` gives `x:xmpmeta` alone. `READ_ONLY_PACKET` ends
   the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
   `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
