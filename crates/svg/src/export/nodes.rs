@@ -8,8 +8,8 @@ use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
-    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData,
+    PatternNesting, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -33,6 +33,7 @@ struct WrittenSymbol {
     /// The objects in the placed art of the 9-slice instances in the def (see
     /// [`Writer::symbol_nodes`]), charged again for each `<use>` of it.
     nodes: u64,
+    nesting: PatternNesting,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -892,9 +893,9 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) => {
                             self.note_sources(&s.paint, &s.source_inks);
-                            let paint = self.paint(&paint_stroke.paint, paint_box);
+                            let (paint, opacity) = self.paint_at_opacity(&paint_stroke.paint, paint_box, s.opacity);
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), xf)).collect();
-                            let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
+                            let opacity = (opacity < 1.0).then(|| fmt_num(f64::from(opacity), 3));
                             if let [one] = &ds[..] {
                                 p.push(("fill", paint));
                                 p.extend(opacity.map(|o| ("fill-opacity", o)));
@@ -1906,12 +1907,17 @@ impl Writer<'_> {
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
             let nodes = written.nodes;
+            // Nor does it show patterns that nest too deep in the tiles around the instance.
+            if !written.nesting.serves(self.pattern_nest) {
+                return None;
+            }
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
             }
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
+            self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
             return Some(written.id.clone());
         }
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
@@ -1933,7 +1939,10 @@ impl Writer<'_> {
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
+        let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base)));
+        let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
         self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
@@ -1958,7 +1967,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
+            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
         }
         Some(id)
     }

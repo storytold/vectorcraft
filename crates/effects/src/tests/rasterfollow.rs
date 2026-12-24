@@ -103,6 +103,26 @@ fn a_brushed_strokes_blur_draws_with_the_art_of_its_brush() {
     }
 }
 
+/// The fifth of patterns inside one another draws one color, gray where its art is painted with
+/// another pattern, so it draws even when that pattern is empty.
+#[test]
+fn a_pattern_nested_too_deep_draws_as_its_one_color() {
+    for (levels, draws) in [(4, false), (5, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let patterned = |level: u32| {
+            let mut n = square(1, vec![]);
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+            n
+        };
+        for level in 1..=levels {
+            d.patterns.push(PatternDef::new(&level.to_string(), vec![Arc::new(patterned(level + 1))]));
+        }
+        d.patterns.push(PatternDef::new(&(levels + 1).to_string(), vec![]));
+        let drawn = art_draws(&d, &patterned(1), false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(drawn, draws, "{levels} patterns inside one another");
+    }
+}
+
 /// Art draws when a fill or stroke of it does, however deep it is in containers, clipping groups,
 /// symbols, patterns and live objects. Art at 0% opacity counts only for a file that holds it.
 #[test]

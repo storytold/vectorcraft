@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::pattern::with_nesting;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
@@ -31,8 +32,8 @@ const PLACEMENT_SLOT_SHIFT: u32 = 20;
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
         let before = uncut_strokes();
-        let (art, lobes) = with_lobe_fallback(make);
-        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before) })
+        let ((art, lobes), nesting) = with_nesting(|| with_lobe_fallback(make));
+        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before), nesting })
     }
 
     fn replay(self) {
@@ -40,10 +41,11 @@ impl FxArtWarnings {
             note_lobe_fallback();
         }
         add_uncut_strokes(self.uncut);
+        self.nesting.note();
     }
 
     fn combine(self, other: Self) -> Self {
-        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut) }
+        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut), nesting: self.nesting.union(other.nesting) }
     }
 }
 
@@ -160,7 +162,7 @@ impl Renderer {
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
         let left_out_at;
-        let (image, x, y, scale, moved, cropped, showed_still, band_work_fallback) = match hit {
+        let (image, x, y, scale, moved, cropped, nesting, band_work_fallback) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -175,7 +177,7 @@ impl Renderer {
                 }
                 let p = f.view * e.anchor;
                 let (charge, cropped) = (e.charge.clone(), e.view.map(|v| v.served(f.view)));
-                let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, false, false);
+                let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, e.nesting, false);
                 self.repeat_raster_work(content, &charge);
                 left_out_at = charge.left_out_at();
                 hit
@@ -251,17 +253,14 @@ impl Renderer {
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
-                let stills = crate::pattern::stills_in_draft();
                 let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
                 let work = self.start_raster_work(content);
-                let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                let (((), lobe_fallback), nesting) =
+                    with_nesting(|| with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)))));
                 let charge = self.end_raster_work(content, work);
                 left_out_at = charge.left_out_at();
-                // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
-                // what later drafts draw: its shadow is not kept for later frames.
-                let showed_still = crate::pattern::stills_in_draft() != stills;
                 let failed = crate::paint::DecodeFailures::since(decoded);
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -327,6 +326,7 @@ impl Renderer {
                     moved,
                     failed,
                     lobe_fallback,
+                    nesting,
                     rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_request,
                     charge,
@@ -338,19 +338,18 @@ impl Renderer {
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
                 // A cancelled export drew part of the silhouette: it is not kept for later frames.
                 if !vectorcraft_doc::cancel::is_cancelled()
-                    && !showed_still
                     && !band_work_fallback
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
                     self.shadows.insert(key, entry);
                     self.trim_fx_rasters(FX_RASTER_BUDGET);
                 }
-                (image, x0, y0, scale, moved, cropped, showed_still, band_work_fallback)
+                (image, x0, y0, scale, moved, cropped, nesting, band_work_fallback)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
         let at = Affine::translate((x, y)) * Affine::scale(scale);
-        Some(Shadow { image, at, mode, moved, cropped, showed_still, band_work_fallback, left_out_at })
+        Some(Shadow { image, at, mode, moved, cropped, nesting, band_work_fallback, left_out_at })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -358,7 +357,7 @@ impl Renderer {
     /// pass per shadow. A full-size raster drawn as made sits on whole pixels, so the cheapest
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
-        crate::pattern::note_still_in_draft(s.showed_still);
+        s.nesting.note();
         note_band_work_fallback(s.band_work_fallback);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
@@ -975,7 +974,6 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2, m.3)
         });
-        let stills = crate::pattern::stills_in_draft();
         let (art, warnings) = match measured {
             Some((art, was, warnings)) => {
                 let now = match &found {
@@ -991,9 +989,7 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
         };
-        // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
-        // Halftone's dots) is not what later drafts make: it is not kept.
-        if cache && crate::pattern::stills_in_draft() == stills {
+        if cache {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1024,16 +1020,14 @@ impl Renderer {
             warnings.replay();
             return art.clone();
         }
-        let stills = crate::pattern::stills_in_draft();
         let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it. Art made around a
-        // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
-        if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
+        // Within a budget: past it, what is measured is made again to draw it.
+        if self.measured_bytes + bytes <= self.measured_budget {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
         }

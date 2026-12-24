@@ -1,6 +1,6 @@
 use vectorcraft_effects::contour::ContourRaster;
 
-use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
@@ -22,13 +22,12 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
-/// Whether pattern `def`, placed by `at` and drawn under `depth` other patterns, is written as a
-/// PDF tiling pattern. One nested deeper than [`MAX_PATTERN_DEPTH`], with a period or placement
-/// beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is written
-/// as its tile instances.
-pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth: u32) -> bool {
+/// Whether pattern `def`, placed by `at`, is written as a PDF tiling pattern. One with a period or
+/// placement beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is
+/// written as its tile instances.
+pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine) -> bool {
     let (pw, ph) = def.period();
-    depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
+    in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
 }
 
 /// Placement `at` of a tiling pattern with period (`w`, `h`), moved by whole periods to near 0 when
@@ -618,7 +617,7 @@ impl Exporter<'_> {
     pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
-        if !writes_tiling(def, at, self.pattern_depth) {
+        if !writes_tiling(def, at) {
             return None;
         }
         let (pw, ph) = def.period();
@@ -638,9 +637,7 @@ impl Exporter<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let placement = std::mem::replace(&mut self.tile_placement, Affine::IDENTITY);
         let tagging = std::mem::take(&mut self.tagging);
-        self.pattern_depth += 1;
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
-        self.pattern_depth -= 1;
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;

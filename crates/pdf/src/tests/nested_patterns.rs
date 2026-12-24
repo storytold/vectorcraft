@@ -104,6 +104,62 @@ fn a_pattern_in_tile_instances_is_drawn_in_its_tile() {
     }
 }
 
+/// A 40 × 40 document whose square is filled with the first of `levels` patterns, placed by `xf`.
+/// Each is painted with the next, and the last is red from x = 0 to 4 in every 10.
+fn nested(levels: u32, xf: Affine) -> Document {
+    let mut d = Document::new(40.0, 40.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for level in 1..=levels {
+        let (art, side) = if level == levels {
+            (filled(Rect::new(0.0, 0.0, 4.0, 10.0), Paint::solid(Color::rgb8(255, 0, 0))), 10.0)
+        } else {
+            (filled(page, pattern_paint(&format!("Level {}", level + 1))), 40.0)
+        };
+        let mut def = PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, side, side);
+        d.patterns.push(def);
+    }
+    add(&mut d, filled(page, Paint::Pattern { pattern: "Level 1".into(), xf }));
+    d
+}
+
+/// The fifth pattern is painted in the color of its art, on the canvas and in the PDF, also where
+/// the first is written as its tiles, and the export says so.
+#[test]
+fn a_pattern_nested_too_deep_is_one_color_on_the_canvas_and_in_the_pdf() {
+    for (levels, between) in [(4, false), (5, true)] {
+        for xf in [Affine::IDENTITY, Affine::translate((2e9, 0.0))] {
+            let d = nested(levels, xf);
+            let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+            for (name, image) in [("canvas", render_artboard(&d)), ("PDF", render_artboard(&crate::import(&report.bytes).unwrap()))] {
+                assert_eq!(
+                    [2, 7, 12, 17].map(|x| red(&image, x, 25)),
+                    [true, between, true, between],
+                    "{levels} levels in the {name}, placed by {xf:?}"
+                );
+            }
+            let warned = report.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+            assert_eq!(warned, levels == 5, "{levels} levels placed by {xf:?}: {:?}", report.warnings);
+        }
+    }
+}
+
+/// A pattern nested too deep that is itself painted with a pattern has no color to take. It is gray on
+/// the canvas and in the PDF, and is left out of a plate, where gray is ink.
+#[test]
+fn a_pattern_nested_too_deep_without_a_color_is_gray_and_left_out_of_plates() {
+    let mut d = nested(6, Affine::IDENTITY);
+    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+    for (name, image) in [("canvas", render_artboard(&d)), ("PDF", render_artboard(&crate::import(&report.bytes).unwrap()))] {
+        assert!(image.over_white(20, 20).iter().all(|v| (126..=130).contains(v)), "{name}: {:?}", image.over_white(20, 20));
+    }
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let plate = crate::print::plate_document(&d, &Default::default(), "Magenta");
+    let report = export_with_report(&plate, &PdfOptions::default()).unwrap();
+    assert!(report.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_OFF_PLATE_WARNING), "{:?}", report.warnings);
+    assert!(!red(&render_artboard(&crate::import(&report.bytes).unwrap()), 20, 20));
+}
+
 /// A hidden object of a tile's art is left out, as on the canvas, of a tiling and of tile instances.
 #[test]
 fn a_hidden_object_of_a_tile_is_not_drawn() {

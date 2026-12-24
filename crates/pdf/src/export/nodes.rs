@@ -13,9 +13,14 @@ use super::{
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
 };
 
-const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
-const PATTERN_OFF_PLATE: &str =
-    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+/// The warnings for a pattern fill of too many tiles that is written as one color, and that is left out
+/// of a plate.
+const PATTERN_TILES: [&str; 2] = [
+    "pattern fills with more tiles than a fill places are written as one color",
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern",
+];
+/// The same for a pattern fill nested past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`].
+const PATTERN_NESTED: [&str; 2] = [vectorcraft_doc::pattern::NESTED_WARNING, vectorcraft_doc::pattern::NESTED_OFF_PLATE_WARNING];
 
 #[derive(Clone, Copy)]
 pub(super) enum PaintOverprint {
@@ -1261,14 +1266,17 @@ impl Exporter<'_> {
             self.warn("fills and strokes with a missing pattern are left out of plates");
             return;
         };
+        if def.nests_too_deep(at, self.pattern_depth) {
+            return self.one_paint_pattern(s, clip, (def, PATTERN_NESTED), (opacity, mode), area, page);
+        }
         if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
         if def.exceeds_tile_limit(at, area) {
-            return self.dense_pattern(s, clip, def, (opacity, mode), area, page);
+            return self.one_paint_pattern(s, clip, (def, PATTERN_TILES), (opacity, mode), area, page);
         }
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
-        self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+        self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
         self.tile_instances(s, def, at, area);
         self.tagging = tagging;
@@ -1278,14 +1286,15 @@ impl Exporter<'_> {
         }
     }
 
-    /// Fill `clip` with one paint for pattern `def`, which can't be written as a tiling pattern and
-    /// needs more tiles than a fill places.
+    /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
+    /// or can't be written as a tiling pattern and needs more tiles than a fill places. The first of
+    /// `warnings` is for the paint, and the second for a fill left out of a plate.
     #[inline(never)]
-    fn dense_pattern(
+    fn one_paint_pattern(
         &mut self,
         s: &mut Surface,
         (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
-        def: &vectorcraft_doc::PatternDef,
+        (def, [written, left_out]): (&vectorcraft_doc::PatternDef, [&str; 2]),
         (opacity, mode): (f32, BlendMode),
         area: Rect,
         page: Rect,
@@ -1297,10 +1306,10 @@ impl Exporter<'_> {
             Some(found) if found.paint.is_none() => return,
             Some(found) => found,
             // Gray on a plate is the plate's own ink, which the art may not use.
-            None if plate => return self.warn(PATTERN_OFF_PLATE),
+            None if plate => return self.warn(left_out),
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
-        self.warn(PATTERN_TILES);
+        self.warn(written);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
@@ -1328,6 +1337,7 @@ impl Exporter<'_> {
     pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def, &self.symbols);
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
+        self.pattern_depth += 1;
         for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
             let instance = at * def.instance_xf(o);
             for run in &runs {
@@ -1364,6 +1374,7 @@ impl Exporter<'_> {
                 }
             }
         }
+        self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
     }
 

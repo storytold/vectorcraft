@@ -100,8 +100,6 @@ pub use raster::{
     without_rasterize_band_fallbacks,
 };
 pub(crate) use renderer::outline_type_art;
-#[cfg(test)]
-pub(crate) use renderer::silhouettes;
 pub(crate) use work::WorkAsked;
 
 #[cfg(test)]

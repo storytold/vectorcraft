@@ -180,7 +180,7 @@ pub(crate) struct Exporter<'a> {
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
-    /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
+    /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).

@@ -127,13 +127,16 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]). The last field records warnings from making the art.
+/// ([`live::Found`]). The last field records warnings from making the art and
+/// the pattern tiles in it.
 pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FxArtWarnings {
     pub(crate) lobes: bool,
     pub(crate) uncut: u64,
+    /// The pattern tiles painted to make the art (Vector Halftone's dots).
+    pub(crate) nesting: crate::pattern::Nesting,
 }
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
@@ -191,6 +194,8 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) origin: (f64, f64),
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing these pixels.
     pub(crate) lobe_fallback: bool,
+    /// The pattern tiles in these pixels.
+    pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
     pub(crate) contour_fallbacks: usize,
     /// How many Rasterize band fallbacks each reuse of these pixels reports.

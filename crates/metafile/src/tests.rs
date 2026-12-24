@@ -1185,6 +1185,31 @@ fn a_pattern_in_a_tile_is_written_where_the_canvas_draws_it() {
     }
 }
 
+/// The fifth pattern in the tiles of others is written in the color of its art, red from x = 0 to 4 in
+/// every 10, with the warning.
+#[test]
+fn a_pattern_nested_too_deep_is_written_as_one_color() {
+    use craft_geom::kurbo::Shape;
+    let page = || shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+    for (levels, between) in [(4, false), (5, true)] {
+        let mut d = doc_with(40.0, 40.0, vec![path(page(), pattern("1"), Paint::None, 0.0)]);
+        for level in 1..levels {
+            let mut def = PatternDef::new(&level.to_string(), vec![Arc::new(path(page(), pattern(&(level + 1).to_string()), Paint::None, 0.0))]);
+            def.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+            d.patterns.push(def);
+        }
+        let stripe = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red(), Paint::None, 0.0);
+        let mut def = PatternDef::new(&levels.to_string(), vec![Arc::new(stripe)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(def);
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let drawn = [2.0, 7.0].map(|x| fills(&ops).iter().any(|(path, _)| path.contains(Point::new(x, 25.0))));
+        assert_eq!(drawn, [true, between], "{levels} levels");
+        let warned = warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+        assert_eq!(warned, levels == 5, "{levels} levels: {warnings:?}");
+    }
+}
+
 /// A fill that needs more tiles than one fill places is written as the pattern's color, with the
 /// warning, and the pattern fill after it still gets its tiles.
 #[test]

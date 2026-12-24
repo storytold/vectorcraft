@@ -2309,32 +2309,39 @@ fn a_group_fill_in_a_pattern_tile_is_written() {
 }
 
 /// A pattern fill written as its tiles (its tiles aren't a grid) that would place more tiles than
-/// a fill places is written as the shape filled gray, as a pattern that isn't found is, instead of
-/// as nothing.
+/// a fill places is written as the shape in the color of its art, with that art's opacity and blend
+/// mode, and gray when the art gives no color.
 #[test]
-fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
-    let mut doc = Document::new(1200.0, 1200.0);
-    let layer = doc.layers[0].id;
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
-    let tiny = vectorcraft_doc::PatternDef {
-        tile: Rect::new(0.0, 0.0, 1.0, 1.0),
-        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
-        ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
-    };
-    doc.patterns.push(tiny);
-    let filled = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
-        Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
-    );
-    doc.insert(Some(layer), usize::MAX, filled).unwrap();
-    let back = read_back(&doc);
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let gray = paint(&solid(Color::gray(0.5)));
-    assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+fn a_pattern_fill_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (fill, color) in [(solid(red), red), (vectorcraft_doc::pattern::pattern_paint("Other"), Color::gray(0.5))] {
+        let mut doc = Document::new(1200.0, 1200.0);
+        let layer = doc.layers[0].id;
+        let mut dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(fill, Paint::None, 0.0));
+        (dot.opacity, dot.blend) = (0.4, BlendMode::Multiply);
+        let tiny = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(tiny);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
+            Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiny"), Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        let back = read_back(&doc);
+        let mut all = vec![];
+        paths(back.layers[0].children().unwrap(), &mut all);
+        let shape = all.iter().find(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(color))));
+        let shape = shape.unwrap_or_else(|| panic!("{color:?}: no such shape in {}", all.len()));
+        // The gray stands for art that isn't looked at, so it has none of its transparency.
+        let look = if color == red { (0.4, BlendMode::Multiply) } else { (1.0, BlendMode::Normal) };
+        assert!((shape.opacity - look.0).abs() < 0.01 && shape.blend == look.1, "{color:?}: {} {:?}", shape.opacity, shape.blend);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+    }
 }
 
 /// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of

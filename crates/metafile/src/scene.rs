@@ -172,6 +172,8 @@ pub(crate) struct Scene<'a> {
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another.
+    pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
@@ -209,6 +211,7 @@ impl<'a> Scene<'a> {
             brushes: None,
             opacity: 1.0,
             nest: 0,
+            pattern_depth: 0,
             tiles_left: MAX_TILES,
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
@@ -514,6 +517,11 @@ impl<'a> Scene<'a> {
                     self.flat_fill(bp, rule, paint, opacity);
                 }
             }
+            Paint::Pattern { pattern, xf }
+                if self.clips && self.doc.pattern(pattern).is_some_and(|def| def.nests_too_deep(*xf, self.pattern_depth)) =>
+            {
+                self.stand_in_fill(bp, rule, pattern, opacity, vectorcraft_doc::pattern::NESTED_WARNING);
+            }
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
                 let doc = self.doc;
                 let area = bp.bounding_box().intersect(self.region);
@@ -543,6 +551,7 @@ impl<'a> Scene<'a> {
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
+                self.pattern_depth += 1;
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -551,6 +560,7 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
+                self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });

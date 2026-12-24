@@ -27,6 +27,16 @@ use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name};
 use crate::{Document, SymbolBoxes, swatches};
 
+/// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
+/// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
+pub const MAX_TILE_DEPTH: u32 = 4;
+/// What an export says about the patterns nested past [`MAX_TILE_DEPTH`].
+pub const NESTED_WARNING: &str = "patterns nested more than 4 deep are written as one color";
+/// What an export of a separation's plate says about those it has no color for
+/// ([`PatternDef::stand_in_paint`]).
+pub const NESTED_OFF_PLATE_WARNING: &str =
+    "patterns nested more than 4 deep are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+
 fn half() -> f64 {
     0.5
 }
@@ -441,18 +451,31 @@ impl PatternDef {
         !self.art.is_empty() && inverse.is_finite() && region.is_finite() && self.covering_ranges(inverse.transform_rect_bbox(region)).is_none()
     }
 
-    /// One paint for a fill whose tiles aren't placed ([`Self::exceeds_tile_limit`]): the first solid
-    /// fill or stroke its art shows, or the first visible stop of a gradient (the first visible point
-    /// of a freeform one that has its own). `Paint::None` for art that paints nothing, and `None` for
-    /// art whose color isn't looked up (images, symbols, type, brushed strokes, other patterns and
-    /// art with an opacity mask). `brushed` tells whether a stroke draws with a brush: one that names
-    /// a brush the document lacks draws as a plain line. In a document separated for one plate
-    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
-    /// the first there too, so that every plate takes the same item.
+    /// Whether a fill placed by `paint_xf` inside `depth` other tiles is past [`MAX_TILE_DEPTH`].
+    /// `false` for a pattern without art and a placement that can't be inverted, which draw nothing.
+    pub fn nests_too_deep(&self, paint_xf: Affine, depth: u32) -> bool {
+        depth >= MAX_TILE_DEPTH && !self.art.is_empty() && paint_xf.inverse().is_finite()
+    }
+
+    /// One paint for a fill whose tiles aren't placed ([`Self::exceeds_tile_limit`],
+    /// [`Self::nests_too_deep`]): the first solid fill or stroke its art shows, or the first visible
+    /// stop of a gradient (the first visible point of a freeform one that has its own). `Paint::None`
+    /// for art that paints nothing, and `None` for art whose color isn't looked up (images, symbols,
+    /// type, brushed strokes, other patterns and art with an opacity mask). `brushed` tells whether a
+    /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In
+    /// a document separated for one plate (`plate`), an overprinting item without a paint is one that
+    /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
         let mut search = StandInSearch { plate, brushed, other: false };
         let first = self.art.iter().find_map(|a| search.object(a, None));
         first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
+    }
+
+    /// Whether a fill whose tiles aren't placed draws anything: a color its art shows
+    /// ([`Self::stand_in_paint`]), or the gray for art whose color isn't looked up. `false` only for
+    /// art that paints nothing.
+    pub fn stand_in_draws(&self) -> bool {
+        self.stand_in_paint(false, &|st| st.brush.is_some()).is_none_or(|found| !found.paint.is_none())
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded

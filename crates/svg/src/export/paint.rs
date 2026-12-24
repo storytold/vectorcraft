@@ -1,11 +1,14 @@
 use std::borrow::Cow;
 
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
+use vectorcraft_doc::{PatternDef, StandIn};
+
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
-    LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
-    blend_css, css, fmt_num, stroke,
+    LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
+    base64_encode, blend_css, css, fmt_num, stroke,
 };
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
@@ -286,15 +289,42 @@ impl Writer<'_> {
     /// A fill or stroke value. Gradients resolve unset geometry against `bounds` (the space
     /// [`Self::xf`] maps into user space, as the renderer does).
     pub(super) fn paint(&mut self, p: &Paint, bounds: Option<Rect>) -> String {
-        match p {
+        self.paint_at_opacity(p, bounds, 1.0).0
+    }
+
+    /// [`Self::paint`] for a fill or stroke of `opacity`, with the opacity to write: less when a
+    /// pattern nested too deep is written as one color that isn't opaque.
+    pub(super) fn paint_at_opacity(&mut self, p: &Paint, bounds: Option<Rect>, opacity: f32) -> (String, f32) {
+        let paint = match p {
             Paint::None => "none".into(),
-            Paint::Pattern { pattern, xf } => match self.pattern_def(pattern, *xf) {
-                Some(id) => format!("url(#{id})"),
-                None => "none".into(),
-            },
+            Paint::Pattern { pattern, xf } => {
+                let doc = self.doc;
+                if let Some(def) = doc.pattern(pattern).filter(|def| def.nests_too_deep(*xf, self.pattern_nest)) {
+                    return self.one_paint_pattern(def, opacity);
+                }
+                match self.pattern_def(pattern, *xf) {
+                    Some(id) => format!("url(#{id})"),
+                    None => "none".into(),
+                }
+            }
             Paint::Solid { color, swatch, .. } => self.hex(color, swatch.as_deref()),
             Paint::Gradient(g) => format!("url(#{})", self.gradient_def(g, bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0)))),
+        };
+        (paint, opacity)
+    }
+
+    /// The one paint of `def`, which is nested too deep for its tiles, for a fill or stroke of
+    /// `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
+        self.pattern_reach = MAX_TILE_DEPTH + 1;
+        let doc = self.doc;
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        if !found.paint.is_none() {
+            self.warn(NESTED_WARNING);
         }
+        (self.paint(&found.paint, None), opacity * found.opacity)
     }
 
     /// A `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the tiling,
@@ -304,14 +334,17 @@ impl Writer<'_> {
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
         let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        if let Some(id) = self.patterns.get(&key) {
+        let nest = self.pattern_nest;
+        if let Some((id, nesting)) = self.patterns.get(&key).and_then(|defs| defs.iter().find(|(_, nesting)| nesting.serves(nest))) {
+            self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
             return Some(id.clone());
         }
-        if self.pattern_nest > 4 {
+        // Only a pattern that paints nothing gets here this deep.
+        if nest >= MAX_TILE_DEPTH {
             return None;
         }
         let id = self.fresh_id("pattern");
-        self.patterns.insert(key, id.clone());
+        let reach = std::mem::replace(&mut self.pattern_reach, nest + 1);
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         // The instances around the painted object leave the tile as it is.
@@ -332,6 +365,9 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
+        self.pattern_reach = self.pattern_reach.max(reach);
+        self.patterns.entry(key).or_default().push((id.clone(), nesting));
         self.masks = masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
@@ -445,10 +481,10 @@ impl Writer<'_> {
 
     pub(super) fn fill_props(&mut self, f: &FillLayer, rule: FillRule, bounds: Option<Rect>, p: &mut Props) {
         self.note_sources(&f.paint, &f.source_inks);
-        let paint = self.paint(&f.paint, bounds);
+        let (paint, opacity) = self.paint_at_opacity(&f.paint, bounds, f.opacity);
         p.push(("fill", paint));
-        if f.opacity < 1.0 {
-            p.push(("fill-opacity", fmt_num(f.opacity as f64, 3)));
+        if opacity < 1.0 {
+            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
         }
         if rule == FillRule::EvenOdd {
             p.push(("fill-rule", "evenodd".into()));
@@ -457,10 +493,10 @@ impl Writer<'_> {
 
     pub(super) fn stroke_props(&mut self, s: &StrokeLayer, width: f64, bounds: Option<Rect>, p: &mut Props) {
         self.note_sources(&s.paint, &s.source_inks);
-        let paint = self.paint(&s.paint, bounds);
+        let (paint, opacity) = self.paint_at_opacity(&s.paint, bounds, s.opacity);
         p.push(("stroke", paint));
-        if s.opacity < 1.0 {
-            p.push(("stroke-opacity", fmt_num(s.opacity as f64, 3)));
+        if opacity < 1.0 {
+            p.push(("stroke-opacity", fmt_num(f64::from(opacity), 3)));
         }
         if (width - 1.0).abs() > 1e-9 {
             p.push(("stroke-width", self.num(width)));

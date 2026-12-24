@@ -9,6 +9,7 @@ use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::{MAX_NEST, Writer, Xy};
@@ -639,23 +640,23 @@ impl Writer<'_> {
 
     /// Can pattern `name` be written as a definition and painted with from here: the document has
     /// it, its tiles make a grid, its art is within its tile and holds something, and it isn't used
-    /// in another pattern's tile or nested more than [`MAX_NEST`] deep? A large canvas's symbol
-    /// art uses the original document, whose same-name tiles can differ from the reduced page's.
+    /// in another pattern's definition or nested more than [`MAX_NEST`] deep? A definition shows all
+    /// the patterns in its art, so in the tiles of others it can't hold one that is nested past
+    /// [`MAX_TILE_DEPTH`] there. A large canvas's symbol art uses the original document, whose
+    /// same-name tiles can differ from the reduced page's.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
         if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
         }
-        if self.patterns.find(name).is_some() {
+        if self.pattern_depth == 0 && self.patterns.find(name).is_some() {
             return true;
         }
         let mut checked = self.pattern_tiles_fit.borrow_mut();
         let tiles = checked.entry(std::ptr::from_ref(self.doc)).or_default();
-        if let Some(&fits) = tiles.get(name) {
-            return fits;
-        }
-        let fits = self.doc.pattern(name).is_some_and(|def| tile_holds_art(def, self.doc));
-        tiles.insert(name.to_string(), fits);
-        fits
+        let levels = *tiles
+            .entry(name.to_string())
+            .or_insert_with(|| self.doc.pattern(name).filter(|def| tile_holds_art(def, self.doc)).map(|_| tile_levels(self.doc, name)));
+        levels.is_some_and(|levels| self.pattern_depth == 0 || self.pattern_depth + levels <= MAX_TILE_DEPTH)
     }
 
     /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
@@ -708,6 +709,8 @@ impl Writer<'_> {
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
+        // The definition serves every use, so it is written as one on the page.
+        let pattern_depth = std::mem::replace(&mut self.pattern_depth, 1);
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
         let in_look = std::mem::take(&mut self.in_look);
@@ -716,6 +719,7 @@ impl Writer<'_> {
         }
         self.in_look = in_look;
         self.hidden -= 1;
+        self.pattern_depth = pattern_depth;
         self.nest -= 1;
         let art;
         (
@@ -918,6 +922,74 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     let focal = if off.hypot() > 1e-9 { ((-off.y).atan2(off.x).to_degrees(), off.hypot()) } else { (0.0, 0.0) };
     let bg = [(c.x - b.center().x) / b.width(), (c.y - b.center().y) / b.height(), 0.0, 1.0 / unit];
     Placement { bg, transform: m, focal }
+}
+
+/// How deep the tiles of pattern `name` of `doc` and those of the patterns in its art nest, the
+/// symbols and brushes its art uses included: at most one past [`MAX_TILE_DEPTH`], also for a
+/// pattern that holds itself.
+pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Used {
+        Pattern(String),
+        Symbol(String),
+        Brush(String),
+    }
+    fn paint(p: &Paint, used: &mut Vec<Used>) {
+        if let Paint::Pattern { pattern, .. } = p {
+            used.push(Used::Pattern(pattern.clone()));
+        }
+    }
+    fn items(items: &[AppearanceItem], used: &mut Vec<Used>) {
+        for i in items {
+            paint(i.paint(), used);
+            if let AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) = i {
+                used.push(Used::Brush(brush.clone()));
+            }
+        }
+    }
+    let uses = |art: &Node, used: &mut Vec<Used>| {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            items(&n.appearance.items, used);
+            match &n.kind {
+                NodeKind::Text(t) => {
+                    items(t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()), used);
+                    for r in &t.runs {
+                        paint(&r.style.fill, used);
+                        paint(&r.style.stroke, used);
+                        used.extend(r.inline.as_ref().map(|art| Used::Symbol(art.symbol.clone())));
+                    }
+                }
+                NodeKind::SymbolInstance { symbol, .. } => used.push(Used::Symbol(symbol.clone())),
+                _ => {}
+            }
+        });
+    };
+    let brushes = OnceCell::new();
+    let mut levels = 0;
+    let mut seen = HashSet::new();
+    let mut todo = vec![(Used::Pattern(name.to_string()), 0)];
+    while let Some((next, mut depth)) = todo.pop() {
+        let mut used = vec![];
+        match &next {
+            Used::Pattern(name) => {
+                depth += 1;
+                levels = levels.max(depth);
+                if depth > MAX_TILE_DEPTH {
+                    return depth;
+                }
+                doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(a, &mut used));
+            }
+            Used::Symbol(name) => doc.symbols.iter().filter(|s| &s.name == name).for_each(|s| uses(&s.art, &mut used)),
+            Used::Brush(name) => {
+                let brushes: &Vec<vectorcraft_brush::Brush> = brushes.get_or_init(|| vectorcraft_brush::library(doc));
+                brushes.iter().filter(|b| &b.name == name).flat_map(|b| b.art()).for_each(|a| uses(a, &mut used));
+            }
+        }
+        if seen.insert((next, depth)) {
+            todo.extend(used.into_iter().map(|u| (u, depth)));
+        }
+    }
+    levels
 }
 
 /// The most objects of symbol and brush art, including opacity mask art, placed to see whether a pattern's art is within its tile.

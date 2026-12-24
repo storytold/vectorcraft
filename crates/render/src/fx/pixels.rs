@@ -14,6 +14,7 @@ use super::{
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+use crate::pattern::with_nesting;
 use std::collections::VecDeque;
 use vello_cpu::Pixmap;
 
@@ -472,6 +473,7 @@ impl Renderer {
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
+            e.nesting.note();
             add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
@@ -508,7 +510,6 @@ impl Renderer {
         let work = self.start_raster_work(content);
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
-        let stills = crate::pattern::stills_in_draft();
         let work_fallbacks = band_work_fallbacks();
         let (center, extent) = (content.reach.center(), 0.5 * content.reach.width().hypot(content.reach.height()));
         // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
@@ -516,8 +517,9 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        let ((mut pm, grid), lobe_fallback) =
-            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
+        let (((mut pm, grid), lobe_fallback), nesting) = with_nesting(|| {
+            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)))
+        });
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -557,7 +559,6 @@ impl Renderer {
         // through its copy resampled to the view's pixels ([`Self::draw_kept`]).
         let low = key.is_some() && in_view.is_none() && k < 1.0 && content.kept.is_none_or(|k| k.shared) && !drag_keep;
         let mut kept_low = None;
-        let showed_still = crate::pattern::stills_in_draft() != stills;
         let work_fallback = band_work_fallbacks() != work_fallbacks;
         // An image over the limits keeps its frame-resolution raster for the draws after a split.
         // Each placement of a copied image draws its own raster (`Kept::shared`).
@@ -571,19 +572,17 @@ impl Renderer {
                 place,
                 failed.clone(),
                 image_left_out,
-                showed_still,
+                nesting,
                 lobe_fallback,
                 contour_fallbacks,
                 band_fallbacks,
                 work_fallback,
             ));
         }
-        // A cancelled export drew part of the content, and a draft raster around a pattern tile
-        // kept at stored quality is not what later drafts draw: neither is kept for later frames.
-        // Nor is a raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize
-        // band that is being discarded.
+        // A cancelled export drew part of the content, which is not kept for later frames. Nor is a
+        // raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize band that is
+        // being discarded.
         if !vectorcraft_doc::cancel::is_cancelled()
-            && !showed_still
             && !work_fallback
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
@@ -612,6 +611,7 @@ impl Renderer {
                 moved,
                 failed,
                 lobe_fallback,
+                nesting,
                 rasterize_band_fallbacks: band_fallbacks,
                 band_request,
                 charge,
@@ -636,17 +636,8 @@ impl Renderer {
 
     /// Draw the raster kept by an earlier draw of the same part of a split stack.
     fn draw_split_raster(&mut self, ctx: &mut RenderContext, f: &Frame, content: &Content) -> bool {
-        let Some(KeptImage::Raster(
-            image,
-            place,
-            failed,
-            image_left_out,
-            showed_still,
-            lobe_fallback,
-            contour_fallbacks,
-            band_fallbacks,
-            work_fallback,
-        )) = content.kept.and_then(|k| k.image(f.opts.plans_coverage()).borrow().clone())
+        let Some(KeptImage::Raster(image, place, failed, image_left_out, nesting, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
+            content.kept.and_then(|k| k.image(f.opts.plans_coverage()).borrow().clone())
         else {
             return false;
         };
@@ -654,7 +645,7 @@ impl Renderer {
             self.charge_kept_image(kept, f.opts.plans_coverage());
         }
         note_band_work_fallback(work_fallback);
-        crate::pattern::note_still_in_draft(showed_still);
+        nesting.note();
         self.stats.contour_fallbacks += contour_fallbacks;
         failed.count_again();
         if lobe_fallback {
@@ -789,7 +780,7 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<RasterImage>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
+        if let Some(KeptImage::Grid(image, failed, image_left_out, nesting, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
             content.kept.and_then(|k| k.image(f.opts.plans_coverage()).borrow().clone())
         {
             if let Some(kept) = content.kept {
@@ -804,7 +795,7 @@ impl Renderer {
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
-            crate::pattern::note_still_in_draft(showed_still);
+            nesting.note();
             self.stats.contour_fallbacks += contour_fallbacks;
             return Some(image);
         }
@@ -813,19 +804,18 @@ impl Renderer {
         let fallbacks = self.stats.contour_fallbacks;
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
-        let stills = crate::pattern::stills_in_draft();
         let work_fallbacks = band_work_fallbacks();
-        let (image, lobe_fallback) = with_lobe_fallback(|| self.rasterize_image(f, r, rect, None, paint).map(std::rc::Rc::new));
+        let ((image, lobe_fallback), nesting) =
+            with_nesting(|| with_lobe_fallback(|| self.rasterize_image(f, r, rect, None, paint).map(std::rc::Rc::new)));
         let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
-            let showed_still = crate::pattern::stills_in_draft() != stills;
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(f.opts.plans_coverage()).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
                 crate::paint::DecodeFailures::since(failures),
                 left_out,
-                showed_still,
+                nesting,
                 lobe_fallback,
                 self.stats.contour_fallbacks - fallbacks,
                 rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
@@ -1647,7 +1637,7 @@ impl Renderer {
         let failures = crate::paint::DecodeMark::now();
         let work_fallbacks = band_work_fallbacks();
         let band_fallbacks = rasterize_band_fallbacks();
-        let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
+        let pattern_images_left_out = crate::pattern::images_left_out();
         let marks = [f.editor_marks, f.blended_editor_marks].map(|mark| mark.map(|m| (m, m.get())));
         let mut lobe_fallback = false;
         let cell = r.cell(space.line);
@@ -1706,7 +1696,7 @@ impl Renderer {
             failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
-            crate::pattern::restore_tile_counts(tile_counts.0, tile_counts.1);
+            crate::pattern::restore_images_left_out(pattern_images_left_out);
             for (mark, before) in marks.into_iter().flatten() {
                 mark.set(before);
             }

@@ -2018,9 +2018,9 @@ fn pdf_export_writes_pattern_fills_as_tiling_patterns() {
     assert!(leaves.iter().any(|p| matches!(p, Paint::Pattern { pattern, .. } if *pattern == back.patterns[0].name)), "{leaves:?}");
 }
 
-/// A pattern fill nested more than four patterns deep is written as its tiles, and the export says so.
+/// A pattern fill nested more than four patterns deep is written as one color, and each export says so.
 #[test]
-fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
+fn exports_warn_of_patterns_nested_too_deep() {
     use std::sync::Arc;
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document};
@@ -2032,15 +2032,19 @@ fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
     for i in 1..=4 {
         d.patterns.push(PatternDef::new(&format!("P{i}"), vec![Arc::new(square(pattern_paint(&format!("P{}", i - 1))))]));
     }
-    // P3 nests four tiling patterns (P3 to P0); P4 one more, which is written as its tiles.
-    for (top, tiles) in [("P3", false), ("P4", true)] {
+    // P3 nests four patterns (P3 to P0); P4 one more, whose tiles are not written.
+    for (top, too_deep) in [("P3", false), ("P4", true)] {
         let mut d = d.clone();
         let mut n = square(pattern_paint(top));
         n.id = d.alloc_id();
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
-        let rep = vectorcraft_pdf::export_with_report(&d, &Default::default()).unwrap();
-        assert_eq!(rep.warnings.iter().any(|w| w.contains("are written as their tiles")), tiles, "{top}: {:?}", rep.warnings);
+        let pdf = vectorcraft_pdf::export_with_report(&d, &Default::default()).unwrap().warnings;
+        let svg = vectorcraft_svg::export_with_report(&d, &Default::default()).1;
+        for (format, warnings) in [("PDF", pdf), ("SVG", svg)] {
+            let warned = warnings.iter().any(|w| w == "patterns nested more than 4 deep are written as one color");
+            assert_eq!(warned, too_deep, "{format}, {top}: {warnings:?}");
+        }
     }
 }
 

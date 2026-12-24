@@ -388,10 +388,10 @@ impl<'a> PatternPaint<'a> {
         if def.art.is_empty() {
             return false;
         }
-        // The canvas uses a placeholder beyond its tile renderer's nesting limit. SVG
-        // omits paint beyond its own limit. Both also bound cyclic pattern references.
-        if depth >= if self.canvas { 3 } else { 5 } {
-            return self.canvas;
+        // The canvas and SVG draw one color for tiles nested deeper. The limit also bounds cyclic
+        // pattern references.
+        if depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH as usize {
+            return def.stand_in_draws();
         }
         let key = (def.name.as_str(), depth);
         if let Some(&draws) = self.tiles.get(&key) {

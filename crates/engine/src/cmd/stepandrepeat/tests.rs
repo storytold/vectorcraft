@@ -2808,6 +2808,30 @@ fn cut_bridges_skip_pattern_tiles_that_round_to_zero_opacity() {
     }
 }
 
+/// A pattern nested too deep for its tiles draws one color of its art, or nothing where its art
+/// paints nothing.
+#[test]
+fn cut_bridges_skip_an_unpainted_pattern_nested_too_deep() {
+    let lower = Paint::solid(Color::gray(0.6));
+    let (mut s, cut) = setup();
+    let cut = NodeId(cut);
+    s.edit("Fill with five patterns inside one another", |doc, _| {
+        let fill = |paint: Paint| vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))];
+        let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+        for level in 1..=5 {
+            let mut tile = doc.node(cut).unwrap().clone();
+            tile.appearance.items = if level < 5 { fill(pattern(level + 1)) } else { vec![] };
+            let tile = doc.reid(&tile);
+            doc.patterns.push(vectorcraft_doc::PatternDef::new(&level.to_string(), vec![Arc::new(tile)]));
+        }
+        doc.node_mut(cut).unwrap().appearance.items = [fill(lower.clone()), fill(pattern(1))].concat();
+        Ok(())
+    })
+    .unwrap();
+    s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25}})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(cut).unwrap().appearance.stroke_paint(), lower);
+}
+
 #[test]
 fn cut_bridges_skip_pattern_tiles_with_strokes_that_round_to_zero_width() {
     use std::sync::Arc;

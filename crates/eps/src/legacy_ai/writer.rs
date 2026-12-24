@@ -119,6 +119,8 @@ pub(super) struct Writer<'a> {
     locked: bool,
     /// Symbols and live objects being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another ([`Self::tiles`]).
+    pattern_depth: u32,
     /// What to do with hidden objects.
     hidden: HiddenObjects,
     /// Type as outlines.
@@ -176,6 +178,7 @@ impl<'a> Writer<'a> {
             setting_notes: vec![],
             locked: false,
             nest: 0,
+            pattern_depth: 0,
             hidden: o.hidden,
             outline_text: o.outline_text,
             hidden_art: vec![],
@@ -679,14 +682,15 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let offsets = def.offsets_placed(*xf, area);
-        if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+        let nested = def.nests_too_deep(*xf, self.pattern_depth);
+        let offsets = if nested { vec![] } else { def.offsets_placed(*xf, area) };
+        if nested || (offsets.is_empty() && def.exceeds_tile_limit(*xf, area)) {
             let brushes = vectorcraft_brush::BrushLookup::default();
             let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
             let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
-                self.warn(PATTERN_TILES);
+                self.warn(if nested { vectorcraft_doc::pattern::NESTED_WARNING } else { PATTERN_TILES });
                 if opacity < 1.0 || blend != BlendMode::Normal {
                     self.warn(TRANSPARENCY);
                 }
@@ -717,12 +721,14 @@ impl<'a> Writer<'a> {
     /// dashes, brush art and symbols take the pattern's scale with it.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], locked: bool) {
         let to_art = self.to_art;
+        self.pattern_depth += 1;
         for &o in offsets {
             self.to_art = to_art * paint_xf * def.instance_xf(o);
             for n in &def.art {
                 self.node(n, locked);
             }
         }
+        self.pattern_depth -= 1;
         self.to_art = to_art;
     }
 

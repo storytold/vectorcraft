@@ -95,17 +95,14 @@ enum Coverage {
 }
 
 fn paint_can_draw(doc: &Document, paint: &Paint, pattern_depth: u32) -> bool {
-    const MAX_PATTERN_DEPTH: u32 = 3;
     match paint {
         Paint::None => false,
         Paint::Solid { .. } => true,
         Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_none_or(|tile| {
-            pattern_depth < MAX_PATTERN_DEPTH
-                && tile
-                    .art
-                    .iter()
-                    .filter(|node| node.visible)
-                    .any(|node| brush_art_can_draw(doc, node, BrushPlacement::Stamped, 0, pattern_depth + 1))
+            if pattern_depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+                return tile.stand_in_draws();
+            }
+            tile.art.iter().filter(|node| node.visible).any(|node| brush_art_can_draw(doc, node, BrushPlacement::Stamped, 0, pattern_depth + 1))
         }),
         Paint::Gradient(g) => {
             if g.gradient.kind == GradientKind::Freeform {

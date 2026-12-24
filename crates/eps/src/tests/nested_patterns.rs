@@ -102,6 +102,83 @@ fn editing_data_draws_a_pattern_in_a_tile_where_the_canvas_does() {
     }
 }
 
+/// A 40 × 40 document whose square is filled with the first of `levels` patterns, whose tiles make
+/// bricks when `bricks`. Each is painted with the next, and the last is red from x = 0 to 4 in every
+/// 10.
+fn nested(levels: u32, bricks: bool) -> Document {
+    let mut d = Document::new(40.0, 40.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for level in 1..=levels {
+        let name = format!("Level {level}");
+        if level == levels {
+            let red = filled(Rect::new(0.0, 0.0, 4.0, 10.0), Paint::solid(Color::rgb8(255, 0, 0)));
+            define(&mut d, &name, Rect::new(0.0, 0.0, 10.0, 10.0), red);
+        } else {
+            define(&mut d, &name, page, filled(page, pattern_paint(&format!("Level {}", level + 1))));
+        }
+    }
+    if bricks {
+        d.pattern_mut("Level 1").unwrap().tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    }
+    let layer = d.layers[0].id;
+    let square = path(&mut d, shapes::rectangle(page), pattern_paint("Level 1"), Paint::None, 0.0);
+    d.insert(Some(layer), usize::MAX, square).unwrap();
+    d
+}
+
+/// The fifth pattern is written in the color of its art, as the canvas draws it, and the export says
+/// so. In editing data the first pattern is a definition, or its tiles where they make bricks.
+#[test]
+fn a_pattern_nested_too_deep_is_written_in_the_color_the_canvas_draws() {
+    for bricks in [false, true] {
+        for (levels, between) in [(4, false), (5, true)] {
+            let d = nested(levels, bricks);
+            let eps = export(&d, &opts(&d), None, None).unwrap();
+            let options = AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+            let (data, _) = ai_private_data(&d, &options).unwrap();
+            let editing = export_ai_editing(&d, &options).unwrap();
+            let legacy = export_legacy_ai(&d, &LegacyAiOptions { title: "Sample".into(), created: Some(0), ..Default::default() }).unwrap();
+            for (name, back) in [
+                ("canvas", d.clone()),
+                ("EPS", crate::import(&eps.bytes).unwrap().document),
+                ("editing data", ai_alone(&data.data).unwrap().0),
+                ("legacy file", crate::import(&legacy.bytes).unwrap().document),
+            ] {
+                let image = render_artboard(&back);
+                let row = [2, 7, 12, 17].map(|x| image.over_white(x, 25)[1] < 128);
+                assert_eq!(row, [true, between, true, between], "{levels} levels in the {name}, bricks: {bricks}");
+            }
+            for (name, warnings) in [("EPS", &eps.warnings), ("editing data", &editing.warnings), ("legacy file", &legacy.warnings)] {
+                let warned = warnings.iter().any(|w| w.starts_with("patterns nested more than 4 deep"));
+                assert_eq!(warned, levels == 5, "{levels} levels in the {name}, bricks: {bricks}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// The definition of a pattern that nests four deep draws it on the page, and not in the tiles of
+/// another pattern, where the canvas draws the deepest one in one color. The outer pattern's tiles
+/// are written, since they make bricks.
+#[test]
+fn a_definition_in_editing_data_does_not_serve_where_its_patterns_nest_too_deep() {
+    let mut d = nested(4, false);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    define(&mut d, "Outer", page, filled(page, pattern_paint("Level 1")));
+    d.pattern_mut("Outer").unwrap().tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    let right = path(&mut d, shapes::rectangle(Rect::new(20.0, 0.0, 40.0, 40.0)), pattern_paint("Outer"), Paint::None, 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, right).unwrap();
+    let options = AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+    let (data, _) = ai_private_data(&d, &options).unwrap();
+    let back = ai_alone(&data.data).unwrap().0;
+    assert!(back.pattern("Level 1").is_some(), "{:?}", back.patterns);
+    for (name, doc) in [("canvas", &d), ("editing data", &back)] {
+        let image = render_artboard(doc);
+        let row = [2, 7, 22, 27].map(|x| image.over_white(x, 25)[1] < 128);
+        assert_eq!(row, [true, false, true, true], "{name}");
+    }
+}
+
 /// The format has no brushes: a brushed stroke is written without its brush's art.
 #[test]
 fn a_legacy_file_draws_a_pattern_in_a_tile_where_the_canvas_does() {
