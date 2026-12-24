@@ -6498,6 +6498,19 @@ fn legacy_type_with_an_unread_pattern_in_a_mask_or_a_symbol() {
     let e = read(stream(&layer(&owner(&unread))).as_bytes()).unwrap_err();
     assert!(e.contains("pattern fills"), "{e}");
     assert!(masked(&read_paint).unread.is_empty());
+    // An `Xw` inside the text object hides or shows the art after it, not the type, whether its
+    // characters or its frame have the pattern.
+    let framed =
+        format!("1 To\n1 0 0 1 0 10 0 Tp\n{ABSENT} p\n{}f\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(A) Tx\nTO\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    for (what, text) in [("characters", &unread), ("frame", &framed)] {
+        let ends = |xw: &str| text.replace("TO\n", &format!("{xw} Xw\nTO\n"));
+        let shown = masked(&format!("{}{}0 Xw\n", dot(), ends("1")));
+        assert_eq!(shown.unread.len(), 1, "{what}: type that shows makes the mask incomplete");
+        assert_unread(&shown, "pattern fills");
+        let hidden = masked(&format!("{}1 Xw\n{}", dot(), ends("0")));
+        assert!(hidden.unread.is_empty(), "{what}: hidden type doesn't make the mask incomplete: {:?}", hidden.unread);
+        assert!(hidden.hidden_unread.contains("pattern fills"), "{what}: {:?}", hidden.hidden_unread);
+    }
     let instanced = |art: &str| {
         let defs = symbols(&symbol("Typed", &(dot() + art), 5));
         let body = layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));

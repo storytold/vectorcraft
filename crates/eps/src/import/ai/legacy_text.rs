@@ -987,16 +987,15 @@ impl Reader<'_> {
     /// A text object just added has a fill or stroke whose pattern isn't read, on its frame or path
     /// or on its characters: `warning` says how it opens where it shows. The type is kept rather than
     /// replaced by page art, which would match only its frame or path and drop the characters.
-    /// `on_hidden_line`: it is on `%_` lines; `hidden_object`: its own state hides it.
+    /// `on_hidden_line`: it is on `%_` lines; `hidden_object`: its own state hides it, whatever an
+    /// `Xw` inside the text object set for the art after it.
     fn unread_type_paint(&mut self, on_hidden_line: bool, hidden_object: bool, warning: &str) {
         // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
         if self.pattern.is_some() {
             self.unsupported.insert("pattern fills".into());
         } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.shown() {
             self.hidden_unread.insert("pattern fills".into());
-        } else if self.in_mask() {
-            self.unreadable("pattern fills", false);
-        } else {
+        } else if !self.defer_to_mask("pattern fills") {
             // A symbol's art without a pattern it has in the file is not a complete definition.
             self.left_out_of_symbol();
             self.warn(warning);
