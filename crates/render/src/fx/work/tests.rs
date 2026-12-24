@@ -77,31 +77,59 @@ fn a_reused_pixel_raster_charges_its_symbols_again() {
     assert!(warm.pixels == cold.pixels);
 }
 
+fn feather() -> (&'static str, Value) {
+    ("stylize.feather", json!({"radius": 1}))
+}
+
+/// A document with a line whose stroke scatters instances of "Square" and has `effects`.
+fn scattered(effects: Vec<(&str, Value)>) -> Document {
+    let mut d = doc();
+    let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let mut lib = vectorcraft_brush::library(&d);
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    lib.push(vectorcraft_brush::Brush { name: "Squares".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("Squares".into());
+    st.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    let n = Node::path(d.alloc_id(), shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), ap);
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    d
+}
+
+/// The symbols that a first drawing of `d` charges.
+fn charged(d: &Document) -> u64 {
+    let mut r = Renderer::new();
+    draw(&mut r, d, 1000, &plain());
+    r.symbol_nodes - (MAX_SYMBOL_NODES - 1000)
+}
+
 /// Feather on a stroke that scatters symbols draws them a second time to measure what they cover.
-/// It charges them once, as a blur of the same stroke does.
+/// It charges them once, as a blur of the same stroke does, also when a shadow has drawn the
+/// Rasterize image of the stroke before it.
 #[test]
 fn feather_on_scattered_symbols_charges_them_once() {
-    let feather = ("stylize.feather", json!({"radius": 1}));
-    let [blurred, feathered] = [blur(), feather].map(|(id, params)| {
-        let mut d = doc();
-        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
-        let mut lib = vectorcraft_brush::library(&d);
-        let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
-        lib.push(vectorcraft_brush::Brush { name: "Squares".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
-        vectorcraft_brush::store(&mut d, &lib);
-        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-        let st = ap.stroke_mut().unwrap();
-        st.brush = Some("Squares".into());
-        st.effects.push(Effect { id: id.into(), params, visible: true });
-        let n = Node::path(d.alloc_id(), shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), ap);
-        let layer = Some(d.layers[0].id);
-        d.insert(layer, 0, n).unwrap();
-        let mut r = Renderer::new();
-        draw(&mut r, &d, 1000, &plain());
-        r.symbol_nodes - (MAX_SYMBOL_NODES - 1000)
-    });
+    let blurred = charged(&scattered(vec![blur()]));
     assert!(blurred > 0, "the brush draws symbols");
-    assert_eq!(feathered, blurred);
+    assert_eq!(charged(&scattered(vec![feather()])), blurred);
+    let after_shadow = |last| charged(&scattered(vec![rasterize(), shadow(), last]));
+    assert_eq!(after_shadow(feather()), after_shadow(blur()), "after Rasterize and Drop Shadow");
+}
+
+/// Inner Glow draws the full-opacity image that Feather made. When the feathered raster is reused,
+/// it makes that image again with the room Feather had.
+#[test]
+fn an_inner_glow_over_a_reused_feather_shows_the_same_symbols() {
+    let glow = ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#ff0000", "source": "edge"}));
+    let d = scattered(vec![rasterize(), shadow(), feather(), glow]);
+    let room = charged(&d);
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, room, &plain());
+    let warm = draw(&mut r, &d, room, &plain());
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "the second frame charges the symbols once");
+    assert!(warm.pixels == cold.pixels, "the glow of the second frame follows every symbol");
 }
 
 /// A drop shadow reused from its cache charges the symbols of its silhouette again.

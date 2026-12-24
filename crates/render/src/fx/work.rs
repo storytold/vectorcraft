@@ -256,12 +256,13 @@ impl Renderer {
         self.repeat_work(&charge.work);
         let mut charges = content.kept_charges();
         self.replay_band_pixels(&charge.bands_in(&charges));
-        // The images it charged start as far into this frame's draw as they did into that one.
+        // The images it charged start as far into this frame's draw as they did into that one, or as
+        // far before the raster ([`Self::charge_with_last_draw`]).
         for (slot, image) in charges.iter_mut().zip(&charge.after) {
             if slot.is_none()
                 && let Some(image) = image
             {
-                *slot = Some(ImageCharge { start: now.plus(image.start.since(charge.work.start)), ..*image });
+                *slot = Some(ImageCharge { start: now.plus(image.start).since(charge.work.start), ..*image });
             }
         }
         content.set_kept_charges(&charges);
@@ -314,8 +315,9 @@ impl Renderer {
     }
 
     /// Draw `content` in `opts` again with `draw`, from the totals its image was charged at when it
-    /// keeps one, else from those in `before`. The two draws are charged as one, at the larger
-    /// symbol totals and with the band pixels of the first.
+    /// keeps one, or when the last draw reused that of a split ([`Content::split`]), else from those in
+    /// `before`. The two draws are charged as one, at the larger symbol totals and with the band
+    /// pixels of the first.
     pub(super) fn charge_with_last_draw<T>(
         &mut self,
         content: &Content,
@@ -323,9 +325,13 @@ impl Renderer {
         before: &DrawWork,
         draw: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let last = self.draw_work();
+        let (last, drawn) = (self.draw_work(), self.work_counts());
         self.set_draw_work(before);
-        if let Some(charge) = content.kept.and_then(|k| k.charge(KeptMode::of(opts)).get()) {
+        let mode = KeptMode::of(opts);
+        // The last draw charged nothing when a shadow had charged the image of a split already. When
+        // it did charge, it made that image or one in other colors, from the totals in `before`.
+        let split = content.split.filter(|_| drawn == self.work_counts());
+        if let Some(charge) = [content.kept, split].into_iter().flatten().find_map(|k| k.charge(mode).get()) {
             self.set_work_counts(charge.start);
         }
         let out = draw(self);
