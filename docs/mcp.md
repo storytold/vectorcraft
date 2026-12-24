@@ -20526,7 +20526,8 @@ type: the Selection tool sends `object.transform {matrix, typeAreas: true}`, whi
 type object it transforms (other objects, type inside groups and point type transform as usual) and reflows the
 text at its size, through its thread too. The document's coordinate limit applies to the frame as it is on the page,
 also when the type is scaled. A frame of type scaled down so far that its points lie more than 1,000,000,000 points
-out in the type's own space is refused too, because no text is laid out there. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
+out in the type's own space is refused too, because no text is laid out there. A transform that would take a frame past
+either limit is an error and changes nothing. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
 frames in one step, and

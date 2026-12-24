@@ -375,10 +375,15 @@ impl Writer<'_> {
             // before the first glyph that ends past the bracket, and starts at the start bracket
             // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
             // middles and aligns the whole text. A paragraph break takes no room in the layout, and the
-            // `<textPath>` writes it as a space.
+            // `<textPath>` writes it as a space. A reader draws no glyph past the end of the path, so
+            // type that runs on over a closed path's start point is outlined too.
             let whole = |(from, to): (f64, f64)| to - from >= 1.0 - 1e-9;
             let breaks = t.runs.iter().any(|r| r.text.contains('\n'));
-            let once_round = !lay.overflow && !breaks && path.is_closed() && t.kind.path_span().is_some_and(whole);
+            let crosses_start = || {
+                let len = craft_geom::ArcPath::new(path).len();
+                lay.path_start.zip(lay.path_fill).is_some_and(|(from, (width, _))| from <= len && from + width > len + 1e-6)
+            };
+            let once_round = !lay.overflow && !breaks && path.is_closed() && t.kind.path_span().is_some_and(whole) && !crosses_start();
             if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
                 return self.text_outlines(n, t, lay);

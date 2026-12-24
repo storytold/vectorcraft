@@ -621,6 +621,34 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     assert!(!broken.contains("<textPath") && broken.contains("<path"), "{broken}");
 }
 
+/// Type with an end bracket once round a closed path that runs on over the path's start point is
+/// outlined, since a reader draws no `<textPath>` glyph past the end of the path. Type that is all
+/// before the start point, or all past it, keeps its `<textPath>`.
+#[test]
+fn text_over_the_start_point_of_a_closed_path_with_an_end_bracket_is_outlined() {
+    use vectorcraft_doc::Justify;
+    // The path is 640 pt long and the word is less than 100 pt.
+    for (justify, at, crosses) in [
+        (Justify::Left, 0.99, true),
+        (Justify::Left, 1.0, true),
+        (Justify::Left, 0.75, false),
+        (Justify::Center, 0.5, true),
+        (Justify::Center, 0.25, false),
+        (Justify::Center, 0.75, false),
+        (Justify::Right, 0.01, true),
+        (Justify::Right, 0.25, false),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 14.0, ..CharStyle::default() });
+        t.para.justify = justify;
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: at, end: Some(at) };
+        let id = d.alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        assert_eq!(svg.contains("<textPath"), !crosses, "{justify:?} {at}: {svg}");
+        assert!(svg.contains("<path"), "{justify:?} {at}: {svg}");
+    }
+}
+
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
 /// `<textPath>` by its glyphs' middles, and align the whole text.
 #[test]
