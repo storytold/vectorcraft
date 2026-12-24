@@ -103,8 +103,7 @@ impl CopyChecks {
         let heads = arrowheads(object, appearance);
         let times = copies(appearance).saturating_add(1).saturating_mul(heads.saturating_add(1));
         let parts = painted_parts(object, appearance).saturating_mul(times);
-        let (Some(objects), Some(heads), Some(parts)) =
-            (self.objects.checked_sub(1), self.heads.checked_sub(heads), self.parts.checked_sub(parts))
+        let (Some(objects), Some(heads), Some(parts)) = (self.objects.checked_sub(1), self.heads.checked_sub(heads), self.parts.checked_sub(parts))
         else {
             return false;
         };
@@ -1252,14 +1251,7 @@ fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect
 /// arrowhead is compared too ([`heads_alike`]), so that a copy without one of them is seen. An object
 /// that paints nothing draws as a look that paints nothing. The differences of an object with a
 /// variable-width stroke (`varied`) in all its copies are weighed against that stroke of the original.
-pub(super) fn copied_alike(
-    live: &Node,
-    drawn: &Node,
-    varied: Option<&VariedStroke>,
-    copies: usize,
-    layer: NodeId,
-    shared: &Shared<'_>,
-) -> bool {
+pub(super) fn copied_alike(live: &Node, drawn: &Node, varied: Option<&VariedStroke>, copies: usize, layer: NodeId, shared: &Shared<'_>) -> bool {
     let transform = |e: &Effect| e.visible && e.id == "distort.transform";
     let mut original = live.clone();
     original.appearance.effects.retain(|e| !transform(e));
@@ -1727,7 +1719,8 @@ mod tests {
             transform_step(&Appearance { effects, ..Appearance::default() })
         };
         for on in [false, true] {
-            let params = |objects: bool| serde_json::json!({"moveH": 3.0, "moveV": 4.0, "copies": 2, "objects": objects, "patterns": on, "strokes": on});
+            let params =
+                |objects: bool| serde_json::json!({"moveH": 3.0, "moveV": 4.0, "copies": 2, "objects": objects, "patterns": on, "strokes": on});
             assert_eq!(step(params(true)), Some(Vec2::new(3.0, 4.0)), "{on}");
             assert_eq!(step(params(false)), Some(Vec2::ZERO), "{on}");
         }

@@ -11579,24 +11579,6 @@ fn centered_widths_too_thin_to_compare_keep_the_look() {
     }
 }
 
-/// Strokes with one centered width array take the checks of the strokes with aligned dashes
-/// ([`crate::import::ai::MAX_DASH_CHECKS`] in all): past them, a path that would draw as its look
-/// keeps the look.
-#[test]
-fn centered_widths_share_the_checks_of_aligned_dashes() {
-    let n = crate::import::ai::MAX_DASH_CHECKS;
-    let styles = aligned_dash_style().replace("%AI9_EndArtStyles\n", "") + &tapered_style(8.0, &TAPER, None).replace("%AI9_BeginArtStyles\n", "");
-    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
-    let dashed = format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
-    let art = dashed + &tapered_object(&tapered_look(8.0, &TAPER)).repeat(n);
-    crate::import::ai::DASH_CHECKS_MADE.set(0);
-    let (d, notes) = crate::ai_alone(&private(&native(&(styles + &layer("Art", true, &art))))).unwrap();
-    assert_eq!((dashed_paths(&d).len(), tapered_paths(&d).len()), (1, n - 1), "{notes:?}");
-    assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64);
-    let looks = d.layers[0].children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Group { .. })).count();
-    assert_eq!(looks, 1);
-}
-
 /// A path with one centered width array and a Transform with a copy comes in as itself where both the
 /// widths and the copy draw as its look, and takes a check of each kind: past the checks of strokes,
 /// it keeps the look.
@@ -11608,7 +11590,9 @@ fn centered_widths_with_copies_are_checked_as_both() {
         "{chain}/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n15 /Real (moveH_Pts) ,\n\
          15 /Real (moveV_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
     );
-    let style = tapered_style(8.0, &TAPER, None).replacen(chain, &effect, 1);
+    let plain = tapered_style(8.0, &TAPER, None);
+    let style = plain.replacen(chain, &effect, 1);
+    assert_ne!(style, plain, "the Transform is in the style");
     let drawn = |points: &[(f64, f64)], copies: u32| -> String {
         let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, points), 8.0, 0.01);
         let places = (0..=copies).rev().map(|n| kurbo::Affine::translate((15.0 * f64::from(n), -15.0 * f64::from(n))) * outline.clone());
@@ -11628,6 +11612,24 @@ fn centered_widths_with_copies_are_checked_as_both() {
     let most = crate::import::ai::MAX_DASH_CHECKS;
     let (paths, checks, notes) = open(&drawn(&TAPER, 1), most + 1);
     assert_eq!((paths, checks), (most, most as u64), "{notes:?}");
+}
+
+/// Strokes with one centered width array take the checks of the strokes with aligned dashes
+/// ([`crate::import::ai::MAX_DASH_CHECKS`] in all): past them, a path that would draw as its look
+/// keeps the look.
+#[test]
+fn centered_widths_share_the_checks_of_aligned_dashes() {
+    let n = crate::import::ai::MAX_DASH_CHECKS;
+    let styles = aligned_dash_style().replace("%AI9_EndArtStyles\n", "") + &tapered_style(8.0, &TAPER, None).replace("%AI9_BeginArtStyles\n", "");
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let dashed = format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
+    let art = dashed + &tapered_object(&tapered_look(8.0, &TAPER)).repeat(n);
+    crate::import::ai::DASH_CHECKS_MADE.set(0);
+    let (d, notes) = crate::ai_alone(&private(&native(&(styles + &layer("Art", true, &art))))).unwrap();
+    assert_eq!((dashed_paths(&d).len(), tapered_paths(&d).len()), (1, n - 1), "{notes:?}");
+    assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64);
+    let looks = d.layers[0].children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Group { .. })).count();
+    assert_eq!(looks, 1);
 }
 
 /// Type under a style with dashes aligned to corners keeps its drawn look, as before, and takes no
