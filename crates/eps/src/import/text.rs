@@ -716,7 +716,7 @@ impl Interp<'_> {
         // Finding the font is counted as laying out type in it is (`set_text_in`), and the encoding
         // and this dictionary against the memory.
         self.spend(300)?;
-        self.alloc(256 * std::mem::size_of::<Obj>() + 1024)?;
+        self.alloc(256 * std::mem::size_of::<Obj>() + 1024 + 4 * text.len())?;
         font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
     }
