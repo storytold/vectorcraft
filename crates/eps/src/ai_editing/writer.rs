@@ -13,6 +13,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
 
+use super::program::{PAYLOAD, Payloads};
 use crate::ai_ops::{self, unit};
 use crate::ps;
 
@@ -45,7 +46,6 @@ pub(super) use texts::wraps_held;
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
 pub(crate) use images::OPAQUE_INK_KEY;
-pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
     COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, LINKS_EMBEDDED_14, SAMPLE_LIMITS,
@@ -280,7 +280,7 @@ pub(super) struct Writer<'a> {
     canvas_origin: (f64, f64),
     /// The binary parts of the program (images' samples, placed files' previews), each in the
     /// text as a mark ([`PAYLOAD`], its index, [`PAYLOAD`]).
-    pub(super) payloads: Vec<Vec<u8>>,
+    pub(super) payloads: Payloads,
     /// How many parts of the data written on `%_` lines (opacity masks' art, patterns' tiles) the
     /// art being written is in.
     hidden: u32,
@@ -401,9 +401,8 @@ pub(super) struct Writer<'a> {
     /// The pixels read last that were written colorized, what colorized them, and the pixels
     /// written ([`Self::colorized`]).
     last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
-    /// The images written whole so far, by the address of their data (which each entry keeps), each
-    /// with the index of its samples in [`Self::payloads`].
-    whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
+    /// The images written whole so far, by the address of their data.
+    whole_images: HashMap<usize, images::Whole>,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
     shown: Vec<craft_geom::BezPath>,
@@ -459,7 +458,7 @@ impl<'a> Writer<'a> {
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
-            payloads: vec![],
+            payloads: Payloads::default(),
             hidden: 0,
             mask_level: None,
             contents_level: None,
@@ -641,13 +640,12 @@ impl<'a> Writer<'a> {
         }
         let mut emptied = HashSet::new();
         for index in lines.split(PAYLOAD).skip(1).step_by(2) {
-            if let Some((i, p)) = index.parse::<usize>().ok().and_then(|i| Some((i, self.payloads.get_mut(i)?))) {
-                *p = Vec::new();
+            if let Some(i) = index.parse::<usize>().ok().filter(|i| self.payloads.empty(*i)) {
                 emptied.insert(i);
             }
         }
         if !emptied.is_empty() {
-            self.whole_images.retain(|_, (_, i)| !emptied.contains(i));
+            self.whole_images.retain(|_, w| !emptied.contains(&w.payload));
         }
     }
 

@@ -298,8 +298,22 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(s.doc().unwrap().doc.opened_artboard, Some(7), "{r}");
-    // A restored file reads the editing copy only for its active artboard. A copy
-    // that fits the layer allowance alone must not get that allowance for this lookup.
+    // The embedded document's description says the artboard: the editing copy isn't unpacked.
+    let decodes = |bytes: &[u8]| {
+        let before = vectorcraft_eps::ai_decodes();
+        let loaded = load_with("again.ai", bytes, &LoadOptions::default()).unwrap();
+        assert!(loaded.restored);
+        (vectorcraft_eps::ai_decodes() - before, loaded.doc.opened_artboard)
+    };
+    assert_eq!(decodes(&bytes), (0, Some(7)));
+    // A file from before it did is restored on the artboard its editing copy names.
+    let said = b"; active artboard 1";
+    let at = bytes.windows(said.len()).position(|w| w == said).unwrap();
+    let mut bytes = bytes;
+    bytes[at..at + said.len()].fill(b' ');
+    assert_eq!(decodes(&bytes), (1, Some(7)));
+    // That one is unpacked only for its active artboard. A copy that fits the layer allowance alone
+    // must not get that allowance for this lookup.
     let pdf = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
     let size = vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().unwrap().len() as u64;
     vectorcraft_eps::with_ai_decode_limits(size - 1, size, || {
@@ -321,6 +335,46 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(s.doc().unwrap().doc.opened_artboard, None, "{r}");
+}
+
+/// A PDF that carries both its VectorCraft document and an editing copy for other apps (its art
+/// reaches past the page) is opened, inspected and placed without unpacking the copy, and opens on
+/// the artboard that was active. An older file, whose description doesn't say which one was, opens on
+/// it too, and has the copy unpacked only where there are artboards to choose from.
+#[test]
+fn a_pdf_with_its_document_is_read_without_its_editing_copy() {
+    for (artboards, active) in [(1, 0), (3, 0), (3, 2)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 60, "height": 40, "artboards": artboards})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": -500, "y": 10, "width": 600, "height": 20})).unwrap();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.opened_artboard = (active > 0).then(|| doc.artboards[active].id);
+        let opened = doc.opened_artboard;
+        s.add_document(doc, None);
+        let v = s.execute("document.exportPdf", &json!({})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        assert!(vectorcraft_pdf::illustrator_data(&bytes, None).is_some(), "the file has an editing copy");
+        assert_eq!(vectorcraft_pdf::editing(&bytes).unwrap().active_artboard, Some(active));
+        let before = vectorcraft_eps::ai_decodes();
+        let r = open(&mut s, "art.pdf", &bytes, json!({})).unwrap();
+        assert_eq!(r["restored"], json!(true), "{r}");
+        assert_eq!(s.doc().unwrap().doc.opened_artboard, opened, "{artboards} artboards, {active} active");
+        let data = vectorcraft_format::base64_encode(&bytes);
+        s.execute("document.pdfInfo", &json!({"name": "art.pdf", "dataBase64": data, "thumbnail": 1})).unwrap();
+        s.execute("file.place", &json!({"name": "art.pdf", "dataBase64": data, "link": false})).unwrap();
+        assert_eq!(vectorcraft_eps::ai_decodes() - before, 0, "{artboards} artboards, {active} active");
+
+        let said = format!("; active artboard {active}");
+        let at = bytes.windows(said.len()).position(|w| w == said.as_bytes()).unwrap();
+        let mut older = bytes.clone();
+        older[at..at + said.len()].fill(b' ');
+        assert_eq!(vectorcraft_pdf::editing(&older).unwrap().active_artboard, None);
+        let before = vectorcraft_eps::ai_decodes();
+        let loaded = load_with("older.pdf", &older, &LoadOptions::default()).unwrap();
+        assert!(loaded.restored);
+        assert_eq!(loaded.doc.opened_artboard, opened, "{artboards} artboards, {active} active, no note");
+        assert_eq!(vectorcraft_eps::ai_decodes() - before, usize::from(artboards > 1), "{artboards} artboards, no note");
+    }
 }
 
 /// A `.ai` save names the view's active artboard in its editing copy, else the one the document
