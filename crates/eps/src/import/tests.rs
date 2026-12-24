@@ -658,9 +658,11 @@ fn images_and_image_masks() {
         .unwrap()
         .to_rgba8();
     assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(1, 0).0), ([255, 255, 255, 255], [0, 0, 0, 255]));
-    // An image mask paints the current colour where its bits say.
+    // An image mask paints the current colour where its bits say: black there and white elsewhere
+    // in a grayscale image that the colour colorizes.
     let r = read("1 0 0 setrgbcolor 8 1 true [8 0 0 1 0 0] <f0> imagemask");
     let NodeKind::Image(im) = &objects(&r.document)[0].kind else { panic!() };
+    assert_eq!(objects(&r.document)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
     let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes)
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -679,7 +681,7 @@ fn images_and_image_masks() {
         })
         .unwrap()
         .to_rgba8();
-    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([255, 0, 0, 255], [255, 0, 0, 0]));
+    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([0, 0, 0, 255], [255, 255, 255, 255]));
 }
 
 #[test]
@@ -947,10 +949,10 @@ fn device_settings_are_accepted_and_change_nothing() {
 }
 
 /// Check that `body` draws one square, blue: it sets blue when what it checks holds, else red.
-/// `warnings` without the note naming fonts that aren't available: which those are depends on the
+/// `warnings` without the notes naming fonts that aren't available: which those are depends on the
 /// fonts installed where the tests run, not on the program.
 pub(super) fn program_warnings(warnings: &[String]) -> Vec<&String> {
-    warnings.iter().filter(|w| !w.starts_with(super::MISSING_FONTS_NOTE) && !w.starts_with(super::CARRIED_FONTS_NOTE)).collect()
+    warnings.iter().filter(|w| !vectorcraft_text::UnavailableFonts::is_note(w)).collect()
 }
 
 fn blue(body: &str) {
@@ -1242,6 +1244,27 @@ fn flushfile_skips_the_data_of_a_filter() {
     blue("currentfile 0 (%%EndPacket) /SubFileDecode filter flushfile\n<?xml version=\"1.0\"?><x a=\"(\"/>\n%%EndPacket\n0 0 1 setrgbcolor");
 }
 
+/// The end of ASCII85 data, `~>`, may have white space between its two characters, as when a writer
+/// breaks its line there: the program goes on right after it, not after the next `~>` in the file
+/// (#13948). Anything else between them is damage, not an end.
+#[test]
+fn ascii85_data_ends_at_an_end_split_by_white_space() {
+    for gap in ["", "\n", "\r", "\r\n", " \t\x0c\n\n "] {
+        // Read for its bytes, then the art after it, up to a second block with its end on one line.
+        check(&format!(
+            "/f currentfile /ASCII85Decode filter def f 9 string readstring\n!!*-'~{gap}>\n\
+             not exch <00010203> eq and /ok exch def\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~>\nok"
+        ));
+        // Skipped, in a file being run.
+        check(&format!(
+            "/ok false def currentfile 0 (endstream) /SubFileDecode filter cvx exec\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~{gap}>\n/ok true def\nendstream\nok"
+        ));
+    }
+    check("{ (!!*-'~\nx>) /ASCII85Decode filter 9 string readstring } stopped");
+}
+
 /// Executable files are untrusted programs too: running one inside itself stops at the nesting
 /// limit, and the program's own file runs once. Type laid out in a loop (`cshow` on a long
 /// string, `stringwidth` in `loop`) counts against the operation budget like the loop itself.
@@ -1469,7 +1492,7 @@ fn shading_functions_in_shared_arrays_stop_at_the_limits() {
 fn fonts_only_measured_or_outlined_are_not_named_as_missing() {
     let r = read("/Nowhere-Bold 12 selectfont (Hi) stringwidth pop pop newpath 10 10 moveto (Hi) true charpath fill 10 10 80 80 rectfill");
     assert!(!objects(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Text(_))));
-    assert!(!r.warnings.iter().any(|w| w.starts_with(super::MISSING_FONTS_NOTE)), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| vectorcraft_text::UnavailableFonts::is_note(w)), "{:?}", r.warnings);
 }
 
 #[test]

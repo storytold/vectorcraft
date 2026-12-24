@@ -1056,8 +1056,10 @@ fn a_type_range_paste_into_new_point_type_keeps_its_formatting() {
     assert_eq!(t.runs[0].style.fill, Paint::solid(Color::rgb8(0, 255, 0)));
 }
 
+/// Copy and Cut during typing take the formatting a same-text paste just set, with Real-time Drawing
+/// off too.
 #[test]
-fn copy_and_cut_settle_deferred_same_text_formatting() {
+fn copy_and_cut_take_the_formatting_of_a_same_text_paste() {
     for select_command in [false, true] {
         for command in ["edit.copy", "edit.cut"] {
             let (mut app, _board) = super::sysclip::app();
@@ -1066,16 +1068,14 @@ fn copy_and_cut_settle_deferred_same_text_formatting() {
             edit_type(&mut app, source, 0, expected.plain_text().len());
             type_command(&mut app, "edit.copy");
             let into = new_type(&mut app, &expected.plain_text());
-            let before = type_at(&app, into);
             app.session.prefs.real_time_drawing = false;
             edit_type(&mut app, into, 0, expected.plain_text().len());
             type_command(&mut app, "edit.paste");
-            assert_eq!(type_at(&app, into), before, "the preview remains deferred");
+            assert!(app.session.in_interaction(), "the paste joins the typing in progress");
             if select_command {
                 run(&mut app, "select.all", json!({}));
             } else {
                 app.session.set_tool_option("select", &json!({"start": 0, "end": expected.plain_text().len()}));
-                assert_eq!(type_at(&app, into), before, "selection alone does not commit the preview");
             }
             // A copy that does nothing must not pass by leaving the source's payload on the clipboard.
             app.session.clipboard.type_range = None;
@@ -1094,12 +1094,12 @@ fn refused_typing_commit_does_not_copy_or_cut_stale_text() {
     edit_type(&mut app, source, 0, 8);
     type_command(&mut app, "edit.copy");
     let clipboard = app.session.clipboard.type_range.clone();
-    app.session.prefs.real_time_drawing = false;
     let view = app.view_info();
     app.session.tool_text("Pending", view).unwrap();
     app.session.set_tool_option("selectAll", &json!(true));
     let pending = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
-    // A deferred command that cannot be applied must leave both text and clipboard intact.
+    // Typing that isn't in the document and cannot be applied must leave both text and clipboard intact.
+    super::synthetic::unapply_typing(&mut app);
     app.session.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
     let failed_preview = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
     for cut in [false, true] {
@@ -1129,7 +1129,7 @@ fn type_paste_clears_unselected_tool_fragments() {
             ..Default::default()
         };
         app.session.set_tool_option("copy", &json!(fragment));
-        crate::panels::character::text_paste(&mut app, Some("A".into()), plain);
+        crate::panels::character::text_paste(&mut app, Some("A".into()), plain).unwrap();
         let pasted = type_at(&app, into);
         assert_eq!(pasted.plain_text(), "xA");
         assert!(!pasted.runs.is_empty());
@@ -1141,7 +1141,7 @@ fn type_paste_clears_unselected_tool_fragments() {
         assert!(!typed.runs.is_empty());
         assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
         app.session.set_tool_option("copy", &json!(fragment));
-        crate::panels::character::text_paste(&mut app, Some(String::new()), plain);
+        crate::panels::character::text_paste(&mut app, Some(String::new()), plain).unwrap();
         app.session.tool_text("A", view).unwrap();
         let typed = type_at(&app, into);
         assert!(!typed.runs.is_empty());
@@ -1149,7 +1149,7 @@ fn type_paste_clears_unselected_tool_fragments() {
         // A rejected control character cannot leave a stale fragment for later input.
         app.session.set_tool_option("copy", &json!(fragment));
         let before = type_at(&app, into);
-        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain);
+        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain).unwrap();
         assert_eq!(type_at(&app, into), before);
         app.session.tool_text("A", view).unwrap();
         let typed = type_at(&app, into);

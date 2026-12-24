@@ -192,11 +192,26 @@ fn a_mark_without_an_advance_stays_with_its_line() {
 /// otherwise be drawn on all.
 #[test]
 fn outlined_glyphs_stroked_differently_stay_apart() {
-    // Stroked (`1 Tr`) at the same width, one glyph solid and the next dashed.
-    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
-    let apart = page_with(|id| format!("1 Tr 2 w {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
+    // Stroked (`1 Tr`) at the same width: a Ka and its sign solid, a Ka dashed and a Ka solid.
+    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
+    let apart = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
     assert_eq!(outlines(&open(&alike).document), 1, "drawn alike: one path");
     assert_eq!(outlines(&open(&apart).document), 3, "solid, dashed, solid: a path each");
+}
+
+/// A sign dashed apart from the solid Ka on each side is a run of its own, which type does not
+/// move in front of the Ka before it: the three glyphs stay type, the dash on the sign.
+#[test]
+fn a_sign_dashed_apart_from_its_letters_stays_type() {
+    let report = open(&page_with(|id| format!("1 Tr 2 w {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None));
+    assert_eq!(outlines(&report.document), 0);
+    let mut runs = vec![];
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            runs.push(t.runs.iter().map(|r| (r.text.clone(), r.style.stroke_dash.is_some())).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(runs, [[(KA.to_string(), false), (SIGN_I.to_string(), true), (KA.to_string(), false)]]);
 }
 
 /// Translucent glyphs the file fills one by one composite where they overlap, which one fill of
@@ -280,9 +295,9 @@ fn outlined_glyphs_under_a_varying_soft_mask_are_masked_one_by_one() {
     assert_eq!(masked_outlines(&report.document), 3, "each path has its own mask");
 }
 
-/// A vertical line (upright glyphs) with one glyph filled and stroked: its glyphs aren't kept as
-/// outlines, so it can't come in as the outlines of that glyph alone, losing the glyph filled
-/// only. Every glyph comes in filled (#8015).
+/// A vertical line (upright glyphs) with one glyph filled and stroked stays type: it doesn't come
+/// in as the outlines of that glyph alone, losing the glyph filled only. Every glyph comes in
+/// filled (#8015).
 #[test]
 fn a_vertical_line_with_one_glyph_filled_and_stroked_keeps_every_glyph_filled() {
     let bytes = page_in("Identity-V", |id| format!("1 0 0 rg 0 0 1 RG 2 w {} Tj 2 Tr {} Tj 0 Tr", id(KA), id(SIGN_I)), "", &[], None);

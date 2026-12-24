@@ -19,6 +19,7 @@ use super::preview::LivePreview;
 use super::revolve::{self, BevelChoice, Place};
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
+use crate::i18n::{Lang, in_language};
 
 /// The page whose rows are Map Art's.
 const MAP_ART_PAGE: &str = "mapArt";
@@ -96,12 +97,24 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
     }
 }
 
+/// The labels of the settings `place` shows for 3D effect `effect`, in English and in `lang`, for the effect's default
+/// values ([`revolve::setting_labels`]).
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: Lang, effect: &str, place: Place) -> Vec<(String, String)> {
+    let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(effect) else { return Vec::new() };
+    let labels = |lang| in_language(lang, || revolve::setting_labels(&data(app, Some(effect), &defaults), &defaults, place));
+    labels(Lang::EN).into_iter().zip(labels(lang)).collect()
+}
+
 fn dialog_width_share(ctx: &egui::Context) -> f32 {
     let line = Env::of_root(ctx).tokens.size.dialog.wrap;
     line / layer_room(ctx).width().max(line)
 }
 
 impl Session {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        self.source.map(|(uid, _)| (self.id, uid))
+    }
+
     fn is_current_drawing(&self, app: &VectorcraftApp) -> bool {
         self.source == active_drawing(app)
     }

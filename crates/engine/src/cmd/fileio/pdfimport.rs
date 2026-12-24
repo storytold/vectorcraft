@@ -38,6 +38,8 @@ pub struct LoadOptions {
     /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
     /// document and whose pages don't open as links ([`Self::text_as_for`]).
     pub text_as_default: Option<TextAs>,
+    /// Also apply the default to PDF pages imported from an .ai file.
+    pub text_as_default_for_ai: bool,
     /// A PDF's optional content groups become layers (else one layer per page, without the art
     /// that is off), and a PSD or PSB file's layers become layers (else its merged image opens).
     pub layers: bool,
@@ -88,6 +90,7 @@ impl Default for LoadOptions {
             grays: Grays::default(),
             text_as: TextAs::default(),
             text_as_default: None,
+            text_as_default_for_ai: false,
             layers: true,
             hidden_layers: false,
             layer_comp: None,
@@ -140,6 +143,10 @@ impl LoadOptions {
                 given_text_as.is_none().then_some(t)
             }
             None => None,
+        };
+        let text_as_default_for_ai = match p.get("textAsDefaultForAi").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "textAsDefaultForAi must be true or false"))?,
         };
         let layers = match p.get("layers").filter(|v| !v.is_null()) {
             None => true,
@@ -196,6 +203,7 @@ impl LoadOptions {
             grays,
             text_as,
             text_as_default,
+            text_as_default_for_ai,
             layers,
             hidden_layers,
             layer_comp,
@@ -217,10 +225,10 @@ impl LoadOptions {
     /// when the params gave none, `textAsDefault` for a PDF that carries neither an editor's copy of
     /// its art nor a VectorCraft document (`editor_copy`: Outlines would open it from its PDF content
     /// instead) and whose pages don't open as links (a linked page shows the file's own text). A `.ai`
-    /// or `.ait` file reads `textAs` only.
+    /// file can opt into the default for imported PDF pages; a `.ait` file reads `textAs` only.
     pub fn text_as_for(&self, format: &str, editor_copy: bool) -> TextAs {
         match self.text_as_default {
-            Some(t) if format == "pdf" && !editor_copy && !self.link_pages => t,
+            Some(t) if (format == "pdf" || (format == "ai" && self.text_as_default_for_ai)) && !editor_copy && !self.link_pages => t,
             _ => self.text_as,
         }
     }
@@ -316,11 +324,13 @@ fn import_error(e: PdfError) -> EngineError {
 /// Page `page` (0-based) of a PDF as a document of one artboard (its `o.crop` box) and one
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    let _fonts = super::load::own_fonts_only();
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    let _fonts = super::load::own_fonts_only();
     vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
@@ -531,6 +541,7 @@ fn postscript_info(bytes: &[u8], p: &Value) -> Result<Value> {
     let info = json!({"width": page.width(), "height": page.height(), "rotation": 0, "boxes": {}});
     let mut out = json!({"pages": 1, "needsPassword": false, "pageInfo": [info]});
     if thumbnail_page(p, 1, "file")?.is_some() {
+        let _fonts = super::load::own_fonts_only();
         let doc = vectorcraft_eps::import_with(bytes, false).map_err(err)?.document;
         out["thumbnail"] = json!(thumbnail(&doc, p)?);
     }

@@ -30,7 +30,7 @@ fn two() -> Vec<GradientStop> {
 }
 
 fn three() -> Vec<GradientStop> {
-    insert_stop(&Gradient::default(), 0.5).0
+    insert_stop(&Gradient::default(), 0.5, None, false).0
 }
 
 #[test]
@@ -384,6 +384,40 @@ fn a_bar_click_adds_a_stop_and_selects_it() {
 }
 
 #[test]
+fn a_bar_click_samples_two_overlapping_spot_inks() {
+    use vectorcraft_color::{Color, Swatch};
+    use vectorcraft_doc::ColorMode;
+
+    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
+    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+    let (mut d, s) = graded(vec![
+        GradientStop { swatch: Some("A".into()), opacity: 0.2, ..GradientStop::new(0.0, a) },
+        GradientStop { swatch: Some("B".into()), opacity: 0.8, ..GradientStop::new(1.0, b) },
+    ]);
+    d.color_mode = ColorMode::Cmyk;
+    for (name, color) in [("A", a), ("B", b)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = GradientTool::default();
+    let pos = Point::new(130.0, 150.0);
+    tool.pointer(&cx, &ev(PointerKind::Down, pos));
+    let actions = tool.pointer(&cx, &ev(PointerKind::Up, pos));
+    let (cmd, params) = exec(&actions[0]);
+    let added = &params["stops"][1];
+
+    assert_eq!(cmd, "paint.editGradient");
+    // 70% of A under 30% of B: the cyan of both prints over each other.
+    for (ink, want) in [("c", 1.0 - 0.3 * 0.7), ("m", 0.2 * 0.7), ("y", 0.5 * 0.3), ("k", 0.0)] {
+        let got = added["color"][ink].as_f64().unwrap();
+        assert!((got - want).abs() < 0.005, "{ink}: {got} against {want}");
+    }
+    let opacity = added["opacity"].as_f64().unwrap();
+    assert!((opacity - (0.2 + 0.6 * 0.3)).abs() < 0.005, "{opacity}");
+}
+
+#[test]
 fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let (d, s) = graded(two());
     let p = paint();
@@ -467,6 +501,34 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
     // Outside the art a click does nothing.
     t.pointer(&cx, &ev(PointerKind::Down, Point::new(400.0, 400.0)));
     assert!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(400.0, 400.0))).is_empty());
+}
+
+/// On a blend key drawn a quarter turn from where it is stored, a click and a drag place the
+/// gradient in the key's stored coordinates, so it starts under the pointer.
+#[test]
+fn a_click_or_a_drag_on_a_turned_blend_key_starts_the_gradient_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let bar = craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 90.0, 130.0, 110.0));
+    let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let near = |v: &Value, q: Point| point(v).distance(q) < 1e-6;
+    let stored = Point::new(120.0, 100.0);
+    let at = m * stored;
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, at));
+    let (_, v) = exec(&a[0]);
+    // The default fit's 60 pt vector along the bar, as stored.
+    assert!(near(&v["start"], stored) && near(&v["end"], stored + Vec2::new(60.0, 0.0)), "{v}");
+    let to = m * Point::new(80.0, 100.0);
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, to));
+    let v = preview(&a);
+    assert!(near(&v["start"], stored) && near(&v["end"], Point::new(80.0, 100.0)), "{v}");
 }
 
 /// With an object of a dynamic symbol instance selected with Direct Selection, a click on the

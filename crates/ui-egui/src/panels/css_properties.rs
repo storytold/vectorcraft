@@ -106,14 +106,10 @@ fn shown(app: &mut VectorcraftApp, opts: &CssOptions, all: bool) -> Option<Arc<S
     }
     let (id, scope) = if all { ("css.generate", "all") } else { ("css.selection", "selection") };
     let out = app.session.execute(id, &params(opts, scope)).unwrap_or_default();
-    let rules: Vec<&str> = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str()).collect();
-    let shown = Arc::new(Shown {
-        text: rules.iter().take(MAX_SHOWN).map(|r| (*r).to_string()).collect(),
-        rules: rules.len(),
-        more: rules.len().saturating_sub(MAX_SHOWN),
-        skipped: out["skipped"].as_u64().unwrap_or(0),
-        warnings: io::notes_of(&out),
-    });
+    let mut rules = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str());
+    let text: Vec<String> = rules.by_ref().take(MAX_SHOWN).map(str::to_owned).collect();
+    let more = rules.count();
+    let shown = Arc::new(Shown { rules: text.len() + more, text, more, skipped: out["skipped"].as_u64().unwrap_or(0), warnings: io::notes_of(&out) });
     app.canvas.css_shown = Some((key, Arc::clone(&shown)));
     Some(shown)
 }
@@ -223,16 +219,16 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let picked = path.is_none();
     io::target_path(app, path, "css", move |app, path| {
         let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
-        write_export(app, r, path, approved)
+        write_export(app, &q, r, path, approved)
     })
 }
 
-/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it, after
+/// The sheet and the pictures of the reply `r` of `css.export` with params `p`, written at `path` and beside it, after
 /// asking whether to replace existing output files except the file confirmed by the save panel ([`io::ReplaceAsk`]).
-fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool) -> Result<Value, String> {
+fn write_export(app: &mut VectorcraftApp, p: &Value, r: Value, path: String, approved: bool) -> Result<Value, String> {
     let folder = std::path::Path::new(&path).parent();
     let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, p);
     let mut batch = io::export::OutputBatch::default();
     batch.push(&path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();

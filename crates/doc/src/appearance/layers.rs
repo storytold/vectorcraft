@@ -36,6 +36,9 @@ fn one() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FillLayer {
     pub paint: Paint,
+    /// The original fill paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub plate_source: Option<Box<Paint>>,
     /// Transient source inks retained while exporting generated art. Copies keep attribution
     /// independently of object ids; serialization and paint evaluation leave it out.
     #[serde(skip)]
@@ -55,8 +58,24 @@ pub struct FillLayer {
 }
 
 impl FillLayer {
+    pub(super) fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
+        std::iter::once(&mut self.paint).chain(self.plate_source.as_deref_mut()).filter_map(|paint| match paint {
+            Paint::Gradient(gradient) => Some(&mut **gradient),
+            _ => None,
+        })
+    }
+
     pub fn new(paint: Paint) -> Self {
-        Self { paint, source_inks: None, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
+        Self {
+            paint,
+            plate_source: None,
+            source_inks: None,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            visible: true,
+            effects: vec![],
+            overprint: false,
+        }
     }
 }
 
@@ -89,6 +108,12 @@ pub struct StrokeLayer {
     pub start_arrow: Option<Arrowhead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrowhead>,
+    /// The subpath whose end has the end arrowhead, counted through the path's subpaths in order
+    /// (a compound path's members one after another) without its open lone anchors. `None`, or an
+    /// index past them: the last subpath. The steps of a blend set it where the subpaths of the two
+    /// heads cannot be first and last. Like the pressure, it stays with this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_arrow_subpath: Option<usize>,
     /// Arrowhead scale in percent (start, end).
     #[serde(default = "hundreds", skip_serializing_if = "is_hundreds")]
     pub arrow_scale: (f64, f64),
@@ -106,6 +131,10 @@ pub struct StrokeLayer {
     /// stroke only. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub brush_options: serde_json::Map<String, serde_json::Value>,
+    /// Whether a supporting brush uses the stroke's width profile as its size source.
+    /// Older files omit this flag and continue using the brush's own size source.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub brush_uses_width_profile: bool,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -217,11 +246,13 @@ impl StrokeLayer {
             dash: None,
             start_arrow: None,
             end_arrow: None,
+            end_arrow_subpath: None,
             arrow_scale: (100.0, 100.0),
             profile: None,
             profile_start: 0.0,
             brush: None,
             brush_options: serde_json::Map::new(),
+            brush_uses_width_profile: false,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,
@@ -235,6 +266,11 @@ impl StrokeLayer {
             rotation: None,
             wheel: None,
         }
+    }
+    /// The index of the subpath, of a path's `count`, whose end has the end arrowhead
+    /// ([`Self::end_arrow_subpath`]). The start arrowhead is always on the first.
+    pub fn end_arrow_index(&self, count: usize) -> usize {
+        self.end_arrow_subpath.filter(|&i| i < count).unwrap_or(count.saturating_sub(1))
     }
     /// The least weight an arrowhead is drawn at, in points ([`Self::arrow_weight`]).
     pub const LEAST_ARROW_WEIGHT: f64 = 0.25;
@@ -257,6 +293,21 @@ impl StrokeLayer {
     pub fn arrow_reach(&self) -> f64 {
         self.head_reach(false).max(self.head_reach(true))
     }
+    /// Clear the per-stroke settings that belong to the previously applied brush.
+    pub fn clear_brush_options(&mut self) {
+        self.brush_options.clear();
+        self.brush_uses_width_profile = false;
+    }
+
+    /// Change the profile and let compatible brushes take their size from this explicit edit.
+    pub fn set_width_profile(&mut self, profile: Option<WidthProfile>) {
+        if self.profile.is_none() || profile.is_none() {
+            self.profile_start = 0.0;
+        }
+        self.brush_uses_width_profile = profile.is_some();
+        self.profile = profile;
+    }
+
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)

@@ -99,6 +99,13 @@ fn midpoints_come_back() {
     assert_eq!(g.gradient.stops.len(), 2);
     assert!((g.gradient.stops[0].midpoint - 0.25).abs() < 1e-6);
     assert!((g.gradient.stops[1].midpoint - 0.5).abs() < 1e-6);
+
+    // A mark that is not a number names no midpoint: its stop is read as an ordinary one.
+    let marked = svg.replace("data-vc-midpoint=\"0.25\"", "data-vc-midpoint=\"NaN\"");
+    let read = imported_gradients(&marked);
+    assert_eq!(read.len(), 1, "{marked}");
+    let stops: Vec<(f32, f32)> = read[0].stops.iter().map(|s| (s.offset, s.midpoint)).collect();
+    assert_eq!(stops, [(0.0, 0.5), (0.25, 0.5), (1.0, 0.5)], "{marked}");
 }
 
 /// The gradient fills of every path `svg` imports to, in order.

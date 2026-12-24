@@ -77,6 +77,10 @@ macro_rules! wrapped_dialog {
             fn preview_color(&mut self, key: &str, color: Option<::craft::theme::Srgba>) {
                 <$inner as ::craft::ui::dialog::StackDialog>::preview_color(&mut self.0, key, color)
             }
+
+            fn drawn_colors(&mut self, drawn: Option<::craft::ui::dialog::DrawnColors>) {
+                <$inner as ::craft::ui::dialog::StackDialog>::drawn_colors(&mut self.0, drawn)
+            }
         }
     };
 }
@@ -390,6 +394,12 @@ pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
 #[cfg(test)]
 pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
     app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
+}
+
+/// The text under the question about replacing files as shown, while it is open.
+#[cfg(test)]
+pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
+    app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
 }
 
 /// Whether the open question about replacing files runs its command confined to automation roots,

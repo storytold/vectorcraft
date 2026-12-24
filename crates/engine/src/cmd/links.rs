@@ -895,6 +895,8 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: 
 #[derive(Clone, Copy)]
 pub(super) enum OutputArt<'a> {
     All,
+    /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
+    Editable,
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
 }
@@ -2663,7 +2665,9 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
 }
 
-/// The art and resources an SVG writes, from a document with its placed files already mounted.
+/// The art and resources an SVG writes, from a document with its placed files already mounted. A
+/// symbol's art is written whatever the visibility of its root
+/// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
     let mut out = super::clipboard::Clipboard::gather(d, art);
@@ -2672,7 +2676,7 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
     };
     for s in &mut out.symbols {
-        s.art = written(&s.art);
+        s.art = written(&vectorcraft_doc::symbol_overrides::root_shown(&s.art));
     }
     for g in &mut out.graph_designs {
         g.art = written(&g.art);
@@ -2680,7 +2684,13 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    out
+    // Followed again in the written art: the SVG leaves out a definition that only left out objects
+    // use.
+    let mut src = d.clone();
+    src.symbols = out.symbols;
+    src.graph_designs = out.graph_designs;
+    src.patterns = out.patterns;
+    super::clipboard::Clipboard::gather(&src, out.nodes)
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
@@ -2811,6 +2821,29 @@ impl Resolved {
     pub fn to_json(&self) -> Value {
         json!({ "missingLinks": self.missing, "modifiedLinks": self.modified, "updatedLinks": self.updated })
     }
+}
+
+/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
+pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+    let view = with_brush_art(d);
+    let mut shows_placeholder = false;
+    let mut shows_preview = false;
+    view.visit_stored(|n, _| {
+        if !(shows_placeholder && shows_preview)
+            && let Some((_, key, placed)) = linked(n)
+            && let Some(blob) = view.images.get(key)
+            && blob.is_proxy()
+        {
+            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows_placeholder = true;
+            } else {
+                shows_preview = true;
+            }
+        }
+    });
+    (shows_placeholder, shows_preview)
 }
 
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
@@ -3960,8 +3993,8 @@ fn status_rank(status: &str) -> usize {
 /// holds them) or overlap an object that is, as Show DCS Transparency Interactions marks them.
 fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
     /// Each visible DCS image's id, bounds and whether it is transparent, and the bounds of each
-    /// other visible object with its own transparency; bounds are cut to `clip`, the bounds of the
-    /// clipping paths of the clip groups and layers holding the object.
+    /// other visible object with its own transparency; bounds are cut to `clip`, the box that the
+    /// clipping paths of the clip groups and layers holding the object clip to ([`Node::clip_box`]).
     fn walk(d: &Document, n: &Node, held: bool, clip: Option<Rect>, images: &mut Vec<(NodeId, Rect, bool)>, see_through: &mut Vec<Rect>) {
         if !n.visible {
             return;
@@ -3987,13 +4020,13 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        // A clip group's or clipping layer's first child clips the others.
-        let clip = match &n.kind {
-            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => match children.first().and_then(|c| c.geometric_bounds()) {
-                Some(c) => Some(clip.map_or(c, |o| o.intersect(c))),
-                None => clip,
-            },
-            _ => clip,
+        // A clip group's or clipping layer's first child clips the others, and hides them all when
+        // nothing in it clips.
+        let clip = if n.clips() {
+            let Some(c) = children.first().and_then(|c| c.clip_box(None)) else { return };
+            Some(clip.map_or(c, |o| o.intersect(c)))
+        } else {
+            clip
         };
         for c in children {
             walk(d, c, held || own, clip, images, see_through);
@@ -4592,6 +4625,15 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// Checks the stored path used by Edit Original within the caller's file access scope.
+    pub fn edit_original_file_exists(&self, path: &str) -> bool {
+        let Some(st) = self.active() else { return false };
+        let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
+        crate::file_access::confine(roots.as_ref(), || {
+            fileio::document_path(path, LinkBase::of(st).doc).is_ok() && fileio::read_file_head(path, 1).is_ok()
+        })
+    }
+
     /// List links for a desktop view using the worker’s DCS content checks.
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;

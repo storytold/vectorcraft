@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS, &crate::custom_toolbars::icons::COMMAND_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
@@ -392,6 +392,20 @@ mod tests {
         assert!(appearance.contains("<circle") && !pathfinder.contains("<circle"), "appearance should read as a list, not overlapping squares");
     }
 
+    /// The Symbols panel showed a spray can, the picture of the Symbol Sprayer tool, and the Glyphs panel showed a text
+    /// cursor (storytold/vectorcraft#13988).
+    #[test]
+    fn symbols_and_glyphs_panel_icons_are_not_a_spray_can_or_a_text_cursor() {
+        let panel = |id: &str| crate::state::rail_panel(id).unwrap_or_else(|| panic!("{id} is a panel")).2;
+        let symbols = panel("symbols");
+        assert!(resolves(symbols), "{symbols} is not an icon");
+        assert!(!symbols.contains("spray"), "{symbols} pictures a spray can, as the Symbol Sprayer tool does");
+        assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
+        let glyphs = panel("glyphs");
+        assert!(resolves(glyphs), "{glyphs} is not an icon");
+        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
+    }
+
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
     // almost the same. The end-of-path line sat at a different x in Round, and the stroke bar was
     // as opaque as the line, so the line vanished where it crossed the bar.
@@ -503,8 +517,17 @@ mod tests {
         }
     }
 
+    /// Each icon a plug-in's manifest may name for its tool is drawn as itself.
+    #[test]
+    fn every_icon_a_plugin_tool_may_name_resolves() {
+        for name in vectorcraft_plugins::tool::ICONS {
+            assert_eq!(tool_icon(name), *name);
+            assert!(resolves(tool_icon(name)), "{name}");
+        }
+    }
+
     /// An unresolved name draws the fallback square silently, and the registration only logs a refused
-    /// icon: this is what notices either.
+    /// icon: this is what notices either, for the command icon set too.
     #[test]
     fn every_name_tool_icon_returns_resolves_and_no_app_icon_is_refused() {
         for tool in vectorcraft_tools::catalog::all_tools() {
@@ -514,6 +537,13 @@ mod tests {
         let catalog = icon_names();
         for (name, _) in APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons) {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
+        }
+        // The command icon set registers after the others, so a name they have would refuse its icon.
+        let earlier = || APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).chain(crate::cursors::CURSOR_ICONS.icons);
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in crate::custom_toolbars::icons::COMMAND_ICONS.icons {
+            assert!(!catalog.contains(name) && !earlier().any(|(n, _)| n == name), "{name} would be refused");
+            assert!(seen.insert(name), "{name} is in the command icon set twice");
         }
     }
 

@@ -134,7 +134,9 @@ to the target triple, so host build scripts aren't affected.
   `vectorcraft-cli.exe`, which it runs from its own folder. The MSI writes the handler's
   registration under `Software\Classes` in the installation's scope and removes it on uninstall;
   in the portable folder, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the
-  current user.
+  current user. The handler makes no thumbnails while `ExplorerAppIcon` (`REG_DWORD`) in
+  `HKEY_CURRENT_USER\Software\VectorCraft` is 1. The app writes that value for Preferences › File
+  Handling › Show App Icon Instead of Artwork in File Explorer, and uninstalling leaves it.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
@@ -152,9 +154,11 @@ to the target triple, so host build scripts aren't affected.
   sandbox has no folder "beside the app", so a Flatpak install always uses its own config folder.
 - `vectorcraft.wxs` (WiX) is a dual-scope package (per-user by default into
   `%LOCALAPPDATA%\Programs\ArtCraft\VectorCraft`, per-machine into `Program Files\ArtCraft\VectorCraft` (`Program Files (x86)` for the 32-bit build),
-  see `packaging/windows/INSTALLATION.md`) with a Start Menu shortcut
+  see `packaging/windows/INSTALLATION.md`) with a plain (not advertised) Start Menu shortcut
+  that shows the icon in `vectorcraft.exe`
   and an App Paths entry (Win+R `vectorcraft`). Same-version upgrades are allowed, so release
-  candidates replace each other.
+  candidates replace each other. An update keeps the shortcuts, so a taskbar pin stays, and an update
+  that fails puts the old version back.
 - Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page; the scope page appears only for a new full-UI install, not for
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for

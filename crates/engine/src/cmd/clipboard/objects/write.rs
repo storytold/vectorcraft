@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, PathData, Point, Rect};
 use craft_objects::model::{
     self as co, Align, Arrowhead, ArrowheadShape, Arrowheads, Cap, ClipMode, Colour, ColourSpace, Fallback, Generator, GradientShape, Group,
     ImageLink, Join, NodeId as CoId, NodeKind as CoKind, Profile, ProfileId, Solid, Source, Stop, Stroke, SubPath, SwatchId,
@@ -46,6 +46,7 @@ pub(super) mod needs {
     pub const DASH_CORNERS: &str = "vectorcraft_dash_corners";
     pub const ARROWHEAD_SHAPE: &str = "vectorcraft_arrowhead_shape";
     pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
+    pub const ARROWHEAD_SUBPATH: &str = "vectorcraft_arrowhead_subpath";
     pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
     pub const TEXT: &str = "vectorcraft_text";
     pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
@@ -88,25 +89,37 @@ pub(super) struct Writer<'a> {
     pub(super) doc: Document,
     pub(super) payload: Payload,
     next_id: u32,
+    text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
+    stored_image_bytes: usize,
+    offer_limit: usize,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
     /// outside an open document.
     profiles: [Option<ProfileId>; 2],
     /// A session Object › Expand runs in for vector fallbacks, made on first use.
     session: Option<Session>,
+    /// Is the node being written a clipping path or in one? Type there is written with its flat
+    /// outlines, which the canvas clips to, and a node there with features the core can't carry has
+    /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
+    /// group clips is not in a clipping path, even when that clip group is one.
+    clipping: bool,
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(clip: &'a Clipboard) -> Self {
+    pub(super) fn new(clip: &'a Clipboard, offer_limit: usize) -> Self {
         let generator = Generator { app: "VectorCraft".into(), version: env!("CARGO_PKG_VERSION").into() };
         let mut w = Self {
             clip,
             doc: clip.to_document(),
             payload: Payload::new(generator),
             next_id: 0,
+            text_frames: HashMap::new(),
+            stored_image_bytes: 0,
+            offer_limit,
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
+            clipping: false,
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -114,7 +127,15 @@ impl<'a> Writer<'a> {
         w
     }
 
-    pub(super) fn payload(mut self) -> Payload {
+    /// The color spaces the payload's colors are in, which the art's colors convert through while
+    /// it is written, whatever document is active then: the profiles the objects were copied with,
+    /// and sRGB for RGB without a profile in the payload.
+    pub(super) fn color_spaces(&self) -> Arc<cms::Cms> {
+        let [rgb, cmyk] = self.clip.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
+    }
+
+    pub(super) fn payload(mut self) -> Option<Payload> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
@@ -132,10 +153,72 @@ impl<'a> Writer<'a> {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
+            if self.over_offer_limit() {
+                return None;
+            }
         }
+        self.join_text_threads(&mut roots);
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
-        self.payload
+        Some(self.payload)
+    }
+
+    fn over_offer_limit(&self) -> bool {
+        self.stored_image_bytes > self.offer_limit
+    }
+
+    /// PNG and JPEG members are stored verbatim in the bundle. Count their bytes only when
+    /// the asset table adds a new entry, since equal images are stored once.
+    fn store_image(&mut self, mime: String, bytes: Vec<u8>) -> Option<co::AssetId> {
+        let len = bytes.len();
+        if self.over_offer_limit() || len > self.offer_limit {
+            self.stored_image_bytes = usize::MAX;
+            return None;
+        }
+        let before = self.payload.assets.len();
+        let asset = self.payload.add_asset(mime, bytes);
+        if self.payload.assets.len() != before {
+            self.stored_image_bytes = self.stored_image_bytes.saturating_add(len);
+        }
+        (!self.over_offer_limit()).then_some(asset)
+    }
+
+    fn join_text_threads(&mut self, roots: &mut [co::Node]) {
+        if self.clip.text_threads.is_empty() {
+            return;
+        }
+        let mut supported = std::collections::HashSet::new();
+        editable_text_nodes(roots, &mut supported);
+        let mut joined = HashMap::new();
+        for thread in &self.clip.text_threads {
+            if thread.len() < 2 {
+                continue;
+            }
+            let Some(frames) = thread.iter().map(|id| self.text_frames.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if frames.iter().any(|(id, _)| !supported.contains(id)) {
+                continue;
+            }
+            let Some(story) = text::thread_story(self, thread) else { continue };
+            let first = frames[0].1;
+            self.payload.stories[first.0 as usize] = co::Story { frames: frames.iter().map(|(id, _)| *id).collect(), ..story };
+            for (_, old) in frames.into_iter().skip(1) {
+                joined.insert(old, first);
+            }
+        }
+        if joined.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut stories = Vec::new();
+        for (index, story) in std::mem::take(&mut self.payload.stories).into_iter().enumerate() {
+            let old = co::StoryId(index as u32);
+            ids.push(co::StoryId(stories.len() as u32));
+            if !joined.contains_key(&old) {
+                stories.push(story);
+            }
+        }
+        self.payload.stories = stories;
+        remap_stories(roots, &joined, &ids);
     }
 
     pub(super) fn id(&mut self) -> CoId {
@@ -147,6 +230,19 @@ impl<'a> Writer<'a> {
     /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
     /// in [`Mode::Core`] they go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
+        if self.over_offer_limit() {
+            return None;
+        }
+        // Type in a clipping path is written, fallback included, without its perspective.
+        let flat;
+        let n = if self.clipping && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
+            let mut c = n.clone();
+            c.extras_mut().perspective = None;
+            flat = c;
+            &flat
+        } else {
+            n
+        };
         let mut own = Vec::new();
         let kind = self.kind(n, knockout, mode, &mut own)?;
         let mut node = co::Node::new(self.id(), kind);
@@ -171,12 +267,37 @@ impl<'a> Writer<'a> {
         if n.appearance.effects.iter().any(|e| e.visible) {
             own.push(needs::EFFECTS);
         }
+        if n.has_end_arrow_before_last() {
+            own.push(needs::ARROWHEAD_SUBPATH);
+        }
         own.sort_unstable();
         own.dedup();
+        let text = matches!(node.kind, CoKind::Text(_));
+        // A reader may fall back an entire story if any frame needs an unsupported feature.
+        if matches!(mode, Mode::Full)
+            && own.is_empty()
+            && !self.clip.text_threads.is_empty()
+            && let CoKind::Text(text) = &node.kind
+        {
+            self.text_frames.insert(n.id, (node.id, text.story));
+        }
         match mode {
             Mode::Core => lost.extend(own),
+            Mode::Full if self.clipping && !own.is_empty() => {
+                node.fallback = self.clip_fallback(n, node.transform);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
+            // Type and symbol instances on a perspective plane show as they are drawn there.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) => {
+                node.fallback = self.on_plane_fallback(n, node.transform, &own);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
             // Every text node carries its look for readers without editable text.
-            Mode::Full if matches!(node.kind, CoKind::Text(_)) => {
+            Mode::Full if text => {
                 node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
@@ -210,6 +331,10 @@ impl<'a> Writer<'a> {
                 CoKind::Path(co::Path { subpaths: SubPath::from_geom(path), fill_rule: (*rule).into(), fills, strokes })
             }
             NodeKind::Compound { children, rule } => {
+                // It clips by its paths as their own effects reshape them.
+                if self.clipping && children.iter().any(|c| c.appearance.effects.iter().any(|e| e.visible)) {
+                    own.push(needs::EFFECTS);
+                }
                 let subpaths = children
                     .iter()
                     .filter_map(|c| match &c.kind {
@@ -246,10 +371,18 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Text(t) => return text::to_objects(self, n, t, mode, own),
             NodeKind::SymbolInstance { .. } => {
-                // Other apps have no symbols: the instance is the art it shows.
-                let Some(mut art) = crate::cmd::flatten::instance_group(&self.doc, n) else { return Some(CoKind::Group(Group::default())) };
-                // The instance's name, transparency, mask and effects are this node's.
+                // Other apps have no symbols: the instance is the art it shows, on its perspective
+                // plane when it has one.
+                let projected = on_plane(&self.doc, n);
+                if projected.is_none() && n.projection().is_some() {
+                    own.push(needs::PERSPECTIVE);
+                }
+                let shown = projected.or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
+                // The outer node carries the instance's name, visibility, transparency, mask and
+                // effects.
                 art.name = None;
+                art.visible = true;
                 art.opacity = 1.0;
                 art.blend = BlendMode::Normal;
                 art.appearance.effects.clear();
@@ -270,14 +403,19 @@ impl<'a> Writer<'a> {
     }
 
     fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
-        let mut out = Vec::new();
-        for c in children {
-            let mut lost = Vec::new();
-            out.extend(self.node(c, knockout, mode, &mut lost));
-            own.extend(lost);
-        }
         // A clip group whose clipping path draws nothing on the page clips nothing away.
         let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let mut out = Vec::new();
+        for (i, c) in children.iter().enumerate() {
+            let mut lost = Vec::new();
+            let around = self.clipping;
+            if clip_path.is_some() {
+                self.clipping = i == 0;
+            }
+            out.extend(self.node(c, knockout, mode, &mut lost));
+            self.clipping = around;
+            own.extend(lost);
+        }
         if let Some(c) = clip_path {
             // The core never draws the clipping path, and clips to the union of a group's members.
             let paint = c.clip_paint();
@@ -296,13 +434,25 @@ impl<'a> Writer<'a> {
     /// image whose file can't be read as its preview. The image's size is the asset's.
     fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
-        let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => ("image/png".to_string(), proxy.to_vec()),
-            ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
-            _ => ("image/png".to_string(), repng(&blob)?),
+        let stored = match (blob.mime.as_str(), &blob.proxy) {
+            (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
+            (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
+            _ => None,
         };
-        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-        let asset = self.payload.add_asset(mime, bytes);
+        let dimensions = |bytes: &[u8]| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+        let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
+            let size = dimensions(bytes)?;
+            if bytes.len() > self.offer_limit {
+                self.stored_image_bytes = usize::MAX;
+                return None;
+            }
+            (mime.to_string(), bytes.to_vec(), size)
+        } else {
+            let bytes = repng(&blob)?;
+            let size = dimensions(&bytes)?;
+            ("image/png".to_string(), bytes, size)
+        };
+        let asset = self.store_image(mime, bytes)?;
         let mut image = co::Image::new(asset, w, h);
         image.link = img.link.as_ref().map(|l| ImageLink { uri: file_uri(&l.path) });
         Some(CoKind::Image(image))
@@ -515,7 +665,7 @@ impl<'a> Writer<'a> {
         }
         let bytes = cms::icc_bytes(name).ok()?;
         let id = ProfileId(u32::try_from(self.payload.profiles.len()).ok()?);
-        let asset = (name != cms::DISPLAY_P3).then(|| self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
+        let asset = Some(self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
         self.payload.profiles.push(Profile { name: name.to_string(), icc_hash: icc_hash(&bytes), bytes: asset });
         Some(id)
     }
@@ -524,11 +674,10 @@ impl<'a> Writer<'a> {
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
     /// `unit`: the points one unit of `n`'s space covers on the page.
     pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
-        let mut plain = n.clone();
-        plain.opacity = 1.0;
-        plain.blend = BlendMode::Normal;
-        plain.visible = true;
-        plain.locked = false;
+        if self.over_offer_limit() {
+            return None;
+        }
+        let plain = unshown(n);
         if let Some(expanded) = self.expanded(&plain) {
             let mut lost = Vec::new();
             let nodes: Vec<co::Node> = expanded.iter().filter_map(|e| self.node(e, false, Mode::Core, &mut lost)).collect();
@@ -537,6 +686,60 @@ impl<'a> Writer<'a> {
             }
         }
         self.rendered(plain, unit)
+    }
+
+    /// The fallback of `n`, a clipping path or an object in one, in the space `transform` (the
+    /// node's) places it in: the region the canvas clips to, as a path without paint. Object ›
+    /// Expand and a PNG hold what `n` paints instead, which is usually nothing. The path is empty
+    /// when `n` clips to nothing, so the art it clips stays hidden. `None` when `transform`
+    /// collapses the node.
+    fn clip_fallback(&mut self, n: &Node, transform: Option<Affine>) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let (outline, rule) = vectorcraft_render::effects::clip_outline(n).unwrap_or_default();
+        let subpaths = SubPath::from_geom(&PathData::from_bezpath(&outline).transformed(to_local));
+        let path = co::Path { subpaths, fill_rule: rule.into(), fills: Vec::new(), strokes: Vec::new() };
+        Some(Fallback::Nodes(vec![co::Node::new(self.id(), CoKind::Path(path))]))
+    }
+
+    /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
+    /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`), the projected
+    /// art is complete, and the core carries every member as it is. Otherwise use a PNG of `n`
+    /// as drawn, or the node's flat fallback when the PNG cannot be made.
+    fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
+        // A symbol instance left in the art (a missing symbol, or one that holds an instance of
+        // itself) was not drawn on the plane.
+        let unresolved = |art: &Node| {
+            let mut found = false;
+            art.walk(&mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            found
+        };
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten().filter(|d| !unresolved(d))
+            && let Some((local, _)) = own_space(&drawn, transform)
+        {
+            let mut lost = Vec::new();
+            let nodes: Vec<co::Node> = local.children().into_iter().flatten().filter_map(|c| self.node(c, false, Mode::Core, &mut lost)).collect();
+            if lost.is_empty() && !nodes.is_empty() {
+                return Some(Fallback::Nodes(nodes));
+            }
+        }
+        // Drawn on the page, then placed in the node's space.
+        match self.rendered(unshown(n), 1.0) {
+            Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
+            Some(other) => Some(other),
+            None if matches!(n.kind, NodeKind::Text(_)) => own_space(n, transform).and_then(|(local, unit)| text::fallback(self, &local, own, unit)),
+            None => own_space(n, transform).and_then(|(local, unit)| self.fallback(&local, unit)),
+        }
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
@@ -564,6 +767,9 @@ impl<'a> Writer<'a> {
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
     /// (`unit`: the points one unit of `n`'s space covers).
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
+        if self.over_offer_limit() {
+            return None;
+        }
         // The PNG covers all the node draws, its effects' reach included.
         let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
@@ -572,8 +778,31 @@ impl<'a> Writer<'a> {
             return None;
         }
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
-        let asset = self.payload.add_asset("image/png", png);
+        let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+/// Collect text that survives resolving every container's requirements in a core reader.
+fn editable_text_nodes(nodes: &[co::Node], supported: &mut std::collections::HashSet<CoId>) {
+    for node in nodes.iter().filter(|node| node.requires.is_empty()) {
+        match &node.kind {
+            CoKind::Text(_) => {
+                supported.insert(node.id);
+            }
+            CoKind::Group(group) => editable_text_nodes(&group.children, supported),
+            _ => {}
+        }
+    }
+}
+
+fn remap_stories(nodes: &mut [co::Node], joined: &HashMap<co::StoryId, co::StoryId>, ids: &[co::StoryId]) {
+    for node in nodes {
+        match &mut node.kind {
+            CoKind::Text(text) => text.story = ids[joined.get(&text.story).copied().unwrap_or(text.story).0 as usize],
+            CoKind::Group(group) => remap_stories(&mut group.children, joined, ids),
+            _ => {}
+        }
     }
 }
 
@@ -590,6 +819,35 @@ pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f6
         Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() },
     );
     Some((local, xf.determinant().abs().sqrt()))
+}
+
+/// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
+/// exporters draw it there ([`vectorcraft_render::effects::reshape_with_complete_inlines`]):
+/// its outlines, with its inline graphics, or its art projected onto the plane. The node keeps its
+/// effects (and lists them in its `requires`) as it does for flat type and instances. A group with `n`'s transparency and
+/// opacity mask. Returns `None` off a plane, for a missing symbol instance, or when a placement
+/// limit leaves inline artwork out.
+pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
+    n.projection()?;
+    let art = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
+        }
+        _ => None,
+    };
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
+}
+
+/// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.
+fn unshown(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.opacity = 1.0;
+    plain.blend = BlendMode::Normal;
+    plain.visible = true;
+    plain.locked = false;
+    plain
 }
 
 pub(super) fn invertible(xf: Affine) -> bool {
@@ -672,7 +930,7 @@ pub(super) fn file_uri(path: &str) -> String {
 /// An ICC profile's ID as 32 lowercase hex digits: the header's, or the MD5 the ICC
 /// specification defines when the header leaves it zero (over the profile with its flags,
 /// rendering intent and profile ID fields zeroed).
-fn icc_hash(bytes: &[u8]) -> String {
+pub(super) fn icc_hash(bytes: &[u8]) -> String {
     use md5::Digest;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     if let Some(id) = bytes.get(84..100).filter(|id| id.iter().any(|b| *b != 0)) {

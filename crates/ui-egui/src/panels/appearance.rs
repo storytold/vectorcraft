@@ -48,8 +48,10 @@ use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId};
+use vectorcraft_doc::inks::shown_paint;
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
+use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
 use crate::dialogs::effect::{params_of_rows, take_warp_style};
@@ -909,15 +911,16 @@ fn link_output(pass: &RefCell<Pass>, key: RowKey) -> impl FnOnce(ButtonOutput) +
 
 /// The object row: the selection's name and, unless Hide Thumbnail is on or the objects' fills
 /// differ, a thumbnail of the fill. Ordinary object thumbnails drag their appearance onto art;
-/// a type path thumbnail has no appearance drag.
+/// a type path thumbnail has no appearance drag. The thumbnail shows the fill as [`indicator_paint`]
+/// gives it: in a CMYK document, out-of-gamut colors as their nearest CMYK reproduction.
 fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     let row = ListRow::new(cx.label.to_string()).strong(true);
     if cx.hide_thumb || cx.mix.is_some_and(|m| m.fills_differ) {
         return row;
     }
     let fill = match cx.node {
-        Some(n) => n.appearance.fill_paint(),
-        None => cx.app.session.paint.fill.clone(),
+        Some(n) => indicator_paint(cx.app, &n.appearance.fill_paint()),
+        None => indicator_paint(cx.app, &cx.app.session.paint.fill),
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
@@ -974,7 +977,7 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
         row = row.trailing_space(row_weight(cx.app, None, &()));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
-    let well = paint_swatch(crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
+    let well = paint_swatch(cx.app, crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
         .enabled(editable)
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"));
     let current = current_swatch(cx.app, it.paint());
@@ -997,13 +1000,15 @@ fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted, current: O
     }
 }
 
-/// The well shows the paint as its face and the solid colour as its accessible value.
-fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
-    let color = paint.color().map_or(Srgba::BLACK, |c| {
+/// The well shows the paint as its face and the solid color as its accessible value, both as [`indicator_paint`] gives
+/// them: in a CMYK document, out-of-gamut colors as their nearest CMYK reproduction. `paint` keeps its own colors.
+fn paint_swatch(app: &VectorcraftApp, label: impl Into<Label>, paint: &Paint) -> Swatch {
+    let shown = indicator_paint(app, paint);
+    let color = shown.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
         Srgba::rgb(r, g, b)
     });
-    Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
+    Swatch::new(label, color).face(paint_preview::rect_face(&shown)).size(ControlSize::Sm)
 }
 
 /// The small weight field of a stroke row, or the room it takes in a fill row. It uses the Stroke panel's step arrows
@@ -1100,13 +1105,13 @@ fn contents_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     if characters {
         row = row.cell_field(NAME, crate::panels::option_link(label).tooltip(tl!("Click to edit")), link_output(cx.pass, RowKey::Contents));
         // The characters' stroke stays a preview. The fill opens the document's swatches.
-        let stroke = n.proxy_paint_only(true, None).cloned().unwrap_or(Paint::None);
+        let stroke = indicator_paint(cx.app, n.proxy_paint_only(true, None).unwrap_or(&Paint::None));
         let preview = Picture::painter(Label::Empty, ThumbAspect::SQUARE, move |painter, rect| paint_preview::paint_rect(painter, rect, &stroke));
         row = row.trailing_field(preview, |_| {});
         if let Some(st) = cx.app.session.active() {
             let fill = n.proxy_paint_only(false, None).unwrap_or(&Paint::None);
             let target = Painted::CharactersFill { document: (st.uid, st.reverts), node: n.id };
-            let well = paint_swatch(tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
+            let well = paint_swatch(cx.app, tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
             let current = current_swatch(cx.app, fill);
             row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target, current));
         }
@@ -1165,6 +1170,8 @@ fn effect_editor<'r>(
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
+    // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
+    let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
@@ -1184,7 +1191,7 @@ fn effect_editor<'r>(
             Text::new(tl!("No options")).shade(Shade::Muted).show(ui);
             return;
         }
-        let out = ParamRows::new(name, &params, Bind::given(fields.clone())).show(ui);
+        let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
             let (changed, style) = editor_edit(&id, &params, &fields, after);
@@ -1763,7 +1770,10 @@ enum Painted {
 struct DocSwatches<'a> {
     uid: u64,
     revision: u64,
-    #[memo_props(covered_by = "revision", reason = "a document version's swatches are fixed")]
+    #[memo_props(
+        covered_by = "revision",
+        reason = "a document version's swatches and color mode are fixed, and a color settings change is a new revision"
+    )]
     doc: &'a Document,
 }
 
@@ -1773,18 +1783,22 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
 }
 
 /// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
-/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Each chip shows its paint as
+/// [`shown_paint`] and [`printable_paint`] give it. Whether a swatch was picked.
 fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
         let fns = PresetFns::<DocSwatches<'_>, String>::new(|s, _| {
+            let cmyk = s.doc.color_mode == ColorMode::Cmyk;
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint))
+                    let face = paint_preview::rect_face(&printable_paint(cmyk, &shown_paint(s.doc, paint)));
+                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, face)
                 })
                 .collect()
-        });
+        })
+        .can_rename(|_, _| false);
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
         let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
         let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)

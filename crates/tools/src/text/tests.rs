@@ -22,6 +22,43 @@ fn editing(text: &str) -> (Document, NodeId, TypeTool) {
     (d, id, tool)
 }
 
+#[test]
+fn idle_type_hover_guides_clear_when_leaving_canvas() {
+    let (doc, _) = crate::testutil::doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+}
+
+#[test]
+fn type_hover_exit_preserves_the_caret_edit() {
+    let (mut doc, _) = crate::testutil::doc_with_rect();
+    let text_id = doc.alloc_id();
+    let text = TextObject::point(Point::new(300.0, 300.0), "text", CharStyle::default());
+    doc.insert(Some(doc.layers[0].id), 1, Node::new(text_id, NodeKind::Text(Box::new(text)))).unwrap();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(text_id, 1);
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.editing, Some(text_id));
+    assert_eq!(tool.caret, 1);
+    assert!(tool.wants_text());
+}
+
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
     let (sel, p) = (Selection::default(), paint());
     tool.key(&cx(d, &sel, &p), k, mods)
@@ -640,6 +677,30 @@ fn double_and_triple_click_select_word_and_paragraph() {
     assert_eq!(tool.sel(), (0, 10), "paragraph");
 }
 
+/// While editing with no text selected the caret is its own overlay, which the canvas blinks
+/// (#6406), at the caret's place; with text selected there is none.
+#[test]
+fn the_caret_is_an_overlay_of_its_own() {
+    let (d, id, mut tool) = editing("Blink");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let t = TypeTool::text(&c, id).unwrap().clone();
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    let (top, bot) = vectorcraft_text::caret_position(&lay, tool.sel().0);
+    let o = tool.overlays(&c);
+    let carets: Vec<_> = o.iter().filter(|o| matches!(o, Overlay::TextCaret { .. })).collect();
+    assert_eq!(carets, [&Overlay::TextCaret { a: t.xf * top, b: t.xf * bot, dashed: false, at: 0 }], "{o:?}");
+    assert!(!o.iter().any(|o| matches!(o, Overlay::Line { color: [0, 0, 0], .. })), "no black line besides it: {o:?}");
+    let (a, b) = (t.xf * top.midpoint(bot), {
+        let (p, q) = vectorcraft_text::caret_position(&lay, 3);
+        t.xf * p.midpoint(q)
+    });
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, a.x + 0.1, a.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, b.x + 0.1, b.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
+    assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. })), "a selection has no caret");
+}
+
 #[test]
 fn drag_selects_and_overlay_highlights() {
     let (d, id, mut tool) = editing("Select me please");
@@ -658,7 +719,7 @@ fn drag_selects_and_overlay_highlights() {
     tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
     assert_eq!(tool.sel(), (7, 9));
     let o = tool.overlays(&c);
-    assert!(o.iter().any(|o| matches!(o, Overlay::Highlight { .. })));
+    assert!(o.iter().any(|o| matches!(o, Overlay::TextSelection { .. })));
     let opts = tool.options();
     assert_eq!((opts["start"].as_u64(), opts["end"].as_u64()), (Some(7), Some(9)));
 }
@@ -977,6 +1038,29 @@ fn shift_switches_between_the_horizontal_and_the_vertical_type_tool() {
     let acts = gesture(&mut tool, &c, (300.0, 300.0), Some((400.0, 400.0)), SHIFT, Mods::default());
     let (cmd, params) = made(&acts).unwrap_or_else(|| panic!("{acts:?}"));
     assert_eq!((cmd, &params["area"], &params["vertical"]), ("text.create", &json!({"width": 100.0, "height": 100.0}), &json!(true)));
+}
+
+/// The character settings chosen with no type selected go with the command that makes the type, for a
+/// click, a dragged frame and type in or on a path; with none chosen the command has no `attrs`.
+#[test]
+fn new_type_takes_the_settings_chosen_with_no_type_selected() {
+    let (d, _) = crate::testutil::doc_with_rect();
+    let (sel, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &sel, &p);
+    let attrs = json!({"size": 30.0, "features": ["frac"]});
+    for chosen in [None, Some(&attrs)] {
+        c.new_type_attrs = chosen.and_then(Value::as_object);
+        for (id, from, to) in [
+            ("type", (400.0, 400.0), None),
+            ("type", (300.0, 300.0), Some((400.0, 400.0))),
+            ("areaType", (100.0, 150.0), None),
+            ("typeOnPath", (150.0, 100.0), None),
+        ] {
+            let acts = gesture(&mut TypeTool::new(id), &c, from, to, Mods::default(), Mods::default());
+            let (_, params) = made(&acts).unwrap_or_else(|| panic!("{id}: {acts:?}"));
+            assert_eq!(params.get("attrs"), chosen, "{id}");
+        }
+    }
 }
 
 /// Alt held at the press makes the new type as Type on a Path would with the Area Type tools and
@@ -1798,6 +1882,79 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (v, vectorcraft_text::test_fonts::layouts_on_this_thread() - before)
 }
 
+/// A way an edit ends, and its name.
+type End = (&'static str, fn(&mut TypeTool, &ToolContext));
+
+/// The Type tool keeps the edited text's layout while it edits, and lets it go however the edit
+/// ends.
+#[test]
+fn the_edited_layout_goes_with_the_edit() {
+    let (d, id) = doc_with_text("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let ends: [End; 4] = [
+        ("Escape", |tool, c| drop(tool.key(c, ToolKey::Escape, Mods::default()))),
+        ("another tool", |tool, c| drop(tool.deactivate(c))),
+        ("the stopEditing option", |tool, _| tool.set_option("stopEditing", &json!(true))),
+        ("the type deleted", |tool, c| {
+            let empty = Document::new(500.0, 500.0);
+            drop(tool.overlays(&ToolContext { doc: &empty, ..cx(&empty, c.selection, c.paint) }));
+        }),
+    ];
+    for (name, end) in ends {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        tool.overlays(&c);
+        assert!(tool.cache.lock().unwrap().is_some(), "{name}: kept while editing");
+        end(&mut tool, &c);
+        assert!(tool.cache.lock().unwrap().is_none(), "{name}");
+    }
+}
+
+/// The question about missing fonts edits nothing, so the clicked type's layout is not kept, and the
+/// edit in progress keeps its own.
+#[test]
+fn the_missing_font_question_keeps_no_layout_of_the_clicked_type() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let mut d = Document::new(500.0, 500.0);
+    let edited = add_styled_text(&mut d, 100.0, &[("Edited", "Source Sans 3", "Regular")]);
+    let missing = add_styled_text(&mut d, 300.0, &[("Missing", NO_SUCH_FAMILY, "Regular")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = caret_at(&c, missing, 2);
+
+    let mut tool = TypeTool::new("type");
+    let (token, _) = asked(&click(&mut tool, &c, at.x, at.y));
+    assert!(tool.cache.lock().unwrap().is_none(), "while the question is open");
+    tool.set_option("missingFontEdit", &json!({"token": token, "ok": false}));
+    assert!(tool.cache.lock().unwrap().is_none(), "after Cancel");
+
+    tool.start_editing(edited, 0);
+    tool.overlays(&c);
+    asked(&click(&mut tool, &c, at.x, at.y));
+    let (_, laid_out) = counted(|| tool.overlays(&c));
+    assert_eq!((tool.editing, laid_out), (Some(edited), 0), "the edit in progress");
+}
+
+/// A click that moves the edit to other type lays that type out once: the overlays read the layout
+/// the click was placed with.
+#[test]
+fn a_click_into_other_type_lays_it_out_once() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let (d, ids) = area_frames(&["One", "Two"]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.overlays(&c);
+    let (_, laid_out) = counted(|| {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 55.0, 115.0));
+        tool.overlays(&c)
+    });
+    assert_eq!(tool.editing, Some(ids[1]));
+    assert_eq!(laid_out, 1);
+}
+
 /// A document with area type frames of `texts` (each 120 × 40 pt, one under the other) and their ids.
 fn area_frames(texts: &[&str]) -> (Document, Vec<NodeId>) {
     let mut d = Document::new(500.0, 2000.0);
@@ -1875,7 +2032,7 @@ fn type_overlays_keep_a_selected_storys_layouts() {
     tool.start_editing(ids[0], 0);
     tool.set_option("selectAll", &story);
     assert_eq!(tool.story_others(&c).len(), 3);
-    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::Highlight { color: [60, 120, 255, 90], .. })).count();
+    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::TextSelection { .. })).count();
     let (first, n) = counted(|| tool.overlays(&c));
     assert!(n > 0);
     let (second, n) = counted(|| tool.overlays(&c));
@@ -2244,6 +2401,26 @@ fn caret_at(c: &ToolContext, id: NodeId, b: usize) -> Point {
     Point::new(at.x + 0.1, at.y)
 }
 
+/// A click on type that is a blend key, drawn a quarter turn from where it is stored, puts the
+/// caret at the character drawn under the pointer.
+#[test]
+fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!((tool.editing, tool.caret), (Some(id), byte));
+    }
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {
@@ -2433,6 +2610,66 @@ fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
     }
 }
 
+/// Pasting type of a scaled object over itself begins no typing session, and pasting it into its
+/// own run splits nothing off.
+#[test]
+fn pasting_scaled_type_back_keeps_its_runs() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    for scale in [0.72, 2.0] {
+        let (mut d, id, mut tool) = editing("ab");
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+        t.xf = craft_geom::Affine::scale(scale);
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        style.stroke = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops.clone()))));
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        tool.clipboard = t.fragment_to_document(edit::copy_range(t, 0, 2));
+        (tool.anchor, tool.caret) = (0, 2);
+        let copied = tool.copied_type(&c);
+        assert_eq!(tool.replace(&c, "", Some(copied.clone())), vec![], "at {scale}");
+        assert!(tool.typing.is_none());
+
+        (tool.anchor, tool.caret) = (1, 1);
+        assert!(!tool.replace(&c, "", Some(copied)).is_empty());
+        let runs = &tool.typing.as_ref().unwrap().cur;
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["aabb"], "at {scale}");
+    }
+}
+
+/// Pasted type at the end of a scaled object joins the final run when its attributes match.
+#[test]
+fn pasting_scaled_type_at_end_keeps_final_run() {
+    use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.xf = craft_geom::Affine::scale(0.72);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+    contour.contour = None;
+    let mut first = t.runs[0].style.clone();
+    first.stroke = Paint::Gradient(Box::new(contour.clone()));
+    contour.contour = Some(ContourGradient::default());
+    let mut last = first.clone();
+    last.stroke = Paint::Gradient(Box::new(contour));
+    t.runs = vec![TextRun::new("a", first), TextRun::new("b", last.clone())];
+
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let t = TypeTool::text(&c, id).unwrap();
+    tool.clipboard = t.fragment_to_document(edit::copy_range(t, 1, 2));
+    (tool.anchor, tool.caret) = (2, 2);
+    let copied = tool.copied_type(&c);
+    assert!(!tool.replace(&c, "", Some(copied)).is_empty());
+    let runs = &tool.typing.as_ref().unwrap().cur;
+    assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["a", "bb"]);
+    assert_eq!(runs[1].style, last);
+}
+
 /// Pending runs remain authoritative until their preview is applied; an outside edit still wins.
 #[test]
 fn deferred_typing_uses_pending_runs_but_rejects_stale_text() {
@@ -2545,6 +2782,49 @@ fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
     let actions = tool.ime_preedit(&c, "", None);
     assert!(!actions.contains(&Action::Cancel));
     assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+/// Retyping the selected characters as they are is no step, and the Undo of the step before it still puts the caret where
+/// that step changed the text.
+#[test]
+fn undo_after_retyped_text_puts_the_caret_where_the_text_changed() {
+    let (mut d, id, mut tool) = editing("abc def");
+    let mut before = d.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(id).unwrap().kind else { panic!("text") };
+    edit::replace_range(&mut t.runs, 0, 4, "");
+    tool.start_editing(id, 4);
+    tool.caret = 7;
+    type_in(&mut tool, &mut d, "def");
+    assert_eq!((plain_of(&d, id).as_str(), tool.anchor, tool.caret), ("abc def", 7, 7));
+    assert!(tool.typing.is_none());
+    history_step(&mut tool, &before, id, "edit.undo");
+    assert_eq!((tool.anchor, tool.caret), (0, 0));
+}
+
+/// Marking the selected characters as they are begins no typing session. Type laid out again in other fonts keeps that
+/// marking while the text stays as it was, and ends it when the text flowed, so the commit replaces no other characters.
+#[test]
+fn a_relayout_that_changes_the_text_ends_the_marking_of_unchanged_text() {
+    for flowed in [false, true] {
+        let (mut d, id, mut tool) = editing("one two");
+        let (mut sel, p) = (Selection::default(), paint());
+        sel.set([id]);
+        tool.anchor = 4;
+        tool.caret = 7;
+        assert_eq!(tool.ime_preedit(&cx(&d, &sel, &p), "two", None), vec![]);
+        assert!(tool.composing());
+        if flowed {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+            edit::replace_range(&mut t.runs, 0, 4, "");
+            assert_eq!(t.plain_text(), "two");
+        }
+        tool.notify(&cx(&d, &sel, &p), "text.relayout");
+        assert_eq!(tool.composing(), !flowed);
+        let snap = d.clone();
+        let acts = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snap, &acts);
+        assert_eq!(plain_of(&d, id), if flowed { "two!" } else { "one !" });
+    }
 }
 
 #[test]

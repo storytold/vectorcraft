@@ -251,6 +251,53 @@ fn gradient_commands_refuse_a_number_or_boolean_given_as_text() {
     assert_eq!((g.angle, g.gradient.stops[0].tint), (30.0, 0.5));
 }
 
+/// A kind, a swatch name, a freeform Draw mode or a stroke mode that is not a string is refused,
+/// by the commands that take a `gradient` and by `paint.editGradient`, instead of reading as left
+/// out: the document and the undo history stay as they were.
+#[test]
+fn gradient_commands_refuse_a_name_that_is_not_a_string() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial"}})).unwrap();
+    let stops = |swatch: Value| json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000", "swatch": swatch}]);
+    let freeform = json!({"points": [{"at": [10, 10], "color": "#ff0000"}], "mode": 5});
+    let call = |cmd: &str, p: Value, msg: &str| (cmd.to_string(), p, msg.to_string());
+    let calls = [
+        call("paint.setFill", json!({"gradient": {"kind": 5}}), "`kind` must be a string"),
+        call("paint.setStroke", json!({"gradient": {"kind": null}}), "`kind` must be a string"),
+        call("swatch.new", json!({"name": "Ramp", "gradient": {"kind": ["linear"]}}), "`kind` must be a string"),
+        call("paint.setFill", json!({"gradient": {"swatch": 5}}), "`swatch` must be a string"),
+        call("paint.setFill", json!({"gradient": {"stops": stops(json!(5))}}), "stop 1: `swatch` must be a string"),
+        call("paint.setFill", json!({"gradient": {"kind": "freeform", "freeform": freeform}}), "freeform: `mode` must be a string"),
+        call("paint.editGradient", json!({"kind": 5, "angle": 45}), "`kind` must be a string"),
+        call("paint.editGradient", json!({"mode": 5, "angle": 45}), "`mode` must be a string"),
+        call("paint.editGradient", json!({"strokeMode": 5, "angle": 45, "stroke": true}), "`strokeMode` must be a string"),
+        call("paint.editGradient", json!({"kind": null, "angle": 45}), "`kind` must be a string"),
+        call("paint.editGradient", json!({"mode": null, "angle": 45}), "`mode` must be a string"),
+        call("paint.editGradient", json!({"strokeMode": null, "angle": 45, "stroke": true}), "`strokeMode` must be a string"),
+        call("paint.editGradient", json!({"stops": stops(json!({}))}), "stop 1: `swatch` must be a string"),
+    ];
+    let wrong = crate::tests::not_refused(&mut s, &calls);
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+    // A null swatch names none, for the gradient and for a stop, and a saved step's null names are left out.
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial", "swatch": null, "stops": stops(json!(null))}})).unwrap();
+    let g = fill_gradient(&s, id);
+    assert_eq!((g.gradient.kind, &g.swatch, &g.gradient.stops[1].swatch), (GradientKind::Radial, &None, &None));
+    s.replay("paint.editGradient", &json!({"kind": null, "mode": null, "strokeMode": null, "angle": 45})).unwrap();
+    let g = fill_gradient(&s, id);
+    assert_eq!((g.gradient.kind, g.angle), (GradientKind::Radial, 45.0));
+    // Nor are they, or the number and switches, another edit beside a saved step's `stop`.
+    for key in ["kind", "mode", "strokeMode", "angle", "reverse", "dither", "skipFreeform"] {
+        let mut p = json!({"stop": {"index": 0, "opacity": 50}});
+        p[key] = json!(null);
+        assert!(s.execute("paint.editGradient", &p).is_err(), "a null `{key}` in a new command");
+        assert_eq!(fill_gradient(&s, id).gradient.stops[0].opacity, 1.0, "{key}");
+        s.replay("paint.editGradient", &p).unwrap_or_else(|e| panic!("a saved null `{key}`: {e}"));
+        assert_eq!(fill_gradient(&s, id).gradient.stops[0].opacity, 0.5, "{key}");
+        s.execute("paint.editGradient", &json!({"stop": {"index": 0, "opacity": 100}})).unwrap();
+    }
+}
+
 #[test]
 fn stop_opacity_and_offsets_are_normalised() {
     let mut s = session();
@@ -319,6 +366,24 @@ fn rotate_reflect_and_scale_carry_unplaced_gradients() {
     s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
     let e = fill_geom(&s, c);
     assert!((e.aspect - 0.5).abs() < 1e-9 && (e.length() - 100.0).abs() < 1e-9, "{e:?}");
+}
+
+#[test]
+fn a_radial_gradient_scaled_nearly_flat_scales_back() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"start": [100, 50], "end": [200, 50], "aspect": 50})).unwrap();
+    let mut scale = |sy: f64| {
+        s.execute("object.scale", &json!({"sx": 100, "sy": sy, "origin": [100, 50], "basis": "page"})).unwrap();
+        fill_geom(&s, id)
+    };
+    scale(0.001);
+    let thin = scale(0.001);
+    assert!((thin.aspect / 5e-11 - 1.0).abs() < 1e-9 && (thin.length() - 100.0).abs() < 1e-9, "{thin:?}");
+    scale(1e7);
+    let back = scale(1e7);
+    assert!((back.aspect - 0.5).abs() < 1e-9 && (back.length() - 100.0).abs() < 1e-9, "{back:?}");
 }
 
 #[test]
@@ -604,6 +669,10 @@ fn type_objects_take_the_vector_on_their_runs_in_text_space() {
     s.execute("paint.setFill", &json!({"gradient": {"start": [90, 200], "end": [90, 100]}})).unwrap();
     let (_, doc) = node(&s, id).proxy_gradient(false, None).unwrap();
     assert!(doc.end.distance(Point::new(90.0, 100.0)) < 1e-9, "{doc:?}");
+    // A null `swatch` next to it names no swatch, so the vector still moves into text space.
+    s.execute("paint.setFill", &json!({"gradient": {"start": [90, 200], "end": [90, 50]}, "swatch": null})).unwrap();
+    let (_, doc) = node(&s, id).proxy_gradient(false, None).unwrap();
+    assert!(doc.end.distance(Point::new(90.0, 50.0)) < 1e-9, "{doc:?}");
 }
 
 #[test]

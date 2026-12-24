@@ -12,6 +12,37 @@ const MIN_LENGTH: f64 = 1e-9;
 const MAX_GUIDE_POINTS: usize = 100_000;
 const MAX_WAVE_PARTS: usize = 4096;
 
+/// The part of a step count read as floating-point error. Turning a Repeater moves its measured
+/// sizes by a few units in the last place, far below this.
+pub(crate) const STEP_SLACK: f64 = 1e-9;
+
+/// The rounding allowed in a position, as a part of its distance from the origin or along its guide.
+/// It covers hundreds of thousands of units in the last place and stays far below any distance a drawing uses.
+pub(crate) const POSITION_SLACK: f64 = 1e-10;
+
+/// How far a size of `ratio` steps can miss a whole number of steps and still count as that number.
+fn step_slack(ratio: f64) -> f64 {
+    (ratio.abs() * STEP_SLACK).min(1e-3)
+}
+
+/// The whole steps that fit in a size of `ratio` steps. A size within [`STEP_SLACK`] of the next
+/// whole number holds that many.
+pub(crate) fn whole_steps(ratio: f64) -> f64 {
+    (ratio + step_slack(ratio)).floor()
+}
+
+/// The steps that cover a size of `ratio` steps. A size within [`STEP_SLACK`] past a whole number
+/// needs no more than that number.
+pub(crate) fn covering_steps(ratio: f64) -> f64 {
+    (ratio - step_slack(ratio)).ceil()
+}
+
+/// The whole number of steps nearest to `ratio`. Half a step rounds up, also when it is measured
+/// [`STEP_SLACK`] short.
+pub(crate) fn nearest_steps(ratio: f64) -> f64 {
+    (ratio + step_slack(ratio)).round()
+}
+
 /// Where the copies sit along each continuous guide.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathSpacing {
@@ -141,30 +172,35 @@ pub(crate) fn visit_path_placements(
         if !(length > MIN_LENGTH && length.is_finite()) {
             continue;
         }
-        let mut add = |distance| place(sample(&arc, distance));
+        let mut add = |distance: f64| {
+            // A closed guide ends where it starts, so a distance that misses its end only by rounding is 0.
+            let wraps = closed && arc.last().is_some_and(|last| length - distance <= node_slack(last, distance));
+            place(sample(&arc, if wraps { 0.0 } else { distance }))
+        };
         match spacing {
             PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH && closed => {
                 // Shift the unshifted positions around the seam, so Shift never drops a copy.
                 let phase = shift.rem_euclid(length);
-                for i in 0usize.. {
-                    let unshifted = i as f64 * step;
-                    if unshifted >= length {
-                        break;
-                    }
-                    let distance = unshifted + phase;
+                for i in 0..covering_steps(length / step) as usize {
+                    let distance = i as f64 * step + phase;
                     if !add(if distance >= length { distance - length } else { distance })? {
                         return Some(());
                     }
                 }
             }
             PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH => {
-                let start = shifted_start((length % step) / 2.0, shift, step);
+                // Both ends take a copy when the guide holds a whole number of steps, so a distance
+                // that misses an end only by rounding still counts as reaching it.
+                let slack = step_slack(length / step) * step;
+                let rest = length % step;
+                let inset = if step - rest <= slack { 0.0 } else { rest / 2.0 };
+                let start = shifted_start(inset, shift, step, slack);
                 for i in 0usize.. {
                     let distance = start + i as f64 * step;
-                    if distance > length {
+                    if distance > length + slack {
                         break;
                     }
-                    if !add(distance)? {
+                    if !add(distance.min(length))? {
                         return Some(());
                     }
                 }
@@ -182,7 +218,7 @@ pub(crate) fn visit_path_placements(
             }
             PathSpacing::Count(count) if count > 0 => {
                 let step = length / count as f64;
-                let start = shifted_start(step / 2.0, shift, step);
+                let start = shifted_start(step / 2.0, shift, step, 0.0);
                 for i in 0..count {
                     if !add((start + i as f64 * step).min(length))? {
                         return Some(());
@@ -206,10 +242,12 @@ pub(crate) fn visit_path_placements(
     Some(())
 }
 
-fn shifted_start(inset: f64, shift: f64, step: f64) -> f64 {
+/// The first position at or after the guide's start. One that falls within `slack` before the start
+/// sits on it.
+fn shifted_start(inset: f64, shift: f64, step: f64, slack: f64) -> f64 {
     let phase = shift.rem_euclid(step);
     // Wrap before adding so large, finite steps cannot overflow the sum.
-    if phase >= step - inset { phase - (step - inset) } else { phase + inset }
+    if phase >= step - inset - slack { (phase - (step - inset)).max(0.0) } else { phase + inset }
 }
 
 #[cfg(test)]
@@ -217,13 +255,28 @@ thread_local! {
     pub(crate) static SAMPLED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How far a `distance` along a guide can miss a node of `segment` by rounding. It is a quarter of the
+/// segment at most, so that a short segment keeps its nodes and its middle.
+fn node_slack(segment: &ArcSegment, distance: f64) -> f64 {
+    (distance * POSITION_SLACK).min(segment.length / 4.0)
+}
+
 fn sample(arc: &[ArcSegment], distance: f64) -> PathPlacement {
     #[cfg(test)]
     SAMPLED_PLACEMENTS.with(|n| n.set(n.get() + 1));
-    let index = arc.partition_point(|segment| segment.end <= distance).min(arc.len() - 1);
+    // A distance that misses a node only by rounding sits on it, at the start of the next segment. The
+    // inverse is far coarser than that.
+    let index = arc.partition_point(|segment| segment.end <= distance + node_slack(segment, distance)).min(arc.len() - 1);
     let segment = &arc[index];
+    let slack = node_slack(segment, distance);
     let into = (distance - (segment.end - segment.length)).clamp(0.0, segment.length);
-    let t = segment.curve.inv_arclen(into, ARC_ACCURACY);
+    let t = if into <= slack {
+        0.0
+    } else if segment.length - into <= slack {
+        1.0
+    } else {
+        segment.curve.inv_arclen(into, ARC_ACCURACY)
+    };
     let at = segment.curve.eval(t);
     let direction = match segment.curve {
         PathSeg::Line(line) => line.p1 - line.p0,
@@ -374,8 +427,44 @@ pub fn wave_guide(left: f64, right: f64, midline: f64, amplitude: f64, cycles: f
 
 #[cfg(test)]
 mod tests {
-    use super::{PathSpacing, offset_guide, path_placements, wave_guide};
+    use super::{ArcSegment, PathSpacing, covering_steps, nearest_steps, offset_guide, path_placements, sample, wave_guide, whole_steps};
+    use craft_geom::kurbo::{Line, PathSeg};
     use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
+
+    #[test]
+    fn step_counts_match_decimal_sizes_with_and_without_rounding_error() {
+        // Sizes and steps in ten-thousandths of a point, so whole numbers give the exact counts.
+        for step in (7_u64..200_000).step_by(997) {
+            let multiples = (1..=40).flat_map(|n| [step * n - 1, step * n, step * n + 1]);
+            for size in (1..10_000_000).step_by(99_991).chain(multiples) {
+                for error in [1.0 - 1e-12, 1.0, 1.0 + 1e-12] {
+                    let ratio = (size as f64 / 1e4) * error / (step as f64 / 1e4);
+                    let counts = (whole_steps(ratio), covering_steps(ratio), nearest_steps(ratio));
+                    let exact = ((size / step) as f64, size.div_ceil(step) as f64, ((2 * size + step) / (2 * step)) as f64);
+                    assert_eq!(counts, exact, "{size} in steps of {step}, off by a factor of {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guides_that_hold_a_whole_number_of_steps_keep_every_copy_through_rounding() {
+        let spacing = PathSpacing::Distance(12.5);
+        for error in [-1e-11, 0.0, 1e-11] {
+            let mut line = BezPath::new();
+            line.move_to((0.0, 0.0));
+            line.line_to((100.0 + error, 0.0));
+            // A copy at each end and seven between them.
+            for shift in [0.0, 12.5, -1e-12, 1e-12] {
+                let copies = path_placements(&line, spacing, shift, 100);
+                assert_eq!(copies.len(), 9, "off by {error}, shift {shift}");
+                assert!(copies.iter().enumerate().all(|(i, copy)| (copy.at.x - 12.5 * i as f64).abs() < 1e-9));
+            }
+            // A closed guide has no second copy at its seam.
+            let ring = Rect::new(0.0, 0.0, 100.0 + error, 50.0).to_path(0.1);
+            assert_eq!(path_placements(&ring, spacing, 0.0, 100).len(), 24, "off by {error}");
+        }
+    }
 
     #[test]
     fn equal_arc_steps_cross_curves_without_jumping_between_subpaths() {
@@ -481,6 +570,52 @@ mod tests {
         assert_eq!(whole.len(), 3);
         for (got, want) in whole.iter().zip(at(0.0)) {
             assert!(got.distance(want) < 1e-6, "{whole:?}");
+        }
+    }
+
+    #[test]
+    fn a_distance_short_of_a_node_by_rounding_is_at_the_node() {
+        let line = |from: (f64, f64), to: (f64, f64), start: f64| {
+            let (from, to) = (Point::from(from), Point::from(to));
+            let length = from.distance(to);
+            ArcSegment { curve: PathSeg::Line(Line::new(from, to)), length, end: start + length }
+        };
+        let corner = [line((0.0, 0.0), (10.0, 0.0), 0.0), line((10.0, 0.0), (10.0, 10.0), 10.0)];
+        for distance in [10.0 - 1e-12, 10.0, 10.0 + 1e-12] {
+            let place = sample(&corner, distance);
+            assert_eq!(place.at, Point::new(10.0, 0.0), "{distance:?}");
+            // A corner takes the direction of the segment it starts.
+            assert_eq!(place.angle, std::f64::consts::FRAC_PI_2, "{distance:?}");
+        }
+        assert_eq!(sample(&corner, 20.0 - 1e-12).at, Point::new(10.0, 10.0));
+        // A segment shorter than the rounding keeps its nodes and its middle.
+        let length = 2.0_f64.powi(-17);
+        let short = [line((0.0, 0.0), (1e6, 0.0), 0.0), line((1e6, 0.0), (1e6, length), 1e6)];
+        for part in [0.0, 0.5, 1.0] {
+            assert_eq!(sample(&short, 1e6 + length * part).at, Point::new(1e6, length * part), "{part}");
+        }
+        // Positions closer together than a small part of a long segment stay apart.
+        let long = [line((0.0, 0.0), (1e8, 0.0), 0.0)];
+        for distance in [0.0, 0.01, 0.02, 0.1] {
+            assert!((sample(&long, distance).at.x - distance).abs() < 1e-6, "{distance}");
+        }
+    }
+
+    #[test]
+    fn a_distance_short_of_a_closed_guides_seam_by_rounding_is_at_its_start() {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        for corner in [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0)] {
+            guide.line_to(corner);
+        }
+        guide.close_path();
+        for spacing in [PathSpacing::Count(4), PathSpacing::Distance(10.0)] {
+            let exact = path_placements(&guide, spacing, 0.0, 10);
+            assert_eq!(exact.len(), 4);
+            // The shift wraps the first copy to just before the seam.
+            for (got, want) in path_placements(&guide, spacing, -1e-12, 10).iter().zip(&exact) {
+                assert_eq!((got.at, got.angle), (want.at, want.angle));
+            }
         }
     }
 

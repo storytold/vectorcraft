@@ -183,13 +183,10 @@ fn apply_refreshes_untouched_rows_from_current_preferences() {
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The hyphenation exceptions are the whole process's: other tests lay out type through them.
+    if !crate::testing::in_own_process("prefs_dialog::tests::ok_saves_every_row_kind") {
+        return;
     }
-    let _clear = Clear;
     let rows = [
         ("marqueeSelection", json!("directional")),
         ("typedLists", json!(false)),
@@ -661,7 +658,13 @@ fn accent_color_shows_each_accents_swatch() {
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
-    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let keys = [
+        "ctrlClickSelectsBehind",
+        "keepDrawingToolDuringSelectionHold",
+        "ctrlWheelScrollsSideways",
+        "cmdDragScalesHandles",
+        "cmdRulerDragArtboardGuides",
+    ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
     labels.push(controls::AUTO_THREADS_LABEL);
     for mac in [true, false] {
@@ -1298,6 +1301,26 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Show App Icon Instead of Artwork in File Explorer is a row of File Handling on Windows only. Elsewhere prefs.set
+/// stores it and OK in Preferences keeps it, and Reset Section of the page turns it off everywhere.
+#[test]
+fn the_file_explorer_icon_setting_shows_on_windows_only() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    open(&mut a, Some("File Handling"));
+    assert_eq!(row_state(&mut a, "explorerAppIcon").is_some(), cfg!(windows));
+    assert!(row_state(&mut a, "useCompression").is_some(), "the page's other rows show everywhere");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.explorer_app_icon, "OK keeps it");
+
+    open(&mut a, Some("File Handling"));
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+    a.prefs = Some(w);
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.explorer_app_icon, "Reset Section turns it off");
+}
+
 /// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
 /// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
 /// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
@@ -1394,6 +1417,7 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
     let switches = [
         ("holdShortcuts", "keyHoldDelay", json!(true), json!(false)),
         ("fontPreview", "fontSamplesOnWhite", json!(true), json!(false)),
+        ("showEastAsianOptions", "warichuPreview", json!(true), json!(false)),
         ("showToolTips", "showToolCards", json!(true), json!(false)),
         ("saveToFileAutomatically", "saveToFileInterval", json!(true), json!(false)),
     ];
@@ -1429,6 +1453,50 @@ fn regular_width_tab_titles_row_requires_the_condensed_face() {
         assert_eq!(field(&a, key), json!(value), "the draft starts with the saved preference");
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), has_face.then_some(true), "saved value: {value}");
     }
+}
+
+/// A window without inversion support lets users turn Invert Colors Under Selected Text off.
+#[test]
+fn the_inverted_text_selection_row_needs_a_window_that_can_invert() {
+    let mut a = app();
+    let key = "invertTextSelection";
+    open(&mut a, Some("Type"));
+    let enabled = |a: &mut VectorcraftApp| row_state(a, key).map(|(enabled, _)| enabled);
+    assert_eq!(enabled(&mut a), Some(false));
+    for value in [json!(true), json!("true")] {
+        let reply = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": key, "value": value, "action": "confirm"}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "This window cannot invert the colors under selected text.");
+        assert_eq!(field(&a, key), json!(false));
+        assert!(!a.session.prefs.invert_text_selection);
+    }
+    cancel(&mut a);
+
+    a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+    open(&mut a, Some("Type"));
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, key), json!(true));
+    assert_eq!(enabled(&mut a), Some(true));
+    let help = row_state(&mut a, key).and_then(|(_, help)| help).unwrap_or_default();
+    assert!(help.starts_with("This window cannot invert the colors under selected text.\n"), "{help}");
+    set_field(&mut a, key, json!("false")).unwrap();
+    assert_eq!(enabled(&mut a), Some(false));
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    a.services.invert_triangles = Some(std::sync::Arc::new(|_, _| egui::Shape::Noop));
+    assert_eq!(enabled(&mut a), Some(true));
+    set_field(&mut a, key, json!(true)).unwrap();
+    assert_eq!(field(&a, key), json!(true));
+
+    let services = Services { invert_triangles: Some(std::sync::Arc::new(|_, _| egui::Shape::Noop)), ..Services::default() };
+    let mut a = VectorcraftApp::new(Session::new(), services);
+    let reply = a.session.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    assert!(reply["warnings"].is_null(), "{reply}");
 }
 
 #[test]
@@ -1522,8 +1590,8 @@ fn every_category_renders_fields() {
 }
 
 /// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
-/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
-/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "guides & grid"
+/// typed while General is scrolled down shows that page unscrolled, and clearing the search after that page was
 /// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
 /// anything is scrolled.
 #[test]
@@ -1559,7 +1627,7 @@ fn another_page_opens_scrolled_to_the_top() {
     let increment_top = panel.rect("Keyboard Increment").top();
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
-    search(&mut panel, "grid");
+    search(&mut panel, "guides & grid");
     assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
@@ -1586,8 +1654,8 @@ fn another_page_opens_scrolled_to_the_top() {
 
     // A search that matches the title of Guides & Grid shows that page unscrolled.
     scroll_down(&mut panel, "Keyboard Increment");
-    search(&mut panel, "grid");
-    assert_eq!(field(&panel.app(), "__search"), json!("grid"));
+    search(&mut panel, "guides & grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("guides & grid"));
     assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
     assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
 
@@ -2561,6 +2629,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("selectSameTintPercent", "General", "Selection & Anchor Display"),
     ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
     ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("preferSnapTargetsOverGrid", "Smart Guides", "Guides & Grid"),
     ("linuxDisplayServer", "Performance", "User Interface"),
     ("monitorProfileDisplay", "Performance", "User Interface"),
     ("smoothBitmaps", "File Handling", "User Interface"),
@@ -2854,6 +2923,66 @@ fn named(tree: &egui::accesskit::TreeUpdate, name: &str, role: egui::accesskit::
 fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::accesskit::Action) {
     use egui::accesskit::{ActionRequest, TreeId};
     app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
+}
+
+#[test]
+fn preferences_opens_at_its_compact_size_with_visible_footer() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let tree = settled_tree(&mut a);
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Preferences"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("Preferences dialog bounds");
+    assert!((780.0..=840.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+    assert!((580.0..=640.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+    for label in ["Previous", "Next", "Apply", "Cancel", "OK"] {
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Preferences footer button");
+        assert!(button.x1 > button.x0 && button.y1 > button.y0, "{label}: {button:?}");
+        assert!(
+            button.x0 >= bounds.x0 && button.y0 >= bounds.y0 && button.x1 <= bounds.x1 && button.y1 <= bounds.y1,
+            "{label}: {button:?} in {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn preferences_footer_steps_through_the_categories() {
+    use egui::accesskit::{Action, Role};
+
+    // The whole-app tree also has an app-bar Next Artboard command. Match the footer's exact label.
+    let footer_step = |app: &mut VectorcraftApp, name: &str| {
+        let tree = settled_tree(app);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(buttons.len(), 1, "{name}: {:?}", names(&tree));
+        buttons[0]
+    };
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let next = footer_step(&mut a, "Next");
+    act(&mut a, next, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("Selection & Anchor Display"));
+
+    let previous = footer_step(&mut a, "Previous");
+    act(&mut a, previous, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("General"));
 }
 
 /// The texts one frame of the whole app paints.
@@ -3255,6 +3384,34 @@ fn automation_reports_both_kinds_of_options_confirmation_refusal() {
     assert!(r["error"].as_str().unwrap().contains("precision must be"), "{r}");
     assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
     assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
+}
+
+#[test]
+fn a_refused_preferences_batch_leaves_the_entire_draft_unchanged() {
+    let mut a = app();
+    open(&mut a, None);
+    set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+    let before = fields(&a).unwrap();
+    let reply = crate::testing::control_reply(
+        &mut a,
+        "ui.dialog.set",
+        json!({
+            "dialog": "preferences",
+            "fields": [
+                {"field": "__category", "value": "Smart Guides"},
+                {"field": "__search", "value": "grid"},
+                {"field": "keyboardIncrement", "value": 9},
+                {"field": "keyboardIncrement", "value": "invalid"},
+            ],
+            "action": "confirm"
+        }),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(fields(&a).unwrap(), before);
+    assert!(is_open(&a));
+    let reply = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({"dialog": "preferences"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"].as_f64(), Some(7.0));
 }
 
 /// `ui.inspect` lists the options dialog, `ui.dialog.set` with `"top"` or its id edits and answers it, and requests

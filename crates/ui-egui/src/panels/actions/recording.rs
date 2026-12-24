@@ -108,7 +108,7 @@ pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
 }
 
 /// The journal entry the recording in progress records from.
-pub(super) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
+pub(crate) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
     let (_, _, start) = app.ui.recording.as_ref()?;
     // A canceled undo group numbers the steps down when it drops entries made before them.
     Some(app.session.journal.held().unwrap_or(*start))
@@ -131,17 +131,21 @@ pub(super) fn recording_target(app: &VectorcraftApp) -> Option<(String, Option<u
 
 /// Before the engine command `id` runs with `params`: Err when the recording in progress would keep
 /// it as a step that does not fit in its action ([`recording_room`]). A command is kept as a step
-/// when it is journaled, a batch (`command.batch`, which journals itself) too, and Find Objects
-/// when it selects what it finds. Undo and Redo are steps too, and are refused when they do not
-/// fit.
+/// when it is journaled, when it is `command.batch`, when Find Objects selects what it finds,
+/// or when a font export writes a file. Font file exports keep their own step during previews.
+/// Undo and Redo are steps too, and are refused when they do not fit.
 pub(crate) fn before_recorded_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<(), String> {
+    if app.ui.recording.is_none() {
+        return Ok(());
+    }
     let journaled = vectorcraft_engine::find_command(id).is_some_and(|c| c.journal)
         || id == "command.batch"
         || (id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true));
-    if app.ui.recording.is_none() || !journaled || app.session.active().is_some_and(|d| d.interaction.is_some()) {
-        return Ok(());
+    if vectorcraft_engine::journaled_file_query(id, params) || (journaled && app.session.active().is_none_or(|d| d.interaction.is_none())) {
+        recording_room(app, id, params)
+    } else {
+        Ok(())
     }
-    recording_room(app, id, params)
 }
 
 /// After an engine command has run with result `r`: when the steps it journaled, the values a
@@ -183,7 +187,7 @@ impl WriteSnapshot {
 }
 
 /// The identity of the recording in progress, if any.
-fn recording_id(app: &VectorcraftApp) -> Option<u64> {
+pub(crate) fn recording_id(app: &VectorcraftApp) -> Option<u64> {
     app.ui.recording.as_ref().map(|_| app.ui.recording_id)
 }
 
@@ -435,6 +439,7 @@ fn put_recorded_in(list: &mut ActionList, flat: usize, steps: Vec<ActionStep>, a
 /// Stop Playing/Recording: ends the recording and keeps its steps (see [`start_recording`]). An
 /// action New Action made that was deleted while it recorded keeps nothing. Steps past the limits
 /// of an action set file ([`steps_that_fit`]) are left out, and the status bar names the limit.
+/// Repeat Options opened by a recorded make then keeps the repeat on Cancel ([`crate::dialogs::command::recording_kept`]).
 pub(super) fn stop_recording(app: &mut VectorcraftApp) {
     let Some(start) = recording_start(app) else { return };
     let mut steps = app.session.journal_for_action(start);
@@ -463,8 +468,9 @@ pub(super) fn stop_recording(app: &mut VectorcraftApp) {
             app.ui.actions.push(Action { set: Some(set_name), ..Action::new(name, steps) }).map(drop)
         }
     };
-    if let Err(e) = kept {
-        app.status(e.to_string());
+    match kept {
+        Ok(()) => crate::dialogs::command::recording_kept(app),
+        Err(e) => app.status(e.to_string()),
     }
 }
 

@@ -26,6 +26,14 @@ overlap by less than that are built as drawn. All three effects share pathops'
 [limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
+## Current implementation and remaining work (2026-12-21)
+
+The modern Extrude & Bevel, Revolve, Inflate and Rotate effects, the three Classic effects and the 3D and Materials panel are present on the main branch. Relevant additions include the Materials tab entry in the Effect menu (#11647), RGB, grayscale and bitmap render color settings (#11022), Low-quality drawing during a panel-control drag (#10971), and rendered solid colors that respect opacity and blending (#11017). Rotation angles retain thousandths of a degree and use geometric isometric preset angles (#12291). Revolve supports groups and separate fills and strokes (#10926). In Classic effects, Cap retains its Solid or Hollow setting between pages (#11710) and Escape restores a Map Art drag (#12360).
+
+The editable document material library and local User Library support open-format PBR texture exchange (#12918). Asset Export avoids repeated scans for the default 3D format and collects 3D asset IDs when the format changes (#13266, #13465). These are implementation changes. No new performance measurements or depth estimates are available.
+
+The desktop Materials panel supports optional AmbientCG CC0 catalogue browsing and material downloads (#13072), as described under [AmbientCG material source](#ambientcg-material-source). Named rotation presets are available in the panel. CLI and MCP access to them remains in open PR #11910. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
+
 ## 3D and Materials panel
 
 **Window › 3D and Materials** opens a panel that edits the 3D effect of the selection without a dialog, as the
@@ -44,8 +52,8 @@ pages describe it.
   page describes for editing Depth, Taper and Twist in a mesh view. The item is checked while the first selected
   object's effect is in wireframe mode, and choosing it turns the mode on or off for every selected Extrude & Bevel,
   Revolve, Inflate and Rotate (`effect.setParams` with `render: {mode}`), as one undo step. The effect stays live:
-  each edit to its settings redraws the edges. The edges are the ones Expand as Wireframes gives, each once, with a
-  0.5 pt black stroke, round joins and no fill (VectorCraft's own choice). Geometry effects after the 3D effect
+  each edit to its settings redraws the edges. The edges are the ones Expand as Wireframes gives with its
+  single-line strokes preference off, whatever that preference is, each once, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice). Geometry effects after the 3D effect
   reshape the drawn edges, as they reshape shaded art. Expand as Wireframes reshapes each face before it joins the
   edges, so with such an effect its paths can differ from the drawn ones. The mesh shows every edge whatever the
   opacity, blending mode or opacity mask of the fills, strokes and group members, as Expand as Wireframes does;
@@ -141,8 +149,9 @@ pages describe it.
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.
   The list of lights shows the first object's lights, and an edit to it (Add Light, Delete Light, or a setting
-  of one light in a list) reaches only the objects whose list of lights matches the first object's. Add Light is
-  unavailable while a setting of a single light differs between the selected effects.
+  of one light in a list) reaches only the objects whose list of lights matches the first object's. A color
+  picked for a light in a list also reaches objects whose lists differ only in colors, and each keeps its other
+  lights. Add Light is unavailable while a setting of a single light differs between the selected effects.
 - Each change is one undo step. Dragging a value or a slider previews it on the artboard and records one step
   when the pointer is released; a typed value is recorded when it is entered. Drawing the panel records nothing.
 - **Quick Actions › Expand as Wireframes** sits under the Object tab (under the first tab for Revolve and Rotate,
@@ -155,7 +164,15 @@ pages describe it.
   them (Draw Hidden Faces and the Wireframe surface of Extrude & Bevel (Classic)). Geometry effects after a 3D
   effect, on the object or on a fill or stroke, reshape the edges as they reshape the drawn art. Shadows are not
   part of the wireframe. The paths have a 0.5 pt black stroke with round joins and no fill, which is VectorCraft's
-  own choice. The group keeps the object's place, id, name, opacity, blending mode, opacity mask, attributes
+  own choice. Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or
+  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own preference
+  General › Expand as Wireframes Traces Strokes as Single Lines (`wireframesTraceStrokesAsLines`, off by default),
+  Rotate gives a stroked shape's own path, once and without arrowheads, and Extrude & Bevel and Inflate give the edges
+  of the solid inside the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or
+  Inflate shape keeps both sides of its stroke when it has an open or a straight subpath, which encloses no area, or
+  when parts of its path run along each other. A stroke in a clipping group keeps both sides too. Revolve sweeps the
+  path itself, so its edges are the same with the preference on or off.
+  The group keeps the object's place, id, name, opacity, blending mode, opacity mask, attributes
   and text wrap and is selected; objects without a visible 3D effect do not change. It is one undo step, and an error changes nothing
   when no selected object has a visible 3D effect.
 - **Export 3D Object** is a button in the panel, as the public
@@ -171,8 +188,8 @@ pages describe it.
   recorded and their assets are selected again.
 - The Lighting tab also holds the Shadows switch and its settings ([Shadows](#shadows)). The Materials tab holds
   the base material's Properties, Roughness and Metallic ([Material properties](#material-properties)), and the
-  Graphics ([Graphics](#graphics)); Adobe Substance materials, adding and deleting materials, and ray-traced
-  rendering are not built (see below). The
+  Graphics ([Graphics](#graphics)), and the [material library](#material-library) for importing, editing, applying,
+  saving and exporting surfaces. Rendered draws textured surfaces with depth and shadow maps. The
   rotation and light rings on the artboard are part of the options dialog only. The panel's Lighting tab has the
   lighting widget instead ([Lighting widget](#lighting-widget)).
 
@@ -549,7 +566,8 @@ the options dialog as well as in the panel, while the surface is Diffuse or Plas
 [lighting options](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=272) of
 the classic 3D dialogs describe. Their lights have no color, so every sun is white. The light rings on the
 artboard stay available in the dialog. **Add Light** adds a light at the front center of the sphere (Rotation
-0°, Height 90°), and **Delete Light** removes the selected light and is unavailable while one light is left.
+0°, Height 90°) with 80% Intensity, VectorCraft's own value, and **Delete Light** removes the selected light and
+is unavailable while one light is left.
 
 ### Light settings
 
@@ -557,7 +575,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. The picker previews changes; its dot resets to white. |
+| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |
@@ -652,8 +670,49 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
-- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+- Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
+
+## Material library
+
+Scroll the 3D and Materials panel to reach the library controls when its dock is short or narrow.
+
+The Materials page contains built-in scalar presets and the active drawing's reusable materials. Import a named
+texture set from a ZIP or folder, a single image, a supported MaterialX surface or a glTF/GLB material. File Open
+also accepts the material formats into an active drawing. It selects the imported material in the panel. ZIP
+texture names identify color, roughness or glossiness, metallic, OpenGL/DirectX normal, ambient occlusion,
+height, opacity, emission and ORM maps. A single named set is imported at a time.
+
+Apply copies the surface into the selected modern 3D effects, or adds Extrude & Bevel to a shape without one.
+Textured or explicitly colored library surfaces use Rendered mode, with their maps sampled over the solid's
+existing UV coordinates. Library entries can be renamed, edited, deleted or replaced independently of the
+art that uses them. Clear Material restores the object's default scalar material. Applied surfaces and the
+image resources needed to draw them travel with native files and copied artwork.
+
+The library can save a package in the desktop Materials folder. Add to Document imports its contents as
+a separate editable material. Remove from Library deletes that package after confirmation. Export creates a
+ZIP with original texture files, a MaterialX document and material metadata, or a self-contained glTF or GLB.
+The package preserves source credit, map conventions and the application-specific settings. Its standalone
+MaterialX document combines any base-color image transparency with the opacity map, keeping the original
+maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
+map where necessary. Import and export report unsupported source constructs and representation changes.
+The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
+textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
+Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+Wireframe retains the editable effect and shows its edges.
+
+## AmbientCG material source
+
+The desktop Materials panel can search the public [ambientCG catalog](https://ambientcg.com/) after you connect
+explicitly. It sends search terms and asset requests only to the material provider. The results offer a preview and
+available JPG/PNG texture archive resolutions within the import size limit. Search, preview and archive decoding
+run in the background. Cancel discards the result of an outstanding request. The
+panel shows Cancelling… until the background work stops. A request that waits for the network stops when data arrives
+or when it times out, after at most two minutes. While an archive is being read, Cancel takes effect before
+the next texture. An archive is applied only to the drawing that started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
+before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
+when saved in the drawing or exported as a ZIP material package. No provider account is needed. Disconnect stops further requests.
 
 ## Graphics
 
@@ -849,8 +908,7 @@ and [Create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effe
 pages, and the archived Extrude & Bevel option list (depth 0–2,000, cap on/off, bevel height, bevel extent in or
 out, perspective). No Adobe software, assets, presets or bevel shapes were used.
 
-- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first in the shaded
-  faces, and **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or
+- **Adobe Substance materials** and **ray-traced rendering** are not built. Document and local material libraries support adding and deleting open-format materials ([Material library](#material-library)). Shading uses directional lights, in the paint of the fill or
   stroke the solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and
   Metallic ([Material properties](#material-properties)), and in the shaded faces only the first light casts a
   shadow ([Shadows](#shadows)); Render Settings › Rendered takes the shadows of every light with an Intensity

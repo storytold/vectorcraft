@@ -12,7 +12,7 @@ use vectorcraft_doc::corners::{convert_radii_relative, set_corners};
 use vectorcraft_doc::{Appearance, Document, Knockout, LiveCorners, LiveShape, Node, NodeId, NodeKind, OrientedBox, Scaling};
 use vectorcraft_render::effects;
 
-use super::edit::{duplicate_beside, outermost, selected_roots, selected_roots_to_transform};
+use super::edit::{duplicate_beside, outermost, outermost_once, selected_roots, selected_roots_to_transform};
 use super::opacitymask::percent;
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_multi, has_selection,
@@ -25,6 +25,9 @@ mod arrange;
 mod bounds;
 mod commands;
 mod compound;
+mod contact;
+mod directions;
+mod length;
 mod optical_center;
 mod pixelgrid;
 mod props;
@@ -32,20 +35,27 @@ mod shape;
 mod spans;
 mod transform;
 
-pub(crate) use align::choice;
+pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, placed_anchors};
 pub(crate) use arrange::group_nodes;
+pub use arrange::selection_has_ungroup_target;
 pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
 pub use compound::selection_has_clipping_release_target;
-pub(super) use compound::{as_clipping_path, copy_transparency, make_clipping_path, release_clip};
+pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_kind, make_clipping_path, release_clip};
+#[cfg(test)]
+pub(crate) use length::lengths_measured;
+pub(super) use length::paths_length;
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
-    keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,
+    keep_compound_aligned_drawn, keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned,
+    snap_symbol_art, snaps_after_edit,
 };
 pub(crate) use props::check_props;
-pub(super) use shape::{recut, same_corner_anchor, same_pie_angles};
+pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
-    apply_move, nudge_step, preview_copies, scaling, transform_node, transform_patterns, transform_with_snap_warning, transforms_objects,
+    RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent, repeater_extent_option, scaling,
+    transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
+    with_pattern_tiles,
 };
 pub use transform::{reflect_axis, scale_factors, shear_tangent};

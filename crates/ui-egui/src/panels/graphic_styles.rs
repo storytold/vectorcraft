@@ -5,15 +5,20 @@
 //! The panel is a [`PresetBrowser`] over the styles. A click applies a style to the selection (Alt
 //! adds it on top); Shift and Cmd/Ctrl select several. The style last selected is the one the
 //! Symbol Styler and the Symbol Sprayer's User Defined Style apply. Double-click opens Graphic Style
-//! Options. A style dragged moves in the list; dropped on another with Alt held it replaces that
-//! style's look, on New Graphic Style it is duplicated, on Delete Graphic Style it is deleted as
-//! the button deletes. Art or an appearance dropped on the panel becomes a new style, and dropped
-//! on a style with Alt held replaces that style with its look (`graphicStyle.redefine`). The
-//! Control bar's Style link and chip open the same panel in one popover ([`style_control`]). Graphic
-//! style libraries open in library panels ([`GraphicStyleLibraries`]).
+//! Options. F2 and the context menu's Rename… rename a style: in its row in the list views, and in
+//! Graphic Style Options in Thumbnail View, whose tiles show no names. A style dragged moves in the
+//! list; dropped on another with Alt held it replaces that style's look, on New Graphic Style it is
+//! duplicated, on Delete Graphic Style it is deleted as the button deletes. Art or an appearance
+//! dropped on the panel becomes a new style, and dropped on a style with Alt held replaces that
+//! style with its look (`graphicStyle.redefine`). The Control bar's Style link and chip open the
+//! same panel in one popover ([`style_control`]). Graphic style libraries open in library panels
+//! ([`GraphicStyleLibraries`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::overlay::{Align, Side};
@@ -22,13 +27,13 @@ use craft::ui::buttons::{Button, ButtonFrame, ButtonOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
 use craft::ui::contract::{
     Bind, DropAt, DropPayload, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove, SelectMode, Show as _, ShowContainer as _,
-    Trigger,
+    Trigger, lead_position,
 };
 use craft::ui::display::{Divider, Picture, PictureSize, Text};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::patterns::presets::{
-    PresetBrowser, PresetDrop, PresetEvent, PresetFns, PresetReorder, PresetRow, PresetSource, PresetState, PresetView,
+    PresetBrowser, PresetDrop, PresetEvent, PresetFns, PresetReorder, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView,
 };
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{
@@ -36,12 +41,15 @@ use craft::ui::primitives::{
 };
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::keys::{self, Intent};
+use craft::ui::runtime::measure;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
 use craft::ui::style::DataColor;
 use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::inks::swatch_ink;
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{
@@ -88,6 +96,12 @@ impl View {
             View::Thumbnail => PresetView::Grid,
             View::SmallList | View::LargeList => PresetView::List,
         }
+    }
+
+    /// Whether a style is renamed in a field over its name. Thumbnail View shows no names, and a field there would be
+    /// as narrow as the tile, so its renames open Graphic Style Options.
+    fn renames_in_place(self) -> bool {
+        self.preset_view() == PresetView::List
     }
 
     /// The thumbnail zoom of this view: the grid's tiles about 40 points, as production's, and the list rows small or
@@ -221,32 +235,78 @@ fn slash(img: &mut egui::ColorImage) {
     }
 }
 
-/// What a style's thumbnail paints with besides the style: the patterns, brushes and color mode of
-/// a document, or the patterns of a library (in RGB).
+/// Can `g` show a gradient between two spot inks: one of its own, or one in the art of a pattern or
+/// brush it paints with?
+fn may_mix_inks(g: &GraphicStyle) -> bool {
+    uses_brush(g)
+        || g.appearance.items.iter().any(|i| match i.paint() {
+            Paint::Gradient(g) => g.gradient.links_two_inks(),
+            Paint::Pattern { .. } => true,
+            _ => false,
+        })
+}
+
+/// What a style's thumbnail paints with besides the style: the patterns, brushes, spot inks and
+/// color mode of a document, or the patterns and brushes of a library (in RGB).
 #[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
-    brushes: Option<&'a Value>,
+    /// The stored brush library; `None` draws with the brushes a new document has.
+    brushes: Option<&'a [Value]>,
+    /// The document whose spot inks gradients print over each other; `None` for a library, which
+    /// stores its styles' paints without swatch links.
+    inks: Option<&'a Document>,
     mode: ColorMode,
 }
 
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
-        Self { patterns: &d.patterns, brushes: d.unknown.get("brushes"), mode: d.color_mode }
+        let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
+        Self { patterns: &d.patterns, brushes, inks: Some(d), mode: d.color_mode }
     }
 
-    /// The patterns of a library, whose styles have no document.
-    fn library(patterns: &'a [PatternDef]) -> Self {
-        Self { patterns, brushes: None, mode: ColorMode::Rgb }
+    /// The patterns and brushes of a library. An empty brush list uses no brushes.
+    fn library(lib: &'a StyleLibrary) -> Self {
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), inks: None, mode: ColorMode::Rgb }
+    }
+
+    /// The document's spot inks: of each name, the first swatch, when that is one ([`swatch_ink`]).
+    fn spot_inks(self) -> impl Iterator<Item = &'a Swatch> {
+        let mut seen = HashSet::new();
+        let swatches = self.inks.into_iter().flat_map(Document::swatches_iter);
+        swatches.filter(move |w| seen.insert(w.name.as_str()) && swatch_ink(w).is_some())
+    }
+
+    /// Hash the document's spot inks and its Spot Colors option once for `styles`, which share them.
+    /// 0 when none of `styles` can mix two inks, since [`look_hash`] then reads no hash.
+    fn ink_hash(self, styles: &[GraphicStyle]) -> u64 {
+        if !styles.iter().any(may_mix_inks) {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        self.inks.map(|d| d.spot_use_lab).hash(&mut h);
+        serde_json::to_vec(&self.spot_inks().collect::<Vec<_>>()).unwrap_or_default().hash(&mut h);
+        h.finish()
+    }
+
+    /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
+    /// brushes. 0 when none of `styles` strokes with a brush, since [`look_hash`] then reads no hash.
+    fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
+        if !styles.iter().any(uses_brush) {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        self.brushes.map(|brushes| serde_json::to_vec(brushes).unwrap_or_default()).hash(&mut h);
+        h.finish()
     }
 }
 
-/// The look of `g` hashed: its appearance and transparency, the patterns and brushes it paints
-/// with, and the color mode, active color settings and profiles it is drawn in. A thumbnail is
-/// made again only when its look changes.
-fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+/// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
+/// and profiles of `g`. For a style with a brushed stroke, include the hash of the entire brush
+/// list that [`render`] makes available to pattern tiles and brush artwork. For a style that can
+/// mix two spot inks ([`may_mix_inks`]), include the hash of the document's inks.
+fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
+    let mut h = DefaultHasher::new();
     super::color_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
@@ -257,7 +317,10 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
         }
     }
     if uses_brush(g) {
-        paints.brushes.map(Value::to_string).hash(&mut h);
+        brush_hash.hash(&mut h);
+    }
+    if may_mix_inks(g) {
+        ink_hash.hash(&mut h);
     }
     h.finish()
 }
@@ -269,7 +332,10 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
-            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(Paints::of(&st.doc), g)).collect());
+            let paints = Paints::of(&st.doc);
+            let styles = &st.doc.graphic_styles;
+            let (brush_hash, ink_hash) = (paints.brush_hash(styles), paints.ink_hash(styles));
+            let looks: Arc<Vec<u64>> = Arc::new(styles.iter().map(|g| look_hash(paints, brush_hash, ink_hash, g)).collect());
             panel.looks = Some((key, looks.clone()));
             looks
         }
@@ -297,7 +363,14 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     if uses_brush(g)
         && let Some(b) = paints.brushes
     {
-        doc.unknown.insert("brushes".into(), b.clone());
+        doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
+    }
+    // The spot inks and the Spot Colors option decide how a gradient between two inks shows.
+    if may_mix_inks(g)
+        && let Some(d) = paints.inks
+    {
+        *doc.swatches = paints.spot_inks().cloned().collect();
+        doc.spot_use_lab = d.spot_use_lab;
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
@@ -344,10 +417,13 @@ pub(crate) struct StyleThumbs<'a> {
 
 impl ThumbSource<StyleKey> for StyleThumbs<'_> {
     fn revision(&self, key: &StyleKey, _: &ThumbRequest) -> Revision {
-        let look = self
-            .d
-            .graphic_style_index(key)
-            .map(|i| self.looks.get(i).copied().unwrap_or_else(|| look_hash(Paints::of(self.d), &self.d.graphic_styles[i])));
+        let look = self.d.graphic_style_index(key).map(|i| {
+            self.looks.get(i).copied().unwrap_or_else(|| {
+                let g = &self.d.graphic_styles[i];
+                let (paints, one) = (Paints::of(self.d), std::slice::from_ref(g));
+                look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
+            })
+        });
         thumb_revision(look.unwrap_or_default(), self.look)
     }
 
@@ -369,9 +445,15 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
     }
 
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
-        let paints = Paints::library(&self.style.lib.patterns);
+        let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
+}
+
+#[cfg(test)]
+pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> ThumbRender {
+    let source = LibThumbs { style, look: ThumbLook::of(app, Preview::Square) };
+    source.render(&style.style().name, &ThumbRequest::for_cell(100.0, 1.0))
 }
 
 /// Paint `key`'s thumbnail of `source` into `rect`; white until the picture is there.
@@ -452,13 +534,27 @@ fn large_tip(app: &VectorcraftApp, thumbs: &StyleThumbs, ui: &mut Ui, key: &Styl
 // ---------- the panel ----------
 
 /// The panel's presets: one per style, in document order, with their thumbnails. The Default Graphic Style is neither
-/// renamed nor deleted.
-fn style_source(thumbs: StyleThumbs<'_>) -> PresetSource<'_, StyleKey> {
+/// renamed nor deleted, and `in_place` says whether the others are renamed in the list ([`View::renames_in_place`]).
+fn style_source(thumbs: StyleThumbs<'_>, in_place: bool) -> PresetSource<'_, StyleKey> {
     let fns = PresetFns::new(|t: &StyleThumbs, _| t.d.graphic_styles.iter().map(|g| PresetRow::item(g.name.clone(), g.name.clone(), 0)).collect())
         .can_delete(|t, key| key != DEFAULT_GRAPHIC_STYLE && t.d.graphic_style_index(key).is_some())
-        .can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE)
         .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), t.store), t, info.key));
+    let fns = if in_place { fns.can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(thumbs, fns)
+}
+
+/// Whether the rename key (F2) reached the browser's list `list` in this pass and no name there took it. The key is
+/// taken here, so it renames once.
+fn rename_key(ctx: &egui::Context, list: egui::Id) -> bool {
+    if measure::active(ctx) {
+        return false;
+    }
+    let mut intents = keys::intents_of(ctx, Some(list), false);
+    let pressed = intents.take(Intent::Rename);
+    if pressed {
+        keys::settle(ctx, Some(list), &intents);
+    }
+    pressed
 }
 
 /// The thumbnails of the active document's styles: its document `doc`, their [`look_hash`]es `looks`, shown on
@@ -474,10 +570,12 @@ fn selected(app: &VectorcraftApp) -> Vec<String> {
     st.doc.graphic_styles.iter().filter(|g| app.ui.graphic_styles_panel.selection.contains(&g.name)).map(|g| g.name.clone()).collect()
 }
 
-/// Select `names` in the panel; the last is the lead.
+/// Select `names` in the panel; the last is the lead, which the symbolism tools take
+/// ([`follow_symbolism_style`]).
 fn select(app: &mut VectorcraftApp, names: Vec<String>) {
     let lead = names.last().cloned();
-    app.ui.graphic_styles_panel.selection = Selection::new(names, lead.clone(), lead);
+    let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, Selection::new(names, lead.clone(), lead));
+    follow_symbolism_style(app, &before);
 }
 
 /// The styles a command on `key` acts on: the selection when `key` is one of them, else `key` alone.
@@ -516,7 +614,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
         return;
     };
-    let sel = selected(app);
+    let has_selected_style = doc.graphic_styles.iter().any(|g| app.ui.graphic_styles_panel.selection.contains(&g.name));
     // The panel's state is out of the app while the browser writes it and the thumbnails read the app.
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -525,10 +623,12 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     let before = panel.selection.clone();
     let (alt, linked) = (alt_held(ui), app.session.selection_graphic_style().is_some());
     let thumbs = style_thumbs(app, &doc, &looks, panel.preview, store);
-    let source = style_source(thumbs);
+    let in_place = view.renames_in_place();
+    let source = style_source(thumbs, in_place);
     // The browser's own state (an open rename field, the scroll position) is kept per document contents: a style
-    // dragged from contents File › Revert replaced is not this list's.
-    let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid, reverts));
+    // dragged from contents File › Revert replaced is not this list's. Thumbnail View and the list views keep their
+    // own, so a rename open in a row does not move into a tile.
+    let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid, reverts, in_place));
     let list = PresetBrowser::<StyleKey>::list_id(browser_id);
     let takes_object = move |drag: &PanelDrag, _: &DropAt<StyleKey>| dropped_object(drag, uid, reverts).is_some();
     // A style dragged from this panel's list.
@@ -540,7 +640,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
             .pressed(library_panel::any_open::<GraphicStyleLibraries>(&app.ui)),
         FooterAction::new(svg("link-2-off"), tl!("Break Link to Graphic Style")).enabled(linked),
         FooterAction::new(svg("trash-2"), tl!("Delete Graphic Style (Alt-click: without asking)"))
-            .enabled(!sel.is_empty())
+            .enabled(has_selected_style)
             .takes_drops_disabled(true)
             .accepts_drops(ours),
         // A style dropped here is duplicated with or without art selected.
@@ -553,12 +653,22 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     let mut shown = {
         let items = |key: &StyleKey| {
             let (is_default, multi) = (key == DEFAULT_GRAPHIC_STYLE, targets(app, key).len() > 1);
-            vec![
+            let mut rows = Vec::new();
+            if !in_place {
+                // The browser's own rows, with a Rename… that opens Graphic Style Options.
+                rows.extend([
+                    Entry::new(ITEM_RENAME.to_string(), tl!("Rename…").to_string()).enabled(!is_default),
+                    Entry::new(ITEM_DELETE.to_string(), tl!("Delete").to_string()).enabled(!is_default),
+                    Entry::separator(),
+                ]);
+            }
+            rows.extend([
                 Entry::new("options".to_string(), tl!("Graphic Style Options…").to_string()).enabled(!is_default && !multi),
                 Entry::new("duplicate".to_string(), tl!("Duplicate Graphic Style").to_string()),
                 Entry::new("redefine".to_string(), tl!("Redefine Graphic Style").to_string()).enabled(selection_len(app) > 0),
                 Entry::new("breakLink".to_string(), tl!("Break Link to Graphic Style").to_string()).enabled(linked_to(app, key)),
-            ]
+            ]);
+            rows
         };
         Panel::new(tl!("Graphic Styles"))
             .collection_body()
@@ -573,6 +683,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
                     .reorder(PresetReorder::items())
                     .drag_payload(move |drag: &ListDrag<StyleKey>| Some(StyleDrag { document: uid, reverts, name: drag.grabbed.clone() }))
                     .empty(tl!("Select styled art and click New Graphic Style."))
+                    .row_menu(if in_place { PresetRowMenu::Standard } else { PresetRowMenu::Host })
                     .row_items(items)
                     .tip(|ui, key| large_tip(app, &thumbs, ui, key))
                     .takes_drop(PresetDrop::new::<PanelDrag>(DropPlace::Between, takes_object))
@@ -594,17 +705,34 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     for event in events {
         on_event(app, event, alt);
     }
+    // The style with the keyboard cursor, which the arrows move without selecting.
+    if !in_place
+        && rename_key(ui.ctx(), list)
+        && let Some(style) = lead_position(ui.ctx(), list).and_then(|at| doc.graphic_styles.get(at))
+        && style.name != DEFAULT_GRAPHIC_STYLE
+    {
+        context_command(app, &style.name, ITEM_RENAME);
+    }
     if let Some(out) = footer {
         on_footer(app, &out);
     }
-    // The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected; Shift and
-    // Cmd/Ctrl selections apply nothing, so they are followed here and not through `Select`.
+    follow_symbolism_style(app, &before);
+}
+
+/// The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected, and no style once
+/// the panel has none selected. Shift and Cmd/Ctrl selections apply nothing, so they are followed here and not
+/// through `Select`.
+fn follow_symbolism_style(app: &mut VectorcraftApp, before: &Selection<StyleKey>) {
     let now = &app.ui.graphic_styles_panel.selection;
-    if *now != before
-        && let Some(lead) = now.lead.clone().filter(|l| now.contains(l))
-    {
-        run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": lead}}));
+    if now == before {
+        return;
     }
+    let style = match now.lead.clone().filter(|l| now.contains(l)) {
+        Some(lead) => json!(lead),
+        None if selected(app).is_empty() => Value::Null,
+        None => return,
+    };
+    run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style}}));
 }
 
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
@@ -637,10 +765,8 @@ fn on_event(app: &mut VectorcraftApp, event: PresetEvent<StyleKey>, alt: bool) {
         PresetEvent::Select { key, mods, .. } => run_status(app, "graphicStyle.apply", json!({"name": key, "add": mods.alt})),
         PresetEvent::Activate { key, .. } => run_status(app, "ui.graphicStyleOptions", json!({ "name": key })),
         PresetEvent::Rename { key, text, .. } => run_status(app, "graphicStyle.rename", json!({ "name": key, "to": text })),
-        PresetEvent::Delete(key) => {
-            let names = doomed(&targets(app, &key));
-            delete(app, &names, alt);
-        }
+        PresetEvent::Delete(key) => delete_targets(app, &key, alt),
+        PresetEvent::Menu { target, command, .. } if command == ITEM_DELETE => delete_targets(app, &target, alt),
         PresetEvent::Reorder(edit) => reorder(app, edit),
         PresetEvent::Dropped { at, payload, mods, .. } => dropped(app, &at, &payload, mods.alt),
         PresetEvent::Menu { target, command, .. } => context_command(app, &target, &command),
@@ -701,10 +827,20 @@ fn drop_on(app: &mut VectorcraftApp, onto: Option<&str>, object: Option<NodeId>,
     }
 }
 
-/// A row of a style's context menu that is not the browser's own.
+/// The context menu's Rename… and Delete in Thumbnail View, where the panel gives every row of the menu.
+const ITEM_RENAME: &str = "rename";
+const ITEM_DELETE: &str = "delete";
+
+/// Deletes the styles a Delete on `key` acts on, after asking, or at once with `now` (Alt held).
+fn delete_targets(app: &mut VectorcraftApp, key: &str, now: bool) {
+    let names = doomed(&targets(app, key));
+    delete(app, &names, now);
+}
+
+/// A row of a style's context menu that is not the browser's own; [`on_event`] runs Delete, which reads Alt.
 fn context_command(app: &mut VectorcraftApp, target: &str, command: &str) {
     match command {
-        "options" => run_status(app, "ui.graphicStyleOptions", json!({ "name": target })),
+        "options" | ITEM_RENAME => run_status(app, "ui.graphicStyleOptions", json!({ "name": target })),
         "duplicate" => duplicate(app, &targets(app, target)),
         "redefine" => run_status(app, "graphicStyle.redefine", json!({ "name": target })),
         "breakLink" => run_status(app, "graphicStyle.breakLink", json!({})),
@@ -908,8 +1044,8 @@ fn override_ref(app: &VectorcraftApp) -> CommandRef {
 }
 
 /// Save Graphic Style Library… of the styles selected in the panel.
-fn save_library(app: &VectorcraftApp) -> CommandRef {
-    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": selected(app) }))
+fn save_library(names: &[String]) -> CommandRef {
+    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": names }))
 }
 
 /// The panel menu's rows, in production's order.
@@ -936,7 +1072,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("options"),
         PanelRow::Submenu(tl!("Open Graphic Style Library").into(), libraries),
-        PanelRow::Command(save_library(app)),
+        PanelRow::Command(save_library(&selected(app))),
     ]);
     rows
 }
@@ -959,7 +1095,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("new", selection_len(app) > 0),
         ("duplicate", one),
         ("merge", sel.len() > 1),
-        ("delete", !doomed(&sel).is_empty()),
+        ("delete", sel.iter().any(|name| name != DEFAULT_GRAPHIC_STYLE)),
         ("selectUnused", app.session.active().is_some()),
         ("options", one && sel[0] != DEFAULT_GRAPHIC_STYLE),
     ];
@@ -970,7 +1106,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(id("text")), CommandState::new().checked(preview == Preview::Text));
     states.set(CommandRef::new("graphicStyle.breakLink"), CommandState::new().enabled(app.session.selection_graphic_style().is_some()));
     states.set(override_ref(app), CommandState::new().checked(app.session.prefs.override_char_color));
-    states.set(save_library(app), CommandState::new().enabled(app.session.active().is_some()));
+    states.set(save_library(&sel), CommandState::new().enabled(app.session.active().is_some()));
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
@@ -1059,9 +1195,11 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
             return shown.clone();
         }
-        let paints = Paints::library(&lib.patterns);
+        let paints = Paints::library(&lib);
+        let (brush_hash, ink_hash) = (paints.brush_hash(&lib.styles), paints.ink_hash(&lib.styles));
+        let look = |g: &GraphicStyle| look_hash(paints, brush_hash, ink_hash, g);
         let shown: LibStyles =
-            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, g) }).collect());
+            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look(g) }).collect());
         if c.len() >= 16 {
             c.remove(0);
         }
@@ -1155,7 +1293,8 @@ impl LibraryKind for GraphicStyleLibraries {
     fn describe(s: &LibStyle) -> String {
         describe(s.style())
     }
-    /// Adds the style and applies it to the selection (Alt: on top of its appearance), as one step.
+    /// Adds the style and applies it to the selection (Alt: on top of its appearance), as one step; with nothing
+    /// selected, the next object drawn takes it.
     fn click(app: &mut VectorcraftApp, ui: &Ui, id: &str, name: &str) {
         run_status(app, "graphicStyle.addFromLibrary", json!({"library": id, "name": name, "apply": true, "add": alt_held(ui)}));
     }
@@ -1167,7 +1306,7 @@ impl LibraryKind for GraphicStyleLibraries {
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
         MenuItem::command(CommandRef::new("window.graphicStyleLibrary.other")).show(ui);
-        MenuItem::command(save_library(app)).show(ui);
+        MenuItem::command(save_library(&selected(app))).show(ui);
     }
 }
 
@@ -1227,6 +1366,7 @@ pub(crate) fn window_menu() -> Vec<crate::menus::Node> {
 mod tests {
     use super::*;
     use crate::dialogs::{confirm, graphic_style_options};
+    use crate::tests::panel_harness::duotone;
     use crate::tests::picks::{answer_dialog, open_dialogs};
     use craft::keymap::Mods;
     use craft::ui::dialog::{DialogId, dialog_id};
@@ -1411,7 +1551,7 @@ mod tests {
         let lib = Arc::new(StyleLibrary {
             name: "Plain".into(),
             styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
-            patterns: vec![],
+            ..Default::default()
         });
         let before = shown_library(lib.clone());
         let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
@@ -1422,6 +1562,45 @@ mod tests {
             assert!(Arc::ptr_eq(&after, &shown_library(lib)), "idle frames reuse the library looks");
             assert!(shown_library(Arc::new(StyleLibrary::default())).is_empty(), "an empty library has no stale pictures");
         });
+    }
+
+    /// A library style's thumbnail draws the stroke with the library's brush, as the document the
+    /// library was saved from does, and is made again when that brush changes.
+    #[test]
+    fn a_library_thumbnail_draws_the_librarys_brush() {
+        let mut app = app();
+        app.run("brush.new", json!({"type": "calligraphic", "name": "Wide Nib", "params": {"angle": 30, "roundness": 20, "size": 28}})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].clone();
+        app.run("brush.apply", json!({"ids": [id], "name": "Wide Nib"})).unwrap();
+        app.run("graphicStyle.new", json!({"name": "Inked", "id": id})).unwrap();
+        let data = app.run("graphicStyle.saveLibrary", json!({"names": ["Inked"]})).unwrap()["data"].clone();
+        let key = app.run("graphicStyle.loadLibrary", json!({"data": data, "name": "inks.vcstyles"})).unwrap()["library"].clone();
+        let lib = stylelib::library(&app.session, key.as_str().unwrap()).unwrap().1;
+        let look = ThumbLook::of(&app, Preview::Square);
+        let picture = |paints: Paints, g: &GraphicStyle| render(paints, g, look, 40).unwrap().pixels;
+        let d = doc(&app);
+        let own = picture(Paints::of(&d), d.graphic_style("Inked").unwrap());
+        let style = &lib.styles[0];
+        assert!(picture(Paints::library(&lib), style) == own);
+        let without = StyleLibrary { brushes: vec![], ..(*lib).clone() };
+        assert!(picture(Paints::library(&without), style) != own);
+        assert_ne!(shown_library(lib.clone())[0].look, shown_library(Arc::new(without))[0].look);
+    }
+
+    #[test]
+    fn a_library_style_with_a_brushed_stroke_tracks_the_whole_brush_list() {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let plain = GraphicStyle::new("Plain", Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() });
+        stroke.brush = Some("Nib".into());
+        let inked = GraphicStyle::new("Inked", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        let nib = |name: &str, size: f64| json!({"name": name, "type": "calligraphic", "angle": 30.0, "roundness": 20.0, "size": size});
+        let mut lib = StyleLibrary { styles: vec![inked, plain], brushes: vec![nib("Nib", 10.0), nib("Other", 20.0)], ..Default::default() };
+        let original = shown_library(Arc::new(lib.clone()));
+        // Pattern tiles and brush artwork can use Other even though Inked only names Nib.
+        lib.brushes[1] = nib("Other", 40.0);
+        let updated = shown_library(Arc::new(lib));
+        assert_ne!(updated[0].look, original[0].look, "the brushed style tracks changes to other brushes");
+        assert_eq!(updated[1].look, original[1].look, "the plain stroke keeps its thumbnail hash");
     }
 
     /// Is `c` the slash's red?
@@ -1458,8 +1637,76 @@ mod tests {
             let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
             assert!(near(centre(&cmyk), want), "opacity {opacity}: {:?} vs the page's {want:?}", centre(&cmyk));
             assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
-            assert_ne!(look_hash(Paints::of(&rgb), &g), look_hash(Paints::of(&cmyk), &g));
+            let (rgb_paints, cmyk_paints) = (Paints::of(&rgb), Paints::of(&cmyk));
+            let one = std::slice::from_ref(&g);
+            let hash = |paints: Paints| look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), &g);
+            assert_ne!(hash(rgb_paints), hash(cmyk_paints));
         }
+    }
+
+    /// A style's thumbnail shows a gradient between two of the document's spot inks as the document's page does, in the
+    /// style's own fill and in the art of its pattern, and is made again when a swatch becomes a spot ink or the Spot
+    /// Colors option changes.
+    #[test]
+    fn a_style_thumbnail_prints_two_spot_inks_over_each_other() {
+        let look = ThumbLook::of(&app(), Preview::Square);
+        let [warm, ink, duo] = duotone("Duo");
+        let style = |name: &str, fill: Paint| GraphicStyle::new(name, Appearance::basic(fill, Paint::None, 0.0));
+        let gradient = style("Gradient", duo.paint);
+        let tile = Node::path(NodeId(1), shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), gradient.appearance.clone());
+        let fade = PatternDef::new("Fade", vec![Arc::new(tile)]);
+        let pattern = style("Pattern", vectorcraft_doc::pattern::pattern_paint("Fade"));
+        let document = |mode: ColorMode, spot: bool| {
+            let mut d = Document::new_with_mode(100.0, 100.0, mode);
+            d.patterns.push(fade.clone());
+            d.swatches.extend([warm.clone(), Swatch { spot, ..ink.clone() }]);
+            d
+        };
+
+        // Eight-bit colors across the middle of the preview square, clear of its edges.
+        let shown = |d: &Document, g: &GraphicStyle| -> Vec<[u8; 4]> {
+            let img = render(Paints::of(d), g, look, 40).unwrap();
+            (12..28).map(|x| img.pixels[20 * img.size[0] + x].to_array()).collect()
+        };
+        for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+            let d = document(mode, true);
+            for g in [&gradient, &pattern] {
+                let mut page = d.clone();
+                let square = Node::path(page.alloc_id(), shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default());
+                let layer = page.layers[0].id;
+                page.insert(Some(layer), 0, styled_node(&square, g, false)).unwrap();
+                let page_rect = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+                let image = vectorcraft_render::Renderer::new().render_region(&page, page_rect, 0.4, true);
+                let want: Vec<_> = (12..28).map(|x| image.pixel(x, 20)).collect();
+                let got = shown(&d, g);
+                let near = got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 1);
+                assert!(near, "{} in {mode:?}: {got:?} against the page's {want:?}", g.name);
+            }
+        }
+        // Neither ink nor an even mix of the two has any blue; where half of each covers the page, a quarter of the blue
+        // light is left.
+        let bluest = |spot: bool, g: &GraphicStyle| shown(&document(ColorMode::Rgb, spot), g).iter().map(|c| c[2]).max().unwrap();
+        for g in [&gradient, &pattern] {
+            assert!(bluest(true, g) >= 32, "{} between two spot inks", g.name);
+            assert!(bluest(false, g) < 8, "{} with a process color", g.name);
+        }
+
+        let hash = |d: &Document, g: &GraphicStyle| {
+            let (paints, one) = (Paints::of(d), std::slice::from_ref(g));
+            look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
+        };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Nib".into());
+        let brushed = GraphicStyle::new("Brushed", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        let (spot, process) = (document(ColorMode::Rgb, true), document(ColorMode::Rgb, false));
+        let mut cmyk_values = spot.clone();
+        cmyk_values.spot_use_lab = false;
+        for g in [&gradient, &pattern, &brushed] {
+            assert_ne!(hash(&spot, g), hash(&process, g), "{} follows the swatch's spot flag", g.name);
+            assert_ne!(hash(&spot, g), hash(&cmyk_values, g), "{} follows the Spot Colors option", g.name);
+        }
+        let plain = style("Plain", Paint::solid(Color::BLACK));
+        assert_eq!(hash(&spot, &plain), hash(&process, &plain), "a style that mixes no inks keeps its thumbnail");
     }
 
     /// A style with no fill and no stroke shows its thumbnail on the preview square or on type,
@@ -1877,6 +2124,48 @@ mod tests {
         assert_eq!(selected(&app), n[..3]);
     }
 
+    /// The Symbol Styler takes the lead style the panel selects, keeps it while other styles stay selected
+    /// without a lead, and has no style once the panel selects none.
+    #[test]
+    fn the_symbol_styler_follows_the_panel_selection_and_clears_with_it() {
+        let mut app = app();
+        let n = names(&app);
+        let style = |app: &VectorcraftApp| app.session.tool_options_of("symbolStyler")["style"].clone();
+        let follow = |app: &mut VectorcraftApp, next: Selection<StyleKey>| {
+            let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, next);
+            follow_symbolism_style(app, &before);
+        };
+        follow(&mut app, Selection::new(vec![n[1].clone()], Some(n[1].clone()), Some(n[1].clone())));
+        assert_eq!(style(&app), json!(n[1]));
+        follow(&mut app, Selection::new(vec![n[1].clone(), n[2].clone()], None, None));
+        assert_eq!(style(&app), json!(n[1]), "a selection without a lead keeps the style");
+        follow(&mut app, Selection::new(Vec::<String>::new(), None, None));
+        assert_eq!(style(&app), Value::Null, "no style selected, no style");
+        // The panel menu's commands change the selection outside the panel's own list.
+        duplicate(&mut app, &n[1..2]);
+        assert_eq!(selected(&app), [format!("{} copy", n[1])]);
+        assert_eq!(style(&app), json!(format!("{} copy", n[1])), "the highlighted copy");
+    }
+
+    /// At start the panel has no style selected, so the style the last session saved is not restored: the Symbol
+    /// Styler and the Symbol Sprayer start with none. The brush they share is.
+    #[test]
+    fn a_restart_leaves_the_symbolism_tools_without_a_style() {
+        let mut last = app();
+        let style = names(&last)[1].clone();
+        last.run("tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style, "diameter": 120}})).unwrap();
+        crate::prefs_dialog::snapshot(&mut last);
+        let mut next = app();
+        next.ui.engine_prefs = last.ui.engine_prefs.clone();
+        crate::prefs_dialog::restore(&mut next);
+        assert!(selected(&next).is_empty(), "the panel starts with nothing selected");
+        for tool in ["symbolStyler", "symbolSprayer"] {
+            let options = next.session.tool_options_of(tool);
+            assert_eq!(options["style"], Value::Null, "{tool}");
+            assert_eq!(options["diameter"].as_f64(), Some(120.0), "{tool}");
+        }
+    }
+
     /// The context menu's rows run their commands; Duplicate acts on the whole selection.
     #[test]
     fn the_row_menu_extras_run_their_commands() {
@@ -1920,6 +2209,7 @@ mod tests {
         app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
         app.session.execute("graphicStyle.new", &json!({"name": "Mine"})).unwrap();
+        app.ui.graphic_styles_view = View::SmallList;
         app.run("window.previousDocument", json!({})).unwrap();
         let first = app.session.active().unwrap().uid;
         let mut panel = Panel::new(app, show);
@@ -1937,6 +2227,108 @@ mod tests {
             app.session.documents().iter().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).collect();
         let kept = names.iter().filter(|n| n.iter().any(|g| g == "Mine")).count();
         assert_eq!(kept, 2, "both documents keep their style named Mine: {names:?}");
+    }
+
+    /// The panel in `view`, on a document whose last style is Mine.
+    fn panel_in(view: View) -> crate::tests::panel_harness::Panel {
+        let mut app = app();
+        app.session.execute("graphicStyle.new", &json!({"name": "Mine"})).unwrap();
+        app.ui.graphic_styles_view = view;
+        crate::tests::panel_harness::Panel::new(app, show)
+    }
+
+    /// Answers the open Graphic Style Options with the name Renamed.
+    fn rename_in_options(app: &mut VectorcraftApp) {
+        let dialog = open_dialog(app, graphic_style_options::KIND).expect("Graphic Style Options is open");
+        answer_dialog(app, dialog, &[("name", json!("Renamed"))], true);
+    }
+
+    /// In Thumbnail View F2 opens Graphic Style Options and no field in the tile; its OK renames the style.
+    #[test]
+    fn f2_in_thumbnail_view_renames_in_graphic_style_options() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+        let mut panel = panel_in(View::Thumbnail);
+        panel.click("Mine");
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_role("Mine", Role::TEXT_INPUT) && !panel.shows_value("Mine"), "no field opens in the tile");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps, "opening the dialog records no undo step");
+        let mut app = panel.app();
+        assert_eq!(open_dialogs(&app).len(), 1, "one press opens one dialog");
+        rename_in_options(&mut app);
+        let names = names(&app);
+        assert!(names.last().is_some_and(|n| n == "Renamed") && !names.iter().any(|n| n == "Mine"), "{names:?}");
+    }
+
+    /// The arrows move the keyboard cursor and leave the selection, and F2 renames the style at the cursor. The
+    /// Default Graphic Style keeps its name.
+    #[test]
+    fn f2_in_thumbnail_view_renames_the_style_at_the_cursor() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel_in(View::Thumbnail);
+        let before = names(&panel.app());
+        panel.click("Mine");
+        panel.key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(selected(&panel.app()), ["Mine"], "the arrow selects nothing");
+        panel.key(Key::F2, Modifiers::NONE);
+        rename_in_options(&mut panel.app());
+        let mut renamed = before;
+        let at = renamed.len() - 2;
+        renamed[at] = "Renamed".into();
+        assert_eq!(names(&panel.app()), renamed);
+
+        let mut panel = panel_in(View::Thumbnail);
+        panel.click(DEFAULT_GRAPHIC_STYLE);
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(open_dialogs(&panel.app()).is_empty(), "the Default Graphic Style is not renamed");
+    }
+
+    /// In Thumbnail View the context menu's Rename… opens Graphic Style Options and its Delete asks as the button does;
+    /// neither takes the Default Graphic Style.
+    #[test]
+    fn the_thumbnail_menu_renames_in_graphic_style_options_and_deletes() {
+        let mut panel = panel_in(View::Thumbnail);
+        panel.secondary_click("Mine");
+        panel.click_menu_item("Rename…");
+        rename_in_options(&mut panel.app());
+        assert!(names(&panel.app()).iter().any(|n| n == "Renamed"));
+
+        panel.secondary_click("Renamed");
+        panel.click_menu_item("Delete");
+        assert!(names(&panel.app()).iter().any(|n| n == "Renamed"), "nothing goes before OK");
+        answer_dialog(&mut panel.app(), dialog_id(confirm::KIND), &[], true);
+        assert!(!names(&panel.app()).iter().any(|n| n == "Renamed"));
+
+        panel.secondary_click(DEFAULT_GRAPHIC_STYLE);
+        assert!(!panel.menu_item_enabled("Rename…") && !panel.menu_item_enabled("Delete"));
+    }
+
+    /// In a list view the name is renamed in its row, with no dialog.
+    #[test]
+    fn f2_in_a_list_view_renames_in_the_row() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel_in(View::SmallList);
+        panel.click("Mine");
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(open_dialogs(&panel.app()).is_empty(), "no dialog opens");
+        panel.type_text("Renamed");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert!(names(&panel.app()).last().is_some_and(|n| n == "Renamed"));
+    }
+
+    /// A rename open in a row does not move into the style's tile when the view changes to Thumbnail View.
+    #[test]
+    fn a_rename_open_in_a_list_view_does_not_move_into_a_tile() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel_in(View::SmallList);
+        panel.click("Mine");
+        panel.key(Key::F2, Modifiers::NONE);
+        panel.type_text("Draft");
+        assert!(panel.shows_value("Draft"), "the rename field is open in the row");
+        panel.app().run("ui.panelView", json!({"panel": "graphicStyles", "view": "thumbnail"})).unwrap();
+        panel.frame();
+        assert!(panel.shows("Mine") && !panel.shows_value("Draft"), "the tile holds no field");
     }
 
     /// The New and Delete buttons name what an Alt-click does, and an Alt-click does it: New asks for a name, Delete

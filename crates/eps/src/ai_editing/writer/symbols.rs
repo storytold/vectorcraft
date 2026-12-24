@@ -139,7 +139,7 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
-    /// fill, generated color or appearance changes of its own (which stain or change the art it draws;
+    /// fill, generated color, scaled art strokes or appearance changes of its own (which stain or change the art it draws;
     /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
@@ -152,7 +152,10 @@ impl Writer<'_> {
         let sym = doc.symbols.iter().find(|s| s.name == symbol);
         let dynamic = sym.is_some_and(|s| s.dynamic);
         let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some() || n.extras().repeater_color.is_some() || (!dynamic && !overrides.is_empty());
+        let own = vectorcraft_brush::stain(n).is_some()
+            || n.extras().repeater_color.is_some()
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
@@ -336,7 +339,8 @@ impl Writer<'_> {
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
-        let (art_start, bound) = (self.charges(), self.bound.len());
+        let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         if !self.take_objects(1) {
             self.defining_symbols.pop();
             self.keep_since(before);
@@ -433,11 +437,18 @@ impl Writer<'_> {
         if self.left_out_since(art_start) {
             self.give_back(art_start, &art);
             self.bound.truncate(bound);
+            self.assets_back(assets);
+            // The stories of the type in the art taken out go with it, unless a definition written
+            // since, which stays, may name some of them.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
             self.keep_since(before);
             return false;
         }
         self.keep_since(before);
-        let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n0 Ae\n{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
+        let ae = if self.v14 { "" } else { "0 Ae\n" };
+        let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
         self.symbol_defs.push(text);
         true
@@ -466,18 +477,19 @@ impl Writer<'_> {
     }
 
     /// The symbol list, after the palette: the names of the symbols defined in the document's order
-    /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList` in a
-    /// non-printing block.
+    /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList`
+    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in version 14 data) in a non-printing block.
     pub(in crate::ai_editing) fn symbol_list(&self, s: &mut String) {
         if self.symbol_defs.is_empty() {
             return;
         }
-        s.push_str("%AI5_Begin_NonPrinting\nNp\n%AI24_BeginSymbolList\n");
+        let since = if self.v14 { 10 } else { 24 };
+        let _ = writeln!(s, "%AI5_Begin_NonPrinting\nNp\n%AI{since}_BeginSymbolList");
         for sym in &self.symbol_doc.symbols {
             if self.defined_symbols.contains(&sym.name) {
                 let _ = writeln!(s, "{}", ps::bytes(sym.name.as_bytes()));
             }
         }
-        s.push_str("%AI24_EndSymbolList\n%AI5_End_NonPrinting--\n");
+        let _ = writeln!(s, "%AI{since}_EndSymbolList\n%AI5_End_NonPrinting--");
     }
 }

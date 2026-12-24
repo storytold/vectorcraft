@@ -90,7 +90,7 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
         ("Snap to Glyph", "view.snapToGlyph"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
     ];
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 8);
     assert_eq!(separators(items), [5]);
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
@@ -162,6 +162,55 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     }
     assert!(menu.enabled("Pixel Snapping Options…"));
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
+}
+
+#[test]
+fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let command = super::snapping_presets::COMMAND;
+    let view = menu_nodes("View");
+    let snapping = submenu_nodes(&view, "Snapping").unwrap();
+    let presets = submenu_nodes(snapping, "Presets").unwrap();
+    assert_eq!(command_rows(presets).iter().map(|(label, _, _)| *label).collect::<Vec<_>>(), vec!["Default", "Grid", "Pixel", "Glyph", "Custom"]);
+    for (_, id, params) in command_rows(presets) {
+        assert_eq!(insertable("View", "Preset", id, params), params["preset"] != "custom");
+    }
+    let history = app.session.active().unwrap().history.undo.len();
+    app.ui.view.rulers = true;
+    app.ui.view.grid = true;
+    app.ui.view.snap_to_pixel = false;
+    app.session.prefs.alignment_guides = false;
+    let original = app.ui.view.clone();
+    let flags = |v: &crate::state::ViewFlags| [v.smart_guides, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph];
+    assert_eq!(app.run(command, json!({})).unwrap(), json!({"preset": "default"}));
+    for (name, expected) in [
+        ("grid", [false, false, true, false, false]),
+        ("pixel", [false, false, false, true, false]),
+        ("glyph", [true, false, false, false, true]),
+        ("default", [true, true, false, false, false]),
+    ] {
+        assert_eq!(app.run(command, json!({"preset": name})).unwrap(), json!({"preset": name}));
+        assert_eq!(flags(&app.ui.view), expected);
+        for (_, id, params) in command_rows(presets) {
+            let selected = params["preset"] == name;
+            assert_eq!(checked(&app, id, params), Some(selected));
+            assert_eq!(super::state::shown_state(&app, id, params), Some((params["preset"] != "custom", Some(selected))));
+        }
+        assert!(app.ui.view.rulers && app.ui.view.grid);
+        assert!(!app.session.prefs.alignment_guides);
+    }
+    assert_eq!(app.ui.view, original, "returning to Default restores the five switches only");
+    app.run("view.snapToGrid", json!({})).unwrap();
+    assert_eq!(app.run(command, json!({})).unwrap(), json!({"preset": "custom"}));
+    let custom = json!({"preset": "custom"});
+    assert_eq!(super::state::shown_state(&app, command, &custom), Some((false, Some(true))));
+    let before = app.ui.view.clone();
+    for invalid in [custom, json!({"preset": "invalid"}), json!({"preset": "pixel", "grid": false}), json!({"preset": 1})] {
+        assert!(app.run(command, invalid).is_err());
+        assert_eq!(app.ui.view, before, "an invalid preset cannot change any switch");
+    }
+    assert_eq!(app.session.active().unwrap().history.undo.len(), history);
 }
 
 #[test]
@@ -933,6 +982,26 @@ fn discover_leaves_out_menus_the_window_does_not_show() {
     }
 }
 
+/// Help finds a tool and a tutorial by its own id, first among its kind, and not by the id of the command that
+/// locates every tool or shows every tutorial.
+#[test]
+fn discover_finds_tools_and_tutorials_by_their_own_ids() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let mut hits = |kind: &str, query: &str| -> Vec<String> {
+        let found = app.run("help.discover.search", json!({"query": query})).unwrap();
+        let hits = found["results"].as_array().unwrap().iter().filter(|hit| hit["kind"] == kind);
+        hits.map(|hit| hit["id"].as_str().unwrap().to_owned()).collect()
+    };
+    for tool in ["pen", "rectangle", "roundedRectangle"] {
+        assert_eq!(hits("tool", tool).first().map(String::as_str), Some(tool));
+    }
+    for tutorial in crate::panels::learn::catalog::SKILLS.iter().flat_map(|skill| skill.tutorials) {
+        assert_eq!(hits("tutorial", tutorial.id).first().map(String::as_str), Some(tutorial.id));
+    }
+    assert_eq!(hits("tool", "learn.locateTool"), [""; 0]);
+    assert_eq!(hits("tutorial", "learn.show"), [""; 0]);
+}
+
 /// Help finds a command by the label its menu shows in the UI language, also where the menu names
 /// an effect by its own id (Effect › Pathfinder › Add reads Réunion in French).
 #[test]
@@ -1327,7 +1396,7 @@ fn center_on_top_and_bottom_are_type_on_a_path_items() {
 }
 
 /// Type › Size ends with a separator and Other…, which runs `type.highlightFontSize`: dimmed
-/// without selected type, enabled with it, and never checked.
+/// without a document, enabled with one, for the selected type or new type, and never checked.
 #[test]
 fn type_size_ends_with_other() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -1344,10 +1413,10 @@ fn type_size_ends_with_other() {
         "Other… comes last"
     );
     assert!(items[..n - 2].iter().all(|i| matches!(i, Node::Item(it) if it.command.id == "text.setStyle")), "the sizes come first");
-    assert!(!enabled(&app, id), "nothing selected");
+    assert!(enabled(&app, id), "nothing selected");
     let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [path]})).unwrap();
-    assert!(!enabled(&app, id), "a path selected");
+    assert!(enabled(&app, id), "a path selected");
     let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "Size"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [text]})).unwrap();
     assert!(enabled(&app, id), "type selected");
@@ -1516,6 +1585,28 @@ fn saved_views_store_and_restore_the_view() {
     assert_eq!((v.zoom, v.center.x, v.center.y), (3.0, 120.0, 80.0));
     // Unused slots stay out of the menu listing agents see.
     assert!(!menu_entries(&app).iter().any(|e| e.command.as_deref() == Some("view.goto2")));
+}
+
+/// `view.setZoom` refuses a zoom of 0 or less and leaves the view as it was; a zoom above 0 past
+/// the range is clamped.
+#[test]
+fn set_zoom_refuses_a_zoom_of_zero_or_less() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 200, "center": [10, 20]})).unwrap();
+    let before = app.view().map(|v| (v.zoom, v.center)).unwrap();
+    for params in [json!({"zoom": 0}), json!({"zoom": -50, "center": [0, 0]})] {
+        assert_eq!(app.run("view.setZoom", params.clone()).unwrap_err(), "`zoom` must be a percentage above 0", "{params}");
+        assert_eq!(app.view().map(|v| (v.zoom, v.center)).unwrap(), before, "{params}");
+    }
+    let zoom_at = |app: &mut VectorcraftApp, percent: f64| {
+        app.run("view.setZoom", json!({ "zoom": percent })).unwrap();
+        app.view().unwrap().zoom
+    };
+    let (tiny, small) = (zoom_at(&mut app, 0.001), zoom_at(&mut app, 1.0));
+    assert!(tiny > 0.0 && tiny == small, "both clamp to the smallest zoom: {tiny} {small}");
+    let (huge, large) = (zoom_at(&mut app, 1.0e9), zoom_at(&mut app, 1.0e8));
+    assert!(huge > small && huge == large, "both clamp to the largest zoom: {huge} {large}");
 }
 
 /// Effect › 3D and Materials › 3D (Classic) › Extrude & Bevel (Classic)… opens its effect dialog,
@@ -1825,6 +1916,34 @@ fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
     assert_eq!(a, b, "nothing selected after Undo");
 }
 
+#[test]
+fn change_case_from_the_menu_keeps_the_selection_after_a_dialog_preview_reflows_text() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let mut expected = case_text(&app, b).plain_text();
+    assert!(expected.as_bytes()[1].is_ascii_lowercase());
+    let upper = expected[1..2].to_ascii_uppercase();
+    expected.replace_range(1..2, &upper);
+
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+    preview.keep_outside_edits(&mut app);
+    let (frame, start, _) = crate::panels::character::text_editing_shown(&app).unwrap();
+    assert_eq!(frame, vectorcraft_doc::NodeId(b));
+    assert!(start > 1);
+
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(case_text(&app, b).plain_text(), expected);
+    assert_eq!(crate::panels::character::text_editing_shown(&app), Some((vectorcraft_doc::NodeId(b), 1, 2)));
+}
+
 /// #8521: in threaded text, Type > Change Case keeps exactly the changed characters selected, when
 /// the case makes them wider and the characters after them flow into the next frame, and when it
 /// makes them narrower and characters flow back.
@@ -1956,6 +2075,185 @@ fn change_case_from_the_menu_leaves_a_caret_when_the_characters_flow_into_a_lock
     assert!(case_text(&app, a).plain_text().contains(lower), "the small letters flowed into the locked frame");
     assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), 0, 0)));
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(b)]);
+}
+
+/// A story of `w00x w01x …` threaded through three frames, laid out in the fallback font because
+/// `family` is not available yet. → (the app with the Type tool chosen, the frames, the story)
+fn story_before_its_font(family: &str) -> (VectorcraftApp, [u64; 3], String) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let area = json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let mut add = |from: u64, rect: Value| app.run("text.thread.add", json!({"from": from, "rect": rect})).unwrap()["id"].as_u64().unwrap();
+    let b = add(a, json!([300, 10, 150, 60]));
+    let c = add(b, json!([300, 200, 150, 380]));
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    (app, [a, b, c], story)
+}
+
+/// Make `family`, whose glyphs are wider than the fallback font's, available from another session:
+/// the documents of the app wait to be laid out in it.
+fn add_font_elsewhere(family: &str) {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", &postscript));
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
+    vectorcraft_engine::Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+}
+
+/// The text of `frames` joined in thread order.
+fn joined(app: &VectorcraftApp, frames: &[u64]) -> String {
+    frames.iter().map(|f| case_text(app, *f).plain_text()).collect()
+}
+
+/// The words of frame `id`, each with the byte it starts at.
+fn words_of(app: &VectorcraftApp, id: u64) -> Vec<(usize, String)> {
+    let text = case_text(app, id).plain_text();
+    text.split_whitespace().map(|w| (text.find(w).unwrap(), w.to_owned())).collect()
+}
+
+/// Type > Change Case while type waits to be laid out in fonts that changed: the characters the
+/// Type tool selects change, and stay selected, though the new layout gives them other offsets in
+/// their frame. A preview of a font under the pointer is dismissed first.
+#[test]
+fn change_case_from_the_menu_changes_the_selected_characters_after_the_fonts_change() {
+    if !crate::testing::in_own_process("menus::tests::change_case_from_the_menu_changes_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    for (family, hover) in [("Casefonts Offset Sans", false), ("Casefonts Hover Sans", true)] {
+        let (mut app, frames, story) = story_before_its_font(family);
+        let b = frames[1];
+        let (at, word) = words_of(&app, b)[0].clone();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at, "caret": at + word.len()}));
+        if hover {
+            let shown = craft::behavior::Preview::Shows("Source Serif 4".into());
+            crate::font_menu::apply_preview(&mut app, egui::Id::unique("font hover"), shown, None);
+            assert!(app.session.in_interaction(), "the preview is open");
+        }
+        add_font_elsewhere(family);
+        invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+        assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+        let now = case_text(&app, b).plain_text().find(&word.to_uppercase()).expect("the word is still in the second frame");
+        assert!(now > at, "the new layout moves the word in its frame: {at} and {now}");
+        assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(b), now, now + word.len())));
+    }
+}
+
+#[test]
+fn explicit_font_refresh_preserves_the_type_range_during_font_hover() {
+    if !crate::testing::in_own_process("menus::tests::explicit_font_refresh_preserves_the_type_range_during_font_hover") {
+        return;
+    }
+    let family = "Casefonts Explicit Refresh Hover Sans";
+    let (mut app, frames, story) = story_before_its_font(family);
+    let b = frames[1];
+    let (at, word) = words_of(&app, b)[0].clone();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at, "caret": at + word.len()}));
+    let history = app.session.active().unwrap().history.undo.len();
+    let owner = egui::Id::unique("font hover refresh");
+    crate::font_menu::apply_preview(&mut app, owner, craft::behavior::Preview::Shows("Source Serif 4".into()), None);
+    assert!(app.session.in_interaction(), "the preview is open");
+
+    add_font_elsewhere(family);
+    let reply = app.run("text.rescanFonts", json!({})).unwrap();
+    let (frame, start, end) = crate::panels::character::text_editing(&app).expect("the editable range is retained");
+    let shown = case_text(&app, frame.0).plain_text();
+    assert_eq!(shown.get(start..end), Some(word.as_str()), "the selected word survives the actual font refresh");
+    assert!(reply["warning"].is_null());
+    assert!(!app.session.in_interaction(), "the font hover has ended before refreshing the fonts");
+    assert!(app.font_preview_owner.is_none());
+    assert_eq!(app.session.active().unwrap().history.undo.len(), history, "font refresh and hover do not add history");
+    assert_eq!(joined(&app, &frames), story);
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()));
+}
+
+/// Type > Change Case while type waits to be laid out in fonts that changed: when the new layout
+/// flows the selected characters into the next frame, the Type tool edits that frame, and they
+/// change there, not the whole frame they left. The anchor stays at the end it was at.
+#[test]
+fn change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_change() {
+    const FAMILY: &str = "Casefonts Flow Sans";
+    if !crate::testing::in_own_process("menus::tests::change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    let [_, b, c] = frames;
+    let (at, word) = words_of(&app, b).pop().unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at + word.len(), "caret": at}));
+    add_font_elsewhere(FAMILY);
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+    let now = case_text(&app, c).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(c), now, now + word.len())));
+    let o = app.session.tool_options();
+    assert_eq!((&o["anchor"], &o["caret"]), (&json!(now + word.len()), &json!(now)));
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(c)]);
+}
+
+/// An action whose Change Case step names no type, as Insert Menu Item adds it, changes the
+/// characters the Type tool selects when it plays, also when the fonts moved them to another frame.
+#[test]
+fn an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change() {
+    use crate::panels::actions::tests_support::{action, push_set};
+
+    const FAMILY: &str = "Casefonts Action Sans";
+    if !crate::testing::in_own_process("menus::tests::an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    push_set(&mut app, "Case", vec![action("Capitals", &[("type.changeCase", json!({"case": "upper"}))])]);
+    let (at, word) = words_of(&app, frames[1]).pop().unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": at, "caret": at + word.len()}));
+    add_font_elsewhere(FAMILY);
+    app.run("ui.action.play", json!({"action": "Capitals"})).unwrap();
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+    let now = case_text(&app, frames[2]).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(frames[2]), now, now + word.len())));
+}
+
+/// Type > Change Case changes nothing, and the status bar says why, when the fonts changed and the
+/// new layout splits the selected characters between two frames or flows them into a locked one.
+#[test]
+fn change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_reach() {
+    if !crate::testing::in_own_process("menus::tests::change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_reach") {
+        return;
+    }
+    for (family, locked) in [("Casefonts Locked Sans", true), ("Casefonts Split Sans", false)] {
+        let (mut app, frames, story) = story_before_its_font(family);
+        let [_, b, c] = frames;
+        let words = words_of(&app, b);
+        let (last, word) = words.last().unwrap().clone();
+        if locked {
+            app.run("object.lock", json!({"ids": [c]})).unwrap();
+            app.run("select.set", json!({"ids": [b]})).unwrap();
+        }
+        let from = if locked { last } else { words[0].0 };
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": from, "caret": last + word.len()}));
+        add_font_elsewhere(family);
+        invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+        assert!(case_text(&app, c).plain_text().contains(&word), "{word} flowed into the third frame");
+        assert_eq!(joined(&app, &frames), story, "no character changes");
+        assert_eq!(app.ui.status, "The selected characters moved to another frame when the fonts changed. Select them again.");
+    }
+}
+
+/// After Select All in threaded text, Type > Change Case changes the whole story also while its
+/// type waits to be laid out in fonts that changed.
+#[test]
+fn change_case_from_the_menu_after_select_all_changes_the_story_after_the_fonts_change() {
+    const FAMILY: &str = "Casefonts Story Sans";
+    if !crate::testing::in_own_process("menus::tests::change_case_from_the_menu_after_select_all_changes_the_story_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    add_font_elsewhere(FAMILY);
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(joined(&app, &frames), story.to_uppercase());
+    assert_eq!(crate::panels::character::text_story(&app), Some(frames.map(vectorcraft_doc::NodeId).to_vec()), "the story stays selected");
 }
 
 /// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
@@ -2858,6 +3156,37 @@ fn show_and_hide_rows_draw_no_check_mark() {
     menu.click("Rulers");
     assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
+}
+
+/// Changing the preference updates a kept menu immediately; clicking still toggles the same state.
+#[test]
+fn checkmark_preference_keeps_show_and_hide_labels_fixed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.grid = true;
+    let mut menu = Panel::new(app, draw);
+    menu.click("View");
+    assert!(menu.shows("Hide Grid"));
+    assert_eq!(menu.toggled("Hide Grid"), None);
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": true})).unwrap();
+    menu.frame();
+    assert!(menu.shows("Show Grid"));
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(true)));
+    menu.click("Show Grid");
+    assert!(!menu.app().ui.view.grid);
+    menu.click("View");
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(false)));
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": false})).unwrap();
+    menu.frame();
+    assert_eq!(menu.toggled("Show Grid"), None);
 }
 
 /// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a

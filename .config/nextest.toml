@@ -2,7 +2,7 @@
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
 
-# Sonar archives the workspace directly, without xtask's embedded fonts.
-# Include <hash>/out/font-folder/bundled/<face> for the extracted test shards.
-[profile.default.archive]
-include = [{ path = "debug/build/vectorcraft-text", relative-to = "target", depth = 5 }]
+# Runs every test and then lists all that failed; the default profile stops at the first failure.
+# windows-tests.yml selects it with NEXTEST_PROFILE.
+[profile.all-failures]
+fail-fast = false

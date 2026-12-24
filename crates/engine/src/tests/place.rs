@@ -247,6 +247,34 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
 }
 
+/// Recoloring an image keeps the resolution its file declares, so replacing the recolored image
+/// with the same file keeps its size, whichever kind of file the recolored image is stored as.
+#[test]
+fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
+    let source = png(60, 30, [200, 40, 90, 255], Some(300.0));
+    // An RGB PNG, a CMYK TIFF, a CMYK TIFF recolored from its inks, a gray PNG and a palette PNG.
+    let cases = [
+        &["edit.colors.invert"][..],
+        &["edit.colors.toCMYK"],
+        &["edit.colors.toCMYK", "edit.colors.invert"],
+        &["edit.colors.toGrayscale"],
+        &["edit.colors.toIndexed"],
+    ];
+    for commands in cases {
+        let mut s = session();
+        let first = place(&mut s, "a.png", &source, json!({"at": [150, 150]}))["ids"][0].clone();
+        s.execute("object.scale", &json!({"sx": 50})).unwrap();
+        let before = node(&s, &first).geometric_bounds().unwrap();
+        for command in commands {
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 1, "{commands:?}: {command} recolors the image");
+        }
+        let r = place(&mut s, "a.png", &source, json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{commands:?}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{commands:?}: {after:?}");
+    }
+}
+
 /// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
 /// PNG whose compressed pixel data is unreadable still says Grayscale. The Control bar asks again
 /// after every step of a drag, so a decode there redid a large image's whole decode each step.
@@ -337,6 +365,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     let saved = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
+        // The two places compared below read the file at different times: with an old file time, the
+        // links of both keep the same time.
+        crate::tests_links::settle(&p);
         p.to_string_lossy().into_owned()
     };
     let (pdf_path, native_path) = (saved("page.pdf", &pdf), saved("art.vectorcraft", &native));
@@ -375,6 +406,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
             d.metadata.created = None;
             d
         };
+        let mut kept = true;
+        undated(&sa.doc).update_links(|link| kept &= link.modified.is_some());
+        assert!(kept, "{name}: each link keeps its file's time");
         assert!(undated(&sa.doc) == undated(&sb.doc), "{name}: the same document");
         assert_eq!(sa.selection.objects, sb.selection.objects, "{name}");
         assert_eq!(sa.history.undo.len(), sb.history.undo.len(), "{name}: one undo step");
@@ -542,6 +576,19 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_only_in_their_
     let before = snapshot(&s);
     assert!(s.place_queue_read(read).unwrap_err().to_string().contains(not_active));
     assert!(snapshot(&s) == before, "the document left open keeps its tool");
+}
+
+#[test]
+fn a_queue_read_for_an_old_canvas_limit_must_be_prepared_again() {
+    let p = json!({"files": [file("a.png", &png(40, 20, [9, 9, 9, 255], None))], "link": false});
+    let mut s = session();
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let before = snapshot(&s);
+    assert!(s.place_queue_read(read).unwrap_err().to_string().contains("destination canvas changed"));
+    assert!(snapshot(&s) == before && s.tool_id() == "selection");
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    assert_eq!(s.place_queue_read(read).unwrap()["count"], 1);
 }
 
 /// A linked image keeps the preview its file was read with ([`cmd::place::PlaceJob::read`] makes

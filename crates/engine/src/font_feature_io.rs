@@ -1,0 +1,231 @@
+//! Maps editable font-project layout rules to the shared OpenType feature-file codec.
+//!
+//! A file replaces only the feature blocks it names. Other font settings stay intact.
+//! Glyph names must identify mapped project glyphs. Production names match the names
+//! in the exported font; a single ASCII letter may also identify that character.
+
+use crate::font_opentype::{Features, rules, script_tag};
+use craft_font_features::{Feature, Name, Rule, Statement, Tag};
+use std::collections::{BTreeMap, BTreeSet};
+use write_fonts::types::Tag as FontTag;
+
+pub(crate) struct LayoutFields {
+    pub features: Features,
+    pub pairs: String,
+}
+
+fn production_name(ch: char) -> String {
+    if ch as u32 <= 0xffff { format!("uni{:04X}", ch as u32) } else { format!("u{:X}", ch as u32) }
+}
+
+fn glyph_names(mapped: &BTreeSet<char>) -> BTreeMap<String, char> {
+    let mut names = BTreeMap::new();
+    for &ch in mapped {
+        names.insert(production_name(ch), ch);
+        if ch.is_ascii_alphabetic() {
+            names.insert(ch.to_string(), ch);
+        }
+    }
+    names
+}
+
+fn mapped_char(names: &BTreeMap<String, char>, name: &Name) -> Result<char, String> {
+    names.get(name.as_str()).copied().ok_or_else(|| format!("Glyph {} is not mapped in this font project.", name.as_str()))
+}
+
+fn mapped_name(mapped: &BTreeSet<char>, ch: char) -> Result<Name, String> {
+    if !mapped.contains(&ch) {
+        return Err(format!("Glyph U+{:04X} is not mapped in this font project.", ch as u32));
+    }
+    Name::new(&production_name(ch)).ok_or_else(|| "Invalid production glyph name.".into())
+}
+
+fn field_char(ch: char) -> Result<char, String> {
+    if matches!(ch, ',' | '=') || ch.is_whitespace() || ch.is_control() {
+        return Err(format!("U+{:04X} cannot be represented in an editable feature rule.", ch as u32));
+    }
+    Ok(ch)
+}
+
+fn check_ligature(input: &[char]) -> Result<(), String> {
+    if !(2..=32).contains(&input.len()) {
+        return Err("Use 2 to 32 characters per ligature.".into());
+    }
+    let required = [b"bng2", b"dev2", b"gjr2", b"gur2", b"knd2", b"mlm2", b"ory2", b"tml2", b"tel2", b"khmr"].map(FontTag::new);
+    if input.iter().any(|&ch| required.contains(&script_tag(ch))) {
+        return Err("Required-script ligatures need script-specific feature syntax, which this feature-file exchange does not support.".into());
+    }
+    Ok(())
+}
+
+fn stylistic_set(tag: &str) -> Option<u8> {
+    let suffix = tag.strip_prefix("ss")?;
+    let number = suffix.parse().ok()?;
+    (suffix.len() == 2 && (1..=20).contains(&number)).then_some(number)
+}
+
+fn rule_error(tag: &str) -> String {
+    format!("The {tag} rule cannot be represented by the font project's editable layout rules.")
+}
+
+fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(String, String), String> {
+    let ch = |name: &Name| mapped_char(names, name).and_then(field_char);
+    match (tag, rule) {
+        ("liga", Rule::Substitute { input, output }) => {
+            let input = input.iter().map(ch).collect::<Result<Vec<_>, _>>()?;
+            check_ligature(&input)?;
+            Ok((input.into_iter().collect(), ch(output)?.to_string()))
+        }
+        ("salt", Rule::Alternates { input, outputs }) => {
+            let base = ch(input)?;
+            let outputs = outputs.iter().map(ch).collect::<Result<Vec<_>, _>>()?;
+            let unique: BTreeSet<_> = outputs.iter().copied().collect();
+            if !(1..=32).contains(&outputs.len()) || unique.len() != outputs.len() || unique.contains(&base) {
+                return Err("Use up to 32 distinct mapped alternatives per character.".into());
+            }
+            Ok((base.to_string(), outputs.into_iter().collect()))
+        }
+        ("calt", Rule::Reverse { before, input, after, output }) => {
+            let (before, input, after, output) = (ch(before)?, ch(input)?, ch(after)?, ch(output)?);
+            if input == output {
+                return Err(rule_error(tag));
+            }
+            Ok(([before, input, after].into_iter().collect(), output.to_string()))
+        }
+        (tag, Rule::Substitute { input, output }) if tag == "smcp" || stylistic_set(tag).is_some() => {
+            let [input] = input.as_slice() else { return Err(rule_error(tag)) };
+            let (input, output) = (ch(input)?, ch(output)?);
+            if input == output {
+                return Err(rule_error(tag));
+            }
+            Ok((input.to_string(), output.to_string()))
+        }
+        ("kern", Rule::Pair { left, right, adjustment }) => {
+            let (left, right) = (mapped_char(names, left)?, mapped_char(names, right)?);
+            if left.is_whitespace() || right.is_whitespace() {
+                return Err(rule_error(tag));
+            }
+            Ok(([left, right].into_iter().collect(), adjustment.to_string()))
+        }
+        _ => Err(rule_error(tag)),
+    }
+}
+
+/// Imports supported feature blocks into a copy of the current settings. The caller
+/// validates the returned draft against the actual outlines before committing it.
+pub(crate) fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
+    let blocks = craft_font_features::read(source).map_err(|error| error.to_string())?;
+    apply_blocks(&blocks, current, pairs, mapped)
+}
+
+fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
+    let names = glyph_names(mapped);
+    let mut result = LayoutFields { features: current.clone(), pairs: pairs.to_owned() };
+    let mut tags = BTreeSet::new();
+    for feature in blocks {
+        let tag = feature.tag.to_string();
+        if !matches!(tag.as_str(), "liga" | "salt" | "smcp" | "calt" | "kern") && stylistic_set(&tag).is_none() {
+            return Err(format!("Feature {tag} is not supported by the editable feature-file exchange."));
+        }
+        if !tags.insert(tag.clone()) {
+            return Err(format!("Use one {tag} feature block. Separate blocks cannot be retained in the font project's settings."));
+        }
+        let mut inputs = BTreeSet::new();
+        let mut rows = Vec::new();
+        for statement in &feature.statements {
+            let (input, output) = read_rule(&tag, &statement.rule, &names)
+                .map_err(|error| statement.location.map_or_else(|| error.clone(), |at| format!("{}:{} {error}", at.line, at.column)))?;
+            if !inputs.insert(input.clone()) {
+                return Err(format!("Duplicate {tag} rule for {input}."));
+            }
+            rows.push(if tag == "kern" { format!("{input} {output}") } else { format!("{input}={output}") });
+        }
+        let text = rows.join(if tag == "kern" { ", " } else { "," });
+        if tag == "kern" {
+            crate::font_design::parse_pairs(&text)?;
+            result.pairs = text;
+            continue;
+        }
+        rules(&text)?;
+        match tag.as_str() {
+            "liga" => result.features.ligatures = text,
+            "salt" => result.features.alternates = text,
+            "smcp" => result.features.small_caps = text,
+            "calt" => result.features.contextual = text,
+            _ => {
+                let number = stylistic_set(&tag).ok_or_else(|| rule_error(&tag))?;
+                if text.is_empty() {
+                    result.features.stylistic_sets.remove(&number);
+                } else {
+                    result.features.stylistic_sets.insert(number, text);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn block(tag: &str, statements: Vec<Statement>) -> Result<Feature, String> {
+    Ok(Feature { tag: Tag::new(tag).ok_or_else(|| rule_error(tag))?, statements })
+}
+
+fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option<Feature>, String> {
+    let names = |s: &str| s.chars().map(|ch| mapped_name(mapped, ch)).collect::<Result<Vec<_>, _>>();
+    let mut statements = Vec::new();
+    for (input, output) in rules(text)? {
+        let input_names = names(input)?;
+        let output_names = names(output)?;
+        let rule = match (tag, input_names.as_slice(), output_names.as_slice()) {
+            ("liga", _, [output]) => {
+                check_ligature(&input.chars().collect::<Vec<_>>())?;
+                Rule::Substitute { input: input_names, output: output.clone() }
+            }
+            ("salt", [input], _) => Rule::Alternates { input: input.clone(), outputs: output_names },
+            ("calt", [before, input, after], [output]) => {
+                Rule::Reverse { before: before.clone(), input: input.clone(), after: after.clone(), output: output.clone() }
+            }
+            (tag, [_], [output]) if tag == "smcp" || stylistic_set(tag).is_some() => Rule::Substitute { input: input_names, output: output.clone() },
+            _ => return Err(rule_error(tag)),
+        };
+        statements.push(Statement { rule, location: None });
+    }
+    if statements.is_empty() { Ok(None) } else { block(tag, statements).map(Some) }
+}
+
+/// Exports the supported authored layout rules, rejecting settings the codec cannot
+/// express so a successful export never silently drops a layout rule.
+pub(crate) fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
+    if !features.fractions.trim().is_empty()
+        || !features.base_anchors.trim().is_empty()
+        || !features.mark_anchors.trim().is_empty()
+        || !features.ligature_carets.trim().is_empty()
+    {
+        return Err("Feature-file export does not yet support fraction contexts, mark anchors or ligature carets.".into());
+    }
+    let mut blocks = Vec::new();
+    for (tag, text) in [("liga", &features.ligatures), ("salt", &features.alternates), ("smcp", &features.small_caps), ("calt", &features.contextual)]
+    {
+        blocks.extend(export_field(tag, text, mapped)?);
+    }
+    for (&number, text) in &features.stylistic_sets {
+        let tag = format!("ss{number:02}");
+        if stylistic_set(&tag).is_none() {
+            return Err(rule_error(&tag));
+        }
+        blocks.extend(export_field(&tag, text, mapped)?);
+    }
+    let pairs = crate::font_design::parse_pairs(pairs)?;
+    if !pairs.is_empty() {
+        let mut statements = Vec::new();
+        for (left, right, adjustment) in pairs {
+            let rule = Rule::Pair { left: mapped_name(mapped, left)?, right: mapped_name(mapped, right)?, adjustment };
+            statements.push(Statement { rule, location: None });
+        }
+        blocks.push(block("kern", statements)?);
+    }
+    apply_blocks(&blocks, &Features::default(), "", mapped)?;
+    craft_font_features::write(&blocks).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests;
