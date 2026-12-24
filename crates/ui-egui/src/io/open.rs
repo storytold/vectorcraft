@@ -955,10 +955,15 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     let Some(head) = &app.services.read_head else {
         return read(app, path);
     };
-    if let Some(max) = fileio::importer_probe(path, limit, mode)
-        && fileio::past_importer_limit(path, &head(path, max + 1)?, mode)
-    {
-        return Err(vectorcraft_plugins::import::too_large().to_string());
+    if let Some(max) = fileio::importer_probe(path, limit, mode) {
+        let probe = head(path, max + 1)?;
+        // The probe holds the whole file.
+        if probe.len() <= max {
+            return Ok(probe);
+        }
+        if fileio::past_importer_limit(path, &probe, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
     }
     let bytes = head(path, limit + 1)?;
     if bytes.len() <= limit {

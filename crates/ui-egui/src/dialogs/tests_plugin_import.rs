@@ -523,3 +523,22 @@ fn file_open_refuses_an_importer_s_file_past_the_limit_before_reading_it() {
     app.run("plugin.remove", json!({"id": "test.ui.big"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Where only the start of a file can be read, File › Open looks at an importer's file up to the
+/// importer's input limit first. A file that ends within it is not read a second time.
+#[test]
+fn file_open_reads_an_importer_s_file_within_the_limit_once() {
+    let mut app = app();
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.once", r#"["tuo"]"#, "{}"), tpl::ECHO, "", 1));
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(|_| Err("the whole file was read again".into())));
+    app.services.read_head = Some(Box::new(move |_, max| {
+        log.borrow_mut().push(max);
+        Ok(RECT.bytes().take(max).collect())
+    }));
+    crate::io::open_path(&mut app, "small.tuo").unwrap();
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+    assert_eq!(*reads.borrow(), [vectorcraft_plugins::import::MAX_INPUT_BYTES + 1]);
+    app.run("plugin.remove", json!({"id": "test.ui.once"})).unwrap();
+}

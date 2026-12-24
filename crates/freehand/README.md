@@ -186,7 +186,8 @@ size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
 kept once; finding the copies compares at most 2 GiB. The engine decodes each file once, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
-left out with a warning.
+left out with a warning. So is one too large to be drawn at any size, and one that is drawn at a reduced
+size but whose pixels cannot be read.
 Record-graph cycles,
 a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
 this crate; the engine then merges anything past its own document depth, the same way it does
