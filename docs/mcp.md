@@ -5481,7 +5481,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/) has `file`, `relink(file)` (`links.relink`), `embed()`
   (`links.embed`), `matrix` and `boundingBox`. A `RasterItem` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItem/)
   has `bitsPerChannel`, `channels`, `imageColorSpace` and `transparent`, read from the header of its encoded pixels,
-  and `colorizedGrayscale`, `embedded`, `file`, `status`, `matrix` and `boundingBox`. The enumeration values are
+  and `colorizedGrayscale`, `colorize(color)`, `colorants`, `overprint`, `embedded`, `file`, `status`, `matrix` and
+  `boundingBox`. The enumeration values are
   strings such as `"ImageColorSpace.Grayscale"` and `"RasterLinkState.NODATA"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/). VectorCraft's own rules: `file` is assigned
   once, on a `placedItems.add()` result, and is read-only after (`PlacedItem.file is read-only: use relink`). A file
@@ -5503,8 +5504,24 @@ through `$`:
   item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
   result without a file throws `PlacedItem.file is required` whatever the value, and assigning `file` to one checks
   the file and places the image. A run keeps at most 1,024 `placedItems.add()` results, and one that was not given a
-  file is dropped at the end of the run. `contentVariable` works as the variables paragraph below describes, and
-  `colorants`, `colorize` and `overprint` are not available yet.
+  file is dropped at the end of the run. `contentVariable` works as the variables paragraph below describes.
+  `RasterItem.colorize(color)` colors the image with an `RGBColor` or a `CMYKColor`, and any other color throws a
+  `TypeError`. It runs `paint.setFill` on the image and leaves the paint for new art as it is. Only a grayscale or
+  1-bit image can be colorized. One with an alpha channel takes only black or white, and any other image throws
+  `only a grayscale or 1-bit image can be colorized`. In a CMYK document an `RGBColor` is
+  converted to CMYK before the alpha channel is checked, so an image with one refuses an RGB black that converts to a
+  mix of inks, and takes a `CMYKColor` with `black` at 100 and no other ink.
+  `RasterItem.overprint` is whether the color of a colorized image overprints, together with every fill added to the
+  image. Assigning it runs `object.setOverprint` with `fill`, which changes the color and those fills. It is `false`
+  for every other image, where assigning `true` throws
+  `only a colorized grayscale image can overprint`. Colorizing the image in the color it has runs no command when that
+  color is not linked to a swatch; a linked color is replaced by the unlinked one, even with the same components.
+  Assigning `overprint` runs no command when the color and every added fill already have that value, so assigning
+  `false` where they differ turns overprinting off for all of them. Either change to an image that is locked or
+  hidden, in a locked or hidden layer or group, or on a locked artboard throws an error with nothing changed.
+  `RasterItem.colorants` is a list of ink names. An image saved with a plate for each ink gives the names of its
+  plates in their order, another CMYK image gives `Cyan`, `Magenta`, `Yellow` and `Black`, a colorized image whose
+  color is linked to a spot swatch gives the swatch's name, and any other image gives an empty list.
 - `PlacedItem.trace()` and `RasterItem.trace()` trace the image with `imageTrace.make` and the Default preset and
   return the Image Trace object as a `PluginItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PluginItem/), whose
   `isTracing` is `true` and whose `tracing` is its `TracingObject`
