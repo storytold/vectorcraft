@@ -1113,9 +1113,11 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     let shown = RefCell::new(inside.to_vec());
     let member = |m: &Node| inline_member_art(symbols, m, &nodes, &shown, frame);
     let mut graphic = Node::group(id, vec![Arc::new(placed)]);
-    let graphic = noting_refusals(true, || {
-        let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
-        (prepass && !nodes.spent()).then(|| resolved(doc, &graphic, &member, &nodes, &[]))
+    let graphic = crate::group::in_symbols(inside, || {
+        noting_refusals(true, || {
+            let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
+            (prepass && !nodes.spent()).then(|| resolved(doc, &graphic, &member, &nodes, &[]))
+        })
     });
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
@@ -1181,6 +1183,13 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
 /// or the 9-slice placement limit also returns `None` and records a dropped graphic
 /// ([`INLINES_DROPPED`]).
 fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown: &RefCell<Vec<String>>, frame: &InlineFrame) -> Option<Node> {
+    let around = shown.borrow().clone();
+    crate::group::in_symbols(&around, || crate::group::in_symbol_of(m, || inline_member_art_inside(symbols, m, nodes, shown, frame)))
+}
+
+/// [`inline_member_art`], inside the art of `m`'s symbol and of those in `shown`
+/// ([`crate::group::in_symbols`]).
+fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown: &RefCell<Vec<String>>, frame: &InlineFrame) -> Option<Node> {
     if nodes.spent() || !frame.take(0) {
         return None;
     }
@@ -1890,7 +1899,8 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// [`Self::charge`] of `count` objects.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
@@ -1941,9 +1951,11 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
     let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
-    let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-    instances_as_art(doc, &mut art, outline, nodes, shown);
-    art
+    crate::group::in_symbols(shown, || {
+        let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
+        instances_as_art(doc, &mut art, outline, nodes, shown);
+        art
+    })
 }
 
 /// `n`'s art from `outline`, inside the art of the symbols named in `shown`. For a symbol instance
@@ -2700,7 +2712,7 @@ fn copied_raster_art(
             let mut art = outlined(&source)?;
             if matches!(source.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&source).is_empty() {
                 // The copying Transform effect reshapes what the symbol's members draw.
-                crate::group::members_as_drawn(doc, &mut art);
+                crate::group::in_symbol_of(&source, || crate::group::members_as_drawn(doc, &mut art));
             }
             art.name = None;
             (art.visible, art.locked) = (true, false);
@@ -2803,42 +2815,67 @@ fn one_piece(n: &Node) -> Node {
 }
 
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
-/// stroke that paints, [`own_effects_art`] applies, or an image with visible geometry effects of
-/// its own or with a fill or stroke that paints a shape ([`has_item_geometry`])?
+/// stroke that paints, [`own_effects_art`] applies, an image with visible geometry effects of
+/// its own or with a fill or stroke that paints a shape, or a symbol instance with visible geometry
+/// effects of its own or of its active fill or stroke ([`has_item_geometry`])?
 pub(crate) fn has_own_effects_art(n: &Node) -> bool {
     let items = match n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
         }
-        NodeKind::Image(_) => has_item_geometry(n),
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => has_item_geometry(n),
         _ => return false,
     };
     (items || crate::has_geometry(&n.appearance.effects)) && !crate::has_solid(n) && !crate::has_revolve(n)
 }
 
-/// Path, compound path or image `n` with its own geometry effects applied, as the art it draws. A
-/// path or compound path with geometry effects in a visible fill or stroke of its own is a group of
-/// one path for each fill and stroke, its effects and that fill's or stroke's applied
+/// Path, compound path, image or symbol instance `n` with its own geometry effects applied, as the
+/// art it draws. A path or compound path with geometry effects in a visible fill or stroke of its own
+/// is a group of one path for each fill and stroke, its effects and that fill's or stroke's applied
 /// ([`crate::bake_type_appearance`]); any other is a group with `n`'s id holding the path reshaped by
 /// its effects ([`reshape_leaves`]). An image is the art [`reshape`] makes of it: a clip group of its
-/// frame and the image, with the paths its fills and strokes paint beside it.
+/// frame and the image, with the paths its fills and strokes paint beside it. A symbol instance is
+/// the art [`reshape`] makes of its symbol's art with the instance's overrides and stain
+/// ([`vectorcraft_doc::symbol_overrides::instance_art`]), with the effects that its active fill and
+/// stroke pass on, and those of the members they pass them to, applied too
+/// ([`crate::group::members_as_drawn`]). The live objects in it are then evaluated
+/// ([`outlined_members`]), so that the effects of a group around it reach what they draw.
 /// The art keeps `n`'s id, name, visibility, transparency, opacity mask and raster effects, the
 /// mask where `n` has it. The copies `n`'s own Transform effect makes of a path whose fills or
 /// strokes have raster effects each carry them ([`has_copied_row_raster`]). `None` for a guide, for
 /// other kinds of objects, for an object with a 3D effect, and when `n` has no visible geometry
 /// effect of its own or in a visible fill or stroke ([`has_own_effects_art`]). An image needs `doc`:
 /// without a document only the region that clipping art covers is evaluated, which an image adds its
-/// frame to. The art is marked as one object ([`vectorcraft_doc::NodeExtras::drawn_object`]).
+/// frame to. So does a symbol instance, and `doc` must have its symbol. The art is marked as one
+/// object ([`vectorcraft_doc::NodeExtras::drawn_object`]).
 pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !has_own_effects_art(n) {
         return None;
     }
-    let mut art = if matches!(n.kind, NodeKind::Image(_)) {
-        let mut art = as_art(Some(doc?), n, None)?;
-        apply_row_effects(doc, &mut art);
-        art
-    } else {
-        applied_own_effects(doc, n)?
+    let mut art = match &n.kind {
+        NodeKind::Image(_) => {
+            let mut art = as_art(Some(doc?), n, None)?;
+            apply_row_effects(doc, &mut art);
+            art
+        }
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let source = &doc?.symbols.iter().find(|s| s.name == *symbol)?.art;
+            let mut art = crate::group::in_symbol_of(n, || {
+                let own = || as_art(doc, n, Some(&vectorcraft_doc::symbol_overrides::instance_art(source, n)));
+                let mut art = crate::group::counting_own_members(own)?;
+                let mut live = false;
+                art.walk(&mut |c| live |= vectorcraft_doc::live::is_live(c));
+                if live {
+                    // The art of a placed document in it draws members with their own effects too.
+                    art = crate::group::counting_own_members(|| outlined_members(doc, &art));
+                }
+                crate::group::counting_own_members(|| crate::group::members_as_drawn(doc, &mut art));
+                Some(art)
+            })?;
+            art.extras_mut().drawn_instance = true;
+            art
+        }
+        _ => applied_own_effects(doc, n)?,
     };
     art.extras_mut().drawn_object = true;
     Some(art)
@@ -2863,22 +2900,90 @@ fn apply_row_effects(doc: Option<&Document>, art: &mut Node) {
 /// paints a shape, for each copy that its own Transform effects make.
 pub(crate) fn image_art_nodes(n: &Node) -> u64 {
     let mut pieces = 1;
-    let mut copies = 1u64;
     for e in geometry_effects(n) {
-        let params = merged_params(&e.id, &e.params);
-        if e.id == "distort.transform" {
-            copies = copies.saturating_mul(crate::distort::transform_map(Rect::ZERO, &params, 0).1 as u64 + 1);
-        } else if e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_some() && crate::warp::bends(&e.id, &params) {
+        let bends = || crate::warp::bends(&e.id, &merged_params(&e.id, &e.params));
+        if e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_some() && bends() {
             pieces = vectorcraft_doc::live::mesh_warp_cost(WARP_IMAGE_CELLS) as u64;
         }
     }
     let rows = n.appearance.items.iter().filter(|i| shapes_image(i)).count() as u64;
-    copies.saturating_mul(pieces + rows + 2)
+    own_transform_copies(n).saturating_mul(pieces + rows + 2)
+}
+
+/// How many times `n` is drawn after its own visible Transform effects, itself included, before the
+/// limits on copies.
+fn own_transform_copies(n: &Node) -> u64 {
+    let transforms = geometry_effects(n).into_iter().filter(|e| e.id == "distort.transform");
+    transforms.fold(1, |copies, e| {
+        let params = merged_params(&e.id, &e.params);
+        copies.saturating_mul(crate::distort::transform_map(Rect::ZERO, &params, 0).1 as u64 + 1)
+    })
+}
+
+/// How many objects [`own_effects_art`] makes at first of symbol instance `n`, found without making
+/// them: the art of its symbol in `doc` as the instance places it, through the symbol's 9-slice guides
+/// when it has them ([`vectorcraft_doc::NineSliceMap::most_placed`]), for each copy that `n`'s own
+/// Transform effects make, before the limits on copies. They copy art of several objects, and art whose
+/// copies carry raster effects ([`copied_raster_at`]), whole ([`copies_whole`]); of other art, only an
+/// image or symbol instance is one more object in each copy. `None` when `doc` has no such symbol, and
+/// when an effect around the art could not reach every object in it ([`holds_placed_mask`]).
+pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    let art = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
+    if holds_placed_mask(art) {
+        return None;
+    }
+    let placed = doc.symbol_slice_map(symbol, *xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+    /// How many objects other than groups and layers does `n` hold, itself included?
+    fn objects(n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().map(|c| objects(c)).sum(),
+            _ => 1,
+        }
+    }
+    let copies = own_transform_copies(n);
+    if copies > 1 && (objects(art) > 1 || copied_raster_at(n).is_some()) {
+        // Each copy, the original included, is in a group of its own.
+        return Some(copies.saturating_mul(placed.saturating_add(1)).saturating_add(1));
+    }
+    let copied = (copies - 1).saturating_mul(u64::from(is_placed(art)) + placed_count(art) as u64);
+    Some(placed.saturating_add(copied).saturating_add(1))
+}
+
+/// Does `n`, the art of a symbol instance, hold an image that has a linked opacity mask, or another
+/// object whose linked mask holds art that takes only Transform effects
+/// ([`crate::group::has_placed_mask`])? An effect that such art cannot take leaves everything beside
+/// it as it is too.
+pub(crate) fn holds_placed_mask(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |c| {
+        any |= match &c.kind {
+            NodeKind::SymbolInstance { .. } => false,
+            NodeKind::Image(_) => c.extras().mask.as_ref().is_some_and(|m| m.linked),
+            _ => crate::group::has_placed_mask(c),
+        };
+    });
+    any
 }
 
 /// Is `n` the art of an image with its own geometry effects applied, which [`own_effects_art`] marks?
+/// The art of a symbol instance is not, whatever images it holds.
 pub(crate) fn is_drawn_image(n: &Node) -> bool {
+    !n.extras().drawn_instance && moves_images_whole(n)
+}
+
+/// Is `n` the art of one object with its own geometry effects applied, which [`own_effects_art`]
+/// marks, and does it hold an image: the art of an image ([`is_drawn_image`]), or of a symbol instance
+/// that shows one?
+fn moves_images_whole(n: &Node) -> bool {
     n.extras().drawn_object && holds_image(n)
+}
+
+/// Does a live-effect plug-in that paints its pieces leave `n` as it is: the art of an image
+/// ([`is_drawn_image`]), or of a symbol instance that has a linked opacity mask or holds an object with
+/// one, which cannot take the pieces?
+fn stays_unpainted(n: &Node) -> bool {
+    is_drawn_image(n) || n.extras().drawn_instance && (has_own_linked_mask(n) || has_linked_mask_past_images(n))
 }
 
 /// Is `n` an image or does it hold one, at any depth?
@@ -2886,9 +2991,9 @@ fn holds_image(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_)) || n.children().into_iter().flatten().any(|c| holds_image(c))
 }
 
-/// An image drawn with its own effects ([`is_drawn_image`]) before an effect runs on the art: its
-/// frame, its pixels or the pieces a Warp effect cut them into, and the paths its fills and strokes
-/// paint.
+/// An image, or a symbol instance that shows one, drawn with its own effects ([`moves_images_whole`])
+/// before an effect runs on the art: the image's frame, its pixels or the pieces a Warp effect cut
+/// them into, and the paths its fills and strokes paint, or all the art of the instance.
 struct DrawnImage {
     /// Where it is in the art: the index of the child to take at each depth.
     at: Vec<usize>,
@@ -2920,7 +3025,7 @@ fn drawn_images(art: &Node, warp: bool) -> Vec<DrawnImage> {
         clips: Vec<std::ops::Range<usize>>,
     }
     fn walk(n: &Node, warp: bool, place: &mut Place, out: &mut Vec<DrawnImage>) {
-        if is_drawn_image(n) {
+        if moves_images_whole(n) {
             let end = place.leaf + leaves(n, warp);
             out.push(DrawnImage { at: place.at.clone(), leaves: place.leaf..end, clips: place.clips.clone(), was: n.clone() });
             place.leaf = end;
@@ -2945,7 +3050,7 @@ fn drawn_images(art: &Node, warp: bool) -> Vec<DrawnImage> {
     out
 }
 
-/// Does `n`, an image drawn with its own effects, hold pixels that a Warp effect cuts into pieces,
+/// Does `n`, a [`DrawnImage`] or part of one, hold pixels that a Warp effect cuts into pieces,
 /// rather than pieces already ([`is_drawn_piece`])?
 fn holds_uncut_image(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_)) || !is_drawn_piece(n) && n.children().into_iter().flatten().any(|c| holds_uncut_image(c))
@@ -3882,7 +3987,8 @@ impl Step<'_> {
     /// bend in the art ([`WarpedImages`]); a mask's art has none. With `own`, `art` is the art of a
     /// mask, and its own linked mask takes the effect too. `depth` counts the masks `art` is in. A
     /// live-effect plug-in that paints its pieces leaves images as they are, with their linked masks,
-    /// frames and the shapes their fills and strokes paint ([`is_drawn_image`]). It also leaves a
+    /// frames and the shapes their fills and strokes paint ([`is_drawn_image`]), and the art of a
+    /// symbol instance with a linked mask in it ([`stays_unpainted`]). It also leaves a
     /// mask's art, and art that holds other objects with linked masks, as they are and reports the
     /// masks as stayed: a mask can't take the pieces as the art it masks does. So does a Warp effect
     /// that bends an image with a linked mask. An inline graphic of type that holds such an image can
@@ -4351,11 +4457,12 @@ struct Skip<'a> {
     objects: bool,
 }
 
-/// Is `n` art that a Transform effect's copies copy whole: what an image draws with its own geometry
-/// effects, or a path or compound path with a linked opacity mask, which [`own_effects_art`] marks
-/// ([`vectorcraft_doc::NodeExtras::drawn_object`])? It is a group of paths, and of clip groups of an
-/// image, that all have its id. The pieces that Expand Appearance puts in the document have ids of
-/// their own.
+/// Is `n` art that a Transform effect's copies copy whole: what an image or a symbol instance draws
+/// with its own geometry effects, or a path or compound path with a linked opacity mask, which
+/// [`own_effects_art`] marks ([`vectorcraft_doc::NodeExtras::drawn_object`],
+/// [`vectorcraft_doc::NodeExtras::drawn_instance`])? The art of an image or a path is a group of
+/// paths, and of clip groups of an image, that all have its id. The pieces that Expand Appearance puts
+/// in the document have ids of their own.
 fn is_whole_object(n: &Node) -> bool {
     /// Do the pieces of `n` all have `id`? `image` is set when one is an image.
     fn pieces(n: &Node, id: NodeId, image: &mut bool) -> bool {
@@ -4371,7 +4478,9 @@ fn is_whole_object(n: &Node) -> bool {
             }
     }
     let mut image = false;
-    n.extras().drawn_object && matches!(n.kind, NodeKind::Group { .. }) && pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n))
+    n.extras().drawn_object
+        && matches!(n.kind, NodeKind::Group { .. })
+        && (n.extras().drawn_instance || pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n)))
 }
 
 /// Run `f` on each [`is_whole_object`] under `n`, which `f` may replace.
@@ -4392,7 +4501,8 @@ fn each_whole_object(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 /// Which paths [`for_each_leaf_outside`] leaves out: with `objects` those of each
 /// [`is_whole_object`], with `pieces` the triangles clipping the pieces of a warped image in the art of
 /// an object's own effects ([`is_drawn_piece`]), and with `images` everything in an image drawn with
-/// its own effects ([`is_drawn_image`]).
+/// its own effects, and in the art of a symbol instance with a linked opacity mask in it
+/// ([`stays_unpainted`]).
 #[derive(Clone, Copy)]
 struct Outside {
     objects: bool,
@@ -4407,7 +4517,7 @@ fn for_each_leaf_outside(n: &mut Node, outside: Outside, f: &mut dyn FnMut(&mut 
         match &mut n.kind {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for c in children.iter_mut() {
-                    let whole = outside.objects && is_whole_object(c) || outside.images && is_drawn_image(c);
+                    let whole = outside.objects && is_whole_object(c) || outside.images && stays_unpainted(c);
                     if !(whole || outside.pieces && drawn && is_drawn_piece(c)) {
                         walk(Arc::make_mut(c), drawn, outside, f);
                     }
@@ -4448,11 +4558,12 @@ fn has_linked_mask(n: &Node, own: bool) -> bool {
     }
 }
 
-/// [`has_linked_mask`] of what is under `n`, leaving out the images drawn with their own effects
-/// ([`is_drawn_image`]).
+/// [`has_linked_mask`] of what is under `n`, leaving out the images and symbol instances drawn with
+/// their own effects ([`is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]).
 fn has_linked_mask_past_images(n: &Node) -> bool {
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return false };
-    children.iter().any(|c| !is_drawn_image(c) && (has_own_linked_mask(c) || has_linked_mask_past_images(c)))
+    let whole = |c: &Node| c.extras().drawn_instance || is_drawn_image(c);
+    children.iter().any(|c| !whole(c) && (has_own_linked_mask(c) || has_linked_mask_past_images(c)))
 }
 
 /// Run `f` on the id of `n` (with `own`) and of each path, compound path, group and layer under it

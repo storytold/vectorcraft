@@ -82,6 +82,38 @@ fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A group's painting plug-in paints the paths of a symbol instance with an effect of its own. It
+/// leaves an instance with a linked mask as its own effect draws it, 25 pt wide, and still paints the
+/// path beside it.
+#[test]
+fn a_groups_painted_effect_leaves_a_masked_symbol_instance_with_its_own_effect() {
+    let id = "test.effects.instancemask";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let path = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 35.0, 5.0)), Appearance::default());
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: path.clone().into() });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true });
+    let mut masked = instance.clone();
+    masked.extras_mut().mask =
+        Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
+    for (member, width) in [(instance, 20.0), (masked, 25.0)] {
+        let mut g = Node::group(NodeId(10), vec![member.into(), path.clone().into()]);
+        g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let art = crate::group::evaluate_container(Some(&doc), &g).unwrap();
+        let mut widths = vec![];
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                widths.push(path.bounds().unwrap().width().round());
+            }
+        });
+        assert_eq!(widths, [width, 20.0]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

@@ -62,7 +62,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
     // The file's art can itself be an object that evaluation replaces.
     let mut art = Node::group(NodeId(0), vec![Arc::new(file.art())]);
-    crate::group::members_as_drawn(Some(&host), &mut art);
+    crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(&host), &mut art));
     members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
     masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
@@ -160,7 +160,7 @@ fn masks_as_art(
         }
         let available = nodes.left();
         let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
-        crate::group::members_as_drawn(Some(doc), &mut art);
+        crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(doc), &mut art));
         members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
         masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
@@ -189,7 +189,8 @@ fn masks_as_art(
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
 /// that hold instances or geometry effects by their evaluated art. Applies the geometry effects of the
 /// members of each replacement before recursively replacing its instances, so effects around
-/// an instance leave its art as the canvas draws it. `nodes` limits replacements, and `shown` names
+/// an instance leave its art as the canvas draws it. `nodes` limits replacements and the art made of
+/// instances with effects of their own ([`crate::group::counted_in`]), and `shown` names
 /// the enclosing symbols. Objects that [`draws`] leaves out with `knockout` stay as they are.
 fn members_as_art(
     doc: &Document,
@@ -210,8 +211,10 @@ fn members_as_art(
         if let Some(mut art) = outline(n).filter(|art| nodes.charge_with_masks(art)) {
             let mut within = shown.to_vec();
             within.push(symbol.clone());
-            crate::group::members_as_drawn(Some(doc), &mut art);
-            members_as_art(doc, &mut art, outline, nodes, &within, (depth + 1, knockout));
+            crate::group::in_symbols(&within, || {
+                crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(doc), &mut art));
+                members_as_art(doc, &mut art, outline, nodes, &within, (depth + 1, knockout));
+            });
             art.name = n.name.clone();
             (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
             *n = art;
@@ -232,7 +235,7 @@ fn members_as_art(
         if art.children().is_some_and(Vec::is_empty) || !nodes.charge_with_masks(&art) {
             return;
         }
-        crate::group::members_as_drawn(Some(doc), &mut art);
+        crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(doc), &mut art));
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
         *n = art;
     } else if let Some(children) = n.children_mut() {
@@ -342,6 +345,37 @@ mod mask_tests {
 
         assert!(!holds_instance(&art), "every mask holds the art of the symbol");
         assert!(MAX_SYMBOL_NODES - left >= 3 * each, "all of it counts: {left} left");
+    }
+
+    /// The art of an instance with an effect of its own counts toward the symbol art limit wherever it
+    /// is in the art of other instances, so the symbols that hold it cannot multiply it past the limit.
+    #[test]
+    fn the_art_of_instances_with_effects_in_symbols_counts() {
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut offset = instance(12, "Ten");
+        offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        let ten = Node::group(NodeId(10), (21..31).map(|id| Arc::new(square(id))).collect());
+        let outer = Node::group(NodeId(11), vec![Arc::new(offset)]);
+        for (name, art) in [("Ten", ten), ("Outer", outer)] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let symbols = doc.symbol_boxes();
+        let drawn = |n: &Node| drawn_instance(&symbols, n);
+        let nodes = SymbolNodes::default();
+        let used = |room: u64| {
+            nodes.restart_with(room);
+            let mut art = Node::group(NodeId(1), vec![Arc::new(instance(2, "Outer")), Arc::new(instance(3, "Outer"))]);
+            members_as_art(&doc, &mut art, &drawn, &nodes, &[], (0, None));
+            (holds_instance(&art), room - nodes.left())
+        };
+
+        let (left, all) = used(crate::SYMBOL_ART_MAX_NODES);
+        assert!(!left && all >= 22, "{all} objects");
+        assert_eq!(used(all), (false, all));
+        assert!(!nodes.spent());
+        assert!(used(all - 1).0, "the instance past the limit stays");
+        assert!(nodes.spent());
     }
 
     /// A geometry effect on a path gives a group that holds the reshaped path. The objects that

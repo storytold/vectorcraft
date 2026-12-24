@@ -1730,6 +1730,66 @@ fn baked(n: Option<&Node>) -> bool {
     n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
+/// An instance inside the art of another that is drawn before the effects around it reshape its art
+/// counts toward the nested symbol art of the export, for an instance on its own and for one in a group
+/// with an effect. Past that limit it stays an instance, also when the art around it bakes.
+#[test]
+fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(offset_instance(802, "Inner"))]));
+    let alone = offset_instance(900, "Outer");
+    let mut group = Node::group(NodeId(950), vec![Arc::new(alone.clone())]);
+    group.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    for (what, n) in [("alone", alone), ("in a group", group)] {
+        let mut counted = |spent: u64| {
+            NESTED_NODES.set(spent);
+            NESTED_DROPPED.set(0);
+            let counting = COUNTING.replace(true);
+            let out = bake_node(&mut d, &n).unwrap_or_else(|| panic!("{what} is baked"));
+            COUNTING.set(counting);
+            assert!(baked(find(&out, 900)), "{what}: {out:?}");
+            (baked(find(&out, 802)), NESTED_NODES.replace(0))
+        };
+        let (drawn, spent) = counted(0);
+        assert!(drawn && spent >= 3, "{what}: {spent} objects of the inner art count");
+        let max = crate::SYMBOL_ART_MAX_NODES;
+        assert_eq!(counted(max - spent), (true, max), "{what}: room for all of it");
+        assert_eq!(counted(max), (false, max), "{what}: no room");
+    }
+}
+
+/// An instance inside the art of another whose art either limit refuses before it is made takes nothing
+/// from the other limit: one the group's total has no room for leaves the export's count as it was, and
+/// one the export has no room for leaves the group's total to the next instance.
+#[test]
+fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let inner = offset_instance(802, "Inner");
+    let nodes = crate::reshape::instance_art_nodes(&d, &inner).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
+    let room = made.max(nodes);
+    assert!(2 * nodes > room, "{nodes} and {made} objects: not enough room for two");
+    // Is `inner` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
+    let drawn = |spent: u64| {
+        NESTED_NODES.set(spent);
+        NESTED_DROPPED.set(0);
+        let counting = COUNTING.replace(true);
+        let mut group = Node::group(NodeId(950), vec![Arc::new(inner.clone())]);
+        crate::group::in_symbols(&["Outer".to_string()], || crate::group::members_as_drawn(Some(&d), &mut group));
+        COUNTING.set(counting);
+        (baked(find(&group, 802)), NESTED_NODES.replace(0))
+    };
+    assert_eq!(crate::group::with_placed_room(nodes - 1, || drawn(5)), (false, 5), "no room in the group");
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (refused, next) = crate::group::with_placed_room(room, || (drawn(max), drawn(0)));
+    assert_eq!(refused, (false, max), "no room in the export");
+    assert!(next.0 && next.1 >= nodes, "the next instance has its room: {next:?}");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

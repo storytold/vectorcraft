@@ -550,6 +550,7 @@ impl From<NodeWire> for Node {
             design_mask_link: None,
             mask_copied_whole: None,
             drawn_object: false,
+            drawn_instance: false,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,
