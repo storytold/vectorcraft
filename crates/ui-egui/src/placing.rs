@@ -431,7 +431,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
         run(app, p);
         return Value::Null;
     };
-    let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().to_vec());
+    let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().clone());
     let label = format!("Embedding {name}");
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
@@ -444,7 +444,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
             if left.is_empty() {
                 return;
             }
-            let same = left.len() == links.len() && app.session.embed_targets(&p).as_ref() == Some(&ids);
+            let same = left.len() == links.count() && app.session.embed_targets(&p).as_ref() == Some(&ids);
             run(app, if same { p } else { json!({ "ids": left }) });
         };
         Ok(Read::Embed(Box::new(read), Box::new(run)))

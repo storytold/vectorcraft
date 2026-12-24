@@ -3337,9 +3337,11 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
+        let before = s.doc()?.doc.clone();
         s.edit("Update Links", |d, _| {
             editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))
         })?;
+        note_updates(s.doc_mut()?, &before, |_, _| true);
     }
     clear_markers(s, &updated)?;
     let mut out = json!({ "updated": updated, "missing": missing });
@@ -4172,8 +4174,8 @@ const EMBED: &str = "links.embed";
 pub struct EmbedJob {
     /// Every object the command embeds, in order.
     ids: Vec<NodeId>,
-    /// The linked ones, each with its link.
-    links: Vec<(u64, LinkInfo)>,
+    /// The linked ones, with the files they link to.
+    links: EmbedLinks,
     name: String,
     /// The images the document shows with their own pixels, also those the policies leave as they
     /// are: they can change before the images are embedded.
@@ -4184,6 +4186,102 @@ pub struct EmbedJob {
     path: Option<String>,
     links_from: Option<String>,
     policies: fileio::ImagePolicies,
+}
+
+/// The file a linked object links to.
+#[derive(Clone, Debug)]
+pub(crate) struct FileNamed {
+    path: String,
+    /// The hash of the content last read from it, which links kept no hash of once.
+    hash: Option<String>,
+    /// The key of the content the object shows.
+    key: String,
+}
+
+impl FileNamed {
+    /// The file the link of `n` names.
+    fn of(n: &Node) -> Option<Self> {
+        let (link, key, _) = linked(n)?;
+        Some(Self { path: link.path.clone(), hash: link.hash.clone(), key: key.to_owned() })
+    }
+
+    /// Is `other` at the same path, which can be spelled differently?
+    fn same_path(&self, other: &Self) -> bool {
+        super::findfiles::same_path(Path::new(&self.path), Path::new(&other.path))
+    }
+
+    /// Is `other` the file at the same path with the same content?
+    fn same(&self, other: &Self) -> bool {
+        self.same_path(other) && if self.hash.is_some() && other.hash.is_some() { self.hash == other.hash } else { self.key == other.key }
+    }
+
+    /// Is `now` this file, or does it come from this one through `updates` of the object, made or
+    /// undone? A relink to a file that one of them gave the object counts as that update.
+    fn updates_to(&self, now: &Self, updates: &[LinkUpdate]) -> bool {
+        let mut reached = vec![self];
+        let mut next = 0;
+        while let Some(at) = reached.get(next).copied() {
+            if at.same(now) {
+                return true;
+            }
+            for (from, to) in updates.iter().flat_map(|(old, new)| [(old, new), (new, old)]) {
+                if from.same(at) && !reached.iter().any(|file| file.same(to)) {
+                    reached.push(to);
+                }
+            }
+            next += 1;
+        }
+        false
+    }
+}
+
+/// The file an object linked to before its file was read again, and after.
+type LinkUpdate = (FileNamed, FileNamed);
+
+/// By object, each update that read its file again: with other content, or at the path it was found.
+pub(crate) type LinkUpdates = BTreeMap<NodeId, Vec<LinkUpdate>>;
+
+/// Every linked object of `d`, wherever it is stored, with the file it links to. An id that several
+/// objects have gives the first one's, as [`stored`] finds it.
+fn files_named(d: &Document) -> BTreeMap<NodeId, FileNamed> {
+    let mut files = BTreeMap::new();
+    with_brush_art(d).visit_stored(|n, _| {
+        if let Some(file) = FileNamed::of(n) {
+            files.entry(n.id).or_insert(file);
+        }
+    });
+    files
+}
+
+/// Adds to [`crate::DocState::link_updates`] the links that an edit of `before` changed in the
+/// document of `st`, where `updated` says that the edit read the first file again as the second.
+fn note_updates(st: &mut crate::DocState, before: &Document, updated: impl Fn(&FileNamed, &FileNamed) -> bool) {
+    let mut after = files_named(&st.doc);
+    for (id, old) in files_named(before) {
+        let Some(new) = after.remove(&id).filter(|new| !old.same(new) && updated(&old, new)) else { continue };
+        let updates = st.link_updates.entry(id).or_default();
+        if !updates.iter().any(|(from, to)| from.same(&old) && to.same(&new)) {
+            updates.push((old, new));
+        }
+    }
+}
+
+/// [`note_updates`] for a data set applied to `before`: an image given the path it already had is
+/// read again, and one given another path is relinked.
+pub(crate) fn note_dataset_updates(st: &mut crate::DocState, before: &Document) {
+    note_updates(st, before, FileNamed::same_path);
+}
+
+/// The linked objects an [`EmbedJob`] embeds, each with the file it was linked to when the job was
+/// made.
+#[derive(Clone, Debug)]
+pub struct EmbedLinks(Vec<(NodeId, FileNamed)>);
+
+impl EmbedLinks {
+    /// How many linked objects the job embeds.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
@@ -4207,8 +4305,8 @@ impl EmbedJob {
         ids_json(&self.ids)
     }
 
-    /// The linked objects the command embeds, each with its link ([`Session::still_linked`]).
-    pub fn links(&self) -> &[(u64, LinkInfo)] {
+    /// The linked objects the command embeds, with the files they link to ([`Session::still_linked`]).
+    pub fn links(&self) -> &EmbedLinks {
         &self.links
     }
 
@@ -4829,7 +4927,7 @@ impl Session {
             1 => names.pop_first()?.1,
             n => format!("{n} images"),
         };
-        let links = ids.iter().filter_map(|id| Some((id.0, linked(stored(&doc, *id)?)?.0.clone()))).collect();
+        let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, FileNamed::of(stored(&doc, *id)?)?))).collect());
         let (path, links_from) = (st.path.clone(), st.links_from.clone());
         Some(EmbedJob { ids, links, name, shown: shown.into_values().collect(), files, path, links_from, policies })
     }
@@ -4841,15 +4939,18 @@ impl Session {
         Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
     }
 
-    /// The objects of `links` ([`EmbedJob::links`]) that are still linked to the same file in the
-    /// active document as it is now. Update Link gives the link of a file found in another folder the
-    /// path it was found at, so a file of the same name and content counts as the same.
-    pub fn still_linked(&self, links: &[(u64, LinkInfo)]) -> Vec<u64> {
+    /// The objects of `links` ([`EmbedJob::links`]) that the active document still links to the file
+    /// they were linked to when the job was made, also where Update Link found that file moved or
+    /// changed, or undo took such an update back. One relinked to a file at another path, or to the
+    /// same path after its file changed, is left out.
+    pub fn still_linked(&self, links: &EmbedLinks) -> Vec<u64> {
         let Some(st) = self.active() else { return vec![] };
         let doc = with_brush_art(&st.doc);
-        let same = |old: &LinkInfo, now: &LinkInfo| now.path == old.path || (now.hash.is_some() && now.hash == old.hash && now.name() == old.name());
-        let kept = |(id, old): &&(u64, LinkInfo)| stored(&doc, NodeId(*id)).and_then(linked).is_some_and(|(now, ..)| same(old, now));
-        links.iter().filter(kept).map(|(id, _)| *id).collect()
+        let still = |(id, file): &&(NodeId, FileNamed)| {
+            let updates = st.link_updates.get(id).map_or(&[][..], Vec::as_slice);
+            stored(&doc, *id).and_then(FileNamed::of).is_some_and(|now| file.updates_to(&now, updates))
+        };
+        links.0.iter().filter(still).map(|(id, _)| id.0).collect()
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor

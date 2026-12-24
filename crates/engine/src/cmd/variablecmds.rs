@@ -833,6 +833,7 @@ fn dataset_list(s: &mut Session, _p: &Value) -> Result<Value> {
 fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
     const C: &str = "dataset.select";
     let doc_path = s.doc()?.path.clone();
+    let before = s.doc()?.doc.clone();
     let (applied, skipped, mut typed, bound) = edit_if_changed(s, "Apply Data Set", |d, sel| {
         let ds = d.variables.dataset(name).cloned().ok_or_else(|| bad(C, format!("no dataset named `{name}`")))?;
         // One object may be driven by several variables; walk them in definition order, so two
@@ -913,6 +914,9 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         sel.deselect_uneditable(d);
         Ok((applied, skipped, typed, bound))
     })?;
+    if before.variables.variables.iter().any(|v| v.kind == VariableKind::Image) {
+        links::note_dataset_updates(s.doc_mut()?, &before);
+    }
     // Two text variables on one object rewrite it twice; it is named once.
     typed.sort_unstable();
     typed.dedup();

@@ -2712,12 +2712,13 @@ fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
     }
 }
 
-/// An image waiting to be embedded is still linked to its file when the file moved to another folder,
-/// and not when the image was relinked to a file of another name or content.
+/// An image waiting to be embedded is no longer linked to its file once it is relinked: to a file of
+/// another folder, name or content, or to the same path after the file there changed. It is again
+/// once the relink is undone.
 #[test]
-fn a_moved_file_is_still_the_link_an_embed_was_given_for() {
+fn a_relinked_image_is_not_the_link_an_embed_was_given_for() {
     let _g = settings();
-    let dir = fresh_dir("policy-embed-moved");
+    let dir = fresh_dir("policy-embed-relinked");
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
     let (green, other) = (green_png(&icc), tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb([9, 9, 9])).into(), &icc));
@@ -2732,12 +2733,166 @@ fn a_moved_file_is_still_the_link_an_embed_was_given_for() {
     let id = image_nodes(&s)[0].id;
     let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
     assert_eq!(s.still_linked(job.links()), [id.0]);
-    for (path, still) in
-        [(write("moved", "green.png", &green), true), (write("first", "copy.png", &green), false), (write("edited", "green.png", &other), false)]
+    for (folder, name, bytes) in
+        [("second", "green.png", &green), ("first", "copy.png", &green), ("edited", "green.png", &other), ("first", "green.png", &other)]
     {
-        exec(&mut s, "links.relink", json!({"ids": [id.0], "path": path}));
-        assert_eq!(s.still_linked(job.links()).len(), usize::from(still), "{path}");
+        exec(&mut s, "links.relink", json!({"ids": [id.0], "path": write(folder, name, bytes)}));
+        assert!(s.still_linked(job.links()).is_empty(), "relinked to {folder}/{name}");
+        // Update Link reads the file of the new link again, which is not the one the embed was given for.
+        write(folder, name, &tagged_png(&image::RgbImage::from_pixel(8, 7, image::Rgb([90, 9, 9])).into(), &icc));
+        assert_eq!(exec(&mut s, "links.update", json!({"ids": [id.0]}))["updated"], json!([id.0]));
+        assert!(s.still_linked(job.links()).is_empty(), "relinked to {folder}/{name} and updated");
+        exec(&mut s, "edit.undo", json!({}));
+        exec(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.still_linked(job.links()), [id.0], "the relink to {folder}/{name} is undone");
     }
+}
+
+/// An image waiting to be embedded is still linked to its file after Update Link read the file again:
+/// where it changed, and where it was found moved, also when it changed there. So it is after
+/// Update Link is undone and redone.
+#[test]
+fn an_updated_image_is_still_the_link_an_embed_was_given_for() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-updated");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (green, other) = (green_png(&icc), tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb([9, 9, 9])).into(), &icc));
+    for (tag, moves, changes) in [("changed", false, true), ("moved", true, false), ("moved-and-changed", true, true)] {
+        let folder = dir.join(tag);
+        let (placed, moved) = (folder.join("Links").join("green.png"), folder.join("green.png"));
+        std::fs::create_dir_all(folder.join("Links")).unwrap();
+        std::fs::write(&placed, &green).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        exec(&mut s, "file.place", json!({"path": placed.to_str().unwrap()}));
+        exec(&mut s, "file.saveAs", json!({"path": folder.join("art.vectorcraft").to_str().unwrap()}));
+        let id = image_nodes(&s)[0].id;
+        let link = |s: &Session| match &image_nodes(s)[0].kind {
+            vectorcraft_doc::NodeKind::Image(im) => im.link.clone().unwrap(),
+            _ => panic!("an image"),
+        };
+        let first = link(&s);
+        let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+
+        if moves {
+            std::fs::rename(&placed, &moved).unwrap();
+        }
+        if changes {
+            std::fs::write(if moves { &moved } else { &placed }, &other).unwrap();
+        }
+        assert_eq!(exec(&mut s, "links.update", json!({"ids": [id.0]}))["updated"], json!([id.0]), "{tag}");
+        let now = link(&s);
+        assert_eq!((now.path != first.path, now.hash != first.hash), (moves, changes), "{tag}: {first:?}, {now:?}");
+        assert_eq!(s.still_linked(job.links()), [id.0], "{tag}: updated");
+        exec(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.still_linked(job.links()), [id.0], "{tag}: undone");
+        exec(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.still_linked(job.links()), [id.0], "{tag}: redone");
+        // Update Link given before the images wait is undone and redone while they do.
+        for (command, waits) in [("edit.undo", "updated"), ("edit.redo", "undone")] {
+            let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+            exec(&mut s, command, json!({}));
+            assert_eq!(s.still_linked(job.links()), [id.0], "{tag}: {command} after the embed of the {waits} link was given");
+        }
+    }
+}
+
+/// Undoing a batch that updated a link leaves the image waiting to be embedded linked to its file,
+/// and redoing a step that updated a link and then relinked its image does not.
+#[test]
+fn an_update_undone_in_a_batch_is_told_from_a_relink_redone_in_a_group() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-steps");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let write = |name: &str, side: u32| {
+        let path = dir.join(name);
+        std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(side, side, image::Rgb([9, 9, 9])).into(), &icc)).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": write("placed.png", 9)}));
+    let id = image_nodes(&s)[0].id;
+    let update = json!({"ids": [id.0]});
+
+    write("placed.png", 10);
+    exec(&mut s, "command.batch", json!({"commands": [{"command": "links.update", "params": update.clone()}]}));
+    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+    exec(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.still_linked(job.links()), [id.0], "the batch is undone");
+
+    write("placed.png", 11);
+    exec(&mut s, "edit.undoGroup.begin", json!({}));
+    exec(&mut s, "links.update", update);
+    exec(&mut s, "links.relink", json!({"ids": [id.0], "path": write("other.png", 12)}));
+    exec(&mut s, "edit.undoGroup.end", json!({}));
+    exec(&mut s, "edit.undo", json!({}));
+    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.still_linked(job.links()), [id.0], "the group is undone");
+    exec(&mut s, "edit.redo", json!({}));
+    assert!(s.still_linked(job.links()).is_empty(), "the group is redone");
+}
+
+/// An image waiting to be embedded is still linked to its file when a data set gives it the path it
+/// has, spelled another way, and the file changed, and not when the data set gives it another path.
+#[test]
+fn a_data_set_with_the_path_of_an_image_keeps_the_link_an_embed_was_given_for() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-data-set");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let green = green_png(&icc);
+    let (path, copy) = (dir.join("green.png"), dir.join("copy.png"));
+    std::fs::write(&path, &green).unwrap();
+    std::fs::write(&copy, &green).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": dir.join(".").join("green.png").to_str().unwrap()}));
+    let id = image_nodes(&s)[0].id;
+    exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+    exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": [id.0]}));
+    for (name, path) in [("Same", &path), ("Other", &copy)] {
+        exec(&mut s, "dataset.new", json!({"name": name, "values": {"Photo": path.to_str().unwrap()}}));
+    }
+    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+    let hash = |s: &Session| match &image_nodes(s)[0].kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.link.as_ref().unwrap().hash.clone(),
+        _ => panic!("an image"),
+    };
+    let first = hash(&s);
+
+    std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb([9, 9, 9])).into(), &icc)).unwrap();
+    assert_eq!(exec(&mut s, "dataset.select", json!({"name": "Same"}))["applied"], 1);
+    assert_ne!(hash(&s), first, "the file is read again");
+    assert_eq!(s.still_linked(job.links()), [id.0], "the same path");
+    assert_eq!(exec(&mut s, "dataset.select", json!({"name": "Other"}))["applied"], 1);
+    assert!(s.still_linked(job.links()).is_empty(), "another path");
+}
+
+/// An image waiting to be embedded whose link has no hash of its file, as links once had none, is
+/// still linked to its file when it is relinked to that file unchanged, and not once the file changed.
+#[test]
+fn a_link_without_a_hash_is_told_by_its_content() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-no-hash");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&icc)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let id = image_nodes(&s)[0].id;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| link.hash = None);
+    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+    let relink = json!({"ids": [id.0], "path": path.to_str().unwrap()});
+    exec(&mut s, "links.relink", relink.clone());
+    assert_eq!(s.still_linked(job.links()), [id.0], "the same file");
+    std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb([9, 9, 9])).into(), &icc)).unwrap();
+    exec(&mut s, "links.relink", relink);
+    assert!(s.still_linked(job.links()).is_empty(), "the file changed");
 }
 
 /// An image the policies leave as it is goes with the others [`Session::prepare_embed`] reads, so it
