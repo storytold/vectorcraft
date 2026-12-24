@@ -494,7 +494,8 @@ impl<'a, 'i> Measure<'a, 'i> {
     /// What `<use>` `u` shows: see the module docs.
     pub(super) fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
         let Some(link) = self.target(u) else { return Shows::Nothing };
-        if link == u || svg_name(link).is_none() {
+        // usvg skips a `<style>` it links to, with all it holds.
+        if link == u || !is_part(&link) {
             return Shows::Nothing;
         }
         let inside = |v: &XNode| v.ancestors().skip(1).any(|a| a == link);
