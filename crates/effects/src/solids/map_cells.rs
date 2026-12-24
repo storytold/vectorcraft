@@ -16,6 +16,10 @@ use super::{MAX_MESH_TRIANGLES, SolidMesh};
 /// About how far, in points, art on a divided facet may lie from where the canvas draws it.
 const TOLERANCE: f64 = 0.25;
 
+/// How far apart, in points, the diagonals of a facet may pass each other when its corners are in one
+/// plane: the rounding of the mesh, which moves no surface by more than that.
+const FLAT: f64 = 1e-3;
+
 /// The most cells a facet is divided into along each of its edges.
 const MAX_CUTS: usize = 64;
 
@@ -198,7 +202,7 @@ fn weights([a, b, c, d]: [[f64; 3]; 4]) -> Option<[f64; 4]> {
     let normal = cross(ac, bd);
     let size = dot(normal, normal);
     // How far apart the diagonals pass each other.
-    if (dot(ab, normal) / size.sqrt()).abs() > TOLERANCE {
+    if (dot(ab, normal) / size.sqrt()).abs() > FLAT {
         return None;
     }
     let s = dot(cross(ab, bd), normal) / size;

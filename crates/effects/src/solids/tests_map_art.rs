@@ -766,9 +766,12 @@ fn an_uneven_facet_is_divided_within_the_triangles_left() {
         before = count;
     }
     assert!(map_cells::divided(&mesh, &art, &places, &mut 0).is_none());
-    let mut bent = mesh.clone();
-    bent.positions[5][2] = 5.0;
-    assert!(map_cells::divided(&bent, &art, &places, &mut 1000).is_none(), "a corner 5 pt off the plane of the others");
+    // Rounding in the mesh does not count as a bend.
+    for (off, bends) in [(5.0, true), (0.1, true), (1e-6, false)] {
+        let mut bent = mesh.clone();
+        bent.positions[5][2] = off;
+        assert_eq!(map_cells::divided(&bent, &art, &places, &mut 1000).is_none(), bends, "a corner {off} pt off the plane of the others");
+    }
     let (even, art, places) = facet([0.0, 100.0]);
     assert!(map_cells::divided(&even, &art, &places, &mut 1000).is_none());
 }
