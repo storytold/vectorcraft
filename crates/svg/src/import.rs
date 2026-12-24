@@ -53,6 +53,7 @@ use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
+mod circles;
 mod css;
 mod css_transform;
 mod depth;
@@ -226,11 +227,16 @@ pub(crate) fn import_finding(
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
-    let spent = match &src {
-        Cow::Borrowed(_) if !rewritten => spent,
-        Cow::Borrowed(_) => budget::check(&xml, budget::Cost::limits(), usize::MAX)?,
-        Cow::Owned(prepared) => budget::check(&parse(prepared)?, budget::Cost::limits(), usize::MAX)?,
+    let prepared = match &src {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(prepared) => Some(parse(prepared)?),
     };
+    let read = prepared.as_ref().unwrap_or(&xml);
+    let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
+    // Before usvg converts them by recursion.
+    if circles::endless(read) {
+        return Err(SvgError::EndlessLinks);
+    }
     let files = found.files;
     files.spent_by_svg(spent);
     let height = height_as_read(&src, rewritten | (src != svg), repeats_ids, height)?;

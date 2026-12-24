@@ -284,6 +284,12 @@ impl simplecss::Element for Element<'_, '_, '_> {
     }
 }
 
+/// Does usvg apply `rule` to `n`? For an SVG [`check`] passed, which bounds the tests this makes.
+pub(super) fn rule_matches(rule: &simplecss::Rule, n: XNode) -> bool {
+    let tests = Tests { most_rules: u64::MAX, most_steps: u64::MAX, ..Tests::default() };
+    rule.selector.matches(&Element { node: n, tests: &tests, subject: true })
+}
+
 /// The bytes usvg copies for one declaration: three markers for `marker`, the resets and longhands
 /// for `font`, its value for any other. Counted for every declaration, the ones usvg then drops (a
 /// property it doesn't read, a value an earlier one overrides) too.
@@ -408,6 +414,11 @@ impl<'a, 'i> Measure<'a, 'i> {
             m.used_by.entry(target.id()).or_default().push(u);
         }
         m
+    }
+
+    /// The style sheets' rules, in the order usvg applies them.
+    pub(super) fn rules(&self) -> &[simplecss::Rule<'a>] {
+        &self.sheet.rules
     }
 
     /// The element `<use>` `u` refers to, as usvg resolves it.
