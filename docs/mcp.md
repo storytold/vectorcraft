@@ -11952,6 +11952,14 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.selectHighlighted {add?}` (the panel menu's Select Art of Highlighted Rows) selects the art of the highlighted rows by the
   same rules. Neither is an undo step, and the highlighted rows stay. Alt-click on a layer's or sublayer's name runs
   `layer.selectAll {id}` and then `layer.setCurrent {id}`.
+- **Keys after a click**: a click that selects art (a selection square, a target circle, or a layer's or sublayer's
+  name with Alt) leaves the arrow keys with the canvas, where they nudge the art. A click elsewhere on a row gives
+  the arrow keys to the rows, or with the preference `arrowKeysNudgeAfterLayersClick` on leaves them with the canvas
+  too. The last of these clicks decides what Delete and Backspace delete until a press outside the panel: after one
+  that selects art, the selected art (`edit.clear`); after any other, the highlighted rows, with the same question
+  whether the preference is on or off. Enter opens the options of the row clicked, F2 its name field, and `ui.rename`
+  without an `id` names the highlighted row, as while the rows have the keys. Tab into the rows gives them the keys
+  whatever the preference.
 - **Eye and lock**: `layer.setProps {ids?, visible?, locked?, name?}` for any rows, plus Layer Options for layers:
   `template` (also locks the layer and dims its images to 50% unless given), `printable`, `preview` (off: the layer
   draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, true for 50, or false) and `color` (an index 0–26,
@@ -15261,6 +15269,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   macOS, Ctrl elsewhere), which Direct Selection or Group Selection takes, each further such click with Cmd held
   selects the object under the selected one there, members of groups one by one, the next such click the one under
   that, then the topmost again. Cmd held to borrow the selection tool from another tool clicks as usual.
+- `arrowKeysNudgeAfterLayersClick` (Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers
+  Panel, off by default; the desktop and web apps): on, a click on a row of the Layers panel leaves the arrow keys with
+  the canvas, where they nudge the selected art. Off, they move the highlight through the rows. See The Layers panel ›
+  Keys after a click.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the

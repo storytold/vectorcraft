@@ -361,6 +361,23 @@ fn row_node<'a>(st: &'a DocState, row: &RowId) -> Option<&'a Node> {
     st.doc.node(id)
 }
 
+/// Whether the document still has the object, layer or guide of `row`.
+pub(super) fn row_there(st: &DocState, row: &RowId) -> bool {
+    match *row {
+        RowId::Node(id) | RowId::Spine(id) => st.doc.node(id).is_some(),
+        RowId::Guide(i) => i < st.doc.ruler_guides().len(),
+    }
+}
+
+/// Whether `select` also selects the art of its row: an Alt-click on a layer's or sublayer's row.
+pub(super) fn selects_art(st: &DocState, select: &LayerSelect<RowId>) -> bool {
+    let mods = select.mods;
+    mods.alt
+        && !mods.shift
+        && !mods.cmd
+        && matches!(&select.change, SelectionChange::Set(rows) if matches!(rows.as_slice(), [RowId::Node(id)] if st.doc.node(*id).is_some_and(|n| n.is_layer())))
+}
+
 /// A row click or a selection key. A layer, group or object row highlights rows: one row alone
 /// makes its layer current (`layer.setCurrent`) and lets go of the selected ruler guides, keeping
 /// the selected art (#7340), and an Alt-click on a layer's or sublayer's row also selects its art,
@@ -408,8 +425,7 @@ fn select_commands(st: &DocState, select: &LayerSelect<RowId>) -> Vec<(String, V
                 out.push(("guide.select".into(), json!({"indexes": selected_guides, "toggle": true})));
             }
             out.push(("layer.setCurrent".into(), json!({"id": id.0})));
-            let mods = select.mods;
-            if mods.alt && !mods.shift && !mods.cmd && st.doc.node(*id).is_some_and(|n| n.is_layer()) {
+            if selects_art(st, select) {
                 out.push(("layer.selectAll".into(), json!({"id": id.0})));
             }
         }

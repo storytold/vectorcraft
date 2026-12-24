@@ -13,11 +13,10 @@
 //! blend is selected.
 
 use craft::behavior::{DropOperation, Metrics, PointerButton, PressPhase, Sense};
-use craft::keymap::Mods;
 use craft::layers::ui::panel::LayerPosition;
 use craft::layers::ui::tree::LayerInfo;
 use craft::ui::contract::{
-    Common, Component, Cx, DragPreview, DropMark, DropTarget, MeasureCx, NoValue, Outcome, PaintUi, Pointer as _, Props, Role,
+    Activation, Common, Component, Cx, DragPreview, DropMark, DropTarget, MeasureCx, NoValue, Outcome, PaintUi, Pointer as _, Props, Role,
 };
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
@@ -44,11 +43,11 @@ pub(super) struct ArtDrag {
 /// What a cell reports.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellPick {
-    /// The circle was clicked with these modifiers.
-    Target(Mods),
-    /// The square was clicked with these modifiers: select the row's art, by the rules of
+    /// The circle was clicked.
+    Target(Activation),
+    /// The square was clicked: select the row's art, by the rules of
     /// [`rows::art_click`](super::rows::art_click).
-    SelectArt(Mods),
+    SelectArt(Activation),
     /// Another row's appearance was dropped on the circle (Alt copies it).
     TakeAppearance { source: NodeId, copy: bool },
 }
@@ -173,7 +172,7 @@ impl Component for TargetCircle {
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         if let Some(activation) = cx.activation() {
-            self.pick = Some(CellPick::Target(activation.mods));
+            self.pick = Some(CellPick::Target(activation));
         }
         if primary_drag_start(cx) {
             let (document, reverts) = self.document;
@@ -263,7 +262,7 @@ impl Component for SelectionSquare {
             return;
         }
         if let Some(activation) = cx.activation() {
-            self.pick = Some(CellPick::SelectArt(activation.mods));
+            self.pick = Some(CellPick::SelectArt(activation));
         }
         if (self.selected || self.holds) && !self.art.is_empty() && primary_drag_start(cx) {
             cx.start_drag(ArtDrag { document: self.document, ids: self.art.clone() }, DragPreview::None);
@@ -395,20 +394,19 @@ pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cell
 }
 
 /// What row `row`'s cells reported: the command `appearance.transfer` on the row's node, added to `out`, and a click on
-/// its target circle (`target`) or its selection square (`art`) with its modifiers, which the panel resolves once it
-/// knows its rows.
+/// its target circle (`target`) or its selection square (`art`), which the panel resolves once it knows its rows.
 pub(super) fn output(
     out: &mut Vec<(String, Value)>,
-    target: &mut Option<(NodeId, Mods)>,
-    art: &mut Option<(NodeId, Mods)>,
+    target: &mut Option<(NodeId, Activation)>,
+    art: &mut Option<(NodeId, Activation)>,
     row: &RowId,
     shown: CellsOutput,
 ) {
     let RowId::Node(id) = *row else { return };
     for pick in shown.picks {
         match pick {
-            CellPick::Target(mods) => *target = Some((id, mods)),
-            CellPick::SelectArt(mods) => *art = Some((id, mods)),
+            CellPick::Target(click) => *target = Some((id, click)),
+            CellPick::SelectArt(click) => *art = Some((id, click)),
             CellPick::TakeAppearance { source, copy } => {
                 out.push(("appearance.transfer".to_string(), json!({"source": source.0, "target": id.0, "copy": copy})));
             }

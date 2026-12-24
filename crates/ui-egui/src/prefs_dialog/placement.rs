@@ -145,6 +145,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
+                    "arrowKeysNudgeAfterLayersClick",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
                     "selectSameTintPercent",

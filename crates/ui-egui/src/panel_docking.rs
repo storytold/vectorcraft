@@ -2005,6 +2005,7 @@ impl DockPanels<String> for Panels<'_> {
             matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT && !craft::ui::runtime::measure::active(ui.ctx());
         if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
+            crate::panels::layers::end_on_press(self.app, ui.ctx());
         }
         let height = crate::toolbar::rail_view(self.app, ui, owner, at, cx);
         if native {
