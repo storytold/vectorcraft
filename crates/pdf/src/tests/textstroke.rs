@@ -748,9 +748,8 @@ fn glyphs_filled_and_stroked_one_by_one_stay_one_run() {
 /// reader fills every glyph of the operator before it strokes them, and each part comes in as
 /// type filled and stroked, in the order drawn, not as each part filled and then each part
 /// stroked over it (#8543). So too a `TJ` that jumps back to start a line before it and one whose
-/// kerning starts two new lines. In a span with replacement text (`ActualText`) it stays one type
-/// object, on the first glyph's line and in its style, filled and stroked; small kerning keeps
-/// one line as before.
+/// kerning starts two new lines. In a span with replacement text (`ActualText`) each part takes its
+/// share of the text, filled and stroked; small kerning keeps one line as before.
 #[test]
 fn a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked() {
     // Each type object as its text, and whether all of it is filled and all of it stroked.
@@ -767,8 +766,11 @@ fn a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked() {
             ("/F1 24 Tf 20 80 Td [(AB) -3500 (CD) -3500 (EF)] TJ", vec![both("AB"), both("CD"), both("EF")]),
             ("/F1 24 Tf 200 80 Td [(AB) 6000 (CD)] TJ", vec![both("AB"), both("CD")]),
             ("/F1 48 Tf 20 80 Td [(AB) -100 (CD)] TJ", vec![both("ABCD")]),
-            // In a span with replacement text, which places all of its text with the first glyph.
-            ("/F1 48 Tf 20 80 Td /Span << /ActualText (ABCD) >> BDC [(AB) -3500 (CD)] TJ EMC", vec![both("ABCD")]),
+            // In a span with replacement text, which each part takes its characters or words of.
+            ("/F1 48 Tf 20 80 Td /Span << /ActualText (ABCD) >> BDC [(AB) -3500 (CD)] TJ EMC", vec![both("AB"), both("CD")]),
+            ("/F1 24 Tf 20 160 Td /Span << /ActualText (one two) >> BDC (AB) Tj 0 -100 Td (CD) Tj EMC", vec![both("one "), both("two")]),
+            // A line that starts with a space.
+            ("/F1 24 Tf 20 160 Td /Span << /ActualText (AB CD) >> BDC (AB) Tj 0 -100 Td ( CD) Tj EMC", vec![both("AB "), both("CD")]),
         ];
         for (show, want) in cases {
             let content = format!("BT {mode} Tr {show} 0 Tr ET");
@@ -866,8 +868,8 @@ fn a_stroke_in_an_actual_text_span_does_not_take_an_earlier_spans_glyph() {
 
 /// Fill and stroke rendering of a `TJ` that draws a glyph again where it drew one, in an
 /// ActualText span: the strokes go over the glyphs in the order filled, so the replacement text,
-/// on the first glyph's line and in its style, is filled and stroked, not left to the copy drawn
-/// last, which shows no text (#8543).
+/// whole on the first glyph's line as the span goes back along its baseline, is filled and stroked,
+/// not left to the copy drawn last, which shows no text (#8543).
 #[test]
 fn a_tj_that_draws_a_glyph_again_in_an_actual_text_span_strokes_the_replacement() {
     for mode in ["2", "6"] {

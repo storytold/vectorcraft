@@ -3240,10 +3240,14 @@ files saved with only a placeholder page are excluded from the comparison.
 
 When a PDF uses `ActualText` to specify replacement text, editable import keeps a line as outlines and reports a glyph
 conflict if a retained embedded font cannot draw the glyphs shown in that line. This includes a painted ligature that
-the retained font can draw only as separate letters. A glyph with ink in a retained embedded font stays as outlines
-on a later line of an `ActualText` span when its replacement text went to an earlier line. If the conflicting line has
-no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also contains a Type 3
-glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
+the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
+divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
+glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
+fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
+other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
+A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
+conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
+contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
 
 Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
