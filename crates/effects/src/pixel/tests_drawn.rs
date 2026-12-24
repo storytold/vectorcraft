@@ -167,6 +167,16 @@ fn underpainting_keeps_the_color_of_a_thin_line_by_itself() {
     assert_eq!(run("artistic.underpainting", json!({}), &line, 40, 40), line);
 }
 
+/// Flattening keeps a gradient's color this far from it, inside the object as well.
+#[test]
+fn brushes_carry_colors_within_the_object() {
+    let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0);
+    for id in ["artistic.roughPastels", "artistic.underpainting"] {
+        let f = fx(id, json!({}));
+        assert!(f.outset(bounds) == 0.0 && f.carries(bounds) > 5.0, "{id}: {}", f.carries(bounds));
+    }
+}
+
 /// Zoomed out, a line narrower than a pixel still shows, fainter.
 #[test]
 fn poster_edges_lines_show_in_coarse_pixels() {

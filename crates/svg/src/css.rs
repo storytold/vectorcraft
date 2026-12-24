@@ -517,7 +517,7 @@ impl Rules<'_> {
         let art = self.art(n);
         let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
         // A picture covers what the object paints.
-        let bounds = if image.is_some() { n.visual_bounds() } else { n.geometric_bounds() };
+        let bounds = if image.is_some() { n.visual_bounds_with(&self.doc.symbol_boxes()) } else { n.geometric_bounds() };
         let mut props = self.box_props(bounds);
         match &image {
             Some(file) => {

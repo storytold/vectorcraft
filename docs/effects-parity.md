@@ -213,22 +213,35 @@ which give no numbers for the ranges and defaults; those are VectorCraft's own. 
 
 Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Charcoal draws bold edges and sketches the midtones in diagonal strokes (Thickness,
-Detail, Light/Dark Balance); Photocopy prints only where a pixel is darker than its surroundings, so large
-dark areas copy around their edges (Detail, Darkness); Stamp reduces the object to solid black and
-white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
+and keep its coverage. Charcoal smears dark areas with detail in them along both diagonals and draws thin
+lines along edges in light areas; flat areas stay paper (Thickness, Detail, Light/Dark Balance).
+Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
+their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
+black). Stamp reduces the object to solid black and white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
 resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
 not a pixel-identical proprietary implementation; the parameter ranges and defaults are chosen for
 VectorCraft, not asserted as measured proprietary defaults. Tests: `pixel::tests_sketch::*`,
-`tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
+`pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_*`.
 
-Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) is an
-original black-and-white filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
-and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (Halftone Size in points at any Document Raster Effects resolution).
+Effect › Sketch › Chalk & Charcoal, Graphic Pen, Reticulation and Water Paper (`sketch.chalkCharcoal`,
+`sketch.graphicPen`, `sketch.reticulation`, `sketch.waterPaper`; `pixel/sketch.rs` and
+`pixel/brushstrokes.rs`) keep the object's coverage and draw nothing beyond it. Chalk & Charcoal draws the
+light areas in strokes of white chalk that rise to the right and the dark areas in strokes of black
+charcoal that fall to the right, on mid-gray paper. Graphic Pen fills the dark areas with black ink, leaves
+the light ones white and breaks the midtones into fine lines. Reticulation gathers the shadows into dark
+clumps with a gray grain and leaves light areas lightly speckled. Water Paper blends the object's colors
+into each other and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
+points at any Document Raster Effects resolution. The filters are original visual approximations guided by
+the same public pages; the ranges and defaults are VectorCraft's own. Tests: `pixel::tests_ink::*`.
+
+Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) redraws the object in grays under a soft
+screen of dots, lines or rings, with its darkest tone black and its lightest white; the marks repeat every
+4 × Size + 2 points and Contrast 50 draws pure black and white. It is an original filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (at any Document Raster Effects resolution).
 The public help pages name each control but publish no numeric defaults or slider limits; VectorCraft's ranges
 follow those control names and the halftone behaviour described there, while dialog defaults are chosen
 for VectorCraft and are not verified against proprietary defaults. Evidence: `crates/effects/src/pixel/sketch.rs`,
@@ -237,17 +250,17 @@ for VectorCraft and are not verified against proprietary defaults. Evidence: `cr
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
 Effect › Sketch › Conté Crayon (`sketch.conteCrayon`; `pixel/sketch.rs`) redraws the object in a dense
-black crayon where it is dark and a pure white crayon where it is light, on mid-grey paper, as
+black crayon where it is dark and a pure white crayon where it is light, on mid-gray paper, as
 [Illustrator's public effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html) describes
 (black for dark areas, white for light areas). Its controls follow the public
 [Photoshop filter reference](https://helpx.adobe.com/photoshop/using/filter-effects-reference.html) and the
 [Photoshop Elements Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html)
 (foreground and background levels, texture options): Foreground Level and Background Level (0–20) set how far
 each crayon reaches into the midtones; Texture (Brick, Burlap, Canvas, Sandstone, the surfaces Texturizer
-draws), Scaling, Relief, Light Direction and Invert make the paper's tooth, which breaks the diagonal crayon
-strokes, and its relief. The public pages publish no slider ranges or defaults, so those are unverified
-VectorCraft choices; an original approximation, never compared with another application's output. Tests:
-`pixel::tests_sketch::conte_crayon_*`, `tests_rasterfilters`, `command_sweep`,
+draws), Scaling, Relief, Light Direction and Invert make the paper's tooth: the slopes facing the light take
+more white and those behind them more black, in long marks across the light. The public pages publish no
+slider ranges or defaults, so those are VectorCraft's own; an original approximation. Tests:
+`pixel::tests_sketch::conte_crayon_*`, `pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`,
 `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
