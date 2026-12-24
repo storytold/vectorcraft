@@ -2508,9 +2508,10 @@ fn type_in_opacity_masks_past_the_limit_is_turned_down_before_its_story_is_decod
     }
 }
 
-/// The definition of the pattern Words: `art` in a tile of 100 × 100 at the origin.
+/// The definition of the pattern Words: `art` in a tile of 100 × 100 at the origin, on `%_` lines.
+/// A line of `art` that is a `%_` line already, as those of [`masked_by`]'s dictionary, stays as it is.
 pub(super) fn typed_tile(art: &str) -> String {
-    let art: String = art.lines().map(|l| format!("%_{l}\n")).collect();
+    let art: String = art.lines().map(|l| format!("%_{}\n", l.strip_prefix("%_").unwrap_or(l))).collect();
     format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100\n{art}E\n%AI3_EndPattern\n")
 }
 
