@@ -657,6 +657,7 @@ fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
         let mut left = false;
         art.walk(&mut |c| left |= vectorcraft_effects::has_transform_art(c));
         if !left {
+            own_effects_applied(doc, &mut art);
             return Some(art);
         }
     }
@@ -686,6 +687,21 @@ fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
         pieces.push(Arc::new(piece));
     }
     Some(Node::group(n.id, pieces))
+}
+
+/// Give each path in `n` whose fills or strokes have geometry effects of their own its paints as
+/// [`path_paint_art`] makes them. Random effects go by the path's id, which the sampler changes.
+fn own_effects_applied(doc: &Document, n: &mut Node) {
+    if matches!(n.kind, NodeKind::Group { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            own_effects_applied(doc, Arc::make_mut(c));
+        }
+    } else if n.opacity >= 1.0
+        && n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects()))
+        && let Some(art) = path_paint_art(doc, n)
+    {
+        *n = art;
+    }
 }
 
 /// Leave only the paints of `n` and the objects in it, and the geometry effects of their fills
@@ -3793,6 +3809,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A copy's fill that a random effect of its own moves is sampled where the canvas draws it.
+    #[test]
+    fn a_copys_randomly_moved_fill_is_sampled_where_it_is_drawn() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let transform = |params: Value| Effect { id: "distort.transform".into(), params, visible: true };
+        let (mut d, id) = doc_with_rect();
+        let n = d.node_mut(id).unwrap();
+        let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        top.effects_mut().push(transform(json!({"moveH": 3000, "random": true})));
+        n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))), top];
+        n.appearance.effects.push(transform(json!({"moveV": 120, "copies": 1})));
+        let art = vectorcraft_effects::preview::drawn_art(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
+        let mut centers = vec![];
+        art.walk(&mut |c| {
+            if c.path_data().is_some() && c.appearance.fill_paint() == Paint::solid(Color::rgb(0.0, 0.0, 1.0)) {
+                centers.push(c.geometric_bounds().unwrap().center());
+            }
+        });
+        assert_eq!(centers.len(), 2, "the original and its copy");
+        let (selection, paint) = (Selection::default(), paint());
+        for at in centers {
+            assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at).map(|c| c.to_hex()).as_deref(), Some("#0000ff"), "{at:?}");
         }
     }
 
