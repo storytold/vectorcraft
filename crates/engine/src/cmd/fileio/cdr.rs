@@ -24,8 +24,8 @@ mod shapes;
 mod text;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, contours, brush strokes, text of versions before 7 or after 15 and other objects VectorCraft doesn't read ",
-    "yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
+    "CDR blends, drop shadows, extrusions, text of versions before 7 or after 15 and other objects VectorCraft doesn't ",
+    "read yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
     "decorations and multibyte characters) was not kept"
 );
 const UNSUPPORTED_FILLS: &str = "CDR fountain, pattern, texture and PostScript fills were left out";
