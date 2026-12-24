@@ -835,6 +835,9 @@ impl Writer<'_> {
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
+        }
         let mut s = format!("<text{id}{tr} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
         // The space before the first character (`kerningBefore`) moves the text along the path.
