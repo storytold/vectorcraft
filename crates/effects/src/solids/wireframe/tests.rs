@@ -298,6 +298,18 @@ fn drawn(n: &Node) -> Node {
     crate::revolve_art(n).or_else(|| super::super::solid_art(n)).unwrap_or_else(|| panic!("no art for {n:?}"))
 }
 
+/// The filled paths drawn for `n` are the faces of its 3D effect: they have the edges that Expand as
+/// Wireframes gives, and no others.
+fn fills_its_faces(n: &Node) {
+    let id = &n.appearance.effects[0].id;
+    // Each edge once, whichever way it runs.
+    let ends = |wire: &[PathData]| segments(wire).into_iter().map(|(a, b)| (a.min(b), a.max(b))).collect::<HashSet<_>>();
+    let filled: Vec<PathData> = leaves(&drawn(n)).into_iter().filter(|(_, filled, _)| *filled).map(|(path, ..)| path).collect();
+    assert!(!filled.is_empty(), "{id}: shaded faces are filled");
+    let wire = three_d_wireframe_in(None, n).unwrap_or_else(|e| panic!("{id}: {e}"));
+    assert_eq!(ends(&edges(&filled).unwrap()), ends(&wire), "{id}: the filled paths are the faces");
+}
+
 const WIRE: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::INFLATE, ROTATE];
 
 /// Render Settings › Wireframe: each of the panel's four effects draws the edges Expand as
@@ -316,8 +328,7 @@ fn wireframe_mode_draws_the_expanded_edges_as_strokes() {
             assert_eq!((stroke.width, stroke.join, &stroke.paint), (WIRE_WEIGHT, LineJoin::Round, &Paint::solid(Color::BLACK)), "{id}");
             assert_eq!(segments(std::slice::from_ref(path)), segments(std::slice::from_ref(edge)), "{id}");
         }
-        let shaded = leaves(&drawn(&solid_square(id, json!({"render": {"mode": "shaded"}}))));
-        assert!(shaded.iter().any(|(_, filled, _)| *filled), "{id}: shaded faces are filled");
+        fills_its_faces(&solid_square(id, json!({"render": {"mode": "shaded"}})));
     }
     // The box turned off axis shows the nine edges of its three faces.
     let n = solid_square(super::super::EXTRUDE, json!({"render": {"mode": "wireframe"}}));
@@ -514,7 +525,7 @@ fn a_classic_effect_is_not_drawn_as_a_render_wireframe() {
     let mut n = solid_square(super::super::CLASSIC_EXTRUDE, json!({}));
     n.appearance.effects[0].params["render"] = json!({"mode": "wireframe"});
     assert!(!renders_wireframe(&n.appearance.effects[0]));
-    assert!(leaves(&drawn(&n)).iter().any(|(_, filled, _)| *filled));
+    fills_its_faces(&n);
 }
 
 #[test]

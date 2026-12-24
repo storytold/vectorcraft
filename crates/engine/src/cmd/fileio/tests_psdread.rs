@@ -244,6 +244,7 @@ fn every_colour_mode_and_depth_reads() {
     assert_eq!(pixels(&c), [[0, 0, 0, 255], [255, 255, 255, 255]]);
     // Lab: L 100, a 0, b 0 is white.
     let l = psd(1, 3, (1, 1), 8, 9, &[], &[], &[], &raw(&[&[255], &[128], &[128]]));
+    // test-lint: allow all-unguarded a pixel is a `[u8; 4]`, never empty
     assert!(pixels(&l)[0].iter().all(|&v| v >= 253), "{:?}", pixels(&l));
     // Duotone keeps its grayscale data in the merged image.
     assert_eq!(pixels(&psd(1, 1, (1, 1), 8, 8, &[0; 40], &[], &[], &raw(&[&[64]]))), [[64, 64, 64, 255]]);
@@ -708,6 +709,7 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     let before = xf(&s, image);
     let r = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "replace": true})).unwrap();
     let after = xf(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    // test-lint: allow all-unguarded `as_coeffs` gives an array of six numbers
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
 }
 

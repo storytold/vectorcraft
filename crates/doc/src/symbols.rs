@@ -4027,6 +4027,7 @@ mod tests {
         let d = ten_symbols();
         drop(hit::hit_test(&d, Point::new(20.0, 20.0), HitOptions::default()));
         assert!(KEPT.with_borrow(|k| !k.is_empty()));
+        assert_eq!(d.symbols.len(), 10);
         assert!(d.symbols.iter().all(|s| Arc::strong_count(&s.art) == 1), "only the document holds the symbols' art");
     }
 

@@ -1829,6 +1829,7 @@ fn tab_leaders_line_up_from_line_to_line_and_stop_short_of_the_stop() {
     assert!(short.len() > long.len() && long.len() > 10, "{short:?} {long:?}");
     // The longer line's dots are the shorter line's last ones, at the same x.
     let tail = &short[short.len() - long.len()..];
+    // test-lint: allow all-unguarded tail is as long as long, which has more than 10 dots
     assert!(tail.iter().zip(&long).all(|(a, b)| (a - b).abs() < 1e-6), "{tail:?} {long:?}");
     assert!(short.last().is_some_and(|&x| x < 120.0));
 }
@@ -2695,8 +2696,10 @@ fn font_size_measures_the_font_height_reference() {
         for (r, h) in [(R::EmBox, 1.0), (R::CapHeight, cap), (R::XHeight, x), (R::IcfBox, HEIGHT_ICF)] {
             let mut t = point("Hx", st(HEIGHT_FAMILY, r));
             t.vertical = vertical_type;
+            assert_eq!(ems(&t).len(), 2, "{r:?} vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0 / h)), "{r:?} vertical {vertical_type}: {:?}", ems(&t));
             t.runs[0].style.font_family = HEIGHTLESS_FAMILY.into();
+            assert_eq!(ems(&t).len(), 2, "{r:?} without the value, vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0)), "{r:?} without the value, vertical {vertical_type}: {:?}", ems(&t));
         }
     }
@@ -3194,6 +3197,7 @@ fn thai_loanwords_stay_whole() {
     let word = text.find("โปรแกรม").unwrap();
     assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
     assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
+    // test-lint: allow all-unguarded lines, asserted above, holds the text of each line
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 

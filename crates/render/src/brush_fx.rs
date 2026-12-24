@@ -695,6 +695,7 @@ mod tests {
         for _ in 0..2 {
             let px = r.render(&d, 200, 100, Affine::IDENTITY, &opts).pixel(100, 50);
             assert!(want != [0, 0, 255], "{want:?}");
+            // test-lint: allow all-unguarded a pixel is always four channels and a color three
             assert!(px.iter().zip(want).all(|(p, w)| (i32::from(*p) - w).abs() <= 2), "{px:?} vs {want:?}");
         }
     }

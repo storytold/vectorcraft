@@ -344,7 +344,7 @@ mod tests {
         assert!(calls > 0 && calls <= faces.len() * 5, "{calls} for {} faces", faces.len());
         let unshaded =
             crate::revolve(&square(), Rect::new(0.0, 0.0, 40.0, 80.0), Revolve { material, shade: false, ..Revolve::default() }).unwrap_or_default();
-        assert!(unshaded.iter().all(|f| f.highlight.is_none()));
+        assert!(!unshaded.is_empty() && unshaded.iter().all(|f| f.highlight.is_none()));
     }
 
     /// Mapped graphics follow each smooth material face's RGB lighting under a white light,
