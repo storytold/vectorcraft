@@ -102,6 +102,7 @@ impl<'p> Builder<'p> {
             fonts: HashMap::new(),
             font_names: HashMap::new(),
             families: None,
+            installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
             file_fonts: HashMap::new(),
@@ -1653,11 +1654,17 @@ impl<'p> Builder<'p> {
         let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.as_ref().and_then(|d| d.postscript_name.clone()));
         let (weight, italic) = data.as_ref().map_or((None, false), |d| (d.weight, d.is_italic));
         let ps = name.as_deref().map(|n| crate::import_scan::without_subset_tag(n).to_string());
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let embedded = self.fonts.get(&key).map_or_else(|| data.as_ref().is_none_or(|d| d.embedded), |f| f.embedded);
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !embedded || !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = if embedded {
+                    self.installed_families.get_or_insert_with(Families::installed)
+                } else {
+                    self.families.get_or_insert_with(Families::available)
+                };
                 let (family, style, found) = families.resolve(&name, weight, italic);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
@@ -1699,16 +1706,17 @@ impl<'p> Builder<'p> {
             Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
             _ => n.to_string(),
         });
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = self.installed_families.get_or_insert_with(Families::installed);
                 let (family, style, found) = families.resolve(&name, None, false);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
                 }
-                let face = vectorcraft_text::FontDb::global().face(&family, &style);
+                let face = db.face(&family, &style).filter(|face| !db.is_document_face(face.id()));
                 FontInfo { family, style, face }
             }
             (None, None) => {
@@ -1877,7 +1885,7 @@ impl<'p> Builder<'p> {
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
-        let embedded = self.fonts.get(&key).is_none_or(|f| f.embedded);
+        let embedded = self.fonts.get(&key).map_or_else(|| o.font_data().is_none_or(|d| d.embedded), |f| f.embedded);
         if let Some(face) = &info.face
             && embedded
         {
@@ -1904,7 +1912,8 @@ impl<'p> Builder<'p> {
         // Kept per font once its face is decided (until then each glyph asks).
         let named = |f: &Option<Arc<vectorcraft_text::FontFace>>| {
             let f = f.as_ref()?;
-            let default = vectorcraft_text::FontDb::global().face(&f.family, &f.style)?;
+            let db = vectorcraft_text::FontDb::global();
+            let default = db.face(&f.family, &f.style).filter(|face| !embedded || !db.is_document_face(face.id()))?;
             (default.version != f.version).then(|| f.version.clone())
         };
         let version = match self.versions.get(&key) {
@@ -2035,10 +2044,12 @@ impl<'p> Builder<'p> {
         }
         // Not the interpreter's stand-in for a font the file doesn't carry.
         let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
-        let available =
-            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+        let font = (carried && !look.family.trim().is_empty() && {
+            let db = vectorcraft_text::FontDb::global();
+            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
+            !installed && !db.overrides_file_font(&look.family, &look.style)
+        })
+        .then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();

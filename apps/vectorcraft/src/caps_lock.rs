@@ -155,29 +155,11 @@ mod tests {
         }
 
         impl Dispatch<WlSurface, ()> for State {
-            fn request(
-                _: &mut Self,
-                _: &Client,
-                _: &WlSurface,
-                _: wl_surface::Request,
-                _: &(),
-                _: &DisplayHandle,
-                _: &mut DataInit<'_, Self>,
-            ) {
-            }
+            fn request(_: &mut Self, _: &Client, _: &WlSurface, _: wl_surface::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
         }
 
         impl Dispatch<WlKeyboard, ()> for State {
-            fn request(
-                _: &mut Self,
-                _: &Client,
-                _: &WlKeyboard,
-                _: wl_keyboard::Request,
-                _: &(),
-                _: &DisplayHandle,
-                _: &mut DataInit<'_, Self>,
-            ) {
-            }
+            fn request(_: &mut Self, _: &Client, _: &WlKeyboard, _: wl_keyboard::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
         }
     }
 

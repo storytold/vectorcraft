@@ -13,7 +13,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
 use crate::coverage::{mesh_shows_below, paint_shows_below};
-use crate::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
+use crate::{Appearance, AppearanceItem, Document, FillLayer, InlinePlacement, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
 pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
@@ -169,8 +169,8 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
-/// Places the art of an inline graphic's symbol by a transform. `None` leaves the graphic out.
-pub type PlaceInline<'a> = &'a dyn Fn(&Node, Affine) -> Option<Arc<Node>>;
+/// Places the art of an inline graphic's symbol. `None` leaves the graphic out.
+pub type PlaceInline<'a> = &'a dyn Fn(&Node, InlinePlacement) -> Option<Arc<Node>>;
 
 /// Converts text into its painted glyph paths, with the inline graphics that [`PlaceInline`] places.
 /// Text shaping and outlining are supplied by the effects crate.
@@ -3803,12 +3803,16 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
     }
     if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
         let NodeKind::Text(t) = &n.kind else { return None };
-        // In a symbol's art, the characters and their strokes can paint beyond the text's box.
-        // Test the painted glyph paths there rather than accepting the whole reach box.
+        // In a symbol's art, the characters, their strokes and the strokes in inline graphics can
+        // paint beyond the text's box. Test what is painted there rather than accepting the whole
+        // reach box.
         if ArtOnly::on() {
-            let outlined =
-                !opt.outline && !opt.fill_only && n.projection().is_none() && (t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol));
-            return if outlined { hit_outlined_type(n, p, opt, symbols, false) } else { None };
+            if opt.outline || opt.fill_only || n.projection().is_some() {
+                return None;
+            }
+            let inlines = symbols.inline_outset(t) > 0.0;
+            let outlined = inlines || t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol);
+            return if outlined { hit_outlined_type(n, p, opt, symbols, inlines) } else { None };
         }
         return (on_letters(n, t, p, opt.tol) || on_letter_spike(n, t, p, opt, symbols)).then_some(HitKind::Bounds);
     }
@@ -3835,33 +3839,34 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
     let outline = TEXT_OUTLINE.get()?;
     let depth = InlineDepth::enter();
     let inlines = inlines && depth.around < crate::MAX_INLINE_DEPTH;
-    let place = |art: &Node, xf| {
-        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, xf, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
+    let place = |art: &Node, placement: InlinePlacement| {
+        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, placement, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
             return None;
         }
         let mut placed = art.clone();
         placed.visible = true;
-        placed.transform(xf, true);
+        placement.place(&mut placed);
         Some(Arc::new(placed))
     };
     let art = outline(symbols, n, &|count| ArtWalk::take(count as u64), &place)?;
     hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols)
 }
 
-/// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
-/// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
-/// transform that stretches one axis more than the other scales strokes by neither axis alone, and
-/// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
-/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or of one in an inline
-/// graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]), which is taken to
-/// reach any point.
-fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+/// Can a click at `p` hit symbol art `art` that an inline graphic places? The box of its reach is
+/// grown by the farthest its strokes and effects go past its own geometry once placed: strokes scale
+/// by [`InlinePlacement::stroke_scale`], whatever the transform stretches the art by, and a
+/// transform that shrinks the art keeps the distances of its effects. That box does not hold the
+/// copies of a Repeat that the transform lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or
+/// of one in an inline graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]),
+/// which is taken to reach any point.
+fn placed_may_reach(art: &Node, placement: InlinePlacement, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let InlinePlacement { xf, stroke_scale } = placement;
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
     let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
         [b.x0 - reach.x0, b.y0 - reach.y0, reach.x1 - b.x1, reach.y1 - b.y1].into_iter().fold(0.0, f64::max)
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
-    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
+    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(stroke_scale).max(1.0) + opt.tol;
     xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
         || symbols.lays_out_repeats_again(art, xf)
         || symbols.shows_turned_repeats_inline(art, xf)

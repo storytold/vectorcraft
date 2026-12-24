@@ -2068,7 +2068,7 @@ impl<'a> Writer<'a> {
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                art_node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                doc.inline_placement(&art.symbol, t.xf * ig.xf).place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

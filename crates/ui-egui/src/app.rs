@@ -296,6 +296,7 @@ impl VectorcraftApp {
             trace_runs: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
+            document_fonts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

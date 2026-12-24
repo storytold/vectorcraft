@@ -1910,6 +1910,83 @@ fn glyphs_turned_along_a_curve_become_type_on_a_path() {
     assert!(matches!(straight[0].kind, vectorcraft_doc::TextKind::Point), "{:?}", straight[0].kind);
 }
 
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does, wherever the type is and however it is turned: filled and stroked, also in a second paint
+/// on the same line, on a path and in a font the file carries.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::{CharStyle, TextKind};
+    let f = first_extra(1);
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        )
+    };
+    let tile = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [1 0 0 1 3 4] /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let hex: String = crate::tests::live_text::uninstalled_serif().iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+    let program = stream(&format!("/Length1 {} /Filter /ASCIIHexDecode", hex.len() / 2), &hex);
+    let widths = "600 ".repeat(95);
+    let resources = format!(
+        "/Pattern << /Linear {} /Radial {} /Tiles {f} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+         /F2 << /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /FirstChar 32 /LastChar 126 /Widths [{widths}] \
+         /Encoding /WinAnsiEncoding /FontDescriptor << /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 \
+         /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1024 /Descent -400 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >> >> >>",
+        shading(2, "0 20 30 90"),
+        shading(3, "40 50 5 50 60 45"),
+        f + 1,
+    );
+    // Whether two paints color the page alike, the second in a space placed on it by `xf`.
+    let alike = |page: &Paint, own: &Paint, xf: Affine| match (page, own) {
+        (Paint::Gradient(a), Paint::Gradient(b)) => {
+            let (at, kind) = (xf.inverse(), a.gradient.kind);
+            let level = |g: &GradientPaint, p: Point| g.geom.unwrap().param_at(kind, p);
+            [(0.0, 0.0), (90.0, 10.0), (30.0, 80.0), (55.0, 45.0)]
+                .into_iter()
+                .all(|(x, y)| (level(a, Point::new(x, y)) - level(b, at * Point::new(x, y))).abs() < 1e-6)
+        }
+        (Paint::Pattern { xf: page, .. }, Paint::Pattern { xf: own, .. }) => {
+            page.as_coeffs().iter().zip((xf * *own).as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
+        }
+        _ => panic!("{page:?} and {own:?}"),
+    };
+    let place = |m: &str| format!("{m} Tm (Hi) Tj");
+    for (font, place) in [
+        ("/F1", place("1 0 0 1 5 60")),
+        ("/F1", place("0.8 0.6 -0.6 0.8 30 20")),
+        ("/F1", place("1 0 0.3 1 10 40")),
+        ("/F2", place("1 0 0 1 5 60")),
+        ("/F1", "0.866 0.5 -0.5 0.866 10 40 Tm (H) Tj 0.966 0.259 -0.259 0.966 22 47 Tm (H) Tj 1 0 0 1 35 50 Tm (H) Tj".to_string()),
+    ] {
+        for paint in ["/Linear", "/Radial", "/Tiles"] {
+            // The rectangle, then type in the paint, and more of it on the line in a plain color.
+            let content = format!("/Pattern cs {paint} scn /Pattern CS {paint} SCN 0 0 100 100 re f BT {font} 18 Tf 2 Tr {place} 0 Tr 0 g (!) Tj ET");
+            let d = open(&one_page(&content, &resources, &[&tile, &program]));
+            let page = all(&d).iter().find_map(|n| n.appearance.fill().map(|f| f.paint.clone())).expect("the rectangle");
+            let t = texts(&d);
+            assert_eq!(t.iter().any(|t| t.file_fonts.is_some()), font == "/F2");
+            // A tiling pattern leaves each glyph's fill and its stroke text objects of their own.
+            let on_path = place.matches("Tm").count() > 1 && paint != "/Tiles";
+            assert_eq!(t.iter().any(|t| matches!(t.kind, TextKind::OnPath { .. })), on_path, "{paint} in {place}");
+            for (what, of) in [("fill", (|s| &s.fill) as fn(&CharStyle) -> &Paint), ("stroke", |s| &s.stroke)] {
+                let painted: Vec<_> = t
+                    .iter()
+                    .flat_map(|t| t.runs.iter().map(|r| (of(&r.style), t.xf)))
+                    .filter(|(p, _)| !matches!(p, Paint::None | Paint::Solid { .. }))
+                    .collect();
+                assert!(!painted.is_empty(), "no {what} with {paint} in {place}: {t:?}");
+                for (own, xf) in painted {
+                    assert!(alike(&page, own, xf), "{what} with {paint} in {place}: {page:?} and {own:?} at {xf:?}");
+                }
+            }
+        }
+    }
+}
+
 /// The leaves (objects that aren't groups or clipping paths) of a document.
 fn objects(d: &Document) -> Vec<Node> {
     all(d).into_iter().filter(|n| !n.is_container() && !matches!(n.kind, NodeKind::Path { clipping: true, .. })).collect()

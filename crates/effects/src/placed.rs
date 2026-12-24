@@ -74,8 +74,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// placing `n` places what the masks show. Takes the objects that symbol and live art and geometry
 /// effects make, opacity masks included, from `left`: those that an effect takes away again count
 /// too. The symbol art limit applies to the mask of each object on its own. Copies past either limit
-/// are refused before they are made, and replacements stop at the first mask that needs them, or
-/// with a live object that makes more objects than live evaluation takes.
+/// are refused before they are made, and replacements stop at the first mask that needs them, or that
+/// has a live object that makes more objects than live evaluation takes.
 /// → `false` then: that mask and those after it stay as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. An object at 0%
@@ -89,9 +89,9 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
     }
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    let nodes = SymbolNodes::default();
-    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown, left: Some(left) }, (0, Some(parent_knockout)));
-    !nodes.spent()
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
+    masks_as_art(doc, n, &drawn, &SymbolNodes::default(), &mut owner, (0, Some(parent_knockout)));
+    owner.fits
 }
 
 /// The object that [`masks_as_art`] looks at, and which objects it draws the masks of.
@@ -102,12 +102,14 @@ struct MaskOwner<'a> {
     /// The objects that all the masks can still take, with a count of the symbol art for each mask
     /// from the start. With `None`, one count of the symbol art limits all of them.
     left: Option<&'a mut u64>,
+    /// No mask has passed `left`, the symbol art limit or the limit of live evaluation yet.
+    fits: bool,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true, left: None }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true }
     }
 }
 
@@ -159,8 +161,8 @@ fn mask_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<b
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
-/// [`draws`] keeps with `knockout` and `owner` shows. Once `nodes` refuses art, the masks left stay as
-/// they are.
+/// [`draws`] keeps with `knockout` and `owner` shows. Once `nodes` refuses art or a mask does not fit
+/// ([`MaskOwner::fits`]), the masks left stay as they are.
 fn masks_as_art(
     doc: &Document,
     n: &mut Node,
@@ -170,7 +172,7 @@ fn masks_as_art(
     (depth, knockout): (usize, Option<bool>),
 ) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if nodes.spent() || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
+    if !owner.fits || nodes.spent() || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
         return;
     }
     let inside = mask_knockout(n, knockout);
@@ -186,18 +188,19 @@ fn masks_as_art(
             members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
             masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
         }
-        // Live evaluation can leave art out with room in `nodes`.
-        if owner.left.is_some() && vectorcraft_doc::live::generation_refusals() != refusals {
-            nodes.spend();
-        }
+        let art = art.children_mut().and_then(Vec::pop);
         if let Some(left) = owner.left.as_deref_mut() {
-            *left -= available - nodes.left();
+            // The objects the mask gains, where that is more than `nodes` took for them.
+            let gained = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(mask.art.count_with_masks()) as u64);
+            let used = (available - nodes.left()).max(gained);
+            owner.fits = !nodes.spent() && used <= *left && vectorcraft_doc::live::generation_refusals() == refusals;
+            *left = left.saturating_sub(used);
         }
         // Refused part of the way: the mask stays whole as it is.
-        if nodes.spent() {
+        if nodes.spent() || !owner.fits {
             return;
         }
-        if let Some(mut art) = art.children_mut().and_then(Vec::pop) {
+        if let Some(mut art) = art {
             if !mask.art.visible {
                 Arc::make_mut(&mut art).visible = false;
             }

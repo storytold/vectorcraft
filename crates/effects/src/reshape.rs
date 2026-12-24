@@ -27,8 +27,8 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, ObjectAttributes, PerspectiveAttachment,
-    SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
+    PerspectiveAttachment, SymbolBoxes, TextObject,
 };
 
 use crate::live::separate_type_paint;
@@ -1075,13 +1075,13 @@ pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<N
 fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let symbols = doc.symbol_boxes().quick();
-    let place = |symbol: &vectorcraft_doc::Symbol, xf| Ok(placed_inline(&symbols, n.id, symbol, xf, frame).map(Arc::new));
+    let place = |symbol: &vectorcraft_doc::Symbol, placement| Ok(placed_inline(&symbols, n.id, symbol, placement, frame).map(Arc::new));
     let rows = InstanceRowEffects::default();
     outline_text_art(Some(&symbols), n, &doc.inline_resolved(t), (true, false), &rows, |_| Ok::<_, Infallible>(()), place).ok().flatten()
 }
 
-/// The art of `symbol` that an inline graphic of type `id` shows, placed by `xf` with its
-/// strokes scaled, as a group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
+/// The art of `symbol` that an inline graphic of type `id` shows, placed by `placement`, as a
+/// group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
 /// symbol instances and live objects in it given as their art ([`inline_member_art`], the live
 /// objects reshaped by their own geometry effects), the type in it outlined and its members' own
 /// geometry effects applied. Remove cycle edges back to `symbol`, preserving clipping paths.
@@ -1098,7 +1098,13 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep below `symbol`. Type at the inline depth limit
 /// keeps its glyph outlines. Artwork left out by any of these limits records a dropped graphic
 /// ([`INLINES_DROPPED`]).
-fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Symbol, xf: Affine, frame: &InlineFrame) -> Option<Node> {
+fn placed_inline(
+    symbols: &SymbolBoxes,
+    id: NodeId,
+    symbol: &vectorcraft_doc::Symbol,
+    placement: InlinePlacement,
+    frame: &InlineFrame,
+) -> Option<Node> {
     let doc = Some(symbols.document());
     let art = &*symbol.art;
     // A spent frame takes nothing more, so the art is not counted for it.
@@ -1111,7 +1117,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     let mut placed = art.clone();
     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
     placed.visible = true;
-    placed.transform(xf, true);
+    placement.place(&mut placed);
     let nodes = SymbolNodes::default();
     // `shown` starts with the graphic's own symbol, which finds the cycles back to it. The depth
     // limit counts the symbols nested in it, so the names given to `resolved` leave it out.
@@ -1632,7 +1638,7 @@ impl Drop for InlineFrame {
 }
 
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
-/// with the text renderer's transform. Share the symbol lookup and inline bounds across placements.
+/// with the text renderer's placement. Share the symbol lookup and inline bounds across placements.
 /// Reserve generated artwork before retaining it. Stop on a reservation or placement error.
 pub fn outline_text_with_inlines<E>(
     symbols: &SymbolBoxes,
@@ -1640,10 +1646,10 @@ pub fn outline_text_with_inlines<E>(
     n: &Node,
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&Node, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
-    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, xf| place_inline(&symbol.art, xf))
+    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, placement| place_inline(&symbol.art, placement))
 }
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
@@ -1657,7 +1663,7 @@ fn outline_text_art<E>(
     (include_frame, print): (bool, bool),
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
@@ -1713,10 +1719,10 @@ fn outline_text_art<E>(
         let placements = layout.inlines.iter().filter_map(|inline| {
             let art = t.runs.get(inline.run)?.inline.as_ref()?;
             let symbol = symbols.symbol(&art.symbol)?;
-            Some((symbol, t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol)))
+            Some((symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf)))
         });
-        for (symbol, xf) in placements {
-            children.extend(place_inline(symbol, xf)?);
+        for (symbol, placement) in placements {
+            children.extend(place_inline(symbol, placement)?);
         }
     }
     if !all.elements().is_empty() && !above.is_empty() {
@@ -1919,7 +1925,7 @@ impl SymbolNodes {
     }
 
     /// Mark the symbol art allowance as exceeded so this counter refuses further art.
-    pub(crate) fn spend(&self) {
+    fn spend(&self) {
         self.0.set(u64::MAX);
     }
 }

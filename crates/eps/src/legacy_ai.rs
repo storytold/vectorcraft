@@ -236,11 +236,12 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
             layers += 1;
         }
     }
+    let symbols = doc.symbol_boxes();
     let art = doc
         .layers
         .iter()
         .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
+        .filter_map(|l| l.visual_bounds_with(&symbols))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))
