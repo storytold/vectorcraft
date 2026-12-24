@@ -553,6 +553,57 @@ fn a_fading_image_with_nothing_under_it_is_not_flattened() {
     }
 }
 
+/// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
+/// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+#[test]
+fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
+    use std::sync::Arc;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = |s: &mut Session, x: f64, y: f64, width: f64, height: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    for (layer, shown, flattened) in [(false, 10.0, false), (false, 60.0, true), (true, 10.0, false), (true, 60.0, true)] {
+        let mut s = session(400.0, 200.0, 1);
+        let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
+        let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
+        let clipped = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let bar = rect(&mut s, 25.0, 20.0, 30.0, 19.0);
+        s.execute("select.none", &json!({})).unwrap();
+        let image = place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+        if layer {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+            let below = Arc::make_mut(&mut doc.layers[0]);
+            let members = below.children_mut().unwrap();
+            *above.children_mut().unwrap() = members.split_off(1);
+            let mut group = members.pop().unwrap();
+            *members = std::mem::take(Arc::make_mut(&mut group).children_mut().unwrap());
+            below.set_clips(true);
+            doc.layers.push(Arc::new(above));
+        } else {
+            s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
+        }
+        let (_, code, w) = flat_eps(&mut s, "medium");
+        assert_eq!(image_notes(&w), (flattened, !flattened), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert!(flattened || code.contains("/Width 120"), "clipping layer {layer}: {code}");
+    }
+}
+
+/// A canceled export stops looking for see-through images.
+#[test]
+fn a_canceled_export_stops_at_the_images() {
+    let mut s = session(400.0, 200.0, 1);
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let doc = &s.doc().unwrap().doc;
+    let found = vectorcraft_doc::cancel::scope(&token, None, || crate::cmd::flatten::OverWhite::of(doc, true));
+    assert!(matches!(found, Err(crate::EngineError::Cancelled)));
+}
+
 /// At Level 2, which writes clear pixels white, flattening two images that a bar joins leaves the
 /// art in the space between them uncovered.
 #[test]

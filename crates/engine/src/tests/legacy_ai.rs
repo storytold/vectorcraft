@@ -1351,7 +1351,7 @@ fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
     for (mut s, expands) in [(colorized_pattern_over_blue(), false), (pattern_over_blue(&half, 1.0), true)] {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         d.images.values_mut().for_each(|b| *b = vectorcraft_doc::ImageBlob::png(half.clone()));
-        let over_white = Some(crate::cmd::flatten::OverWhite::of(d, true));
+        let over_white = Some(crate::cmd::flatten::OverWhite::of(d, true).unwrap());
         let o = crate::cmd::FlattenOptions { keeps_colorize: true, over_white, ..Default::default() };
         assert_eq!(crate::cmd::flatten::has_transparent_tile_images(d, &o), expands);
     }

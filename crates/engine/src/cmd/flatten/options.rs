@@ -36,26 +36,33 @@ pub struct OverWhite {
 }
 
 impl OverWhite {
-    /// The images of `doc` for a file that masks fully clear pixels out when `masks_clear`.
-    pub(crate) fn of(doc: &Document, masks_clear: bool) -> Self {
+    /// The images of `doc` for a file that masks fully clear pixels out when `masks_clear`. An
+    /// error when the operation is canceled.
+    pub(crate) fn of(doc: &Document, masks_clear: bool) -> Result<Self> {
         let mut found = Self { masks_clear, ..Self::default() };
-        found.extend(doc);
-        found
+        for (key, blob) in &doc.images {
+            vectorcraft_doc::cancel::check()?;
+            found.look_at(key, blob);
+        }
+        Ok(found)
     }
 
     /// Looks at the images of `doc` not looked at yet. Images don't change under their keys.
     pub(super) fn extend(&mut self, doc: &Document) {
         for (key, blob) in &doc.images {
-            if self.checked.contains(key) {
-                continue;
+            if !self.checked.contains(key) {
+                self.look_at(key, blob);
             }
-            self.checked.insert(key.clone());
-            let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
-            if blob.mime != "image/jpeg" && whitened(blob) {
-                self.keys.insert(key.clone());
-                if blob.gray_source().is_some() {
-                    self.gray.insert(key.clone());
-                }
+        }
+    }
+
+    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+        self.checked.insert(key.to_owned());
+        let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
+        if blob.mime != "image/jpeg" && whitened(blob) {
+            self.keys.insert(key.to_owned());
+            if blob.gray_source().is_some() {
+                self.gray.insert(key.to_owned());
             }
         }
     }
