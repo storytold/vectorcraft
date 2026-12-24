@@ -12323,6 +12323,9 @@ Whenever the result includes `warning`, `warningDetails` lists the same warnings
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
+Expanding a geometry effect on or around a Distort Appearance envelope also checks the visible strokes the envelope
+outlines. A stroke that is too complex to outline stays a stroke when it, or the object it is on, is at 0% opacity, or
+when that object is hidden. Hidden fills and strokes of a visible path in the envelope are left out of the result.
 When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
 that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
 and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates
@@ -14491,6 +14494,34 @@ and files saved without it open with it off.
 {"name":"run_command","arguments":{"command":"file.new","params":{"preset":"Letter","alignNewObjectsToPixelGrid":true}}}
 ```
 
+### Don't Fill Open Paths
+
+`document.setup {dontFillOpenPaths: true|false}` turns the document's Don't Fill Open Paths on or off in one undo step,
+as the checkbox in Document Setup › General does; `document.setup` with no params reports it. It is off for new
+documents and for files saved without it, and the native file holds it only when it is on. While it is on, an open path
+shows, prints and exports without its fills, and a click inside it does not select it by them. The object keeps its
+fills: closing the path or turning the setting off shows them again. These rules are VectorCraft's own:
+
+- A path is open when it has no closed subpath, also when its ends meet without being joined. Strokes, opacity and
+  effects stay. A compound path fills only its closed subpaths, and so do the fills of a group or layer. An open key
+  of a blend blends as a key without a fill: the closed steps have the other key's fill.
+- Blends, symbols, patterns, brushes, graph designs and opacity masks follow the document's setting. Type, a clipping
+  path's clipping, the members of a compound shape or of a group with a Pathfinder effect, and placed documents do not
+  change; a placed document follows the setting of its own file. A symbol instance in a compound shape or such a group
+  shows its symbol's art without the fills.
+- An open path left with nothing to paint stays in the files that can hold it. SVG, PDF, EPS, `.ai` and CMX files have it
+  as a path with no fill and no stroke. PDF and EPS have no unpainted objects, so those files hold the path as two clips
+  to it with nothing drawn in them: VectorCraft reads them back as the path, and other apps may not. DXF, DWG and HP-GL
+  files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
+  nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
+  stroke of its own, which PDF and EPS files leave out.
+- A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
+  setting. The other files hold the art as drawn, without them.
+
+```json
+{"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
+```
+
 The shape Control bar's numeric edits preview changes to selected shapes and future tool settings together.
 Cancel restores both, including the separate scalar radius and per-corner radii. Accept keeps the new settings;
 Undo restores the selected artwork. A canceled edit whose tool or document ownership has ended cannot overwrite
@@ -15222,7 +15253,10 @@ paints. Type, images, live objects and symbol instances are measured by their re
 also measured by its reshaped art when its symbol's art has geometry effects. A group or layer with geometry or
 Pathfinder effects, or with a fill or stroke of its own that has geometry effects or paints members with geometry
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
-measured by its evaluated art, with those objects measured after their effects. A 100 pt square without a stroke,
+measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
+the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
+in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
+Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -16577,7 +16611,8 @@ as a red outline around each artboard), the transparency grid (size and two colo
 paper colour), the flattener preset and Discard White Overprint (Overprint Preview keeps white overprints visible while
 it is on), the type options (language and its quotes, Use Typographer's Quotes for typed straight quotes and a typed `”` where a quote opens, superscript, subscript
 and small caps proportions, SVG text export), the background contents (white: raster exports are white behind the
-art) and Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+art), Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)) and
+Don't Fill Open Paths (see [Don't Fill Open Paths](#dont-fill-open-paths)).
 `outlineImages` is Show Images in Outline Mode. While it is off, Outline mode draws a linked image's frame crossed
 from corner to corner, and a placed document as its box crossed the same way without its art; an embedded image
 shows its frame alone. Outline mode draws no effects, so a placed document's crossed box stays where it is whatever
@@ -17692,7 +17727,8 @@ its subpaths is followed on its own with its holes filled in, or as its box, and
 as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
 when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
-geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
+geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
+a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
@@ -17747,6 +17783,17 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
+
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. While the Transform effect stores no `_rasterEffects`, `effect.remove` and hiding a raster effect
+take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
+the box. Keep this key when reapplying parameters returned by `effect.list`.
 
 ## Linked images
 

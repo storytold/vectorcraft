@@ -585,6 +585,7 @@ fn rasterize_then_nonuniform_scale_and_zero_scale_are_bounded() {
     let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"scaleH": 0, "scaleV": 100}))];
     let d = doc(triangle(), &fx, 72.0);
     let r = draw(&d, 10.0, 400);
+    assert_eq!(r.pixels.len(), 400 * 400 * 4);
     assert!(r.pixels.chunks(4).all(|p| p[3] == 0));
     let n = d.layers[0].children().unwrap()[0].clone();
     assert_eq!(crate::drawn_bounds(&d, &n), None);

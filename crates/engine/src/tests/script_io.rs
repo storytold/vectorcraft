@@ -634,6 +634,7 @@ fn a_grants_change_does_not_use_another_writers_temporary_file() {
     assert_eq!(crate::script::files::revoke_grants(&data, None, None).unwrap(), 1);
     let left: Value = serde_json::from_slice(&std::fs::read(base.join("settings/Script Grants.json")).unwrap()).unwrap();
     assert_eq!(left["grants"], json!([]));
+    assert_eq!(left_behind.len(), 8);
     assert!(left_behind.iter().all(|p| std::fs::read(p).is_ok_and(|b| b == b"earlier")), "files this write did not make stay");
     let _ = std::fs::remove_dir_all(base);
 }

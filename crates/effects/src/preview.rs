@@ -41,6 +41,7 @@
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,13 +53,14 @@ use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
 
 use crate::group::has_own_paint;
+use crate::raster::drawn_rasterize;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group,
-    raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, crop_marks_art, evaluate_container,
+    expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    placed_image_group, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -400,29 +402,6 @@ fn with_item_alone(n: &Node, item: &AppearanceItem) -> Node {
     alone.appearance.items = vec![item.clone()];
     alone.appearance.contents_index = None;
     alone
-}
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
-
-/// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
-fn drawn_rasterize(fx: &[RasterFx]) -> std::borrow::Cow<'_, [RasterFx]> {
-    let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
-    let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
-    if count <= MAX_RASTERIZE {
-        return std::borrow::Cow::Borrowed(fx);
-    }
-    let mut left_out = count - MAX_RASTERIZE;
-    std::borrow::Cow::Owned(
-        fx.iter()
-            .filter(|fx| {
-                let out = left_out > 0 && is_rasterize(fx);
-                left_out -= usize::from(out);
-                !out
-            })
-            .cloned()
-            .collect(),
-    )
 }
 
 /// Whether one of the Rasterize effects the renderer draws in `fx` has Create Clipping Mask on.
@@ -1288,15 +1267,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.member_extent(&art);
         }
         let ctx = GeomContext { doc, ..GeomContext::of(n) };
-        let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let ctx = ctx.after(&carry);
         let rows = n.appearance.items.iter().filter(|i| has_geometry(i.effects()));
         let b =
             rows.fold(g.bounds(), |b, i| union_opt(b, apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i)).bounds()))?;
         let outset = n.appearance.outset();
         let b = b.inflate(outset, outset);
+        // The raster effects follow only the Transform effects that ran.
+        let mut owner = n.appearance.effects.clone();
+        carry.hide_skipped(&mut owner);
+        let row_raster = |i: &AppearanceItem| raster_effects_of(&item_effects_in(&owner, i.effects(), n.id.0), n.id.0);
         let rows = n.appearance.items.iter().filter(|i| paints(i));
-        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &item_raster(n, i))));
-        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&n.appearance.effects, n.id.0)), b);
+        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &row_raster(i))));
+        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&owner, n.id.0)), b);
         Some(b.inflate(reach, reach))
     }
 
@@ -1316,13 +1300,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && let Some((path, _)) = leaf_geometry(n)
         {
             let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
-            let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let ctx = ctx.after(&carry);
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
-        // The images that a [`placed_image_group`], which has its member's id, places are the outline
-        // of the group.
-        if let Some(images) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.image_outline(c)) {
+        // The images that a [`placed_image_group`] places are the outline of the group: it has one
+        // member, with its id. The copies of art that each carry raster effects have that id as well.
+        if let Some([member]) = n.children().map(|c| &c[..])
+            && member.id == n.id
+            && let Some(images) = self.image_outline(member)
+        {
             return Some(images);
         }
         let art = self.drawn_art(n);
@@ -1344,7 +1332,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
         let ppi = self.symbols.document().raster_ppi();
         let white = |n: &Node| {
-            crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
+            // The raster effects in the image follow only the Transform effects that ran.
+            let mut ran = Cow::Borrowed(&n.appearance.effects);
+            if ran.iter().any(|e| e.visible && e.id == "distort.transform")
+                && let Some((path, _)) = leaf_geometry(n)
+            {
+                let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
+                let (_, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+                if carry.skipped() {
+                    carry.hide_skipped(ran.to_mut());
+                }
+            }
+            crate::white_image_outline(&ran, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = placed_image_group(n) {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
@@ -1389,7 +1388,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let (path, _) = leaf_geometry(&stage)?;
         let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_with(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+        let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
         let mut maps = stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some((stage, maps))
@@ -1812,7 +1811,8 @@ fn reshapes(n: &Node) -> bool {
 fn path_art(n: &Node) -> Option<Node> {
     let (path, rule) = leaf_geometry(n)?;
     let ctx = GeomContext::of(n);
-    let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let ctx = ctx.after(&carry);
     let piece = |geometry: PathData, items: Vec<AppearanceItem>| {
         let mut ap: Appearance = (*n.appearance).clone();
         ap.items = items;
@@ -1905,6 +1905,39 @@ mod tests {
             let moved = n as f64;
             assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(moved, 0.0, moved + 55.0, 55.0)), "{n}: {bounds:?}");
         }
+    }
+
+    /// A shadow in an image on white does not follow a Transform effect that the geometry pass left
+    /// out, so the box of the image has room for the shadow where it is drawn.
+    #[test]
+    fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
+        use craft_geom::{Anchor, SubPath};
+        use serde_json::json;
+        use vectorcraft_doc::Effect;
+        use vectorcraft_doc::color::Color;
+
+        let anchors = (0..=30_000).map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let art = PathData::single(SubPath::new(anchors.collect(), true));
+        let b = art.bounds().unwrap();
+        let mut doc = Document::new(400.0, 300.0);
+        let mut n = Node::path(doc.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = [
+            ("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})),
+            ("distort.transform", json!({"scaleH": 100000, "scaleV": 100000})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 5})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        let symbols = doc.symbol_boxes();
+        let outline = Drawn::new(&symbols).image_outline(&n).unwrap();
+        // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
+        let right = outline.bounding_box().x1 - b.x1;
+        assert!((14.0..=20.0).contains(&right), "{right}");
     }
 
     #[test]

@@ -169,6 +169,7 @@ impl Renderer {
             pass_pieces: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
+            drawn_effects: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
@@ -309,6 +310,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let drawn = doc.with_open_fills_hidden();
+        let doc: &Document = &drawn;
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -987,6 +990,9 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
+        let drawn = doc.with_open_fills_hidden();
+        let doc: &Document = &drawn;
+        let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -1211,6 +1217,9 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
+        let drawn = doc.with_open_fills_hidden();
+        let doc: &Document = &drawn;
+        let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
