@@ -472,6 +472,7 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // The part's first pixel names where it starts in the image.
         let (x0, y0) = (f64::from(part.rgba[0] / 4), f64::from(part.rgba[1] / 4));
         let want = *full * Affine::translate((x0, y0));
+        // test-lint: allow all-unguarded a placement always has six coefficients
         assert!(xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{xf:?} against {want:?}");
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
@@ -503,6 +504,53 @@ fn type_is_written_as_outlines() {
     assert!(!k.contains(&84) && !k.contains(&83), "no text records");
     // Said so (#3850).
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
+}
+
+/// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
+/// and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { blue() } else { Paint::None };
+        let style = CharStyle { fill: red(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let mut d = Document::new(100.0, 100.0);
+        let n = match what {
+            "group" => Node::group(NodeId(0), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), mitered, "{what}: {:?}", art.layers);
+    }
+}
+
+/// Type in a clip group whose clipping path is off the region shows nothing on it, so a format
+/// without clipping leaves it out too, even when a miter spike would reach the region without the clip.
+#[test]
+fn clipped_type_whose_clip_is_off_the_region_is_not_written() {
+    for (clip, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let style = CharStyle { fill: red(), stroke: blue(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let square = path(shapes::rectangle(Rect::new(-90.0, 0.0, -20.0, 90.0)), Paint::None, Paint::None, 0.0);
+        let children = vec![Arc::new(square), Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))];
+        let mut n = Node::new(NodeId(0), NodeKind::Group { children, clip });
+        let mut d = Document::new(100.0, 100.0);
+        if symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(n) });
+            n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        }
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        let written = art.layers.iter().any(|(_, painted)| !painted.is_empty());
+        assert_eq!(written, !clip, "clip: {clip}, symbol: {symbol}: {:?}", art.layers);
+    }
 }
 
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `MoveToEx`
@@ -1456,6 +1504,29 @@ fn the_gradients_of_a_scaled_pattern_keep_the_resolution_of_the_page() {
             let placed = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)));
             assert_eq!((image.width, image.height), size);
             assert!((placed.width() - 32.0).abs() < 1e-9 && (placed.x0 % 40.0 - 4.0).abs() < 1e-9, "{placed:?}");
+        }
+    }
+}
+
+/// A gradient is left out for its size on the page, not for that in a tile drawn at another scale.
+#[test]
+fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
+    // A square of 4e-10 pt, 40 pt large on the page or as small as it is.
+    for (scale, images) in [(1e11, 1), (1.0, 0)] {
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let ops = tiled_ops(path(shapes::rectangle(Rect::new(0.0, 0.0, 4e-10, 4e-10)), grad, Paint::None, 0.0), Affine::scale(scale));
+        let written: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Image { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written.len(), images, "drawn {scale} times as large");
+        for image in written {
+            // Its colors run from one side of the square to the other.
+            let red = |x: usize| image.rgba[4 * x];
+            assert!(red(0).abs_diff(red(image.width as usize - 1)) > 200, "{} to {}", red(0), red(image.width as usize - 1));
         }
     }
 }

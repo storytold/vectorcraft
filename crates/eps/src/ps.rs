@@ -77,16 +77,21 @@ pub(crate) fn push_path(s: &mut String, bp: &BezPath, places: u32) {
 
 /// Append the matrix operand of the placement `m` of a pattern's tile, to nine decimals: a tile
 /// drawn at a small scale keeps its size and place. A scale or slant too small for those keeps nine
-/// digits, unless it is what rounding left of a turn.
+/// digits, unless it is what rounding left of a turn. One without which the tile would be flat is
+/// always kept.
 pub(crate) fn push_placement(s: &mut String, m: Affine) {
     let coeffs = m.as_coeffs();
     let largest = coeffs.iter().take(4).fold(0.0_f64, |most, v| most.max(v.abs()));
+    let [a, b, c, d, ..] = coeffs.map(|v| v / largest);
+    // Whether the area rests on the first and last coefficients, or on the two between them.
+    let (straight, crossed) = ((a * d).abs() > 1e-9 * (b * c).abs(), (b * c).abs() > 1e-9 * (a * d).abs());
     s.push('[');
     for (i, v) in coeffs.into_iter().enumerate() {
         if i > 0 {
             s.push(' ');
         }
-        if i < 4 && v.is_finite() && v.abs() < 1e-4 && v.abs() > largest * 1e-14 {
+        let needed = if matches!(i, 0 | 3) { straight } else { crossed };
+        if i < 4 && v != 0.0 && v.is_finite() && v.abs() < 1e-4 && (needed || v.abs() > largest * 1e-14) {
             let places = (8.0 - v.abs().log10().floor()).min(300.0) as usize;
             let digits = format!("{v:.places$}");
             s.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
@@ -116,6 +121,26 @@ pub(crate) fn clip_op(rule: FillRule) -> &'static str {
 /// `bytes` in ASCII85 with its `~>` end, in lines of about [`LINE`] characters, none starting
 /// with `%` (DSC readers would take it for a comment).
 pub(crate) use craft_eps::ascii85::encode as ascii85;
+
+/// Characters of ASCII85 after which [`push_ascii85_comments`] starts a new line.
+const COMMENT_LINE: usize = 100;
+
+/// Append `bytes` in ASCII85 with its `~>` end on comment lines, each starting with `%`. No line
+/// breaks before a `_` (a `%_` line is content), and the end marker stays on one line (earlier
+/// versions of the reader look for it before they join the lines).
+pub(crate) fn push_ascii85_comments(s: &mut String, bytes: &[u8]) {
+    let mut col = 0;
+    s.push('%');
+    for ch in ascii85(bytes).chars().filter(|c| !c.is_whitespace()) {
+        if col >= COMMENT_LINE && ch != '_' && !(ch == '>' && s.ends_with('~')) {
+            s.push_str("\n%");
+            col = 0;
+        }
+        s.push(ch);
+        col += 1;
+    }
+    s.push('\n');
+}
 
 /// Most bytes [`ascii85_decode`] makes: what one filter or data section may hold.
 pub(crate) const MAX_ASCII85: usize = 1 << 28;
@@ -185,6 +210,24 @@ mod tests {
         assert_eq!(ascii85_decode(&s).as_deref(), Some(&data[..]));
     }
 
+    /// Where a line is full, a `_` and the `>` of the end marker stay on it.
+    #[test]
+    fn ascii85_comment_lines_do_not_start_with_an_underscore_or_split_the_end() {
+        // Five characters for each four bytes: the 21st group starts a line, with `_`.
+        let mut underscore = [1, 2, 3, 4].repeat(20);
+        underscore.extend([0xC2, 0, 0, 0]);
+        // 99 characters, so that the `~` is a line's last.
+        let end = [1, 2, 3, 4].repeat(20)[..79].to_vec();
+        for (data, kept) in [(underscore, '_'), (end, '>')] {
+            let mut s = String::new();
+            super::push_ascii85_comments(&mut s, &data);
+            assert_eq!(s.lines().next().and_then(|l| l.chars().last()), Some(kept), "{s}");
+            assert!(s.ends_with("~>\n") && s.lines().all(|l| l.starts_with('%') && !l.starts_with("%_")), "{s}");
+            let joined: String = s.lines().map(|l| &l[1..]).collect();
+            assert_eq!(ascii85_decode(&joined).as_deref(), Some(&data[..]));
+        }
+    }
+
     #[test]
     fn huge_finite_numbers_are_valid_postscript() {
         for v in [1.5e305, -1.5e305, f64::MAX, f64::MIN] {
@@ -239,6 +282,10 @@ mod tests {
         assert_eq!(written([-1.234_567_891_2e-7, 0.0, 2.5e-5, 3.0, 0.0, 0.0]), "[-0.000000123456789 0 0.000025 3 0 0]");
         assert_eq!(written([6e-17, 1.0, -1.0, 6e-17, 0.0, 0.0]), "[0 1 -1 0 0 0]");
         assert_eq!(written([4.0, 0.0, 0.0, 4.0, 0.0, 1e-10]), "[4 0 0 4 0 0]");
+        // A tile far wider than it is tall, placed upright, turned and slanted.
+        assert_eq!(written([1e-10, 0.0, 0.0, 1e5, 0.0, 0.0]), "[0.0000000001 0 0 100000 0 0]");
+        assert_eq!(written([6e-12, 1e5, -1e-10, 6e-27, 0.0, 0.0]), "[0 100000 -0.0000000001 0 0 0]");
+        assert_eq!(written([1e-10, 1e5, 0.0, 1e5, 0.0, 0.0]), "[0.0000000001 100000 0 100000 0 0]");
     }
 
     #[test]

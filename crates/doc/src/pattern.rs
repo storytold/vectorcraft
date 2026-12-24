@@ -16,7 +16,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
+use craft_geom::kurbo::PathEl;
+use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
@@ -445,12 +446,13 @@ impl PatternDef {
     /// fill or stroke its art shows, or the first visible stop of a gradient (the first visible point
     /// of a freeform one that has its own). `Paint::None` for art that paints nothing, and `None` for
     /// art whose color isn't looked up (images, symbols, type, brushed strokes, other patterns and
-    /// art with an opacity mask). `brushed` tells whether a stroke draws with a brush: one that names
-    /// a brush the document lacks draws as a plain line. In a document separated for one plate
-    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
-    /// the first there too, so that every plate takes the same item.
+    /// art with an opacity mask, unless the mask is black all over and hides it). `brushed` tells
+    /// whether a stroke draws with a brush: one that names a brush the document lacks draws as a plain
+    /// line. In a document separated for one plate (`plate`), an overprinting item without a paint is
+    /// one that puts no ink on that plate, and is the first there too, so that every plate takes the
+    /// same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
-        let mut search = StandInSearch { plate, brushed, other: false };
+        let mut search = StandInSearch { plate, brushed, other: false, reshaped: false };
         let first = self.art.iter().find_map(|a| search.object(a, None));
         first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
     }
@@ -512,6 +514,8 @@ struct StandInSearch<'a> {
     brushed: &'a dyn Fn(&StrokeLayer) -> bool,
     /// Whether art that has no color to give shows, such as a brushed stroke.
     other: bool,
+    /// Whether effects of the object searched, or of one around it, can change its shape.
+    reshaped: bool,
 }
 
 impl StandInSearch<'_> {
@@ -520,9 +524,17 @@ impl StandInSearch<'_> {
         if !n.visible || n.opacity <= 0.0 || n.is_guide() {
             return None;
         }
-        // Effects can move the art they draw.
-        let mut found = self.inside(n, clip.filter(|_| n.appearance.effects.is_empty()))?;
-        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        if mask.is_some_and(Self::hides_all) {
+            return None;
+        }
+        // Effects can move the art they draw, and give it another shape.
+        let outer = self.reshaped;
+        self.reshaped |= !n.appearance.effects.is_empty();
+        let found = self.inside(n, clip.filter(|_| n.appearance.effects.is_empty()));
+        self.reshaped = outer;
+        let mut found = found?;
+        if mask.is_some() {
             // The mask decides how much of the color shows, and where.
             self.other = true;
             return None;
@@ -571,16 +583,53 @@ impl StandInSearch<'_> {
         kind && n.appearance.effects.is_empty() && n.appearance.items.iter().all(plain) && n.children().into_iter().flatten().all(|c| Self::boxed(c))
     }
 
+    /// Whether the clipping path `path`, which has no effects, clips to no area at all.
+    fn clips_all(path: &Node) -> bool {
+        let parts = path.clip_parts(None);
+        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| has_area(shape)))
+    }
+
+    /// Whether a fill of `n` can cover an area. A path or compound path of straight lines covers none
+    /// until an effect changes it, nor does a group of such paths.
+    fn fills(n: &Node) -> bool {
+        let changed = |c: &Node| c.appearance.items.iter().any(|i| !i.effects().is_empty());
+        match &n.kind {
+            _ if !n.appearance.effects.is_empty() => true,
+            NodeKind::Path { path, .. } => has_area(&path.to_bezpath()),
+            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|p| has_area(&p.to_bezpath())),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.clips() => {
+                children.iter().any(|c| changed(c) || Self::fills(c))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether the opacity mask `mask` hides all of its object: it clips, and all its art is black.
+    fn hides_all(mask: &crate::OpacityMask) -> bool {
+        fn black(n: &Node) -> bool {
+            let row = |i: &AppearanceItem| match i.paint() {
+                Paint::None => true,
+                Paint::Solid { color, .. } => color.to_rgb().iter().all(|v| *v <= 0.0),
+                _ => false,
+            };
+            let rows = n.appearance.items.iter().filter(|i| i.visible()).all(row);
+            rows && !matches!(n.kind, NodeKind::Image(_)) && n.children().into_iter().flatten().filter(|c| c.visible).all(|c| black(c))
+        }
+        mask.clip && !mask.invert && Self::boxed(&mask.art) && black(&mask.art)
+    }
+
     /// The first color the fills and strokes `items` of `n` show, where `n` has a shape to paint that
     /// can reach the clips around it (`drawn`).
     fn rows(&mut self, n: &Node, items: &[AppearanceItem], drawn: bool) -> Option<StandIn> {
         // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
         let image = matches!(n.kind, NodeKind::Image(_));
+        let reshaped = self.reshaped;
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+                && (!i.is_fill() || reshaped || !i.effects().is_empty() || Self::fills(n))
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -618,13 +667,17 @@ impl StandInSearch<'_> {
             NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
                 let (path, clipped) = children.split_first()?;
-                let paint = path.clip_paint();
+                let paint = path.clip_paint_on(self.plate);
                 if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
                     return Some(found);
                 }
                 // Nothing to clip by hides the clipped art.
                 if !path.has_clip_shapes() {
                     return None;
+                }
+                // So does a clipping path without an area, whose stroke still shows.
+                if !self.reshaped && Self::boxed(path) && Self::clips_all(path) {
+                    return paint.stroke.and_then(|s| self.object(&s, clip));
                 }
                 let area = match (path.clip_shapes_box(&|n| n.geometric_bounds()).filter(|_| Self::boxed(path)), clip) {
                     (Some(b), Some(c)) => Some(b.intersect(c)),
@@ -644,6 +697,36 @@ impl StandInSearch<'_> {
             }
         }
     }
+}
+
+/// Whether a fill of `path` can cover an area: whether the points of one of its contours do not all
+/// lie on one line.
+fn has_area(path: &BezPath) -> bool {
+    let bends = |points: &[Point]| {
+        let Some(&from) = points.first() else { return false };
+        let far = |p: &&Point| from.distance_squared(**p);
+        let Some(&to) = points.iter().max_by(|a, b| far(a).total_cmp(&far(b))) else { return false };
+        let (line, len) = (to - from, from.distance(to));
+        // Points this near to the line are off it by rounding, which grows with their distance from the origin.
+        let near = 8.0 * f64::EPSILON * from.to_vec2().hypot().max(to.to_vec2().hypot());
+        len > 0.0 && points.iter().any(|p| (line / len).cross(*p - from).abs() > near)
+    };
+    let mut points = vec![];
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if bends(&points) {
+                    return true;
+                }
+                points = vec![p];
+            }
+            PathEl::LineTo(p) => points.push(p),
+            PathEl::QuadTo(a, p) => points.extend([a, p]),
+            PathEl::CurveTo(a, b, p) => points.extend([a, b, p]),
+            PathEl::ClosePath => {}
+        }
+    }
+    bends(&points)
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
@@ -2810,7 +2893,7 @@ impl RepeatSpec {
     /// clipped Repeater's clip group, or the group that carries the boundary's distortion effects.
     /// Drawing gives that group the Repeater's id too, so Random in a Transform effect takes the
     /// same seed live and expanded.
-    pub(crate) fn expands_to_one_group(&self) -> bool {
+    pub fn expands_to_one_group(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped) || self.distorted()
     }
     /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
@@ -5631,6 +5714,103 @@ mod tests {
         assert_eq!(stand_in(vec![masked.clone()]), None, "the mask decides what shows");
         masked.extras_mut().mask.as_mut().unwrap().disabled = true;
         assert_eq!(stand_in(vec![masked]), Some(red));
+    }
+
+    /// A clipping path that covers no area hides its fill and the art in its group, and its stroke
+    /// still shows.
+    #[test]
+    fn the_stand_in_paint_skips_the_art_of_a_clip_without_an_area() {
+        let (red, blue, gold) =
+            (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::solid(Color::rgb(1.0, 0.8, 0.0)));
+        let shape = |svg: &str| craft_geom::PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+        let path = |svg: &str, fill: &Paint, stroke: &Paint| Node::path(NodeId(1), shape(svg), Appearance::basic(fill.clone(), stroke.clone(), 1.0));
+        let square = "M0 0H10V10H0Z";
+        let empty = Node::new(NodeId(3), NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        let line = path("M0 0L10 10", &blue, &Paint::None);
+        let stroked = path("M0 0L10 10Z", &blue, &gold);
+        let whole = path(square, &Paint::None, &gold);
+        for (name, frame, want) in [
+            ("an empty compound path", empty, &Paint::None),
+            ("a line", line, &Paint::None),
+            ("a line with a stroke", stroked, &gold),
+            ("a square", whole, &red),
+        ] {
+            let children = vec![Arc::new(frame), Arc::new(path(square, &red, &Paint::None))];
+            let group = Node::new(NodeId(2), NodeKind::Group { children, clip: true });
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(&found.paint, want, "clipped by {name}");
+        }
+    }
+
+    /// A fill of straight lines paints nothing until an effect gives it an area. A stroke does, that of
+    /// a single point included.
+    #[test]
+    fn the_stand_in_paint_skips_the_fill_of_a_line() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let shape = |svg: &str| craft_geom::PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+        let path = |svg: &str, fill: &Paint, stroke: &Paint| Node::path(NodeId(1), shape(svg), Appearance::basic(fill.clone(), stroke.clone(), 1.0));
+        let stand_in = |first: Node| {
+            let art = vec![Arc::new(first), Arc::new(path("M0 0H10V10H0Z", &red, &Paint::None))];
+            PatternDef::new("p", art).stand_in_paint(false, &|_| false).unwrap().paint
+        };
+        let blue_fill = |svg: &str| path(svg, &blue, &Paint::None);
+        for flat in ["M0 5L10 5", "M0.1 0.2L3.3 6.6L10.1 20.2Z", "M0 0C1 1 2 2 9 9", "M0 0L10 0M0 5L10 5"] {
+            assert_eq!(stand_in(blue_fill(flat)), red, "the fill of {flat}");
+        }
+        for filled in ["M0 0L10 0L0 1Z", "M0 0H2000000000V0.001H0Z", "M0 0C5 5 10 5 15 0", "M0 0L10 0M0 0L10 0L0 1Z"] {
+            assert_eq!(stand_in(blue_fill(filled)), blue, "the fill of {filled}");
+        }
+        assert_eq!(stand_in(path("M0 5L10 5", &Paint::None, &blue)), blue, "a stroke");
+        assert_eq!(stand_in(path("M5 5L5 5", &Paint::None, &blue)), blue, "the stroke of a point");
+
+        let line = || Arc::new(blue_fill("M0 5L10 5"));
+        let compound = Node {
+            appearance: line().appearance.clone(),
+            ..Node::new(NodeId(2), NodeKind::Compound { children: vec![line(), line()], rule: FillRule::NonZero })
+        };
+        assert_eq!(stand_in(compound), red, "a compound path of lines");
+        let own = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), vec![line()]) };
+        assert_eq!(stand_in(own), red, "the fill of a group of lines");
+
+        // Effects can give a line an area: those of the fill, of the line or of a group around it.
+        let effect = crate::Effect { id: "convertToShape.rectangle".into(), params: Default::default(), visible: true };
+        let mut shaped = blue_fill("M0 5L10 5");
+        shaped.appearance.fill_mut().unwrap().effects.push(effect.clone());
+        assert_eq!(stand_in(shaped), blue, "an effect of the fill");
+        let mut shaped = blue_fill("M0 5L10 5");
+        shaped.appearance.effects.push(effect.clone());
+        assert_eq!(stand_in(shaped), blue, "an effect of the line");
+        let mut group = Node::group(NodeId(3), vec![line()]);
+        group.appearance.effects.push(effect);
+        assert_eq!(stand_in(group), blue, "an effect of its group");
+    }
+
+    /// Art whose clipping opacity mask is black all over does not show. Any other mask can show some of
+    /// it.
+    #[test]
+    fn the_stand_in_paint_skips_art_that_its_mask_hides() {
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let square = |fill: Paint| {
+            let shape = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(1), shape, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let stand_in = |mask: Node, change: &dyn Fn(&mut crate::OpacityMask)| {
+            let mut mask = crate::OpacityMask::new(mask, true);
+            change(&mut mask);
+            let mut art = square(red.clone());
+            art.extras_mut().mask = Some(Box::new(mask));
+            PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false, &|_| false).map(|found| found.paint)
+        };
+        let black = || square(Paint::solid(Color::rgb(0.0, 0.0, 0.0)));
+        assert_eq!(stand_in(black(), &|_| ()), Some(Paint::None));
+        assert_eq!(stand_in(Node::group(NodeId(2), vec![Arc::new(black())]), &|_| ()), Some(Paint::None), "a group of black art");
+        assert_eq!(stand_in(square(Paint::solid(Color::rgb(0.1, 0.1, 0.1))), &|_| ()), None, "a gray mask");
+        assert_eq!(stand_in(black(), &|m| m.invert = true), None, "an inverted mask");
+        assert_eq!(stand_in(black(), &|m| m.clip = false), None, "a mask that does not clip");
+        assert_eq!(stand_in(black(), &|m| m.disabled = true), Some(red.clone()), "a disabled mask");
+        let mut blurred = black();
+        blurred.appearance.effects.push(crate::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        assert_eq!(stand_in(blurred, &|_| ()), None, "a mask with an effect");
     }
 
     /// Art outside the box of a clip counts where the box, or that of the art, is not all that is

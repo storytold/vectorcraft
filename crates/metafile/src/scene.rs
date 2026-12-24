@@ -293,8 +293,11 @@ impl<'a> Scene<'a> {
             return;
         }
         if !n.is_layer() && !self.whole_tiles {
+            // Off the region, an object is still written when its type can paint past its box onto the
+            // region.
+            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => {
+                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
                         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
@@ -665,13 +668,12 @@ impl<'a> Scene<'a> {
     /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
     fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
-        let long = area.width().max(area.height());
-        if !(long > 1e-9 && long.is_finite()) {
-            return true;
-        }
         // As fine across and down as the size a tile's placement draws the image at asks for.
         let [a, b, c, d, ..] = self.placed.as_coeffs();
         let (width, height) = (area.width() * a.hypot(b), area.height() * c.hypot(d));
+        if !(width.max(height) > 1e-9 && area.is_finite() && width.is_finite() && height.is_finite()) {
+            return true;
+        }
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
         let (cols, rows) = (along(width), along(height));
@@ -686,7 +688,17 @@ impl<'a> Scene<'a> {
             let field = g.freeform_on(b).model_field(spread_scale(b));
             field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
+            // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
+            let side = area.width().max(area.height());
+            let up = if side < 1e-6 { side.recip() } else { 1.0 };
+            let enlarged = |p: Point| (p.to_vec2() * up).to_point();
             let geom = g.resolve(bounds);
+            let geom = vectorcraft_color::GradientGeom {
+                start: enlarged(geom.start),
+                end: enlarged(geom.end),
+                focal: geom.focal.map(enlarged),
+                aspect: geom.aspect,
+            };
             let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
             let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
             let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
@@ -694,7 +706,7 @@ impl<'a> Scene<'a> {
                 .flat_map(|i| {
                     let (x, y) = (i % usize::from(cols), i / usize::from(cols));
                     let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
-                    let t = spread(geom.param_at(g.gradient.kind, p));
+                    let t = spread(geom.param_at(g.gradient.kind, enlarged(p)));
                     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
                     let (c, a) = sample(t as f32);
                     c.to_rgba8(a)
@@ -803,7 +815,7 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| craft_image_codecs::decode(&b.bytes).ok())
+            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
             .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
