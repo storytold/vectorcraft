@@ -1007,12 +1007,13 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                     t.splice_paras(b, b, "\n");
                     // Before a run's first character the break ends the run before, so that character
                     // stays first and keeps its glyph choice. Never inside an inline graphic's run:
-                    // at the end of the run before it, or a run of its own.
+                    // at the end of the run before it, or a run of its own (also after a graphic).
                     let inline = t.runs.get(ri).is_some_and(|r| r.inline.is_some());
                     match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
                         Some(prev) if bi == 0 && prev.inline.is_none() => prev.text.push('\n'),
-                        _ if inline => {
-                            let style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
+                        _ if inline || bi == 0 => {
+                            let mut style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
+                            style.glyph_alternate = None;
                             t.runs.insert(ri, TextRun::new("\n", style));
                         }
                         _ => t.runs[ri].text.insert(bi, '\n'),

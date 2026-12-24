@@ -1073,3 +1073,28 @@ fn ruby_after_a_hyphenated_wrap_stays_on_its_characters() {
     let spans: Vec<_> = t.ruby.iter().map(|r| t.plain_text().get(r.start..r.end).map(str::to_string)).collect();
     assert_eq!(spans, [original.get(b..b + 3).map(str::to_string)]);
 }
+
+#[test]
+fn a_wrap_after_an_inline_graphic_keeps_the_next_glyph_choice() {
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 20, "height": 400}, "text": "M"}));
+    s.edit("t", |d, _| {
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            let style = t.runs[0].style.clone();
+            let mut chosen = style.clone();
+            chosen.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'M', gid: 1, font: String::new(), version: String::new() });
+            let graphic = vectorcraft_doc::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Mark"), style);
+            t.runs = vec![graphic, vectorcraft_doc::TextRun::new("M", chosen)];
+        }
+        Ok(())
+    })
+    .unwrap();
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+    let graphic = vectorcraft_doc::text::INLINE_CHAR;
+    assert_eq!(lay.lines.iter().map(|l| l.start).collect::<Vec<_>>(), [0, graphic.len_utf8()]);
+    select(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.plain_text(), format!("{graphic}\nM"));
+    assert!(t.runs.iter().any(|r| r.text == "M" && r.style.glyph_alternate.is_some()), "{:?}", t.runs);
+}
