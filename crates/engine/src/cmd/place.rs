@@ -1055,6 +1055,8 @@ pub struct PlaceJob {
     old: Option<NodeId>,
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
+    /// With `parent`, what its id depended on when Place started.
+    parent_state: Option<ParentState>,
     target: Option<Rect>,
     /// The destination coordinate limit when the file is read.
     limit: f64,
@@ -1123,10 +1125,16 @@ impl Session {
     /// reply. The document Place started in must be the active one, and the object Replace swaps
     /// must still be in it as it was when Place started; when the selection changed meanwhile,
     /// `select.set` selects that object again first, so a replay of the journal replaces the same
-    /// object.
+    /// object. With `parent`, an undo, a redo, File › Revert, the cancel of the preview that made the
+    /// parent and leaving the symbol editing it belongs to are errors: the id can name another layer
+    /// or group since.
     pub fn place_read(&mut self, read: PlaceRead) -> Result<Value> {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
+        }
+        let st = self.doc()?;
+        if read.job.parent_state.as_ref().is_some_and(|p| !p.holds(st)) {
+            return Err(bad(PLACE, "parent: the id may name another layer or group since the file was being read; place the file again"));
         }
         if let Some(old) = read.job.old {
             // Keep the asynchronous target check against the drawing currently on show.
@@ -1255,7 +1263,8 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
     if replace && (template || at.is_some() || rect.is_some()) {
         return Err(bad(PLACE, "replace keeps the replaced object's place and transform: drop template, at and rect"));
     }
-    if super::create::placed_parent(s, p, PLACE)?.is_some() && (replace || template) {
+    let parent = super::create::placed_parent(s, p, PLACE)?;
+    if parent.is_some() && (replace || template) {
         return Err(bad(PLACE, "replace and template choose where the art goes: drop parent"));
     }
     let corners = [at, rect.map(|r| r.origin()), rect.map(|r| Point::new(r.x1, r.y1))];
@@ -1275,7 +1284,51 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), limit, bytes: None })
+    Ok(PlaceJob {
+        doc: st.uid,
+        params: s.prefs.with_pdf_font_choice(p),
+        old,
+        replaced,
+        parent_state: parent.map(|parent| ParentState::new(st, parent)),
+        target: board_at(&st.doc, at),
+        limit,
+        bytes: None,
+    })
+}
+
+/// What a document was like when Place started with a `parent`, to tell whether the parent's id can
+/// name another layer or group since.
+struct ParentState {
+    /// How often File › Revert (`DocState::reverts`), and an undo, a redo or a canceled undo group
+    /// (`DocState::history_restores`), had taken the document back.
+    restores: [u64; 2],
+    /// For a parent that only a preview has made, how often previews had been taken back
+    /// (`DocState::rollbacks`). Every other parent keeps its id through them.
+    rollbacks: Option<u64>,
+    /// For a parent in the layer that shows the symbol being edited, that layer and the serial of
+    /// the step that entered symbol editing: leaving it with no change takes the step back.
+    editing: Option<(NodeId, Option<u64>)>,
+}
+
+impl ParentState {
+    fn new(st: &crate::DocState, parent: NodeId) -> Self {
+        let layer = st.doc.symbol_edit.as_ref().map(|e| e.layer).filter(|l| st.doc.ancestry(parent).unwrap_or_default().contains(l));
+        Self {
+            restores: [st.reverts, st.history_restores],
+            rollbacks: st.history_document().node(parent).is_none().then_some(st.rollbacks),
+            editing: layer.map(|l| (l, st.history.symbol_edit_return.entry)),
+        }
+    }
+
+    /// Whether the parent's id names no other layer or group in `st`.
+    fn holds(&self, st: &crate::DocState) -> bool {
+        // The serial goes once the entering step is out of the history's reach, and then leaving
+        // takes no step back.
+        let (shown, entry) = (st.doc.symbol_edit.as_ref().map(|e| e.layer), st.history.symbol_edit_return.entry);
+        self.restores == [st.reverts, st.history_restores]
+            && self.rollbacks.is_none_or(|n| n == st.rollbacks)
+            && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
+    }
 }
 
 /// Place the file `read` holds in the active document.

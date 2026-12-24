@@ -689,6 +689,39 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
         assert!(e.contains(says), "{says}: {e}");
         assert_eq!(resources(&s), before, "{says}");
     }
+    // `add()` of such a group's `placedItems` and `symbolItems` refuses it too, before a file is
+    // given.
+    let groups = [
+        (dimension, "is a dimension"),
+        (flare, "is a flare"),
+        (beads, "is an Objects on Path group"),
+        (generated, "is a plug-in's generated art"),
+        (paint, "a Live Paint group"),
+        (shaper, "is a Shaper group"),
+        (shape, "is a compound shape"),
+        (member, "is inside a compound shape"),
+        (series, "is inside a graph"),
+    ];
+    s.edit("Names", |d, _| {
+        for (id, says) in groups {
+            d.node_mut(NodeId(id)).unwrap().name = Some(says.into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    for (_, says) in groups {
+        let script = format!(
+            "var d = app.activeDocument, g = d.groupItems.getByName({}), m = [];\
+             try {{ g.placedItems.add(); m.push('made'); }} catch (e) {{ m.push(e.message); }}\
+             try {{ g.symbolItems.add(d.symbols[0]); m.push('made'); }} catch (e) {{ m.push(e.message); }} vc.log(m);",
+            json!(says)
+        );
+        let out = log(&mut s, &script);
+        let refused = out[0].as_array().unwrap();
+        assert!(refused.len() == 2 && refused.iter().all(|m| m.as_str().unwrap().contains(says)), "{says}: {out:?}");
+        assert_eq!((resources(&s), undo_steps(&s)), (before.clone(), steps), "{says}");
+    }
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let before = resources(&s);
     let e = failure(&mut s, "app.documents[0].layers[0].symbolItems.add(app.documents[1].symbols[0]);");

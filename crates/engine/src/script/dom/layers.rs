@@ -1066,17 +1066,21 @@ impl ScopedArt {
 
 /// Refuses `container`, a layer or group the collection's `add()` puts an object in, before anything
 /// is made: one that was deleted, one that is hidden or locked or is in a hidden or locked layer or
-/// group, a compound path, and a Live Paint group.
+/// group, a compound path, a Live Paint group, and any other group that takes no placed file or symbol
+/// instance ([`crate::cmd::create::refuses_art`]).
 pub(super) fn check_container(h: &Host, doc: Doc, container: NodeId) -> Result<()> {
     let refused = with_doc(h, doc, |_, st| match st.doc.node(container).map(|n| &n.kind) {
         Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) if super::paths::is_live_paint_group(st, container) => {
-            Some(super::paths::LIVE_PAINT_CONTAINER)
+            Some(super::paths::LIVE_PAINT_CONTAINER.into())
         }
-        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) => (!editable(&st.doc, container)).then_some("the layer or group is hidden or locked"),
-        Some(NodeKind::Compound { .. }) => Some("a compound path holds only paths"),
-        _ => Some(STALE_ITEM),
+        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) if !editable(&st.doc, container) => {
+            Some("the layer or group is hidden or locked".into())
+        }
+        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) => crate::cmd::create::refuses_art(&st.doc, container),
+        Some(NodeKind::Compound { .. }) => Some("a compound path holds only paths".into()),
+        _ => Some(STALE_ITEM.into()),
     });
-    refused.map_or(Ok(()), |e| Err(HostError::Error(e.into())))
+    refused.map_or(Ok(()), |e| Err(HostError::Error(e)))
 }
 
 fn groups_length(h: &Host, a: &[Data]) -> Answer {

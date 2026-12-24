@@ -16,8 +16,8 @@
 //!   `relink(file)` changes it. Every other member of an item with no file throws
 //!   [`FILE_REQUIRED`]; an item with no file is not in the document and is dropped when the run
 //!   ends. An item from a layer's or group's `placedItems` goes on top of that layer's or group's
-//!   contents; when the layer or group was deleted, hidden or locked before `file` is assigned, the
-//!   assignment throws and places nothing.
+//!   contents; `add()` throws for one that takes no art, and when the layer or group was deleted or
+//!   stopped taking art before `file` is assigned, the assignment throws and places nothing.
 //! - A file to place or relink is a `File` the script may read ([`crate::file_access::ScriptGate`])
 //!   that holds an image, of at most [`MAX_PLACED_BYTES`]. Its size is read before any of it is.
 //! - `PlacedItem.file` throws `Script file access denied`, without the path, when the script may
@@ -58,7 +58,7 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_
 use super::{
     Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command,
     command_value, doc_of, doc_ref, edit_item, editable, find_doc, float, frame, get, item_of, item_ref, method, named, num, on_doc, page_items,
-    property, returns, text, typed, typename_of, variables, whole, with_doc,
+    property, returns, text, typed, variables, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 

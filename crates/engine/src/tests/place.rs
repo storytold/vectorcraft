@@ -524,6 +524,68 @@ fn a_file_read_apart_from_the_session_replaces_what_was_selected_when_place_star
     }
 }
 
+/// Opens the art of a new symbol for editing → the layer that shows it.
+fn symbol_layer(s: &mut Session) -> Value {
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap()["layer"].clone()
+}
+
+/// A blue image read for `parent`.
+fn read_for(s: &mut Session, parent: &Value) -> crate::cmd::place::PlaceRead {
+    let p = with(file("blue.png", &png(8, 8, [0, 0, 255, 255], None)), json!({"parent": parent}));
+    s.prepare_place(&p).unwrap().read().unwrap()
+}
+
+/// A file read apart from the session for a `parent` goes into that group, or into the layer of the
+/// symbol being edited, after an ordinary drag: its second preview takes back what the first one
+/// drew, and the parent stays.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
+    for symbol in [false, true] {
+        let mut s = session();
+        let parent = if symbol { symbol_layer(&mut s) } else { s.execute("object.newGroup", &json!({})).unwrap()["id"].clone() };
+        let read = read_for(&mut s, &parent);
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        for width in [10, 20] {
+            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().rollbacks > rollbacks, "symbol {symbol}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "symbol {symbol}");
+    }
+}
+
+/// An undo, a canceled preview and symbol editing left with no change take back the group or layer
+/// they made: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
+    for made_by in ["a step", "a preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        match made_by {
+            "a step" => drop(s.execute("edit.undo", &json!({})).unwrap()),
+            "a preview" => s.cancel_interaction().unwrap(),
+            _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
+        }
+        assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "{made_by}: the next group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
+        assert!(snapshot(&s) == before, "{made_by}: nothing placed, selected or journaled");
+    }
+}
+
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
 /// options: what a refused hand-off leaves as it was.
 type Snapshot = (Vec<(u64, Arc<vectorcraft_doc::Document>, Vec<NodeId>, usize)>, usize, &'static str, Value);

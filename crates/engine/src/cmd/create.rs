@@ -1198,13 +1198,21 @@ fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
 }
 
 /// The layer or group that command `cmd`'s `parent` names for a placed file or symbol instance, as
-/// [`parent_param`] gives it. Refused are the objects that make what they show from a source of their
-/// own (a graph, a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a
-/// flare and a plug-in's generated art), an Objects on Path group, which would move the object along
-/// its path, and every group inside one.
+/// [`parent_param`] gives it. One that [`refuses_art`] names is an error.
 pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     let Some(parent) = parent_param(s, p, cmd)? else { return Ok(None) };
-    let d = &s.doc()?.doc;
+    match refuses_art(&s.doc()?.doc, parent) {
+        Some(why) => Err(bad(cmd, why)),
+        None => Ok(Some(parent)),
+    }
+}
+
+/// Why the layer or group `parent` takes no placed file or symbol instance, whether or not it is
+/// editable; `None` when it takes one. Refused are the objects that make what they show from a source
+/// of their own (a graph, a tracing, a Shaper group, a Live Paint group, a compound shape, a
+/// dimension, a flare and a plug-in's generated art), an Objects on Path group, which would move the
+/// object along its path, and every group inside one.
+pub(crate) fn refuses_art(d: &Document, parent: NodeId) -> Option<String> {
     for n in d.ancestry(parent).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
         let what = if n.extras().graph.is_some() {
             "a graph, which draws its art from its data"
@@ -1228,9 +1236,9 @@ pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<
             continue;
         };
         let inside = if n.id == parent { "is" } else { "is inside" };
-        return Err(bad(cmd, format!("{} {inside} {what}", parent.0)));
+        return Some(format!("{} {inside} {what}", parent.0));
     }
-    Ok(Some(parent))
+    None
 }
 
 /// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.

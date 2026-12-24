@@ -5179,10 +5179,10 @@ through `$`:
   path's `pathItems`, list the objects directly in it, topmost first. `add()` of a layer's or group's `symbolItems`
   and `placedItems` puts the object on top of its contents (the `parent` of `symbol.place` and `file.place`) and leaves
   the current layer as it was; a placed item goes in when its `file` is assigned, and a file with a clipping path goes
-  in as its clip group. A hidden or locked layer or group, one inside a hidden or locked one, and a Live
-  Paint group take none: `add()` throws, and so does assigning `file` when the layer or group was hidden, locked or
-  deleted since. A Shaper group, a compound shape, a dimension, a flare, an Objects on Path group and a plug-in's generated
-  art take none either, nor does a group inside one of them or inside a graph: the instance or image is refused. So is an
+  in as its clip group. A hidden or locked layer or group, one inside a hidden or locked one, a Live Paint group, a
+  Shaper group, a compound shape, a dimension, a flare, an Objects on Path group and a plug-in's generated art take
+  none, nor does a group inside one of them or inside a graph: `add()` throws, and so does assigning `file` when the
+  layer or group stopped taking art or was deleted since. Assigning `file` also throws for an
   image that would go first in an ordinary group named `Image Trace`. The document's
   `groupItems` and `compoundPathItems` hold every group or compound path at any depth, in the order of the document's
   `pageItems`. A layer's `pageItems` leave out its sublayers. A compound path's `pathItems` are a `PathItems`
@@ -17162,7 +17162,9 @@ layer or group, put the instance or the file's art on top of that layer's or gro
 Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
 Path group and a plug-in's generated art are refused, and so is a group inside one of them or inside a graph.
 `file.place` refuses `parent` with `replace` or `template`, and an image that would go first in an ordinary group
-named `Image Trace`, which would make the group a tracing.
+named `Image Trace`, which would make the group a tracing. The app reads the file in the background; with `parent`, it
+places nothing when an undo, a redo, a revert or leaving symbol editing before the file was read may have given the id
+to another layer or group.
 `edit.pasteInFront` and `edit.pasteInBack` ignore the drawing mode. When another document becomes current, Draw Inside turns into Draw Normal;
 it comes back on the same object when that document is current again, unless a drawing mode was picked meanwhile or
 the object was deleted. Reverting the current document ends Draw Inside. Draw Behind stays on. In Draw Behind, an Alt-drag (Option-drag on macOS) of whole objects with
