@@ -732,6 +732,141 @@ proptest! {
         let bytes = affinity_sample_file(&stream, embedded.as_deref());
         survive(s.name, || vectorcraft_engine::cmd::fileio::load("x.af", &bytes).ok().map(|l| l.doc))?;
     }
+    #[test]
+    fn freehand_garbage_never_panics(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
+        let mut bytes = b"AGD4".to_vec();
+        bytes.extend(tail);
+        prop_assert_ne!(freehand_artboards("FreeHand garbage", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_mutated_files_render_and_export(
+        edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16),
+        cut in 0usize..4000,
+    ) {
+        let mut bytes = vectorcraft_freehand::synth::demo();
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        let keep = cut.max(8).min(bytes.len());
+        bytes.truncate(keep);
+        prop_assert_ne!(freehand_artboards("FreeHand mutated", &bytes)?, Some(0));
+    }
+
+    // Shallow shared records through the importer: group A_k names List[A_{k-1}, A_{k-1}].
+    // Depth stays under 8 so the default work budget is not asked to build millions of items.
+    #[test]
+    fn freehand_shared_records_render_and_export(levels in 1u32..8) {
+        let bytes = vectorcraft_freehand::synth::shared_groups(levels);
+        prop_assert_eq!(freehand_artboards("FreeHand shared records", &bytes)?, Some(1));
+    }
+
+    // A few modest paths, and a short compound-path child list, through the importer.
+    // The counts stay under the default geometry and work budgets.
+    #[test]
+    fn freehand_many_paths_render_and_export(paths in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::many_paths(paths, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand many paths", &bytes)?, Some(1));
+    }
+
+    #[test]
+    fn freehand_compound_children_render_and_export(children in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
+    }
+}
+
+/// Run the same import, render and export checks for every input. Damaged files
+/// may be refused, but each intact fixture must actually open its one page.
+fn freehand_artboards(what: &str, bytes: &[u8]) -> Result<Option<usize>, TestCaseError> {
+    let mut count = None;
+    survive(what, || {
+        let loaded = vectorcraft_engine::cmd::fileio::load("x.fh9", bytes).ok()?;
+        count = Some(loaded.doc.artboards.len());
+        Some(loaded.doc)
+    })?;
+    Ok(count)
+}
+
+#[test]
+fn deeply_nested_freehand_groups_and_cycles_are_read_within_the_cap() {
+    let deep = vectorcraft_freehand::synth::nested_groups(10_000);
+    let cycle = vectorcraft_freehand::synth::cyclic_groups();
+    let symbol = vectorcraft_freehand::synth::cyclic_symbol();
+    on_a_small_stack(move || {
+        let (doc, warnings) = open_deep("deep.fh9", &deep).expect("10_000 groups open or the reader refuses them before they overflow");
+        assert!(merged(&warnings) || warnings.iter().any(|w| w.contains("deeply nested")), "{warnings:?}");
+        assert!(!doc.too_deep(None));
+        open_deep("cycle.fh9", &cycle).expect("a group cycle opens");
+        open_deep("symbol.fh9", &symbol).expect("a symbol cycle opens");
+    });
+}
+
+/// Group `A_k` names `List[A_{k-1}, A_{k-1}]` for k = 1..=63, with one path at the bottom.
+/// About 130 records, and about 2^63 visits if sharing is walked again. The reader's work
+/// budget is tightened here (the importer's default `max_items` is 2_000_000) so the test
+/// stops quickly, without a panic, and the built tree stays inside that budget.
+#[test]
+fn shared_freehand_records_sixty_three_deep_stay_inside_the_work_budget() {
+    let bytes = vectorcraft_freehand::synth::shared_groups(63);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let read = vectorcraft_freehand::read(&bytes, limits);
+    let err = read.expect_err("refuse a drawing that cannot be fully built within the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+}
+
+/// Thousands of modest paths. Each one is a few cubics; together they pass the object budget
+/// and miss the geometry budget. The read must fail quickly, before that geometry is built.
+#[test]
+fn many_modest_freehand_paths_stop_at_the_geometry_budget() {
+    let bytes = vectorcraft_freehand::synth::many_paths(4_000, 8);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_geometry: 256, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, limits).expect_err("many paths over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::many_paths(4, 4), limits).expect("four paths fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= limits.max_geometry, "built {n} cubics, budget {}", limits.max_geometry);
+}
+
+/// One compound path whose child list repeats a single path. The children have to spend the
+/// object budget and the geometry budget. Either cap, tightened, fails the read quickly.
+#[test]
+fn compound_freehand_children_stop_at_the_work_and_geometry_budgets() {
+    // One child list fits in the object cap. Two copies of the compound walk it again and do not.
+    let bytes = vectorcraft_freehand::synth::repeated_compound(3_000, 8, 2);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let work = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, work).expect_err("compound children over the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+
+    let geometry = vectorcraft_freehand::Limits { max_geometry: 40, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(4_000, 8), geometry)
+        .expect_err("compound children over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(3, 4), geometry).expect("three children fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= geometry.max_geometry, "built {n} cubics, budget {}", geometry.max_geometry);
+}
+
+fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
+            vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
+            vectorcraft_freehand::Item::Text(_) => 0,
+        })
+        .sum()
+}
+
+fn freehand_path_cubics(path: &vectorcraft_freehand::Path) -> usize {
+    path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
 /// Import must not panic; whatever comes back must render and export without panicking either.
@@ -856,6 +991,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
         "onload",
@@ -1698,9 +1834,9 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
-/// document, moved into its first group and next to its kind's last item, a colour and the
-/// selection added into that group next to the first ones, the group moved and deleted and the
-/// library exported (#926).
+/// document, moved into its first group and next to its kind's last item, two color themes added
+/// to the swatches, a colour and the selection added into that group next to the first ones, the
+/// group moved and deleted and the library exported (#926).
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1709,6 +1845,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         for (list, kind, key) in [
             ("graphics", "graphic", "id"),
             ("colors", "fillColor", "name"),
+            ("colorThemes", "colorTheme", "name"),
             ("gradients", "fillGradient", "name"),
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
@@ -1724,6 +1861,9 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
                     let _ = no_panic(s.execute("library.moveItem", &json!({"library": lib, "kind": kind, "item": item[key], side: last})));
                 }
             }
+        }
+        for theme in got["colorThemes"].as_array().into_iter().flatten().take(2) {
+            let _ = no_panic(s.execute("library.addToSwatches", &json!({"library": lib, "item": theme["name"]})));
         }
         // Added where the panel drops it: into the first group, next to the first colour and graphic.
         let group = &got["groups"][0]["name"];
@@ -1741,7 +1881,8 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
-/// colour, a pattern, its type's character and paragraph styles and a group, exported, made once.
+/// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
+/// styles and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1750,6 +1891,9 @@ fn saved_library() -> String {
         let first = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
         let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [first]})).unwrap()["id"].clone();
         s.execute("library.add", &json!({"kind": "fillColor", "color": "#336699"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Fuzz ink", "color": "#cc3300", "spot": true})).unwrap();
+        s.execute("swatch.newGroup", &json!({"name": "Theme", "colors": ["#336699", {"swatch": "Fuzz ink", "tint": 40}]})).unwrap();
+        s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Theme"})).unwrap();
         s.execute("library.add", &json!({"kind": "fillGradient", "ids": [first]})).unwrap();
         s.execute("select.set", &json!({"ids": [first]})).unwrap();
         s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 200, "height": 150})).unwrap();
@@ -3021,9 +3165,40 @@ proptest! {
             let mut s = vectorcraft_engine::Session::new();
             let params = json!({"name": "a.heic", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
             let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
             let _ = no_panic(s.execute("file.place", &params));
         });
         prop_assert!(result.is_ok(), "a.heic: panicked: {:?}", result.err());
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Mutated AVIF boxes and AV1 data must return errors rather than unwind.
+    #[test]
+    fn mutated_avif_files_do_not_panic(which in 0usize..4, cut in 0usize..700, edits in prop::collection::vec((0usize..700, any::<u8>()), 0..8)) {
+        let mut bytes = match which {
+            0 => include_bytes!("fixtures/avif/quadrants.avif").to_vec(),
+            1 => include_bytes!("fixtures/avif/quadrants-alpha.avif").to_vec(),
+            2 => include_bytes!("fixtures/avif/quadrants-grid.avif").to_vec(),
+            // Its EXIF item and `irot` are read for the resolution.
+            _ => include_bytes!("fixtures/avif/wide-rotated-300x150.avif").to_vec(),
+        };
+        for (at, byte) in edits {
+            if let Some(slot) = bytes.get_mut(at) { *slot = byte; }
+        }
+        bytes.truncate(cut);
+        let result = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            let params = json!({"name": "a.avif", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
+            let _ = no_panic(s.execute("file.place", &params));
+        });
+        prop_assert!(result.is_ok(), "a.avif: panicked: {:?}", result.err());
     }
 }
 
@@ -3665,8 +3840,9 @@ fn ccitt_images_eps() -> String {
         .to_string()
 }
 
-/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white, `.` left
-/// clear by the mask), without a warning.
+/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white), without a
+/// warning. The image comes in as it is; the image mask as a grayscale image of what it paints
+/// (black, the rest white) that its fill color colorizes (`colorized:`).
 #[test]
 fn the_ccitt_images_fixture_reads_both_images() {
     let r = vectorcraft_eps::import(ccitt_images_eps().as_bytes()).unwrap();
@@ -3698,10 +3874,11 @@ fn the_ccitt_images_fixture_reads_both_images() {
                 })
                 .unwrap()
                 .to_rgba8();
-            found.push(px.pixels().map(shade).collect::<String>());
+            let rows = px.pixels().map(shade).collect::<String>();
+            found.push(if n.extras().colorize.is_some() { format!("colorized:{rows}") } else { rows });
         }
     });
-    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "..BBBB....BBBB..BBBBBBBB"]);
+    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "colorized:wwBBBBwwwwBBBBwwBBBBBBBB"]);
 }
 
 /// An EPS with CMYK images that the PostScript interpreter reads: a CMYK JPEG through `DCTDecode`
@@ -4697,9 +4874,10 @@ fn editing_text() -> String {
         "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceCMYK XN\n[ 4 0 0 4 10 30 ] 2 1 0 Xh\n[ 4 0 0 4 10 30 ] 0 0 2 1 2 1 8 4 1 0 0 0 4 4 0 0\n\
          %%BeginData: 18\rXI\nff000000000000ff80ff\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
-        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
+        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex: it
+        // ends with `F`, as Illustrator writes a mask it colorizes (`N` leaves one black).
         "0 0 0 1 (Black global) 0.4 0 Xk\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 10 30 ] 9 2 0 Xh\n\
-         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nN"
+         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nF"
             .into(),
     ]
     .join("\n");
@@ -6612,7 +6790,12 @@ fn the_styled_definitions_fuzz_data_opens_live() {
     let live = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && n.appearance.effects.len() == 1;
     for name in ["P", "Q"] {
         let tile = doc.pattern(name).map(|p| p.art.clone()).unwrap_or_else(|| panic!("{name}: {warnings:?}"));
-        assert!(tile.len() == 1 && live(&tile[0]), "{name}: {warnings:?} {tile:?}");
+        assert_eq!(tile.len(), 1, "{name}: {warnings:?} {tile:?}");
+        let vectorcraft_doc::NodeKind::Group { clip: true, children } = &tile[0].kind else { panic!("{name}: {warnings:?} {tile:?}") };
+        assert!(
+            matches!(children.as_slice(), [clip, n] if matches!(clip.kind, vectorcraft_doc::NodeKind::Path { clipping: true, .. }) && live(n)),
+            "{name}: {warnings:?} {tile:?}"
+        );
     }
     let lib = vectorcraft_brush::library(&doc);
     let brush = lib.iter().find(|b| b.name == "B").unwrap_or_else(|| panic!("{warnings:?}"));
@@ -7133,6 +7316,8 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_",
             "\n%AI5_BeginRaster\n",
             "\n%AI5_EndRaster\n",
+            "\n%_%AI5_BeginRaster\n",
+            "\n%_%AI5_EndRaster\n",
             "\n%%BeginData: 12\rXI\n",
             // Image operands past 2^25 pixels, of odd 1-bit rows, and past the hard limits: as
             // many pixels as a u32 side allows, more samples than the bytes allowed, sizes that
@@ -8713,6 +8898,18 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
 }
 
 #[test]
+fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    on_a_small_stack(|| {
+        // A session reads placed documents' files when they are drawn.
+        let _ = vectorcraft_engine::Session::new();
+        let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
+        let mut placed = 0;
+        doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1);
+    });
+}
+
+#[test]
 fn dxf_blocks_inserting_themselves_are_left_out() {
     on_a_small_stack(|| {
         let pair = |c: i32, v: &str| (c, v.to_string());
@@ -8891,6 +9088,9 @@ fn a_graph_design_of_deep_art_and_of_a_symbol_holding_itself_is_drawn() {
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
         let art = (0..MAX_DEPTH + 4).fold(instance, |inner, _| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]));
         doc.graph_designs.push(GraphDesign { name: "deep".into(), art: std::sync::Arc::new(art) });
+        // Nothing else in the file is nested past the cap, so the note is for the design.
+        let (_, warnings) = open_deep("design.vectorcraft", &vectorcraft_format::save_file(&doc)).expect("opens");
+        assert!(merged(&warnings), "{warnings:?}");
         art_by_name_survives("a graph design of deep art", doc);
     });
 }
@@ -9060,6 +9260,79 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
             assert!(!s.doc().unwrap().doc.too_deep(None), "{cmd} {p}");
         }
     });
+}
+
+/// The PDF writer draws art as deep as it may be on a 640 KB stack. The 1 MB of a Windows main
+/// thread then has room for larger frames there and for what called the writer.
+#[test]
+fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, PatternDef, Symbol};
+    fn square(doc: &mut Document, fill: Paint) -> Node {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
+    }
+    fn red() -> Paint {
+        Paint::solid(Color::rgb8(200, 0, 0))
+    }
+    // Only the deepest object is green.
+    fn green() -> Paint {
+        Paint::solid(Color::rgb8(0, 255, 0))
+    }
+    let instance =
+        |doc: &mut Document, of: String| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: of, xf: craft_geom::Affine::IDENTITY });
+    let pattern = |of: String| Paint::Pattern { pattern: of, xf: craft_geom::Affine::IDENTITY };
+    // Symbols in one another, each one's art `levels` groups of a kind around the next instance.
+    let nested = |levels: usize, group: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut doc = nested_document(1);
+        // Under the layer and the first instance.
+        let symbols = (MAX_DRAWN_DEPTH - 2) / (levels + 1);
+        for i in 0..symbols {
+            let inner = if i + 1 < symbols { instance(&mut doc, format!("s{}", i + 1)) } else { square(&mut doc, green()) };
+            let art = (0..levels).fold(inner, |inner, _| group(&mut doc, inner));
+            doc.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art: std::sync::Arc::new(art) });
+        }
+        let first = instance(&mut doc, "s0".into());
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, first).unwrap();
+        doc
+    };
+    let plain = |doc: &mut Document, inner: Node| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]);
+    let clipped = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(square(doc, red())), std::sync::Arc::new(inner)];
+        Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })
+    };
+    let knockout = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(inner), std::sync::Arc::new(square(doc, red()))];
+        let mut group = Node::group(doc.alloc_id(), children);
+        group.knockout = Knockout::On;
+        group
+    };
+    // Patterns painted with one another.
+    let mut patterns = nested_document(1);
+    for i in 0..MAX_DRAWN_DEPTH - 2 {
+        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let tile = square(&mut patterns, fill);
+        patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
+    }
+    let painted = square(&mut patterns, pattern("p0".into()));
+    let layer = patterns.layers[0].id;
+    patterns.insert(Some(layer), usize::MAX, painted).unwrap();
+    for (what, doc) in [
+        ("instances", nested(0, &plain)),
+        // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
+        ("groups", nested(20, &plain)),
+        ("clipping groups", nested(20, &clipped)),
+        ("knockout groups", nested(20, &knockout)),
+        ("patterns", patterns),
+    ] {
+        assert!(!doc.clone().limit_depth(), "{what}: within the caps");
+        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+    }
 }
 
 #[test]

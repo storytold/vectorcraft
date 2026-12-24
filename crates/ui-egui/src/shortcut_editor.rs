@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use craft::host::{Host, PickRequest, Picked};
 use craft::i18n::WordSet as _;
 use craft::keymap::{
-    AssignError, Binding, CommandDef, CommandKind, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, PressKind, Profiles, Trigger,
+    AssignError, Binding, CommandDef, CommandKind, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, Profiles, Trigger,
 };
 use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog, summary};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::runtime::commands;
 use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
@@ -188,6 +189,7 @@ fn build_snapshot(revision: u64, lang: &'static str) -> Arc<Snapshot> {
     let mut entries: Vec<Entry> = head
         .iter()
         .cloned()
+        .chain(vectorcraft_tools::catalog::plugin_tools().into_iter().map(tool_entry))
         .chain(effects.iter().map(|e| Entry {
             key: format!("effect:{}", e.effect),
             label: e.label.clone(),
@@ -256,21 +258,17 @@ pub fn entries() -> Arc<[Entry]> {
     snapshot().entries.clone()
 }
 
-/// The entries no plug-in changes: (tools, commands and panels; UI commands). The Effect menu's
-/// items, Object › Plug-ins' filters and the plug-in commands go between them.
+/// The entry of tool `t`.
+fn tool_entry(t: &vectorcraft_tools::ToolInfo) -> Entry {
+    Entry { key: format!("tool:{}", t.id), label: t.label.to_string(), group: "Tools".into(), is_tool: true, shows_key: false, english: None }
+}
+
+/// The entries no plug-in changes: (tools, commands and panels; UI commands). The plug-ins' tools,
+/// the Effect menu's items, Object › Plug-ins' filters and the plug-in commands go between them.
 fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
     static E: OnceLock<(Vec<Entry>, Vec<Entry>)> = OnceLock::new();
     E.get_or_init(|| {
-        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools()
-            .map(|t| Entry {
-                key: format!("tool:{}", t.id),
-                label: t.label.to_string(),
-                group: "Tools".into(),
-                is_tool: true,
-                shows_key: false,
-                english: None,
-            })
-            .collect();
+        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools().map(tool_entry).collect();
         let mut seen = HashSet::new();
         // The commands listed only because an item of the menu bar runs them as a key press would
         // (Set Corners…).
@@ -737,24 +735,34 @@ fn runs_without_params(params: &str) -> bool {
     params.starts_with('{') && !names_a_required_field(params)
 }
 
-/// Does the editor list `e` under `overrides`? An entry that [`needs_a_value`] is listed only while
-/// the user has given it a shortcut (a hold alone is none).
-fn listed(overrides: &Overrides, e: &Entry) -> bool {
-    !needs_a_value(&e.key)
-        || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
+/// Do `shortcuts.list` and [`export_sections`] list `e` under `keymap`? An entry that
+/// [`needs_a_value`] is listed only while the user has given it a shortcut that the keymap uses, in
+/// any context (a hold alone is none). The dialog's table lists it without one too.
+fn listed(keymap: &Keymap, e: &Entry) -> bool {
+    !needs_a_value(&e.key) || keymap.bindings(&command_of(&e.key)).iter().any(|b| !b.trigger.is_hold())
 }
 
-/// Commands whose params are all optional that do nothing, or fail, when a key press runs them
-/// with none, and that no item of the menu bar runs: Transparency and Opacity Mask Options need
-/// a value to set, Align and Distribute a direction, Delete Swatch and Move Swatch a swatch name,
-/// and the library, data set, text style and SVG filter loaders a file, which their menu items ask
-/// for. The commands after them have no menu path: the setters of panels and dialogs (Fill, Stroke
-/// Options, Character, Set Bounds), the exports and saves that give the file back without a `path`
-/// (Save Document gives the file back when the document has no file yet; File › Save takes a key
-/// instead), the undo group's begin and end, and the commands that need a point, a value or a name
-/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick Pen). New
-/// Symbol is left out because the Symbols panel runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 77] = [
+/// Commands with only optional params that do nothing, fail, or have only an unwanted effect when
+/// a key press runs them with none, and that no item of the menu bar runs: Transparency and
+/// Opacity Mask Options need a value to set, Align and Distribute a direction, Delete Swatch and
+/// Move Swatch a swatch name, and the library, data set, text style and SVG filter loaders a file,
+/// which their menu items ask for. The four library saves (Save Swatch Library…, Save Graphic Style Library…, Save Brush
+/// Library… and Save Symbol Library…) write nothing without a `path` or `user`, and their panels'
+/// menu items open the save dialog through a UI command instead; Export for Screens run with no
+/// params writes no file and replaces the document's remembered export settings with empty ones.
+/// File › Export › Export for Screens… opens its dialog. The commands after them have no menu
+/// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Set New
+/// Art Appearance), the exports and saves that give the file back without a `path` (Save Document
+/// gives the file back when the document has no file yet; File › Save takes a key instead; Save
+/// Color Table does the same, as does Save Metadata Template without a `path` or `name`, and Export
+/// Cut File, whose File › Cut… dialog asks where to save), the
+/// undo group's begin and end, and the commands that need a point, a value or a name
+/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick
+/// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, Apply
+/// Repeater Geometry, which fails without a `name` or `data`, and Select Slices and Highlight
+/// Variable, which clear the choice without one). New Symbol is left out because the Symbols panel
+/// runs it through the Symbol Options dialog.
+const NEEDS_A_PARAM: [&str; 90] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -775,9 +783,15 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "paraStyle.load",
     "textStyle.loadAll",
     "svgFilter.import",
+    "swatch.library.save",
+    "graphicStyle.saveLibrary",
+    "brush.saveLibrary",
+    "symbol.saveLibrary",
+    "document.exportForScreens",
     "addon.pathtools.setAnchor",
     "addon.shapes.configure",
     "appearance.addEffect",
+    "appearance.setNewArt",
     "artboard.align",
     "artboard.distribute",
     "assets.export",
@@ -787,17 +801,20 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "brush.freehand",
     "brush.move",
     "css.export",
+    "cut.export",
     "dimension.create",
     "document.export",
     "document.exportDxf",
     "document.exportEps",
     "document.exportForWeb",
+    "document.exportForWeb.saveColorTable",
     "document.exportPdf",
     "document.save",
     "document.setup",
     "edit.undoGroup.begin",
     "edit.undoGroup.end",
     "eyedropper.setOptions",
+    "file.info.saveTemplate",
     "file.package",
     "library.createGroup",
     "links.placementOptions",
@@ -808,6 +825,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "object.intertwine.arrange",
     "object.objectsOnPath.options",
     "object.puppetWarp.pins",
+    "object.repeater.geometry.apply",
     "object.setBounds",
     "object.setLiveShape",
     "object.setOverprint",
@@ -820,6 +838,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "path.quickPen",
     "perspective.grid.define",
     "perspective.grid.set",
+    "perspective.plane.infer",
     "perspective.plane.move",
     "print.setup",
     "select.color",
@@ -827,11 +846,13 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "stroke.setAdvanced",
     "symbol.new",
     "symbol.options",
+    "text.newTypeStyle",
     "text.setFormat",
     "text.setRangeStyle",
     "text.setStyle",
     "threeD.mapArt",
     "type.ruby",
+    "variable.highlight",
 ];
 
 /// UI commands with no default key, no menu bar item and a params doc whose fields are all optional
@@ -856,6 +877,73 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
     "ui.missingFontsDialog",
     "ui.findFontsInFolder",
 ];
+
+/// The command that asks for the values that command `id` needs and a key press does not give,
+/// as the item in the menu bar, a panel's menu or a tool's options for the same job does.
+/// Returns `None` for a command without one. The four Save … Library commands open their
+/// dialogs; the four Other Library… commands, Import Data Sets…, Load Variable Library…, the text
+/// style loaders and Import SVG Filter… ask for a file; Unembed asks where to write the selected
+/// embedded images; Export for Screens, Save for Web, Export PDF
+/// (the Save PDF dialog), Document Setup, Package, Print Setup (Print), Placement Options, Gap
+/// Options, Define Perspective Grid, Move Plane (Perspective Plane Options), Layer Options…, Spot
+/// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
+/// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
+/// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
+/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options.
+pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
+    let (command, params) = match id {
+        "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
+        "graphicStyle.saveLibrary" => ("ui.saveGraphicStyleLibrary", Value::Null),
+        "brush.saveLibrary" => ("ui.saveBrushLibrary", Value::Null),
+        "symbol.saveLibrary" => ("ui.saveSymbolLibrary", Value::Null),
+        "swatch.library.load" => ("window.swatchLibrary.other", Value::Null),
+        "graphicStyle.loadLibrary" => ("window.graphicStyleLibrary.other", Value::Null),
+        "symbol.loadLibrary" => ("window.symbolLibrary.other", Value::Null),
+        "brush.loadLibrary" => ("window.brushLibrary.other", Value::Null),
+        "dataset.import" => ("ui.variables.importDataSets", Value::Null),
+        "variable.loadLibrary" => ("ui.variables.loadLibrary", Value::Null),
+        "charStyle.load" => ("ui.loadCharStyles", Value::Null),
+        "paraStyle.load" => ("ui.loadParaStyles", Value::Null),
+        "textStyle.loadAll" => ("ui.loadAllStyles", Value::Null),
+        "svgFilter.import" => ("ui.importSvgFilter", Value::Null),
+        "document.exportForScreens" => ("file.exportForScreens", Value::Null),
+        "document.exportForWeb" => ("file.saveForWeb", Value::Null),
+        "document.exportPdf" => ("file.export.pdf", Value::Null),
+        "document.setup" => ("file.documentSetup", Value::Null),
+        "file.package" => ("ui.packageDialog", Value::Null),
+        "print.setup" => ("file.print", Value::Null),
+        "links.placementOptions" => ("ui.placementOptionsDialog", Value::Null),
+        "links.unembed" => ("ui.links.unembed", Value::Null),
+        "livePaint.gapOptions" => ("ui.livePaintGapOptions", Value::Null),
+        "perspective.grid.define" => ("ui.perspectiveGridDialog", Value::Null),
+        "perspective.plane.move" => ("ui.perspectivePlane", Value::Null),
+        "layer.setProps" => ("ui.layerOptions", Value::Null),
+        "swatch.spotOptions" => ("ui.spotColors", Value::Null),
+        "edit.colors.adjustBalance" => ("ui.colorBalanceDialog", Value::Null),
+        "cut.export" => ("ui.cutDialog", Value::Null),
+        "symbol.options" => ("ui.symbolOptions", json!({"edit": true})),
+        "document.export" => ("file.exportAs", Value::Null),
+        "document.exportDxf" => ("file.exportAs", json!({"format": "dxf"})),
+        "document.exportEps" => ("file.exportAs", json!({"format": "eps"})),
+        "css.export" => ("css.exportFile", Value::Null),
+        "document.save" => ("file.save", Value::Null),
+        "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
+        _ => return None,
+    };
+    Some(craft::keymap::CommandRef::with_params(command, params))
+}
+
+/// What a key press that gives no params runs for command `id`: its [`stand_in`], or, for another
+/// command of [`NEEDS_A_PARAM`], the reason the press runs nothing. `None` for any other command,
+/// and for one that a Command Palette pick runs with no params ([`crate::palette::PICK_RUNS`]),
+/// which the press runs as it is.
+pub(crate) fn key_press_target(id: &str) -> Option<Result<craft::keymap::CommandRef, String>> {
+    if let Some(command) = stand_in(id) {
+        return Some(Ok(command));
+    }
+    (NEEDS_A_PARAM.contains(&id) && !crate::palette::PICK_RUNS.contains(&id))
+        .then(|| Err(format!("command `{id}` needs values, which a shortcut does not give")))
+}
 
 /// The (label, params) of each menu bar item, by command id.
 fn menu_bar_items() -> &'static HashMap<String, Vec<(String, Value)>> {
@@ -1156,20 +1244,23 @@ fn shown_bindings(keymap: &Keymap, key: &str) -> String {
     let p = keymap.platform();
     let bindings = keymap.bindings(&command_of(key));
     let singles = bindings.iter().filter(|b| !b.trigger.is_hold()).map(|b| b.trigger.display(p));
-    let holds = bindings.iter().filter(|b| b.trigger.is_hold() && keymap.holds()).map(|b| format!("{} {}", tl!("Hold"), b.trigger.chord.display(p)));
+    let holds = bindings
+        .iter()
+        .filter(|b| b.trigger.is_hold() && keymap.holds())
+        .filter_map(|b| b.trigger.chord().map(|chord| format!("{} {}", tl!("Hold"), chord.display(p))));
     singles.chain(holds).collect::<Vec<_>>().join(" · ")
 }
 
 /// Export Text's rows in sections, for the shortcut sheet and the CSV file: Tools, then one section
 /// per top-level menu in the order the dialog first lists a command of it, with the names and
-/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. Every row
-/// the dialog lists is there, with an empty shortcut when it has none.
+/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. A row
+/// without a shortcut is there with an empty one, unless its command needs a value.
 pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
     use crate::shortcut_sheet::{Row, Section};
     let snapshot = snapshot();
     let mut tools = Section { title: tl!("Tools").to_string(), rows: vec![] };
     let mut menus: Vec<Section> = vec![];
-    for e in snapshot.entries.iter().filter(|e| listed(keymap.overrides(), e)) {
+    for e in snapshot.entries.iter().filter(|e| listed(keymap, e)) {
         let shortcut = shown_bindings(keymap, &e.key);
         if e.is_tool {
             tools.rows.push(Row { name: shown_name(e), shortcut });
@@ -1189,12 +1280,26 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
     std::iter::once(tools).chain(menus).collect()
 }
 
+/// `keymap` without the hold shortcuts of the entries [`listed`] leaves out, which an imported set
+/// can hold: the text file then has the rows [`export_sections`] gives the sheet and the CSV file.
+fn without_unlisted(keymap: &Keymap) -> Cow<'_, Keymap> {
+    let mut kept = Cow::Borrowed(keymap);
+    for e in snapshot().entries.iter().filter(|e| !listed(keymap, e)) {
+        let command = command_of(&e.key);
+        if !keymap.bindings(&command).is_empty() {
+            kept.to_mut().clear(&command);
+        }
+    }
+    kept
+}
+
 /// The file `format` writes for the set `name` of `keymap`: the sheet on `page`, the text in the
 /// words of `ui`.
 fn export_text_file(format: TextFormat, keymap: &Keymap, name: &str, page: PageSize, host: &Arc<Host>) -> Result<Vec<u8>, String> {
-    let title = format!("{} · {name}", tl!("Keyboard Shortcuts"));
+    let set = if PRESETS.contains(&name) { crate::i18n::t(name) } else { name };
+    let title = format!("{} · {set}", tl!("Keyboard Shortcuts"));
     match format {
-        TextFormat::Text => Ok(summary::text_for(keymap, host, &title).into_bytes()),
+        TextFormat::Text => Ok(summary::text_for(&without_unlisted(keymap), host, &title).into_bytes()),
         TextFormat::Sheet => crate::shortcut_sheet::sheet_pdf(&title, &export_sections(keymap), page),
         TextFormat::Csv => Ok(crate::shortcut_sheet::csv(&export_sections(keymap), ["Group", "Command", "Shortcut"]).into_bytes()),
     }
@@ -1266,7 +1371,10 @@ fn is_app_tool(def: &CommandDef) -> bool {
 /// or the tool's own default (the Quick Pen's Alt+P).
 fn accept(def: &CommandDef, binding: &Binding) -> Result<(), String> {
     let t = binding.trigger;
-    let one_key = matches!(t.press, PressKind::Single) && !(t.chord.mods.cmd || t.chord.mods.ctrl || t.chord.mods.alt);
+    if t.is_click() {
+        return Err(tl!("a shortcut can't be a mouse button").to_string());
+    }
+    let one_key = t.single_chord().is_some_and(|chord| !(chord.mods.cmd || chord.mods.ctrl || chord.mods.alt));
     let own_default = def.defaults.iter().any(|d| d.trigger == t);
     if is_tool(def) && !t.is_hold() && !one_key && !own_default {
         Err(tl!("tool shortcuts must be a single key (optionally with Shift)").to_string())
@@ -1286,7 +1394,10 @@ fn options() -> Options {
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
             Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
         ];
+        // Keep room for the set actions and the three editable binding rows when the dialog first opens.
+        o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
+        o.builtin_set_labels = PRESETS.iter().map(|name| ((*name).to_owned(), crate::i18n::t(name).to_owned())).collect();
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
         o.export_formats = TextFormat::ALL.map(TextFormat::format).to_vec();
@@ -1384,7 +1495,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             });
         }
         Some(Outcome::Export { name, json, .. }) => {
-            let written = crate::io::save::write_named(app, None, &format!("{name}.json"), json.into_bytes(), |_, path| Ok(json!({ "path": path })));
+            let filename = crate::io::dated_settings_filename(&name, "json");
+            let written = crate::io::save::write_named(app, None, &filename, json.into_bytes(), |_, path| Ok(json!({ "path": path })));
             report(app, written);
         }
         Some(Outcome::ExportAs { format, name, keymap, .. }) => {
@@ -1476,6 +1588,7 @@ fn import_into_dialog(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Res
     }
     let v = shortcut_json(bytes)?;
     let text = keymap_json(&v)?;
+    refuse_clicks(&text)?;
     if let Some(open) = app.shortcuts_dialog.as_mut() {
         open.pending_import = Some(text);
     }
@@ -1526,20 +1639,24 @@ fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes: a command competes only at
-/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params. A panel,
-/// context or dialog command (Keyboard Shortcuts' Rename) does not.
+/// Whether the command of the stored key `key` competes with the app's commands `defs` for a shortcut: only at
+/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params or a
+/// plug-in's command, installed or not. A panel, context or dialog command (Keyboard Shortcuts' Rename) does not.
+fn competes(key: &str, defs: &[CommandDef]) -> bool {
+    let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
+    if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
+        return false;
+    }
+    command.key() != command.id
+        || vectorcraft_engine::cmd::plugin::is_command_id(&command.id)
+        || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
+}
+
+/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes ([`competes`]).
 fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
     let p = crate::keymap::platform();
     let defs = crate::keymap::catalog_defs(p, snapshot);
-    let is_app = |key: &str| {
-        let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
-        if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
-            return false;
-        }
-        command.key() != command.id || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
-    };
-    stored::pin_zoom_primary(overrides, p, &is_app)
+    stored::pin_zoom_primary(overrides, p, &|key| competes(key, &defs))
 }
 
 /// Hands the set in use to the key stage, each Effect menu item's shortcut under the command its
@@ -1548,6 +1665,7 @@ fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
 pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
     let mut overrides = active.clone();
+    drop_clicks(&mut overrides, crate::keymap::platform());
     let snapshot = snapshot();
     let pin = pin_zoom(&mut overrides, &snapshot);
     if pin == stored::ZoomPin::Full {
@@ -1555,6 +1673,94 @@ pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     }
     app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(&overrides, &snapshot.effects));
     pin
+}
+
+/// Whether the binding text `text` is on a mouse button.
+fn is_click_text(text: &str) -> bool {
+    Binding::parse(text).is_ok_and(|b| b.trigger.is_click())
+}
+
+/// Removes the mouse-button bindings from a set's entries, which no VectorCraft shortcut runs
+/// from. An entry left with no binding gets its defaults on platform `p` back, without the ones
+/// the set gives to another command ([`restore_defaults`]). Returns whether anything was removed.
+pub(crate) fn drop_clicks(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
+    let changed: Vec<(String, Vec<String>)> = overrides
+        .iter()
+        .filter(|(_, texts)| texts.iter().any(|t| is_click_text(t)))
+        .map(|(key, texts)| (key.to_string(), texts.iter().filter(|t| !is_click_text(t)).cloned().collect()))
+        .collect();
+    let any = !changed.is_empty();
+    let mut emptied = vec![];
+    for (key, texts) in changed {
+        if texts.is_empty() {
+            overrides.remove(&key);
+            emptied.push(key);
+        } else {
+            overrides.insert(key, texts);
+        }
+    }
+    if !emptied.is_empty() {
+        restore_defaults(overrides, &emptied, p);
+    }
+    any
+}
+
+/// Keeps the commands of the removed entries `emptied` from taking back a default shortcut that
+/// `overrides` gives to another command: such a command gets an entry with its other defaults. A
+/// key an entry shares by default, as Superscript does with Zoom In, does not count as given. A key
+/// of a plug-in that is not installed does: the settings load while the plug-ins still do.
+fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::keymap::Platform) {
+    let defs = crate::keymap::catalog_defs(p, &snapshot());
+    let defaults: HashMap<String, &[Binding]> = defs.iter().map(|d| (d.command.key(), d.defaults.as_slice())).collect();
+    let command_key = |key: &str| craft::keymap::CommandRef::parse_key(key).map(|c| c.key());
+    let mut present: HashSet<String> = HashSet::new();
+    let mut given: HashSet<Trigger> = HashSet::new();
+    for (key, texts) in overrides.iter() {
+        let Some(command) = command_key(key) else { continue };
+        // The keymap reads one entry per command: the plain key's, else the first other spelling of it.
+        let first = present.insert(command.clone());
+        let read = key == command || (first && overrides.get(&command).is_none());
+        if read && competes(key, &defs) {
+            let own = defaults.get(&command).copied().unwrap_or_default();
+            let app_wide = texts.iter().filter_map(|t| Binding::parse(t).ok()).filter(|b| b.scope.as_ref().is_none_or(|s| s.is_app()));
+            let triggers = app_wide.map(|b| b.trigger.effective(p));
+            given.extend(triggers.filter(|t| own.iter().all(|d| d.trigger.effective(p) != *t)));
+        }
+    }
+    for key in emptied {
+        // Another spelling of the same command in the set says what its shortcuts are.
+        let Some(command) = command_key(key).filter(|c| !present.contains(c)) else { continue };
+        let all = defaults.get(&command).copied().unwrap_or_default();
+        let free: Vec<String> = all.iter().filter(|b| !given.contains(&b.trigger.effective(p))).map(Binding::to_string).collect();
+        if free.len() < all.len() {
+            overrides.insert(key.clone(), free);
+        }
+    }
+}
+
+/// [`drop_clicks`] for every user set in `sets`, as the settings load, so the set in use, the
+/// Keyboard Shortcuts dialog and `shortcuts.export` read the same bindings. The set in use stays
+/// in use.
+pub(crate) fn drop_saved_clicks(sets: &mut Profiles) {
+    // Built-in names first, so each name below is one `save_as` stores.
+    sets.reconcile(&BUILTINS);
+    let cleaned: Vec<(String, Overrides)> = sets
+        .sets()
+        .iter()
+        .filter_map(|(name, overrides)| {
+            let mut overrides = overrides.clone();
+            drop_clicks(&mut overrides, crate::keymap::platform()).then(|| (name.clone(), overrides))
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    let active = sets.active_name(&BUILTINS).to_string();
+    for (name, overrides) in cleaned {
+        // `save_as` replaces the stored set of that name and makes it the set in use.
+        let _ = sets.save_as(&name, overrides, &BUILTINS);
+    }
+    let _ = sets.select(&active, &BUILTINS);
 }
 
 /// A chord in VectorCraft's spelling.
@@ -1583,7 +1789,7 @@ fn row_bindings(keymap: &Keymap, key: &str) -> (Option<String>, Option<String>) 
         None => keymap.overrides().get(&stored_key(key)).unwrap_or_default().iter().filter_map(|text| Binding::parse(text).ok()).collect(),
     };
     let shortcut = bindings.iter().find(|b| !b.trigger.is_hold()).map(|b| b.trigger.to_string());
-    let hold = bindings.iter().find(|b| b.trigger.is_hold()).map(|b| b.trigger.chord.to_string());
+    let hold = bindings.iter().find(|b| b.trigger.is_hold()).and_then(|b| b.trigger.chord()).map(|chord| chord.to_string());
     (shortcut, hold)
 }
 
@@ -1665,9 +1871,9 @@ fn set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     // The type editor's own commands (Commit on Cmd+Enter) give up a chord the user binds, as production's editor let
     // any bound command run instead. The Type tool's app commands there take their app command's chords.
-    for b in keymap.bindings(&command).into_iter().filter(|b| b.trigger.press == PressKind::Single) {
+    for (b, chord) in keymap.bindings(&command).into_iter().filter_map(|b| b.trigger.single_chord().map(|chord| (b, chord))) {
         let own = |h: &craft::keymap::CommandRef| TypeEditorCommand::from_ref(h).is_some_and(|c| c.app_command().is_none());
-        for editor in keymap.holders(&b.trigger.chord).into_iter().filter(own) {
+        for editor in keymap.holders(&chord).into_iter().filter(own) {
             let k = entry_key(&editor);
             if keymap.remove(&editor, &b) && !removed.contains(&k) {
                 removed.push(k);
@@ -1713,15 +1919,19 @@ fn give_back_function_keys(keymap: &mut Keymap) {
 fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let q = text_param(p, "query")?.unwrap_or_default().to_lowercase();
     let keymap = editing_keymap(app)?;
+    // The keymap reads another spelling of a command's key (`cut.export {}`) as the command too.
+    let given: HashSet<String> =
+        keymap.overrides().iter().filter_map(|(key, _)| craft::keymap::CommandRef::parse_key(key)).map(|command| command.key()).collect();
     let snapshot = snapshot();
     let rows = snapshot
         .entries
         .iter()
-        .filter(|e| listed(keymap.overrides(), e))
+        .filter(|e| listed(&keymap, e))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {
             let (shortcut, hold) = row_bindings(&keymap, &e.key);
-            let overridden = keymap.overrides().get(&stored_key(&e.key)).is_some();
+            let key = stored_key(&e.key);
+            let overridden = keymap.overrides().get(&key).is_some() || given.contains(&key);
             json!({"id": e.key, "label": e.label, "group": e.group, "shortcut": shortcut, "hold": hold, "default": default_of(&e.key), "overridden": overridden})
         })
         .collect();
@@ -1777,7 +1987,8 @@ fn export(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let sets = &app.ui.shortcut_sets;
     let json = sets.export(sets.active_name(&BUILTINS), &BUILTINS).map_err(|e| e.to_string())?;
     let filters = file_asks::filters(&[("Shortcut sets", &["json"])]);
-    crate::io::save::write_named_as(app, path, "VectorCraft Shortcuts.json", filters, json.into_bytes(), |_, path| Ok(json!({ "path": path })))
+    let filename = crate::io::dated_settings_filename("VectorCraft Shortcuts", "json");
+    crate::io::save::write_named_as(app, path, &filename, filters, json.into_bytes(), |_, path| Ok(json!({ "path": path })))
 }
 
 /// `shortcuts.exportText {path?, format?, pageSize?}`: the set in use as text, a shortcut sheet or
@@ -1898,9 +2109,23 @@ fn import_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<Va
     import_set(app, &v)
 }
 
+/// An error naming the first entry of the craft-keymap set `text` with a binding on a mouse
+/// button, which no VectorCraft shortcut runs from. A set that does not read is left to its import.
+fn refuse_clicks(text: &str) -> Result<(), String> {
+    let Ok(doc) = serde_json::from_str::<Value>(text) else { return Ok(()) };
+    let Some(overrides) = doc.get("overrides").and_then(|v| Overrides::deserialize(v).ok()) else { return Ok(()) };
+    let clicked = |texts: &[String]| texts.iter().any(|t| Binding::parse(t).is_ok_and(|b| b.trigger.is_click()));
+    match overrides.iter().find(|(_, texts)| clicked(texts)) {
+        Some((key, _)) => Err(format!("{}: `{key}`", tl!("a shortcut can't be a mouse button"))),
+        None => Ok(()),
+    }
+}
+
 /// [`import`] of the set `v`.
 fn import_set(app: &mut VectorcraftApp, v: &Value) -> Result<Value, String> {
-    let name = app.ui.shortcut_sets.import(&keymap_json(v)?, &BUILTINS).map_err(|e| e.to_string())?;
+    let text = keymap_json(v)?;
+    refuse_clicks(&text)?;
+    let name = app.ui.shortcut_sets.import(&text, &BUILTINS).map_err(|e| e.to_string())?;
     let pin = use_active_set(app);
     let mut out = json!({"set": name, "overrides": app.shortcut_overrides.len()});
     if pin == stored::ZoomPin::Full {
@@ -2138,6 +2363,140 @@ mod tests {
         }
     }
 
+    /// A mouse button is no shortcut: the dialog refuses one for any entry, and `shortcuts.import`
+    /// and the dialog's Import… refuse a set that binds one and keep the set in use.
+    #[test]
+    fn mouse_button_bindings_are_refused() {
+        let p = crate::keymap::platform();
+        let defs = crate::keymap::catalog_defs(p, &snapshot());
+        let undo = defs.iter().find(|d| d.command == command_of("edit.undo")).cloned().unwrap_or_else(|| panic!("no row edit.undo"));
+        assert!(accept(&undo, &Binding::parse("Shift+MMB").unwrap()).is_err());
+        let (mut app, _ctx) = app();
+        let sets = app.ui.shortcut_sets.clone();
+        let file = json!({"format": JSON_FORMAT, "version": 1, "name": "Mouse", "overrides": {"edit.undo": "Shift+MMB"}});
+        let error = app.run("shortcuts.import", json!({ "data": file })).unwrap_err();
+        assert!(error.contains("edit.undo"), "{error}");
+        assert_eq!(app.ui.shortcut_sets, sets);
+        app.run("edit.keyboardShortcuts", json!({})).unwrap();
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(import_into_dialog(&mut app, "Mouse.json", &bytes).is_err(), "the dialog's Import… refuses it too");
+        assert_eq!(app.shortcuts_dialog.as_ref().map(|open| open.pending_import.is_none()), Some(true));
+    }
+
+    /// A saved set that already binds a mouse button loses that binding when it is used: an entry
+    /// with only mouse buttons goes, so its command keeps its defaults, and other texts stay.
+    #[test]
+    fn a_saved_set_s_mouse_button_bindings_are_dropped_when_it_is_used() {
+        let (mut app, _ctx) = app();
+        let mut overrides = Overrides::new();
+        assert!(overrides.insert(stored_key("edit.undo"), vec!["Shift+MMB".to_string()]));
+        assert!(overrides.insert(stored_key("edit.redo"), vec!["Shift+MMB".to_string(), "F5".to_string()]));
+        let name = app.ui.shortcut_sets.save_as("Mouse", overrides, &BUILTINS).unwrap();
+        app.ui.shortcut_sets.select(&name, &BUILTINS).unwrap();
+        use_active_set(&mut app);
+        assert_eq!(app.shortcut_overrides.get(&stored_key("edit.undo")), None);
+        assert_eq!(app.shortcut_overrides.get(&stored_key("edit.redo")), Some(&["F5".to_string()][..]));
+    }
+
+    /// Loading the settings removes a saved set's mouse-button bindings from the set itself, so the
+    /// Keyboard Shortcuts dialog and `shortcuts.export` do not read them either; the set in use stays.
+    #[test]
+    fn loading_the_settings_drops_mouse_button_bindings_from_saved_sets() {
+        let mut ui = crate::state::UiState::default();
+        let mut mouse = Overrides::new();
+        assert!(mouse.insert(stored_key("edit.undo"), vec!["Shift+MMB".to_string()]));
+        assert!(mouse.insert(stored_key("edit.redo"), vec!["Shift+MMB".to_string(), "F5".to_string()]));
+        ui.shortcut_sets.save_as("Mouse", mouse, &BUILTINS).unwrap();
+        let mut other = Overrides::new();
+        assert!(other.insert(stored_key("edit.redo"), vec!["F6".to_string()]));
+        ui.shortcut_sets.save_as("Other", other.clone(), &BUILTINS).unwrap();
+        let ui = ui.sanitized();
+        let sets = &ui.shortcut_sets;
+        assert_eq!(sets.active_name(&BUILTINS), "Other");
+        let saved = sets.get("Mouse", &BUILTINS).unwrap_or_else(|| panic!("no set Mouse"));
+        assert_eq!(saved.get(&stored_key("edit.undo")), None);
+        assert_eq!(saved.get(&stored_key("edit.redo")), Some(&["F5".to_string()][..]));
+        assert_eq!(sets.get("Other", &BUILTINS), Some(&other));
+    }
+
+    /// A command that loses its mouse button as the settings load does not take back a default key
+    /// the saved set gives to another command, so that command keeps its shortcut. Its other
+    /// defaults return.
+    #[test]
+    fn a_dropped_mouse_button_takes_no_key_the_saved_set_gives_away() {
+        use craft::keymap::{Active, Lookup};
+        let p = crate::keymap::platform();
+        let default_chord = |key: &str| keymap_with(Overrides::new()).default_bindings(&command_of(key))[0].to_string();
+        let (undo, cut) = (default_chord("edit.undo"), default_chord("edit.cut"));
+        let mut ui = crate::state::UiState::default();
+        let mut mouse = Overrides::new();
+        for (key, text) in [
+            ("edit.undo", "Shift+MMB"),
+            ("view.fitAll", undo.as_str()),
+            ("edit.cut", "MMB"),
+            ("tool:pen", "F2"),
+            ("view.zoomIn", "Shift+Mouse4"),
+            ("type.superscript", "Cmd+Shift+="),
+            ("edit.redo", "Mouse5"),
+        ] {
+            assert!(mouse.insert(stored_key(key), vec![text.to_string()]), "{key}");
+        }
+        ui.shortcut_sets.save_as("Mouse", mouse, &BUILTINS).unwrap();
+        let ui = ui.sanitized();
+        let saved = ui.shortcut_sets.get("Mouse", &BUILTINS).unwrap_or_else(|| panic!("no set Mouse"));
+        assert_eq!(saved.get("edit.undo"), Some(&[][..]), "Undo's only default is Fit All's now");
+        assert_eq!(saved.get("edit.redo"), None, "nothing else has Redo's defaults");
+        assert_eq!(saved.get("view.zoomIn"), None, "Superscript shares its default with Zoom In");
+        let km = keymap_with(saved.clone());
+        let runs = |text: &str| match km.lookup(&parse_chord(text).unwrap(), false, &Active::NONE) {
+            Lookup::Run(command) => Some(command),
+            _ => None,
+        };
+        assert_eq!(runs(&undo), Some(command_of("view.fitAll")));
+        assert_eq!(runs("F2"), Some(command_of("tool:pen")));
+        assert_eq!(runs(&cut), Some(command_of("edit.cut")), "Cut's other default returns");
+        assert_eq!(saved.get("edit.cut").is_none(), p.is_mac(), "Cut has no F2 on macOS");
+    }
+
+    /// A removed entry stays removed when the set holds the same command under another spelling of
+    /// its key, and a key held in one panel only is free for the command that gets its defaults. A
+    /// key of a plug-in that has not loaded yet is not free.
+    #[test]
+    fn restored_defaults_follow_the_set_s_other_entries() {
+        let p = craft::keymap::Platform::Windows;
+        let mut spelled_twice = Overrides::new();
+        for (key, text) in [("edit.cut", "MMB"), ("edit.cut {}", "F8"), ("tool:pen", "F2")] {
+            assert!(spelled_twice.insert(key, vec![text.to_string()]));
+        }
+        assert!(drop_clicks(&mut spelled_twice, p));
+        assert_eq!(spelled_twice.get("edit.cut"), None);
+        assert_eq!(spelled_twice.get("edit.cut {}"), Some(&["F8".to_string()][..]));
+        for first in ["view.fitAll", "view.fitAll null"] {
+            let mut unread = Overrides::new();
+            for (key, text) in [("edit.cut", "MMB"), (first, "F8"), ("view.fitAll {}", "F2")] {
+                assert!(unread.insert(key, vec![text.to_string()]));
+            }
+            let read = keymap_with(unread.clone()).bindings(&command_of("view.fitAll"));
+            assert_eq!(read, [Binding::parse("F8").unwrap()], "{first}");
+            assert!(drop_clicks(&mut unread, p));
+            assert_eq!(unread.get("edit.cut"), None, "{first}: the keymap does not read the entry with F2");
+        }
+        let mut in_a_dialog = Overrides::new();
+        for (key, text) in [("edit.cut", "MMB"), ("shortcutSets.rename", "F2")] {
+            assert!(in_a_dialog.insert(key, vec![text.to_string()]));
+        }
+        assert!(drop_clicks(&mut in_a_dialog, p));
+        assert_eq!(in_a_dialog.get("edit.cut"), None);
+        for plugin_key in ["plugin:test.ui.not-loaded", "plugin.test.ui.not-loaded.convert"] {
+            let mut to_a_plugin = Overrides::new();
+            for (key, text) in [("edit.cut", "MMB"), (plugin_key, "F2")] {
+                assert!(to_a_plugin.insert(stored_key(key), vec![text.to_string()]));
+            }
+            assert!(drop_clicks(&mut to_a_plugin, p));
+            assert_eq!(to_a_plugin.get("edit.cut"), Some(&["Cmd+X".to_string()][..]), "{plugin_key}");
+        }
+    }
+
     /// A tool whose default has a modifier takes that default back after it was cleared; other
     /// modifier shortcuts for it, and its default for another tool, are still refused.
     #[test]
@@ -2210,7 +2569,7 @@ mod tests {
     fn export_sections_hold_every_listed_row_once_by_top_level_menu() {
         let (sections, listed_rows, tops) = with_steady_plugins(|| {
             let km = keymap_with(overrides(json!({"edit.preferences": "Ctrl+Alt+Shift+9"})));
-            let listed: Vec<Entry> = entries().iter().filter(|e| listed(km.overrides(), e)).cloned().collect();
+            let listed: Vec<Entry> = entries().iter().filter(|e| listed(&km, e)).cloned().collect();
             let mut tops: Vec<String> = vec![];
             for e in listed.iter().filter(|e| !e.is_tool) {
                 let top = e.group.split(" › ").next().filter(|t| !t.is_empty()).unwrap_or(MENU_COMMANDS).to_string();
@@ -2432,7 +2791,7 @@ mod tests {
             assert!(entry(id).is_none(), "{id}");
         }
         // The Symbols panel runs New Symbol through Symbol Options, so it waits for a key the user gives it.
-        assert!(entry("symbol.new").is_some_and(|e| !listed(&Overrides::new(), &e)));
+        assert!(entry("symbol.new").is_some_and(|e| !listed(&keymap_with(Overrides::new()), &e)));
         for (doc, bare) in [
             ("{}", true),
             ("{dx?, dy?} x", true),
@@ -2449,7 +2808,7 @@ mod tests {
             assert_eq!(runs_without_params(doc), bare, "{doc}");
         }
         // Panel menu commands whose params doc gives each optional field a type are listed too.
-        let none = Overrides::new();
+        let none = keymap_with(Overrides::new());
         for id in [
             "type.fractionalWidths",
             "type.systemLayout",
@@ -2494,10 +2853,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_dialog_opens_with_only_tools_and_menu_commands() {
-        use egui::accesskit::Role;
-
+    fn shortcut_dialog_frame(configure: impl FnOnce(&mut VectorcraftApp)) -> egui::FullOutput {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         let ctx = app.ui_ctx.clone().unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
@@ -2506,10 +2862,18 @@ mod tests {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
         open(&mut app);
+        configure(&mut app);
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        crate::testing::app_frame(&mut app, &ctx, raw())
+    }
+
+    #[test]
+    fn the_dialog_opens_with_only_tools_and_menu_commands() {
+        use egui::accesskit::Role;
+
+        let output = shortcut_dialog_frame(|_| {});
         let painted = crate::tests_labels::shapes_text(&output);
         assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
         assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
@@ -2521,6 +2885,60 @@ mod tests {
             .filter_map(|child| nodes.iter().find(|(id, n)| id == child && n.role() == Role::Tab).and_then(|(_, n)| n.label()))
             .collect();
         assert_eq!(labels, ["Tools", "Menu Commands"]);
+    }
+
+    #[test]
+    fn the_dialog_opens_at_a_compact_size() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|_| {}).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let bounds = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Keyboard Shortcuts"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Keyboard Shortcuts dialog bounds");
+        assert!((880.0..=920.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+        assert!((680.0..=720.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+        let import = nodes.iter().find(|(_, n)| n.label() == Some("Import…")).and_then(|(_, n)| n.bounds()).expect("Import button");
+        assert!(import.x1 > import.x0 && import.y1 > import.y0, "{import:?}");
+        assert!(import.x0 >= bounds.x0 && import.y0 >= bounds.y0 && import.x1 <= bounds.x1 && import.y1 <= bounds.y1, "{import:?} in {bounds:?}");
+    }
+
+    #[test]
+    fn the_compact_dialog_keeps_all_binding_controls_in_view() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|app| {
+            let mut overrides = Overrides::new();
+            let keys = ["Ctrl+Alt+Shift+PageUp", "Ctrl+Alt+Shift+PageDown", "Ctrl+Alt+Shift+End"].into_iter().map(str::to_owned).collect();
+            assert!(overrides.insert(stored_key("edit.duplicate"), keys));
+            app.ui.shortcut_sets.store(overrides, &BUILTINS, CUSTOM).unwrap();
+            use_active_set(app);
+            app.shortcuts_dialog.as_mut().unwrap().state.select(&command_of("edit.duplicate"));
+        })
+        .platform_output
+        .accesskit_update
+        .expect("dialog access tree")
+        .nodes;
+        let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).unwrap();
+        let controls: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let label = n.label()?;
+                (label.starts_with("Remove ") && label.ends_with(" from Duplicate")
+                    || label.starts_with("Replace ") && label.ends_with(" for Duplicate")
+                    || label.starts_with("New shortcut: ")
+                    || label == "Assign")
+                    .then(|| (label, n.bounds().unwrap()))
+            })
+            .collect();
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Replace ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Remove ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.len(), 8, "{controls:?}");
+        for (label, bounds) in controls {
+            assert!(bounds.x1 - bounds.x0 >= 16.0 && bounds.x0 >= dialog.x0 && bounds.x1 <= dialog.x1, "{label}: {bounds:?} in {dialog:?}");
+            assert!(bounds.y1 - bounds.y0 >= 16.0 && bounds.y0 >= dialog.y0 && bounds.y1 <= dialog.y1, "{label}: {bounds:?} in {dialog:?}");
+        }
     }
 
     /// The Tools tab lists the Tools panel's tools, each once, and none of the tools scoped to a workspace's dialog,
@@ -2650,7 +3068,7 @@ mod tests {
         // Every entry with a default shortcut is listed, and so are commands a key press runs: one
         // whose params are all optional, one the menu bar runs without params (Rotate… opens its
         // dialog) and one that opens a dialog for its values (New Variable).
-        let none = Overrides::new();
+        let none = keymap_with(Overrides::new());
         let all = entries();
         let dropped: Vec<&str> = all.iter().filter(|e| default_of(&e.key).is_some() && !listed(&none, e)).map(|e| e.key.as_str()).collect();
         assert!(dropped.is_empty(), "{dropped:?}");
@@ -2679,7 +3097,7 @@ mod tests {
     /// is dropped. A key saved for one before keeps it listed, where it can be cleared.
     #[test]
     fn commands_a_key_press_cannot_run_are_not_listed() {
-        let none = Overrides::new();
+        let none = keymap_with(Overrides::new());
         // Edit › Find Next's menu item gives an empty `find`, which it rejects.
         let others = ["swatch.unused", "graphicStyle.unused", "document.info", "view.proofSetup", "magicWand.set", "edit.findNext"];
         for id in NEEDS_A_PARAM.iter().chain(&others) {
@@ -2687,7 +3105,7 @@ mod tests {
             assert!(!listed(&none, &e), "{id}");
             assert_eq!(default_of(id), None, "{id}");
         }
-        let saved = overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"}));
+        let saved = keymap_with(overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"})));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
         let (mut app, _ctx) = app();
         // The search also returns runnable opacity presets with their own parameterized IDs.
@@ -2749,7 +3167,7 @@ mod tests {
         // These need a state the fixtures lack: text being edited, a pattern being edited, an
         // object linked to a graphic style, a plug-ins folder.
         let context = ["text.insertInline", "pattern.options", "graphicStyle.redefine", "plugin.reload"];
-        let none = Overrides::new();
+        let none = keymap_with(Overrides::new());
         let mut failures = vec![];
         for e in entries().iter().filter(|e| !e.is_tool && !e.key.starts_with("panel:") && listed(&none, e)) {
             if ["file.", "app.", "help."].iter().any(|p| e.key.starts_with(p)) || context.contains(&e.key.as_str()) {
@@ -2811,7 +3229,7 @@ mod tests {
     /// command is left out: Window › Learn is the Learn panel's entry, not `window.learn`.
     #[test]
     fn every_command_the_menu_bar_runs_can_be_given_a_shortcut() {
-        let none = Overrides::new();
+        let none = keymap_with(Overrides::new());
         let mut missing: Vec<&str> = menu_bar_items()
             .iter()
             .filter(|(id, items)| items.iter().any(|(_, p)| is_bare(p)) || menu_target(id).is_some())
@@ -3168,6 +3586,43 @@ mod tests {
         assert_eq!(row(&mut app, "paint.swap").unwrap()["hold"], spelled("X"));
     }
 
+    /// An imported set can give Export Cut File, which needs a value, a hold shortcut alone. The
+    /// text file leaves its row out, as the CSV file does, and keeps the holds of listed commands.
+    /// With a shortcut as well, the row is in both files.
+    #[test]
+    fn the_text_file_leaves_out_an_unlisted_command_with_only_a_hold() {
+        let (app, _ctx) = app();
+        let files = |shortcuts: Value| {
+            let set = json!({"overrides": shortcuts, "holds": {"cut.export": "X", "paint.swap": "Y"}});
+            let mut keymap = keymap_with(import_json(&set).unwrap().1);
+            keymap.set_holds(true);
+            assert_eq!(keymap.bindings(&command_of("cut.export")).last().map(|b| b.trigger.is_hold()), Some(true), "the set has the hold");
+            let file = |format| String::from_utf8(export_text_file(format, &keymap, "Studio", PageSize::A4, &app.host).unwrap()).unwrap();
+            [file(TextFormat::Text), file(TextFormat::Csv)]
+        };
+        let swap = shown_label(&entry("paint.swap").unwrap()).into_owned();
+        for text in files(json!({})) {
+            assert!(!text.contains("Export Cut File"), "a hold alone does not list it: {text}");
+            assert!(text.contains(&swap), "the listed command keeps its row: {text}");
+        }
+        for text in files(json!({"cut.export": "Cmd+Alt+Shift+F10"})) {
+            assert!(text.contains("Export Cut File"), "a shortcut lists it: {text}");
+        }
+        let lists = |key: &str, shortcut: &str| {
+            let mut set = Overrides::new();
+            assert!(set.insert(key, vec![shortcut.to_string()]));
+            listed(&keymap_with(set), &entry("cut.export").unwrap())
+        };
+        assert!(lists("cut.export", "Application: Cmd+Alt+Shift+F10"), "a shortcut saved with its context lists it");
+        assert!(!lists("cut.export", "No Such Panel: Cmd+Alt+Shift+F10"), "a shortcut the keymap drops does not");
+        assert!(lists("cut.export {}", "Cmd+Alt+Shift+F10"), "another spelling of the command in the set counts too");
+        let mut set = Overrides::new();
+        assert!(set.insert("cut.export {}", vec!["Cmd+Alt+Shift+F10".to_string()]));
+        let (mut app, _ctx) = self::app();
+        app.shortcut_overrides = set.into();
+        assert_eq!(row(&mut app, "cut.export").unwrap()["overridden"], true, "and is an override in shortcuts.list");
+    }
+
     /// Export Text…'s shortcut sheet and CSV file list a hold shortcut only while Hold Shortcuts is
     /// on, after the row's shortcuts.
     #[test]
@@ -3215,9 +3670,9 @@ mod tests {
     /// command search still leaves it out: a pick gives it no value.
     #[test]
     fn a_command_given_a_key_that_needs_a_value_is_no_pick() {
-        let saved = overrides(json!({"document.setUnits": "Cmd+Alt+Shift+F12"}));
+        let saved = keymap_with(overrides(json!({"document.setUnits": "Cmd+Alt+Shift+F12"})));
         let entry = entries().iter().find(|e| e.key == "document.setUnits").cloned().expect("the editor has a row for it");
-        assert!(!listed(&Overrides::default(), &entry) && listed(&saved, &entry));
+        assert!(!listed(&keymap_with(Overrides::new()), &entry) && listed(&saved, &entry));
         assert!(needs_a_value("document.setUnits"));
         assert!(crate::palette::items().iter().all(|(_, id)| id != "document.setUnits"));
     }
@@ -3226,7 +3681,7 @@ mod tests {
     fn percentage_scaling_is_listed_under_the_transform_panel() {
         let scale = entry(crate::panels::transform::SCALE_PERCENTAGE).expect("percentage scaling has a shortcut entry");
         assert_eq!(scale.group, "Window › Transform");
-        assert!(listed(&Overrides::default(), &scale));
+        assert!(listed(&keymap_with(Overrides::new()), &scale));
         assert_ne!(scale.group, entry("object.scale").unwrap().group, "panel scaling keeps its own reference point");
     }
 
@@ -3271,5 +3726,24 @@ mod tests {
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
         assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
+    }
+
+    #[test]
+    fn builtin_shortcut_set_labels_follow_the_interface_language() {
+        let (app, _) = app();
+        let keymap = current_keymap(&app).unwrap();
+        let previous = crate::i18n::current();
+        let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+        crate::i18n::set_current(japanese);
+        let labels = options().builtin_set_labels;
+        let text = |name| String::from_utf8(export_text_file(TextFormat::Text, &keymap, name, PageSize::A4, &app.host).unwrap()).unwrap();
+        let built_in = text(PRESETS[0]);
+        let custom = text("Studio Set");
+        crate::i18n::set_current(previous);
+        assert_eq!(labels.get(PRESETS[0]).map(String::as_str), Some("VectorCraft の初期設定"));
+        assert_eq!(labels.get(PRESETS[1]).map(String::as_str), Some("クラシックの初期設定"));
+        assert_eq!(labels.len(), PRESETS.len(), "only built-in names are translated");
+        assert!(built_in.lines().next().is_some_and(|title| title.contains("VectorCraft の初期設定")));
+        assert!(custom.lines().next().is_some_and(|title| title.contains("Studio Set")));
     }
 }

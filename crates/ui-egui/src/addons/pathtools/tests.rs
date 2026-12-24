@@ -74,9 +74,15 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
 }
 
 /// The Anchor Inspector's anchor fields with what each test types: the field's name, which of the fields with that name
-/// it is (In, then Out) and the text typed.
-const ANCHOR_TYPED: [(&str, usize, &str); 6] =
-    [("X", 0, "40"), ("Y", 0, "60"), ("Length", 0, "30"), ("Angle", 0, "45"), ("Length", 1, "25"), ("Angle", 1, "200")];
+/// it is (each contextual name is unique) and the text typed.
+const ANCHOR_TYPED: [(&str, usize, &str); 6] = [
+    ("X", 0, "40"),
+    ("Y", 0, "60"),
+    ("Length: Incoming handle", 0, "30"),
+    ("Angle: Incoming handle", 0, "45"),
+    ("Length: Outgoing handle", 0, "25"),
+    ("Angle: Outgoing handle", 0, "200"),
+];
 
 /// An app whose open path's middle anchor is direct-selected and has both handles, from Make Smooth.
 fn app_with_smooth_anchor() -> VectorcraftApp {
@@ -91,6 +97,42 @@ fn app_with_smooth_anchor() -> VectorcraftApp {
         .unwrap();
     app.run("addon.pathtools.smooth", json!({})).unwrap();
     app
+}
+
+#[test]
+fn handle_fields_have_distinct_accessible_names_and_edit_the_named_handle() {
+    use crate::i18n::{Lang, LangExt};
+
+    let previous = crate::i18n::current();
+    for code in ["en", "de"] {
+        for (caption, context, side, length, text, expected) in [
+            ("Length", "Incoming handle", 0, true, "30", 30.0),
+            ("Angle", "Incoming handle", 0, false, "45", 45.0),
+            ("Length", "Outgoing handle", 1, true, "25", 25.0),
+            ("Angle", "Outgoing handle", 1, false, "200", 200.0),
+        ] {
+            let mut app = app_with_smooth_anchor();
+            app.session.prefs.interface_language = code.into();
+            crate::i18n::set_current(Lang::from_code(code).unwrap());
+            let mut panel = Panel::new(app, super::show);
+            let name = format!("{} {}", crate::i18n::colon(crate::i18n::t(caption)), crate::i18n::t(context));
+            assert!(panel.shows_role(&name, Role::SPIN_BUTTON), "the handle field has its own accessible name: {name}");
+            assert_eq!(panel.painted(tl!("In")).len(), 1);
+            assert_eq!(panel.painted(tl!("Out")).len(), 1);
+            assert_eq!(panel.painted(tl!("Angle")).len(), 2, "the visible angle captions stay short");
+            panel.focus(&name);
+            assert!(panel.focused_role(&name, Role::SPIN_BUTTON), "accessible focus reaches {name}");
+            panel.type_into(&name, text);
+            let anchor = readout(&panel.app()).anchor.unwrap();
+            let value = if length { Some(anchor.lengths[side]) } else { anchor.angles[side] };
+            let matches = value.is_some_and(|value| {
+                let error = if length { value - expected } else { (value - expected + 180.0).rem_euclid(360.0) - 180.0 };
+                error.abs() < 1e-6
+            });
+            assert!(matches, "typing into {name} edits that handle: {value:?}");
+        }
+    }
+    crate::i18n::set_current(previous);
 }
 
 fn undo_len(app: &VectorcraftApp) -> usize {
@@ -567,7 +609,7 @@ fn a_lone_percentage_in_a_size_field_is_that_share_of_the_size() {
         ui.push_id("shape", |ui| super::shape::show(app, ui));
         ui.push_id("inspector", |ui| super::show(app, ui));
     });
-    for field in ["Radius", "W", "Corner Radius", "Length"] {
+    for field in ["Radius", "W", "Corner Radius", "Length: Incoming handle"] {
         panel.type_into(field, "50%");
     }
     let app = panel.app();

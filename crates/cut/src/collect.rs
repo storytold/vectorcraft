@@ -189,8 +189,9 @@ fn kept(line: &[Point]) -> usize {
 
 /// For a curve `el` from `from` whose control points lie within half of `tolerance` of one line,
 /// the points to trace it by: where it turns back along the line, in order, then its end. `None`
-/// for any other curve, and for a move or a line.
-fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>> {
+/// for any other curve, and for a move or a line. [`collect`] traces such a curve through these
+/// points instead of flattening it.
+pub fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>> {
     let (points, end) = match el {
         PathEl::QuadTo(p1, p2) => (vec![from, p1, p2], p2),
         PathEl::CurveTo(p1, p2, p3) => (vec![from, p1, p2, p3], p3),

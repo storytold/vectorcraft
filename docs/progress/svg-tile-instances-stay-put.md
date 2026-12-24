@@ -1,0 +1,1 @@
+SVG export: a pattern fill and an unlinked opacity mask in a symbol instance inside a pattern tile stay where the canvas has them when the object that the pattern paints is in a symbol. The export moved them by the instance around the painted object, though a pattern stays on the page.

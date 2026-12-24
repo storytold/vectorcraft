@@ -76,6 +76,13 @@ fn drawer(nodes: &Nodes) -> Rect {
     named(nodes, EDIT).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the drawer is open")
 }
 
+/// The rail's Edit Toolbar button while the drawer is open: the node of that name outside the drawer, whose title has
+/// the name too. Its size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
+fn rail_button(nodes: &Nodes) -> Rect {
+    let open = drawer(nodes);
+    named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
+}
+
 /// The toolbar button of `tool`: the rail names a tool by its label (its shortcut is in its tip).
 fn button_name(tool: &str) -> String {
     tl!(tool_info(tool).unwrap().label).to_string()
@@ -110,11 +117,11 @@ fn held(app: &VectorcraftApp, name: &str) -> Vec<Vec<String>> {
 /// tool once, the Pencil's group (led by the Shaper) under Draw.
 #[test]
 fn the_drawer_frames_every_flyout_group_once() {
-    let listed: Vec<&str> = groups().iter().flat_map(|(_, gs)| gs.iter().flat_map(|g| g.iter().map(|t| t.id))).collect();
+    let listed: Vec<&str> = built_in_groups().iter().flat_map(|(_, gs)| gs.iter().flat_map(|g| g.iter().map(|t| t.id))).collect();
     let all: Vec<&str> = vectorcraft_tools::catalog::all_tools().map(|t| t.id).collect();
     assert_eq!(listed.len(), all.len());
     assert!(all.iter().all(|id| listed.contains(id)));
-    let under = |id: &str| groups().iter().find(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == id))).map(|(c, _)| *c);
+    let under = |id: &str| built_in_groups().iter().find(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == id))).map(|(c, _)| *c);
     assert_eq!(under("pencil"), Some("Draw"));
     assert_eq!(under("shaper"), Some("Draw"), "framed with the Pencil");
     assert_eq!(under("rectangle"), Some("Shapes"));
@@ -159,10 +166,154 @@ fn the_drawer_labels_its_show_toggles() {
     assert!(label.left() < first.left(), "the Show label in {label:?} comes before the toggles {first:?}");
 }
 
+/// One whole app frame at `time` in a window of `size`; returns the named nodes it drew.
+fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, time: f64, events: Vec<Event>) -> Nodes {
+    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, input);
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    nodes
+        .into_iter()
+        .filter_map(|(_, n)| {
+            let b = n.bounds()?;
+            Some((n.label()?.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+        })
+        .collect()
+}
+
+/// The drawer, opened with `window.editToolbar` in a window of `size`, after it settles; returns the last frame's
+/// nodes and the time of the next frame.
+fn open_drawer(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2) -> (Nodes, f64) {
+    frame_in(app, ctx, size, 0.0, vec![]);
+    app.run("window.editToolbar", json!({"open": true})).unwrap();
+    let mut time = 1.0;
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes = frame_in(app, ctx, size, time, vec![]);
+        time += 0.05;
+    }
+    assert!(app.ui.tools_drawer, "premise: the drawer is open");
+    (nodes, time)
+}
+
+/// Clicking the drawer's Draw Mode Controls toggle again and again leaves the drawer open, in one and two columns
+/// and in a window short enough that the Tools panel scrolls. The toggle adds or removes a whole row under the
+/// tools, above the Edit Toolbar button the drawer opened from.
+#[test]
+fn toggling_draw_mode_controls_keeps_the_drawer_open() {
+    let label = "Draw Mode Controls";
+    for double in [false, true] {
+        for size in [SCREEN, vec2(1000.0, 420.0)] {
+            let mut app = app();
+            let ctx = ctx();
+            app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
+            let (mut nodes, mut time) = open_drawer(&mut app, &ctx, size);
+            for n in 0..4 {
+                let at = inside(&nodes, label, drawer(&nodes)).center();
+                let before = rail_button(&nodes);
+                frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), button(at, true)]);
+                frame_in(&mut app, &ctx, size, time + 0.05, vec![button(at, false)]);
+                for k in 2..5 {
+                    nodes = frame_in(&mut app, &ctx, size, time + 0.05 * f64::from(k), vec![]);
+                }
+                time += 0.5;
+                assert_eq!(app.ui.toolbar_show.draw_mode, n % 2 == 1, "click {} on {label} should toggle the row", n + 1);
+                assert!(app.ui.tools_drawer, "click {} on {label} closed the drawer (two columns {double}, window {size:?})", n + 1);
+                // The tall window shows the whole rail; the short one clips the button's bounds to the rail's view.
+                if size == SCREEN {
+                    let after = rail_button(&nodes);
+                    assert!(
+                        (after.center().y - before.center().y).abs() > 1.0,
+                        "click {} on {label} should move the Edit Toolbar button: {before:?} to {after:?} (two columns {double})",
+                        n + 1
+                    );
+                }
+            }
+            assert!(app.ui.toolbar_show.draw_mode, "four clicks on {label} leave it on (two columns {double}, window {size:?})");
+        }
+    }
+}
+
+/// Scrolling the Tools panel a few points at a time, from its foot up, leaves the drawer open while the Edit Toolbar
+/// button passes out of the rail's view.
+#[test]
+fn scrolling_the_tools_panel_keeps_the_drawer_open() {
+    let size = vec2(1000.0, 420.0);
+    let wheel = |dy: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, dy),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let mut app = app();
+    let ctx = ctx();
+    let (nodes, mut time) = open_drawer(&mut app, &ctx, size);
+    let at = pos2(rail_button(&nodes).center().x, size.y / 2.0);
+    frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(-5000.0)]);
+    for _ in 0..4 {
+        time += 0.05;
+        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+    }
+    assert!(app.ui.tools_drawer, "premise: scrolled to the foot, the drawer is open");
+    let mut nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
+    let foot = rail_button(&nodes);
+    assert!(foot.is_positive(), "premise: scrolled to the foot, the rail shows its Edit Toolbar button: {foot:?}");
+    for step in 0..30 {
+        time += 0.05;
+        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(2.0)]);
+        for _ in 0..3 {
+            time += 0.05;
+            nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+        }
+        assert!(app.ui.tools_drawer, "a scroll up by {} points closed the drawer", 2 * (step + 1));
+    }
+    let gone = rail_button(&nodes);
+    assert!(!gone.is_positive(), "the scroll took the rail's Edit Toolbar button out of view: {foot:?}, then {gone:?}");
+}
+
+#[test]
+fn home_refuses_to_open_the_drawer_of_a_hidden_floating_tools_palette() {
+    for closed in [false, true] {
+        let mut app = app();
+        app.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+        app.run("app.home", json!({})).unwrap();
+        if closed {
+            app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+            assert!(!crate::toolbar::shown(&app.ui));
+            assert!(app.ui.dock_workspace.hidden().iter().any(|(id, place)| id == "tools" && place.floating.is_some()));
+        }
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        let reason = app.run("window.editToolbar", json!({"open": true})).unwrap_err();
+        assert!(reason.contains("Home hides the floating Tools panel"), "{reason}");
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace, "a refusal keeps the palette's placement");
+
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap(), json!(true));
+        let workspace = serde_json::to_value(&app.ui.dock_workspace).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap_err(), reason);
+        assert_eq!(app.run("window.editToolbar", json!({})).unwrap_err(), reason);
+        assert!(app.ui.tools_drawer, "the custom toolbar keeps its drawer");
+        assert_eq!(app.ui.drawer_toolbar.as_deref(), Some("Mine"));
+        assert_eq!(serde_json::to_value(&app.ui.dock_workspace).unwrap(), workspace);
+        assert_eq!(app.run("window.editToolbar", json!({"toolbar": "Mine"})).unwrap(), json!(false));
+        assert!(!app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+
+        app.run("file.new", json!({})).unwrap();
+        assert_eq!(app.run("window.editToolbar", json!({"open": true})).unwrap(), json!(true));
+        assert!(app.ui.tools_drawer);
+        assert!(app.ui.drawer_toolbar.is_none());
+        assert!(crate::toolbar::shown(&app.ui), "opening a document lets the drawer reveal Tools again");
+    }
+}
+
 /// Every tool is listed once, under a heading; the Basic toolbar's groups come first, in its order.
 #[test]
 fn every_tool_is_listed_once_under_a_heading() {
-    let s = sections();
+    let s = built_in_sections();
     let listed: Vec<&str> = s.iter().flat_map(|(_, tools)| tools.iter().map(|t| t.id)).collect();
     let all: Vec<&str> = vectorcraft_tools::catalog::all_tools().map(|t| t.id).collect();
     assert_eq!(listed.len(), all.len());
@@ -380,7 +531,11 @@ fn a_torn_off_pen_group_shows_smart_pen() {
             app.run("window.toolbarAdvanced", json!({})).unwrap();
         }
         app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
-        let pen = |app: &VectorcraftApp| crate::toolbar::strips(app, None).into_iter().find(|g| g.first() == Some(&"pen"));
+        // Without the tools another test's plug-ins may add meanwhile.
+        let pen = |app: &VectorcraftApp| {
+            let group = crate::toolbar::strips(app, None).into_iter().find(|g| g.first() == Some(&"pen"))?;
+            Some(group.into_iter().filter(|t| vectorcraft_tools::plugin_tool::plugin_id(t).is_none()).collect::<Vec<_>>())
+        };
         assert_eq!(pen(&app).and_then(|g| g.last().copied()), Some(id), "advanced: {advanced}");
         app.run("toolbar.removeTool", json!({"tool": id})).unwrap();
         assert!(pen(&app).is_some_and(|g| !g.contains(&id)), "advanced: {advanced}");
@@ -591,6 +746,42 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     assert_eq!(slots(&app), shipped);
 }
 
+/// The + menu of a toolbar made with New Toolbar opens beside the toolbar, level with the + button, without covering the
+/// toolbar. Escape closes it, and a tool picked there is added at the end.
+#[test]
+fn the_add_tool_menu_opens_beside_the_toolbar() {
+    let mut app = app();
+    let ctx = ctx();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    // The menu opened with a click on the + button at `time`, checked to be beside the toolbar: what is drawn, and the
+    // open menu, which is the Add Tool… node larger than the + button.
+    let open = |app: &mut VectorcraftApp, time: f64| -> (Nodes, Rect) {
+        let nodes = settle(app, &ctx, time);
+        let bar = one(&nodes, "Mine");
+        let plus = inside(&nodes, ADD, bar);
+        click(app, &ctx, time + 0.2, plus.center());
+        let nodes = settle(app, &ctx, time + 0.5);
+        let menu = named(&nodes, ADD).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the menu is open");
+        assert!(!craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "the Add Tool menu is open");
+        // The new toolbar floats with room after it in this tall, wide window; one point of slack is for rounding.
+        assert!(menu.left() >= bar.right() - 1.0, "the menu opens after the toolbar without covering it: {menu:?} {bar:?}");
+        assert!((menu.top() - plus.top()).abs() <= 1.0, "the menu's top is level with the + button's: {menu:?} {plus:?}");
+        (nodes, menu)
+    };
+    open(&mut app, 0.0);
+    let escape = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![escape(true)]);
+    frame(&mut app, &ctx, 1.05, vec![escape(false)]);
+    // The closing animation may leave a named menu node. Check the framework's open popup state.
+    settle(&mut app, &ctx, 1.5);
+    assert!(craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "Escape closes the Add Tool menu");
+
+    let (nodes, menu) = open(&mut app, 2.0);
+    let lasso = named(&nodes, "Lasso Tool").into_iter().find(|r| menu.contains(r.center())).expect("Lasso Tool in the menu");
+    click(&mut app, &ctx, 3.0, lasso.center());
+    assert_eq!(held(&app, "Mine"), [["lasso"]], "a tool picked in the menu is added");
+}
+
 /// A click on another toolbar's ••• button takes the drawer there, whichever was made first.
 #[test]
 fn the_drawer_moves_between_new_toolbars() {
@@ -627,6 +818,54 @@ fn basic_or_advanced_takes_the_drawer_to_the_tools_panel() {
         assert!(crate::toolbar::shown(&app.ui), "the Tools panel shows beside the drawer");
     }
     assert_eq!(crate::custom_toolbars::find(&app.ui, "Mine").unwrap().slots, [["pen"]], "Mine as it was");
+}
+
+/// The drawer's menu names its layout rows Basic and Advanced and checks the one the Tools panel
+/// has, also while the drawer edits a toolbar made with New Toolbar; picking the other row switches
+/// the Tools panel and moves the check.
+#[test]
+fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    const MENU: &str = "Drawer Menu";
+    let mut app = app();
+    app.session.prefs.interface_language = "en".into();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    app.run("window.editToolbar", json!({"toolbar": "Mine", "open": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    for (shown, pick) in [(false, "Advanced"), (true, "Basic"), (false, "Advanced")] {
+        window.click(MENU);
+        assert_eq!((window.count_named("Basic"), window.count_named("Advanced")), (1, 1), "one row for each layout, with Advanced {shown}");
+        let checks = (window.toggled("Basic"), window.toggled("Advanced"));
+        assert_eq!(checks, (Some(Mixed::Same(!shown)), Some(Mixed::Same(shown))), "only the layout shown is checked");
+        window.click(pick);
+        {
+            let app = window.app();
+            assert_eq!(app.ui.toolbar_advanced, !shown, "{pick} switches the Tools panel");
+            assert!(app.ui.tools_drawer, "{pick} keeps the drawer open");
+            assert_eq!(crate::custom_toolbars::drawer_target(&app.ui), None, "{pick} takes the drawer to the Tools panel");
+        }
+        window.frame();
+    }
+}
+
+/// `window.toolbarAdvanced` is checked by its `advanced` param against the Tools panel's layout, by
+/// the layout alone without one (Window › Toolbars › Advanced), and never with a param the command
+/// rejects.
+#[test]
+fn the_advanced_item_is_checked_by_its_layout_param() {
+    let mut app = app();
+    for advanced in [false, true] {
+        app.run("window.toolbarAdvanced", json!({ "advanced": advanced })).unwrap();
+        let checked = |p: Value| crate::menus::checked(&app, "window.toolbarAdvanced", &p);
+        assert_eq!(checked(json!({})), Some(advanced), "no param follows the layout");
+        assert_eq!(checked(json!({ "advanced": null })), Some(advanced), "null is no param");
+        assert_eq!(checked(json!({ "advanced": advanced })), Some(true), "the layout shown");
+        assert_eq!(checked(json!({ "advanced": !advanced })), Some(false), "the other layout");
+        assert_eq!(checked(json!({ "advanced": "true" })), Some(false), "a param the command rejects");
+        assert!(app.run("window.toolbarAdvanced", json!({ "advanced": "true" })).is_err());
+        assert_eq!(app.ui.toolbar_advanced, advanced, "a rejected param leaves the layout");
+    }
 }
 
 /// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps

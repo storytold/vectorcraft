@@ -94,6 +94,39 @@ impl Color {
             _ => cms::active().display_rgb(self),
         }
     }
+    /// The display (sRGB) color `rgb` converted to the working RGB space. Colors outside that
+    /// space are clipped by the conversion and show as the nearest color it gives. With sRGB as
+    /// the working space, the numbers are kept as they are.
+    pub fn from_display_rgb(rgb: [f32; 3]) -> Self {
+        let [r, g, b] = if cms::rgb_is_srgb() { rgb } else { cms::active().srgb_to_rgb(rgb) };
+        Color::Rgb { r, g, b }
+    }
+    /// The display (sRGB) color `rgb` expressed in `model`, each model worked out from the display
+    /// numbers themselves: RGB in the working space ([`Color::from_display_rgb`]), CMYK by the
+    /// profile-free formula of [`Color::to_cmyk`], Gray as ink from luminance, and Lab.
+    pub fn from_display_rgb_in(rgb: [f32; 3], model: cms::Model) -> Self {
+        match model {
+            cms::Model::Rgb => Color::from_display_rgb(rgb),
+            cms::Model::Cmyk => {
+                let [c, m, y, k] = cms::naive_rgb_to_cmyk(rgb);
+                Color::Cmyk { c, m, y, k }
+            }
+            cms::Model::Gray => {
+                let [r, g, b] = rgb;
+                Color::gray((1.0 - (0.299 * r + 0.587 * g + 0.114 * b)).clamp(0.0, 1.0))
+            }
+            cms::Model::Lab => {
+                let lab = cms::lab::srgb_to_lab(rgb);
+                Color::lab(lab.l, lab.a, lab.b)
+            }
+        }
+    }
+    /// This color changed to the display (sRGB) color `rgb` as its own model holds it
+    /// ([`Color::from_display_rgb_in`]: Gray keeps its luminance, and the working RGB space clips
+    /// what it can't show); the color as it is when it shows as `rgb` already.
+    pub fn showing(self, rgb: [f32; 3]) -> Self {
+        if self.to_rgb() == rgb { self } else { Color::from_display_rgb_in(rgb, self.model()) }
+    }
     /// Profile-free display RGB (`(1−c)(1−k)` …), the pre-colour-management formula (Lab, being
     /// device independent, is its sRGB colour).
     pub fn to_rgb_uncalibrated(&self) -> [f32; 3] {
@@ -152,6 +185,8 @@ impl Color {
     pub fn to_hsb(&self) -> [f32; 3] {
         rgb_to_hsb(self.to_rgb())
     }
+    /// The RGB color whose own numbers have hue `h` (degrees), saturation `s` and brightness `v`
+    /// (0..1), with no color conversion.
     pub fn from_hsb(h: f32, s: f32, v: f32) -> Self {
         let [r, g, b] = hsb_to_rgb([h, s, v]);
         Color::Rgb { r, g, b }
@@ -184,26 +219,23 @@ impl Color {
             _ => None,
         }
     }
-    /// Complement (Illustrator's Edit → Edit Colors → Invert is 1 - rgb; this is hue + 180).
+    /// Complement (Illustrator's Edit → Edit Colors → Invert is 1 - rgb; this is hue + 180), of the
+    /// display color.
     pub fn complement(&self) -> Self {
         let [h, s, v] = self.to_hsb();
-        Color::from_hsb(h + 180.0, s, v)
+        Color::from_display_rgb(hsb_to_rgb([h + 180.0, s, v]))
     }
+    /// The RGB color that shows as the inverse (1 - rgb) of the display color.
     pub fn invert(&self) -> Self {
-        let [r, g, b] = self.to_rgb();
-        Color::rgb(1.0 - r, 1.0 - g, 1.0 - b)
+        Color::from_display_rgb(self.to_rgb().map(|v| 1.0 - v))
     }
     /// The RGB inverse expressed in the colour's own model (CMYK through the profile-free
     /// [`Color::to_cmyk`]; a grey's ink is inverted).
     pub fn invert_keep_model(&self) -> Self {
         match *self {
-            Color::Rgb { .. } => self.invert(),
-            Color::Cmyk { .. } => {
-                let [c, m, y, k] = self.invert().to_cmyk();
-                Color::Cmyk { c, m, y, k }
-            }
             Color::Gray { k } => Color::Gray { k: 1.0 - k },
-            Color::Lab { .. } => self.invert().in_model(cms::Model::Lab),
+            // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
+            _ => Color::from_display_rgb_in(self.to_rgb().map(|v| 1.0 - v), self.model()),
         }
     }
     /// Complement in the colour's own model: each component becomes (highest + lowest) − itself,
@@ -227,11 +259,23 @@ impl Color {
             Color::Lab { l, a, b } => Color::Lab { l, a: -a, b: -b },
         }
     }
-    /// Linear interpolation in display RGB.
+    /// Linear interpolation in display RGB, as the RGB color that shows as the mix
+    /// ([`Color::from_display_rgb`]). Between two RGB colors, the ends (`t` = 0 and 1) are the
+    /// colors as they are, and so is every mix of two equal ones, not rounded by a conversion to
+    /// the display and back.
     pub fn lerp(&self, other: &Color, t: f32) -> Color {
-        let a = self.to_rgb();
-        let b = other.to_rgb();
-        Color::rgb(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+        self.unmixed(other, t).unwrap_or_else(|| Color::from_display_rgb(self.lerp_display(other, t)))
+    }
+    /// The color a mix of two RGB colors at `t` gives as it is: `self` at 0 and when the two are
+    /// equal, `other` at 1. `None` in between, and for other models, whose mixes are RGB colors.
+    pub(crate) fn unmixed(&self, other: &Color, t: f32) -> Option<Color> {
+        let (Color::Rgb { .. }, Color::Rgb { .. }) = (self, other) else { return None };
+        if t == 0.0 || self == other { Some(*self) } else { (t == 1.0).then_some(*other) }
+    }
+    /// The display RGB of [`Color::lerp`]'s mix, without the conversion into the working space.
+    pub(crate) fn lerp_display(&self, other: &Color, t: f32) -> [f32; 3] {
+        let (a, b) = (self.to_rgb(), other.to_rgb());
+        std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
     }
     /// Linear interpolation in the model both colors share when it is CMYK, Gray or Lab, else in
     /// display RGB ([`Color::lerp`]).
@@ -253,30 +297,21 @@ impl Color {
             Color::Lab { .. } => cms::Model::Lab,
         }
     }
-    /// This colour expressed in `model` with the profile-free formulas Edit Colors uses (RGB from
-    /// the display colour, CMYK by [`Color::to_cmyk`], Gray as ink from luminance, Lab by
-    /// [`Color::to_lab`]); unchanged when it is in `model` already.
+    /// This colour expressed in `model` as Edit Colors converts it: RGB in the working RGB space
+    /// ([`Color::from_display_rgb`] of the display colour), and by profile-free formulas CMYK
+    /// ([`Color::to_cmyk`]), Gray as ink from luminance, and Lab ([`Color::to_lab`]). Unchanged
+    /// when it is in `model` already.
     pub fn in_model(self, model: cms::Model) -> Color {
         if self.model() == model {
             return self;
         }
         match model {
-            cms::Model::Rgb => {
-                let [r, g, b] = self.to_rgb();
-                Color::rgb(r, g, b)
-            }
-            cms::Model::Cmyk => {
-                let [c, m, y, k] = self.to_cmyk();
-                Color::cmyk(c, m, y, k)
-            }
-            cms::Model::Gray => {
-                let [r, g, b] = self.to_rgb();
-                Color::gray((1.0 - (0.299 * r + 0.587 * g + 0.114 * b)).clamp(0.0, 1.0))
-            }
+            // Not from the display color, which may not hold the ink.
             cms::Model::Lab => {
                 let cms::Lab { l, a, b } = self.to_lab();
                 Color::Lab { l, a, b }
             }
+            _ => Color::from_display_rgb_in(self.to_rgb(), model),
         }
     }
     /// Tint `t` (0..1) of this colour, the colour a tint of a global or spot swatch shows: CMYK and
@@ -630,6 +665,116 @@ mod tests {
     fn complement_and_invert() {
         assert_eq!(Color::rgb(1.0, 0.0, 0.0).complement().to_hex(), "#00ffff");
         assert_eq!(Color::rgb(1.0, 0.0, 0.0).invert().to_hex(), "#00ffff");
+    }
+
+    /// Colors worked out from the display color show as worked out under a working RGB space other
+    /// than sRGB, where RGB numbers are converted to the display once.
+    #[test]
+    fn colors_from_the_display_color_show_it_under_a_wide_working_space() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let shows = |c: Color, want: [f32; 3], what: &str| {
+                let got = c.to_rgb();
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.5 / 255.0), "{what}: {got:?}, not {want:?}");
+            };
+            let want = [0.7, 0.4, 0.2];
+            shows(Color::from_display_rgb(want), want, "the display color");
+            let c = Color::rgb(0.5, 0.3, 0.4);
+            let shown = c.to_rgb();
+            assert!(shown.iter().zip([0.5, 0.3, 0.4]).any(|(a, b)| (a - b).abs() > 0.02), "the working space changes how it shows: {shown:?}");
+            shows(c.invert(), shown.map(|v| 1.0 - v), "inverse");
+            let [h, s, v] = rgb_to_hsb(shown);
+            shows(c.complement(), hsb_to_rgb([h + 180.0, s, v]), "complement");
+            for color in [Color::cmyk(0.2, 0.6, 0.1, 0.1), Color::gray(0.4), Color::lab(60.0, 40.0, 30.0)] {
+                let rgb = color.in_model(cms::Model::Rgb);
+                assert_eq!(rgb.model(), cms::Model::Rgb);
+                shows(rgb, color.to_rgb(), color.model_name());
+            }
+            // A display color expressed in each model, and a color changed to show as another.
+            for model in [cms::Model::Rgb, cms::Model::Lab] {
+                let made = Color::from_display_rgb_in(want, model);
+                assert_eq!(made.model(), model);
+                shows(made, want, "in a model");
+            }
+            let inks = Color::from_display_rgb_in(want, cms::Model::Cmyk);
+            assert!(matches!(inks, Color::Cmyk { .. }));
+            assert!(inks.to_rgb_uncalibrated().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "the profile-free inks: {inks:?}");
+            let Color::Gray { k } = Color::from_display_rgb_in(want, cms::Model::Gray) else { panic!("not Gray") };
+            assert!((k - 0.533).abs() < 0.001, "ink from luminance: {k}");
+            shows(c.showing(want), want, "changed");
+            let green = Color::rgb(0.0, 1.0, 0.0);
+            assert_eq!(green.showing(green.to_rgb()), green, "a color outside the display's gamut that shows as asked stays");
+        });
+    }
+
+    /// `f` with ProPhoto RGB as the working RGB space.
+    pub(super) fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), f)
+    }
+
+    /// The sRGB profile with its primaries moved toward gray: a working space that can't hold
+    /// saturated sRGB colors.
+    pub(super) fn narrow_rgb_icc() -> Vec<u8> {
+        let mut icc = cms::icc_bytes(cms::SRGB).unwrap().to_vec();
+        let word = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap());
+        let tags = word(&icc, 128) as usize;
+        let colorants = [b"rXYZ", b"gXYZ", b"bXYZ"].map(|sig| {
+            let entry = (0..tags).map(|i| 132 + i * 12).find(|e| &icc[*e..*e + 4] == sig).unwrap();
+            word(&icc, entry + 4) as usize + 8
+        });
+        for axis in [0, 4, 8] {
+            let values = colorants.map(|at| f64::from(word(&icc, at + axis) as i32));
+            let mean = values.iter().sum::<f64>() / 3.0;
+            for (at, value) in colorants.into_iter().zip(values) {
+                icc[at + axis..at + axis + 4].copy_from_slice(&((0.7 * value + 0.3 * mean).round() as i32).to_be_bytes());
+            }
+        }
+        icc
+    }
+
+    /// CMYK and Lab colors invert to the inverse of their display color, also where that is
+    /// outside the working RGB space.
+    #[test]
+    fn inks_and_lab_invert_past_the_working_space() {
+        let narrow = cms::register_icc(&narrow_rgb_icc(), Some("Invert Narrow RGB".into())).unwrap().name;
+        let settings = cms::ColorSettings { rgb: narrow.clone(), ..Default::default() };
+        let cms = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        // Cyan's inverse is a red outside the working space.
+        let inverses = cms::with_active(cms, || {
+            let cyan = Color::lab(91.1, -50.0, -15.0);
+            assert!(cyan.invert().to_rgb()[1] > cyan.to_rgb().map(|v| 1.0 - v)[1] + 0.02, "the working space clips the inverse");
+            let ink = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+            [(cyan.invert_keep_model(), cyan.to_rgb()), (ink.invert_keep_model(), ink.to_rgb())].map(|(c, of)| match c {
+                // Edit Colors' CMYK is profile-free.
+                Color::Cmyk { .. } => (c.to_rgb_uncalibrated(), of),
+                _ => (c.to_rgb(), of),
+            })
+        });
+        assert!(cms::unregister_icc(&narrow));
+        for (got, of) in inverses {
+            let want = of.map(|v| 1.0 - v);
+            for (a, b) in got.into_iter().zip(want) {
+                assert!((a - b).abs() < 1.0 / 255.0, "{got:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// The ends of a mix of two RGB colors, and every mix of two equal ones, keep their numbers,
+    /// also for a color the display can't show.
+    #[test]
+    fn rgb_mixes_keep_their_ends_exactly() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.9, 0.1, 0.1));
+            assert_ne!(Color::from_display_rgb(green.to_rgb()), green, "outside the display's gamut");
+            assert_eq!((green.lerp(&red, 0.0), red.lerp(&green, 1.0)), (green, green));
+            assert_eq!(green.lerp_keep_model(&green, 0.3), green);
+            for method in GradientMethod::ALL {
+                let ends = (method.mix(&green, &red, 0.0), method.mix(&red, &green, 1.0), method.mix(&green, &green, 0.3));
+                assert_eq!(ends, (green, green, green), "{method:?}");
+            }
+        });
     }
 
     #[test]

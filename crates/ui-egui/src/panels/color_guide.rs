@@ -35,6 +35,7 @@ use vectorcraft_color::recolor::Palette;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_engine::cmd::swatchlib;
 
+use super::color::{cmyk_document, printable_color, printable_display};
 use super::swatches::{self, colour_libraries, limit_key, limit_name};
 use super::{active_paint, apply_click, color_json, library_panel, paint_params};
 use crate::VectorcraftApp;
@@ -730,7 +731,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // reads the app; it goes back before any action runs.
     let mut model = std::mem::take(&mut app.ui.color_guide_panel);
     let mut state = panel_state(model.rule, app.ui.color_guide);
-    let base = srgba(&base_color(app));
+    let native_base = base_color(app);
+    let base = srgba(&native_base);
+    // A CMYK document's guide draws its colors as they print; what a click, a drag and a save take stays as it is.
+    let cmyk = cmyk_document(app);
+    let base_drawn = match native_base {
+        Color::Rgb { .. } | Color::Lab { .. } => srgba(&printable_color(cmyk, native_base)),
+        _ => printable_display(cmyk, base),
+    };
     let tints = spot_paints(app, model.rule);
     let tint_colors: Vec<(usize, Srgba)> = tints.iter().filter_map(|(col, p)| Some((*col, srgba(&p.color()?)))).collect();
     let limit = model.palette.as_ref().map(|l| l.shown.as_slice()).filter(|s| !s.is_empty());
@@ -763,6 +771,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // The body can run more than once in a pass: each run starts from nothing chosen.
             let payload_tints = tints.clone();
             let mut panel = HarmonyPanel::new(Bind::bound(&mut state), Bind::bound(&mut model.picked), base)
+                .base_drawn(base_drawn)
+                .cell_drawn(|c: &GuideCell| match tint_at(&tints, grid_spot(c.at)).and_then(Paint::color) {
+                    Some(tint) => srgba(&printable_color(cmyk, tint)),
+                    None if c.color == base => base_drawn,
+                    None => printable_display(cmyk, c.color),
+                })
                 .cell_menu()
                 .cell_color(|c: &GuideCell| match grid_spot(c.at) {
                     Some((0, column)) => tint_colors.iter().find(|(col, _)| *col == column).map_or(c.color, |(_, s)| *s),
@@ -801,7 +815,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(key) = limit_picked {
         set_limit(app, &json!({ "library": key })).ok();
     }
-    let cells = picked(app);
+    let needs_cells = matches!(tile_action, Some(TileAction::SaveGroup)) || matches!(footer_picked, Some(SAVE_SELECTED | SAVE_GROUP));
+    let cells = if needs_cells { picked(app) } else { Vec::new() };
     match tile_action {
         Some(TileAction::SaveColor(at)) => {
             if let Err(error) = save_tile(app, at) {
@@ -866,6 +881,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, command: HarmonyCommand) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_color::cms;
     use vectorcraft_engine::Session;
 
     fn app() -> VectorcraftApp {
@@ -1058,6 +1074,97 @@ mod tests {
         let swatches = &app.session.active().unwrap().doc.swatches;
         assert_eq!(swatches.len(), before + 1);
         assert_eq!(swatches.last().unwrap().paint.color(), Some(color));
+    }
+
+    /// In a CMYK document the base, its strip tile and its variation draw an out-of-gamut base as its nearest CMYK color.
+    /// A click applies the base itself and a drag carries it, and an RGB document draws it as it is.
+    #[test]
+    fn a_cmyk_documents_guide_draws_printable_colors_and_applies_stored_ones() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+        use craft::ui::contract::Role;
+
+        let base = Color::rgb8(3, 7, 250);
+        for mode in ["cmyk", "rgb"] {
+            let mut app = app();
+            app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            app.session.execute("paint.setFill", &json!({"color": base.to_hex()})).unwrap();
+            let applied = app.session.paint.fill.color();
+            app.session.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+            choose_base(&mut app, base);
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(360.0, 900.0)).frame();
+            if mode == "cmyk" {
+                assert_shown_printable(&mut panel, base, 3);
+            } else {
+                assert_eq!(previews_of(&mut panel, base), 3, "an RGB document's guide shows the base itself");
+            }
+            panel.click_role(&base.to_hex(), Role::LIST_BOX_OPTION);
+            assert_eq!(panel.app().session.paint.fill.color(), applied, "{mode}: the click applies the base");
+            panel.drag_hold_role(&base.to_hex(), Role::LIST_BOX_OPTION, egui::vec2(0.0, 300.0));
+            let dragged = craft::ui::runtime::drag::active::<PanelDrag>(panel.ctx()).expect("the tile is dragged");
+            assert!(matches!(&*dragged, PanelDrag::Paint { paint, .. } if *paint == Paint::solid(base)), "{mode}: {dragged:?}");
+        }
+    }
+
+    /// With a working RGB profile other than sRGB, the base and its tiles draw the same printable color.
+    #[test]
+    fn a_cmyk_documents_guide_tiles_match_the_base_in_a_wide_working_profile() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let base = Color::rgb8(40, 200, 90);
+            let mut app = app();
+            app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            choose_base(&mut app, base);
+            let printable = printable_color(true, base);
+            assert_ne!(srgba(&printable).to_hex(), srgba(&base).to_hex(), "the color is outside the CMYK gamut");
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(360.0, 900.0)).frame();
+            assert_eq!(previews_of(&mut panel, printable), 3, "the base, its strip tile and its variation");
+        });
+    }
+
+    /// A gray base and its tiles draw the same printable color in a CMYK document.
+    #[test]
+    fn a_cmyk_documents_guide_tiles_match_a_gray_base() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        let settings = cms::ColorSettings { bpc: false, ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let base = Color::gray(0.97);
+            let mut app = app();
+            app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            choose_base(&mut app, base);
+            let printable = crate::panels::color::gamut(&app).nearest(srgba(&base)).expect("gray outside the CMYK gamut");
+            assert_ne!(printable.to_hex(), srgba(&base).to_hex(), "the gray is outside the CMYK gamut");
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(360.0, 900.0)).frame();
+            assert_eq!(previews_of(&mut panel, base), 0, "the stored gray is never drawn");
+            assert!(previews_of(&mut panel, color_of(printable)) >= 3, "the base, its strip tile and its variation");
+        });
+    }
+
+    /// A spot tint of the guide's base row draws as the tint prints and is dragged as that tint.
+    #[test]
+    fn a_cmyk_documents_guide_draws_printable_spot_tints() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0307fa", "keepModel": true, "spot": true})).unwrap();
+        choose_linked_base(&mut app, Color::rgb8(3, 7, 250), Some(("Ink".into(), 1.0)));
+        let tint = spot_paints(&app, app.ui.color_guide_panel.rule)[0].1.clone();
+        let stored = tint.color().unwrap();
+        let printable = printable_color(true, stored);
+        assert_ne!(printable.to_hex(), stored.to_hex(), "the tint is outside the CMYK gamut");
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        assert_eq!((previews_of(&mut panel, printable), previews_of(&mut panel, stored)), (1, 0));
+
+        panel.drag_hold_role(&srgba(&stored).to_hex(), craft::ui::contract::Role::LIST_BOX_OPTION, egui::vec2(0.0, 300.0));
+        let dragged = craft::ui::runtime::drag::active::<PanelDrag>(panel.ctx()).expect("the tile is dragged");
+        assert!(matches!(&*dragged, PanelDrag::Paint { paint, .. } if *paint == tint), "{dragged:?}");
     }
 
     #[test]

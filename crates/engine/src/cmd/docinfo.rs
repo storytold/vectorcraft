@@ -823,7 +823,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     // The paths' total length, as Document Info › Objects shows it (the length of a cut line, a
     // strip of LEDs along the letters, #1958).
-    let mut path_length = 0.0;
+    let path_length = super::object::paths_length(roots.iter().map(|(root, _)| *root));
     let mut path_area = 0.0;
     // The area normalizes every closed path's geometry, so it is worked out only for a request
     // that covers the Objects category and does not turn it off with `pathArea: false`.
@@ -909,10 +909,6 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 NodeKind::Group { .. } => Some("groups"),
                 NodeKind::Path { guide: true, .. } => Some("guides"),
                 NodeKind::Path { path, rule, .. } => {
-                    let l = path.length();
-                    if l.is_finite() {
-                        path_length += l;
-                    }
                     if want_area && !compound_members.contains(&std::ptr::from_ref(n)) {
                         path_area += closed_path_area(path, *rule);
                     }

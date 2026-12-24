@@ -12,6 +12,12 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod font_menu;
+mod layers_locate;
+mod stop_popover;
+mod tool_options;
+mod tool_rail;
+mod typing_focus;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
@@ -252,6 +258,7 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let properties = h.tab("properties").expect("the main column's tabs are drawn");
     let swatches = h.icon("swatches").expect("the icon column is drawn");
     assert!(swatches.right() <= properties.left(), "the icon column is inside the main column");
+    assert!(h.icon("attributes").is_some_and(|rect| rect.is_positive()), "Attributes is visible in the default icon column");
     // The canvas takes the rest and gets the pointer: the Rectangle tool draws on it.
     let canvas = h.canvas();
     assert!(canvas.right() <= swatches.left() + 1.0 && canvas.width() > 800.0);
@@ -799,6 +806,53 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// A tool rail with no place to go back to docks in a column of its own at the start edge, one step wide: a strip that
+/// was never open, one closed beside a toolbar that is gone since, whichever way it is shown again, one that floats and
+/// was never docked, and one in a window with no other docked panel.
+#[test]
+fn a_tool_rail_without_a_place_docks_in_a_column_of_its_own() {
+    let mut h = Harness::new();
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "rectangle");
+    let alone = |h: &Harness| {
+        let layout = h.layout();
+        let (slot, column) = column_of(&layout, &strip).expect("the strip is open");
+        assert_eq!(column.panels().collect::<Vec<_>>(), [&strip]);
+        assert_eq!((slot.map(|(edge, _)| edge), column.steps), (Some(DockEdge::Start), Some(1)));
+    };
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+    for dock in [true, false] {
+        h.app.run("window.panel.close", json!({"panel": strip})).unwrap();
+        let ws = &h.app.ui.dock_workspace;
+        let mut hidden = ws.hidden().to_vec();
+        let (_, place) = hidden.iter_mut().find(|(panel, _)| *panel == strip).expect("the strip's place is recorded");
+        place.anchor = Some("toolbar:99".into());
+        let next = Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec());
+        Arc::make_mut(&mut h.app.ui.dock_workspace).replace(next);
+        if dock {
+            h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+        } else {
+            reveal_panel(&mut h.app, &strip).unwrap();
+        }
+        alone(&h);
+    }
+    for group in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.floatTools", json!({"tool": "rectangle", "floating": true})).unwrap();
+        assert!(floating_window(&h.layout(), &strip).is_some());
+        h.app.run("window.panel.dock", json!({"panel": strip, "group": group})).unwrap();
+        alone(&h);
+    }
+    let mut h = Harness::new();
+    let layout = h.layout();
+    for panel in layout.panels().into_iter().filter(|panel| *panel != CANVAS) {
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    }
+    assert_eq!(h.layout().panels(), [CANVAS]);
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+}
+
 /// The rect and the clip rect of the first text painted in the last frame that `matches`.
 fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
     crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
@@ -807,13 +861,13 @@ fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Re
     })
 }
 
-/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// The Tabs, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
 /// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
 /// message shows inside the flyout, and the Links message ends above the Link Information section.
 #[test]
 fn an_empty_state_flyout_shows_its_whole_message() {
     for width in [None, Some(259.0)] {
-        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
             let mut h = Harness::new();
             h.app.session.prefs.interface_language = "de".into();
             let mut layout = h.layout();
@@ -851,7 +905,7 @@ fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
 fn a_panel_that_opens_floating_leaves_the_docked_tabs_as_they_were() {
     let mut h = Harness::new();
     assert_eq!(front_of_group(&h.layout(), "properties").as_deref(), Some("properties"));
-    for panel in ["openType", "docInfo", "attributes", "imageTrace"] {
+    for panel in ["openType", "docInfo", "imageTrace"] {
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         h.frame(vec![]);
         let layout = h.layout();
@@ -936,6 +990,555 @@ fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
     assert_ne!(moved.min, trace.min);
     h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
     assert_eq!(show(&mut h, "imageTrace"), moved, "reopening a placed panel restores its chosen position");
+}
+
+/// The rect `panel`'s floating window has in the layout.
+fn float_rect(h: &Harness, panel: &str) -> Rect {
+    floating_window(&h.layout(), panel).unwrap_or_else(|| panic!("{panel} floats")).rect
+}
+
+/// The record of a floating window at `rect` with an optional native placement.
+fn float_record(rect: Rect, native: Option<Placement>) -> FloatRect {
+    FloatRect { rect: [rect.min.x, rect.min.y, rect.width(), rect.height()], native }
+}
+
+/// A native placement with a known position and size.
+fn float_placement(rect: Rect) -> Placement {
+    let mut placement = Placement::new(rect.size().into(), 2.0);
+    placement.normal.pos = rect.min.into();
+    placement.position_px = Some([(rect.min.x * placement.scale).round() as i32, (rect.min.y * placement.scale).round() as i32]);
+    placement
+}
+
+/// A float command that splits a tab from a floating window uses the tab's usual size.
+#[test]
+fn a_float_command_splits_a_tab_at_its_usual_size() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let space = command_space(&app);
+    let usual_size = space.place(space.size_of(&DragUnit::Panel("gradient".into()), None)).size();
+
+    app.run("window.panel.float", json!({"panel": "stroke", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
+    app.run("window.panel.float", json!({"panel": "gradient", "onto": "stroke"})).unwrap();
+    let shared = floating_window(layout_of(&app.ui), "gradient").expect("gradient floats");
+    assert_eq!(shared.panels().count(), 2, "stroke and gradient share a window");
+    assert_ne!(shared.rect.size(), usual_size, "the shared window has a size of its own");
+    assert_eq!(remembered_float_rect(&app.ui, "gradient", space.area, false), Some(shared.rect), "gradient records the shared window");
+
+    // Simulate the size the dock cached while Gradient was docked after floating at this size.
+    let sizes = DockSizes::of(&egui::Context::default());
+    app.dock_rt.space = Some(FloatSpace::new(space.area, &sizes).with_panel_size("gradient".into(), shared.rect.size()));
+    app.run("window.panel.float", json!({"panel": "gradient"})).unwrap();
+    let split = floating_window(layout_of(&app.ui), "gradient").expect("gradient floats");
+    assert_eq!(split.panels().count(), 1, "gradient floats alone");
+    assert_eq!(split.rect.size(), usual_size, "the split takes gradient's usual size, not the shared window's");
+}
+
+/// Float Panel reopens and splits a closed tab at its usual size.
+#[test]
+fn a_float_command_splits_a_closed_tab_at_its_usual_size() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let space = command_space(&app);
+    let panel = "gradient";
+    let usual_size = space.place(space.size_of(&DragUnit::Panel(panel.into()), None)).size();
+
+    app.run("window.panel.float", json!({"panel": "stroke", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
+    app.run("window.panel.float", json!({"panel": panel, "onto": "stroke"})).unwrap();
+    let shared = floating_window(layout_of(&app.ui), panel).expect("gradient shares stroke's window");
+    assert_eq!(shared.panels().count(), 2, "stroke and gradient share a window");
+    let shared_size = shared.rect.size();
+    assert_ne!(shared_size, usual_size, "the shared window differs from gradient's usual size");
+
+    app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    let layout = layout_of(&app.ui);
+    assert!(!layout.contains(&panel.to_owned()), "gradient is closed");
+    assert_eq!(window_of(layout, "stroke"), ["stroke"], "stroke stays open in the shared window");
+    assert_eq!(
+        remembered_float_rect(&app.ui, panel, space.area, false).map(|rect| rect.size()),
+        Some(shared_size),
+        "gradient remembers the shared window's size"
+    );
+
+    app.run("window.panel.float", json!({"panel": panel})).unwrap();
+    let split = floating_window(layout_of(&app.ui), panel).expect("gradient floats again");
+    assert_eq!(split.panels().count(), 1, "gradient floats alone");
+    assert_eq!(split.rect.size(), usual_size, "the split uses gradient's usual size");
+}
+
+/// Floats `panel`, resizes its window by dragging its corner, docks it and floats it again with Float Panel: it opens
+/// at the size and place it had, not where a first float of it opens.
+#[test]
+fn a_panel_floated_again_opens_where_it_last_floated() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
+    h.frames(3);
+    let first = float_rect(&h, "swatches");
+    let corner = first.right_bottom() - vec2(2.0, 2.0);
+    h.drag(corner, corner - vec2(60.0, 50.0));
+    let resized = float_rect(&h, "swatches");
+    assert!(resized.width() < first.width() && resized.height() < first.height(), "the drag resized the window: {first:?} to {resized:?}");
+    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+    h.frames(2);
+    assert!(floating_window(&h.layout(), "swatches").is_none(), "swatches docked");
+    let fresh = command_space(&h.app).place(floating_size("swatches"));
+    assert_ne!(fresh, resized, "a first float of swatches would open elsewhere");
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    assert_eq!(float_rect(&h, "swatches"), resized, "swatches opens at its last floating rect");
+}
+
+/// Stacking separate floating groups clears the records from their individual windows.
+#[test]
+fn stacking_floating_groups_clears_their_saved_rects() {
+    let mut h = Harness::new();
+    let panels = ["swatches", "color"];
+    for panel in panels {
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        assert!(h.app.ui.float_rects.contains_key(panel), "{panel} records its own floating window");
+    }
+
+    h.app.run("window.panel.float", json!({"panel": "color", "below": "swatches", "group": true})).unwrap();
+    let layout = h.layout();
+    let window = floating_window(&layout, "swatches").expect("swatches floats");
+    assert!(window.panels().any(|panel| panel == "color"), "color joins the swatches window");
+    assert_eq!(window.groups().len(), panels.len(), "the panels occupy separate groups in one window");
+    for panel in panels {
+        assert!(!h.app.ui.float_rects.contains_key(panel), "{panel} loses its individual window record after stacking");
+    }
+}
+
+/// A docked tab dragged out floats where it is let go, at the size its panel last floated at.
+#[test]
+fn a_tab_dragged_out_floats_at_its_last_floating_size() {
+    let mut h = Harness::new();
+    let last = vec2(330.0, 410.0);
+    h.app.ui.float_rects.insert("layers".into(), float_record(Rect::from_min_size(pos2(40.0, 50.0), last), None));
+    h.frames(2);
+    let tab = h.tab("layers").expect("the Layers tab is drawn");
+    h.drag(tab.center(), h.canvas().center());
+    h.frames(2);
+    let rect = float_rect(&h, "layers");
+    assert_eq!(rect.size(), last, "the window takes the last floating size");
+    assert!(rect.contains(h.canvas().center()), "the window opens where the tab was let go: {rect:?}");
+}
+
+/// A tab let go where the dock's default float spot is stays there: the drop is not taken for an Undock.
+#[test]
+fn a_tab_dropped_at_the_default_spot_stays_there() {
+    let mut h = Harness::new();
+    let last = Rect::from_min_size(pos2(500.0, 300.0), vec2(640.0, 330.0));
+    h.app.ui.float_rects.insert("layers".into(), float_record(last, None));
+    h.frames(2);
+    let space = h.app.dock_rt.space.clone().expect("the dock has drawn");
+    let spot = space.place(last.size());
+    let tab = h.tab("layers").expect("the Layers tab is drawn");
+    // The pointer holds a dropped window by the middle of its title row.
+    h.drag(tab.center(), spot.min + vec2(last.width() * 0.5, space.chrome * 0.5));
+    assert_eq!(float_rect(&h, "layers"), spot, "the window opens where the tab was let go");
+}
+
+/// A docked tab whose last floating width exceeds the dock area is dragged out at that size capped to the area. Outside
+/// a drag the dock has no size for it, so Undock opens it at its usual size.
+#[test]
+fn a_tab_dragged_out_caps_an_oversized_last_floating_size() {
+    let mut h = Harness::new();
+    let area = command_space(&h.app).area;
+    let last = vec2(area.width() + 200.0, 410.0);
+    h.app.ui.float_rects.insert("layers".into(), float_record(Rect::from_min_size(pos2(40.0, 50.0), last), None));
+    h.frames(2);
+    let space = h.app.dock_rt.space.as_ref().expect("the dock has drawn");
+    assert_eq!(space.panel(&"layers".to_owned()), None, "Undock keeps the usual size");
+    let tab = h.tab("layers").expect("the Layers tab is drawn");
+    h.drag(tab.center(), h.canvas().center());
+    let rect = float_rect(&h, "layers");
+    assert_eq!(rect.size(), vec2(area.width(), last.y), "the window takes the last floating size, as wide as the area at most");
+}
+
+/// In-app Undock moves the float from the float space's first spot to its last floating rect.
+/// In-app drops keep the dock's rect, including at the first spot.
+#[test]
+fn an_undock_at_the_first_spot_moves_to_the_last_floating_rect() {
+    let last = Rect::from_min_size(pos2(500.0, 300.0), vec2(280.0, 330.0));
+    for dragging in [false, true] {
+        let mut h = Harness::new();
+        // Stroke and Gradient share a floating window, which the records hold for both.
+        h.app
+            .run("window.panel.float", json!({"panel": "stroke", "x": last.min.x, "y": last.min.y, "width": last.width(), "height": last.height()}))
+            .unwrap();
+        h.app.run("window.panel.float", json!({"panel": "gradient", "onto": "stroke"})).unwrap();
+        let shared = float_rect(&h, "gradient");
+        let space = command_space(&h.app);
+        for panel in ["swatches", "brushes", "layers"] {
+            h.app.ui.float_rects.insert(panel.into(), float_record(last, None));
+        }
+        let first_spot = space.place(last.size());
+        let drop_spot = last.translate(vec2(-300.0, -150.0));
+        let actions = vec![
+            Action::float("swatches".to_owned(), first_spot),
+            Action::float("brushes".to_owned(), drop_spot),
+            Action::move_group("layers".to_owned(), Target::float(first_spot)),
+            Action::float("gradient".to_owned(), first_spot),
+        ];
+        let before = h.layout();
+        // As the area installs its pass's edit: without the records the app keeps after a change of its own.
+        Arc::make_mut(&mut h.app.ui.dock_workspace).apply_all(actions.clone(), false, |p: &String| permissions(p)).unwrap();
+        refloat_at_remembered(&mut h.app, &before, &actions, Some(&space), dragging, false);
+        let expected = if dragging { first_spot } else { last };
+        assert_eq!(float_rect(&h, "swatches"), expected, "the undocked panel, dragging {dragging}");
+        assert_eq!(float_rect(&h, "layers"), expected, "the undocked group, dragging {dragging}");
+        assert_eq!(float_rect(&h, "brushes"), drop_spot, "the dropped panel stays where it was let go, dragging {dragging}");
+        assert_eq!(float_rect(&h, "gradient"), first_spot, "a tab split off a floating window stays off it, dragging {dragging}");
+        assert_eq!(float_rect(&h, "stroke"), shared, "the window it left stays, dragging {dragging}");
+    }
+}
+
+/// In-app Undock restores the last floating rect when the first spot, placed again from its own size, comes out one
+/// rounding step away.
+#[test]
+fn an_undock_at_a_rounded_first_spot_moves_to_the_last_floating_rect() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_max(pos2(77.3, 0.0), pos2(1077.3, 700.0));
+    space.inset = 24.0;
+    let first_spot = space.place(vec2(976.0, 330.0));
+    assert_ne!(space.place(first_spot.size()), first_spot, "the spot does not survive being placed again");
+    let last = Rect::from_min_size(pos2(500.0, 300.0), vec2(280.0, 330.0));
+    h.app.ui.float_rects.insert("layers".into(), float_record(last, None));
+    let actions = vec![Action::move_group("layers".to_owned(), Target::float(first_spot))];
+    let before = h.layout();
+    Arc::make_mut(&mut h.app.ui.dock_workspace).apply_all(actions.clone(), false, |p: &String| permissions(p)).unwrap();
+    refloat_at_remembered(&mut h.app, &before, &actions, Some(&space), false, false);
+    assert_eq!(float_rect(&h, "layers"), last, "the group opens where it last floated");
+}
+
+/// A docked panel floated with only some of its geometry given takes the rest from its last floating rect.
+#[test]
+fn a_remembered_rect_fills_what_a_float_command_leaves_out() {
+    let mut h = Harness::new();
+    let last = Rect::from_min_size(pos2(420.0, 260.0), vec2(280.0, 330.0));
+    h.app.ui.float_rects.insert("swatches".into(), float_record(last, None));
+    h.app.run("window.panel.float", json!({"panel": "swatches", "x": 450})).unwrap();
+    assert_eq!(float_rect(&h, "swatches"), last.translate(vec2(30.0, 0.0)), "only x changes");
+}
+
+/// The place an in-app Float Panel request leaves out fits the requested size inside the dock area, whether the panel
+/// is docked or closed. A place it gives stays as given.
+#[test]
+fn a_remembered_place_fits_the_size_a_float_command_gives() {
+    for leave in ["window.panel.dock", "window.panel.close"] {
+        let mut h = Harness::new();
+        let panel = "swatches";
+        let area = command_space(&h.app).area;
+        let last = Rect::from_min_size(area.max - vec2(250.0, 330.0), vec2(250.0, 330.0));
+        let params = json!({"panel": panel, "x": last.min.x, "y": last.min.y, "width": last.width(), "height": last.height()});
+        h.app.run("window.panel.float", params).unwrap();
+        h.app.run(leave, json!({"panel": panel})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": panel, "width": 400})).unwrap();
+        let wider = Rect::from_min_max(pos2(area.max.x - 400.0, last.min.y), last.max);
+        assert_eq!(float_rect(&h, panel), wider, "the wider window ends at the dock area's edge after {leave}");
+
+        h.app.run(leave, json!({"panel": panel})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": panel, "x": last.min.x, "width": 450})).unwrap();
+        let given = Rect::from_min_size(last.min, vec2(450.0, last.height()));
+        assert_eq!(float_rect(&h, panel), given, "the x given stays after {leave}");
+    }
+}
+
+/// Recording a palette uses its native placement until the host switches to in-app floats.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_palette_records_the_geometry_of_its_current_float_mode() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "swatches";
+    let original = command_space(&h.app).place(floating_size(panel));
+    let native = float_placement(original.translate(original.size()));
+    let actions = vec![Action::float(panel.to_owned(), original), Action::set_native(panel.to_owned(), Some(native.clone()))];
+    apply(&mut h.app, None, actions).unwrap();
+
+    let ctx = h.app.ui_ctx.clone().expect("the host has drawn");
+    let window = floating_window(layout_of(&h.app.ui), panel).expect("the panel floats");
+    let shown = shown_rect(Some(&ctx), window);
+    assert_ne!(shown, original, "the saved native position differs from the in-app rect");
+    assert_eq!(h.app.ui.float_rects.get(panel), Some(&float_record(shown, Some(native.clone()))), "an OS window records its placement");
+
+    ctx.set_embed_viewports(true);
+    assert!(!float_host(&h.app), "the host now embeds floats");
+    remember_float_rects(&mut h.app);
+    let window = floating_window(layout_of(&h.app.ui), panel).expect("the panel still floats");
+    assert_eq!(window.native.as_ref(), Some(&native), "the layout still carries its previous native placement");
+    assert_eq!(h.app.ui.float_rects.get(panel), Some(&float_record(window.rect, None)), "an in-app float records its layout rect alone");
+}
+
+/// Window menu, Activate and Float Panel restore native placement when a palette opens again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reopening_an_os_float_restores_its_native_placement() {
+    for (command, close) in [("window.panel", true), ("window.panel.activate", true), ("window.panel.float", true), ("window.panel.float", false)] {
+        let mut h = super::native_tests::Harness::new();
+        let panel = "swatches";
+        let original = command_space(&h.app).place(floating_size(panel));
+        apply(&mut h.app, None, vec![Action::float(panel.to_owned(), original)]).unwrap();
+        let leave = if close { "window.panel.close" } else { "window.panel.dock" };
+        h.app.run(leave, json!({"panel": panel})).unwrap();
+        assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "{leave} removes the float");
+
+        let native = float_placement(original.translate(original.size()));
+        h.app.ui.float_rects.insert(panel.into(), float_record(original, Some(native.clone())));
+        h.app.run(command, json!({"panel": panel})).unwrap();
+
+        let reopened = floating_window(layout_of(&h.app.ui), panel).expect("the panel floated again");
+        assert_eq!(reopened.native.as_ref(), Some(&native), "{command} after {leave} restores the native placement");
+    }
+}
+
+/// Float Panel with a group preserves the native placement of a reopened palette.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn floating_a_closed_os_group_restores_its_native_placement() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "swatches";
+    let original = command_space(&h.app).place(floating_size(panel));
+    let native = float_placement(original.translate(original.size()));
+    let actions = vec![Action::float(panel.to_owned(), original), Action::set_native(panel.to_owned(), Some(native.clone()))];
+    apply(&mut h.app, None, actions).unwrap();
+    h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "closing removes the native float");
+    assert_eq!(remembered_native(&h.app.ui, panel, float_host(&h.app)), Some(native.clone()), "closing preserves the placement record");
+
+    let params = json!({"panel": panel, "group": true});
+    let result = h.app.run("window.panel.float", params.clone()).unwrap();
+    let reopened = floating_window(layout_of(&h.app.ui), panel).expect("the group floated again");
+    assert_eq!(reopened.native.as_ref(), Some(&native), "floating the reopened group preserves its native placement");
+    assert_eq!(h.app.run("window.panel.float", params).unwrap(), result, "floating the open group returns its current layout");
+}
+
+/// A size-only OS float uses the dock's defaults for omitted geometry and accepts a sub-point width.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_size_only_os_float_uses_default_placement() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "layers";
+    let layout = layout_of(&h.app.ui);
+    assert!(layout.contains(&panel.to_owned()) && floating_window(layout, panel).is_none(), "layers starts docked");
+    assert!(float_host(&h.app), "the host opens OS windows");
+    let space = command_space(&h.app);
+    let default = space.place(space.size_of(&DragUnit::Panel(panel.to_owned()), None));
+    let saved = Rect::from_min_size(default.max, default.size() * 0.5);
+    let native = float_placement(saved);
+    h.app.ui.float_rects.insert(panel.into(), float_record(saved, Some(native)));
+    let width = 0.5;
+
+    h.app.run("window.panel.float", json!({"panel": panel, "width": width})).expect("a sub-point width works with a saved placement");
+
+    let window = floating_window(layout_of(&h.app.ui), panel).expect("layers floats");
+    assert_eq!(window.rect.min, default.min, "the float opens at the default position");
+    assert_eq!(window.rect.height(), default.height(), "the omitted height comes from the default rect");
+    assert_eq!(window.rect.width(), width, "the float uses the requested width");
+    assert!(window.native.is_none(), "the float opens without a saved native placement");
+}
+
+/// Docking a palette in the same pass as a native report saves the newest reported geometry.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn docking_an_os_float_remembers_its_latest_native_report() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "layers";
+    let rect = command_space(&h.app).place(floating_size(panel));
+    let old = float_placement(rect);
+    let open = vec![Action::float(panel.to_owned(), rect), Action::set_native(panel.to_owned(), Some(old))];
+    apply(&mut h.app, None, open).expect("the panel opens as a native float");
+    let before = layout_of(&h.app.ui).clone();
+    let mut window = floating_window(&before, panel).expect("the panel was floating").clone();
+    assert_eq!(window.groups().len(), 1, "the panel floated in a single group");
+    let earlier = float_placement(rect.translate(rect.size()));
+    let latest = float_placement(Rect::from_min_size(rect.max + rect.size(), rect.size() * 0.5));
+    let actions = [Action::set_native(panel.to_owned(), Some(earlier)), Action::set_native(panel.to_owned(), Some(latest.clone()))];
+
+    h.app.run("window.panel.dock", json!({"panel": panel})).expect("the panel docks");
+    let after = layout_of(&h.app.ui).clone();
+    assert!(after.contains(&panel.to_owned()) && floating_window(&after, panel).is_none(), "the panel is now docked");
+    let ctx = h.app.ui_ctx.as_ref().expect("the host has drawn");
+    window.native = Some(latest.clone());
+    let updated = shown_rect(Some(ctx), &window);
+
+    remember_departed_native_floats(&mut h.app.ui.float_rects, ctx, &before, &after, &[], &actions);
+
+    assert_eq!(h.app.ui.float_rects.get(panel), Some(&float_record(updated, Some(latest))), "the record uses the latest native report");
+}
+
+/// A native Undock restores placement at the default spot, while a drag keeps the dock's drop rect.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_native_undock_restores_placement_and_a_drop_keeps_its_rect() {
+    for dragging in [false, true] {
+        let mut h = super::native_tests::Harness::new();
+        let panel = "layers";
+        let space = command_space(&h.app);
+        let drop = space.place(floating_size(panel) * 0.5);
+        let saved = Rect::from_min_size(drop.min, floating_size(panel));
+        let native = float_placement(saved.translate(saved.size()));
+        h.app.ui.float_rects.insert(panel.into(), float_record(saved, Some(native.clone())));
+
+        let before = layout_of(&h.app.ui).clone();
+        let actions = vec![Action::float(panel.to_owned(), drop)];
+        Arc::make_mut(&mut h.app.ui.dock_workspace).apply_all(actions.clone(), false, |p: &String| permissions(p)).unwrap();
+        let os_windows = float_host(&h.app);
+        assert!(os_windows, "the host opens OS windows");
+        refloat_at_remembered(&mut h.app, &before, &actions, Some(&space), dragging, os_windows);
+
+        let window = floating_window(layout_of(&h.app.ui), panel).expect("the panel floats");
+        assert_eq!(window.rect, if dragging { drop } else { saved }, "the rect, dragging {dragging}");
+        assert_eq!(window.native.as_ref(), if dragging { None } else { Some(&native) }, "the placement, dragging {dragging}");
+    }
+}
+
+/// Window menu and Activate fit the saved float rect inside the dock area in in-app mode.
+#[test]
+fn reopening_an_in_app_float_uses_its_fitted_remembered_rect() {
+    for command in ["window.panel", "window.panel.activate"] {
+        let mut h = Harness::new();
+        let panel = "swatches";
+        let space = command_space(&h.app);
+        let original = space.place(floating_size(panel));
+        apply(&mut h.app, None, vec![Action::float(panel.to_owned(), original)]).unwrap();
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+
+        let size = original.size() * 0.5;
+        let saved = Rect::from_min_size(space.area.max - size * 0.5, size);
+        h.app.ui.float_rects.insert(panel.into(), float_record(saved, Some(float_placement(saved))));
+
+        h.app.run(command, json!({"panel": panel})).unwrap();
+        let layout = h.layout();
+        let reopened = floating_window(&layout, panel).expect("the panel floated again");
+        assert_eq!(reopened.rect.size(), saved.size(), "{command} restores the saved size");
+        assert_eq!(reopened.rect.max, space.area.max, "{command} fits the saved rect inside the dock area");
+        assert!(reopened.native.is_none(), "{command} opens an in-app float without native placement");
+    }
+}
+
+/// Window menu and Float Panel reopen an oversized closed palette at its default rect in the smaller dock area.
+#[test]
+fn reopening_an_oversized_in_app_float_uses_its_default_rect() {
+    for command in ["window.panel", "window.panel.float"] {
+        let mut h = Harness::new();
+        let panel = "swatches";
+        let mut space = command_space(&h.app);
+        let original = space.place(space.area.size());
+        apply(&mut h.app, None, vec![Action::float(panel.to_owned(), original)]).unwrap();
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+
+        space.area = Rect::from_min_size(space.area.min, original.size() * 0.5);
+        h.app.dock_rt.space = Some(space);
+        let space = command_space(&h.app);
+        let default_rect = space.place(space.size_of(&DragUnit::Panel(panel.to_owned()), None));
+
+        h.app.run(command, json!({"panel": panel})).unwrap();
+        let reopened = float_rect(&h, panel);
+        assert!(space.area.contains_rect(reopened), "{command} keeps the reopened palette inside the smaller dock area");
+        assert_eq!(reopened, default_rect, "{command} uses the default rect for the reopened palette");
+    }
+}
+
+/// A remembered rect partly outside the float area moves inside it at its size; one larger than the area is dropped and
+/// the panel floats where a first float of it opens.
+#[test]
+fn a_remembered_rect_that_no_longer_fits_moves_inside_or_falls_back() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_size(pos2(100.0, 80.0), vec2(500.0, 400.0));
+    h.app.dock_rt.space = Some(space.clone());
+    let outside = Rect::from_min_size(pos2(550.0, 400.0), vec2(200.0, 150.0));
+    h.app.ui.float_rects.insert("swatches".into(), float_record(outside, Some(float_placement(outside))));
+    assert_eq!(remembered_float_rect(&h.app.ui, "swatches", space.area, true), Some(outside), "OS mode keeps the rect as saved");
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    let window = floating_window(layout_of(&h.app.ui), "swatches").expect("swatches floats");
+    assert!(window.native.is_none(), "an in-app float ignores its saved native placement");
+    let moved = window.rect;
+    assert_eq!(moved.size(), outside.size(), "the window keeps its size");
+    assert!(space.area.contains_rect(moved), "the window moved inside the area: {moved:?} in {:?}", space.area);
+
+    let oversized = Rect::from_min_size(pos2(120.0, 100.0), vec2(700.0, 150.0));
+    h.app.ui.float_rects.insert("brushes".into(), float_record(oversized, None));
+    h.app.run("window.panel.float", json!({"panel": "brushes"})).unwrap();
+    let fallback = float_rect(&h, "brushes");
+    assert!(fallback.width() < oversized.width(), "a record wider than the area is not used: {fallback:?}");
+    assert!(space.area.contains_rect(fallback), "the fallback stays inside the area: {fallback:?}");
+}
+
+/// Float Panel uses its usual rect when the saved rect is beyond the dock's coordinate limit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_out_of_range_saved_rect_does_not_prevent_floating() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "layers";
+    let space = command_space(&h.app);
+    let usual = space.place(space.size_of(&DragUnit::Panel(panel.to_owned()), None));
+    let outside = Rect::from_min_size(pos2(2_000_000.0, usual.min.y), usual.size());
+    h.app.ui.float_rects.insert(panel.into(), float_record(outside, None));
+
+    assert!(float_host(&h.app), "the host opens OS windows");
+    for os_windows in [false, true] {
+        assert_eq!(remembered_float_rect(&h.app.ui, panel, space.area, os_windows), None, "ignore the bad rect in OS mode {os_windows}");
+    }
+    h.app.run("window.panel.float", json!({"panel": panel})).expect("the bad rect does not prevent Float Panel");
+    let window = floating_window(layout_of(&h.app.ui), panel).expect("the panel floats");
+    assert_eq!(window.rect, usual, "the panel floats at its usual rect");
+}
+
+/// Float Panel uses the saved rect and ignores a native placement with zero width.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_zero_width_native_placement_does_not_prevent_floating() {
+    let mut h = super::native_tests::Harness::new();
+    let panel = "layers";
+    let space = command_space(&h.app);
+    let usual = space.place(space.size_of(&DragUnit::Panel(panel.to_owned()), None));
+    let mut native = float_placement(usual.translate(usual.size()));
+    native.normal.size[0] = 0.0;
+    h.app.ui.float_rects.insert(panel.into(), float_record(usual, Some(native)));
+
+    assert!(float_host(&h.app), "the host opens OS windows");
+    assert_eq!(remembered_native(&h.app.ui, panel, true), None, "ignore the zero-width native placement");
+    h.app.run("window.panel.float", json!({"panel": panel})).expect("the bad native placement does not prevent Float Panel");
+    let window = floating_window(layout_of(&h.app.ui), panel).expect("the panel floats");
+    assert_eq!(window.rect, usual, "the panel floats at its usual rect");
+    assert!(window.native.is_none(), "the window opens without the bad native placement");
+}
+
+/// UI preferences preserve valid records and other settings when float data is malformed.
+/// Both floating modes ignore invalid geometry in decoded records.
+#[test]
+fn float_rects_load_with_the_ui_state_and_bad_records_are_ignored() {
+    let mut ui = UiState { brightness: crate::theme::Brightness::Light, ..UiState::default() };
+    let area = HEADLESS_AREA;
+    let saved = Rect::from_center_size(area.center(), floating_size("layers"));
+    let native = float_placement(saved);
+    ui.float_rects.insert("layers".into(), float_record(saved, None));
+    ui.float_rects.insert("gradient".into(), float_record(saved, Some(native.clone())));
+    let mut serialized = serde_json::to_value(&ui).unwrap();
+    assert!(serialized["float_rects"]["layers"].get("native").is_none(), "the in-app record omits native placement");
+    serialized["float_rects"]["brushes"] = json!({"rect": [1, 2, 3]});
+    serialized["float_rects"]["stroke"] = json!({"rect": [420, 260, 0, 330]});
+    serialized["float_rects"]["color"] = json!({"rect": [2_000_000, 260, 280, 330]});
+    let mut loaded = UiState::read_preferences(&serde_json::to_vec(&serialized).unwrap()).expect("preferences load with a malformed record").ui;
+    assert_eq!(loaded.float_rects, ui.float_rects, "valid floating records load, and malformed or unusable entries are dropped");
+    assert_eq!(loaded.brightness, ui.brightness, "a malformed floating record leaves the saved brightness intact");
+    assert_eq!(remembered_native(&loaded, "gradient", true), Some(native), "the native record keeps its placement");
+    assert_eq!(remembered_float_rect(&loaded, "layers", area, true), Some(saved), "an in-app rect can also open an OS float");
+
+    serialized["float_rects"] = json!([]);
+    let non_map = UiState::read_preferences(&serde_json::to_vec(&serialized).unwrap()).expect("preferences load with a non-map float field").ui;
+    assert!(non_map.float_rects.is_empty(), "a non-map float field loads as an empty map");
+    assert_eq!(non_map.brightness, ui.brightness, "a non-map float field leaves the saved brightness intact");
+
+    loaded.float_rects.insert("brushes".into(), float_record(Rect::from_min_size(saved.min, vec2(-saved.width(), saved.height())), None));
+    loaded.float_rects.insert("swatches".into(), float_record(Rect::from_min_size(saved.min, vec2(f32::NAN, saved.height())), None));
+    loaded.float_rects.insert("stroke".into(), float_record(Rect::from_min_size(saved.min, vec2(saved.width(), 0.0)), None));
+    for os_windows in [true, false] {
+        for panel in ["swatches", "brushes", "stroke", "color"] {
+            assert_eq!(remembered_float_rect(&loaded, panel, area, os_windows), None, "{panel}, OS windows {os_windows}");
+        }
+    }
 }
 
 #[test]
@@ -1107,8 +1710,10 @@ fn cycle_options_uses_rendered_panel_flags() {
     }
 }
 
+/// With no text selected Paragraph has nothing to lay out, so its size stays, while Character sets
+/// new type and changes size. With text selected both do.
 #[test]
-fn empty_text_panels_do_not_cycle_display_sizes() {
+fn text_panels_cycle_display_sizes_only_with_text_to_set() {
     use egui::accesskit::Role;
 
     for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
@@ -1128,19 +1733,27 @@ fn empty_text_panels_do_not_cycle_display_sizes() {
                 .filter_map(|(_, node)| {
                     let b = node.bounds()?;
                     let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                    (tab.y_range().contains(center.y) && center.x >= tab.right()).then_some((node.is_disabled(), center))
                 })
-                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .min_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
                 .expect("the active panel has a display-size button")
         };
         let (disabled, point) = button(&h);
-        assert!(disabled, "{panel} cannot change size without selected text");
-        h.click(point);
-        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
-        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
-        assert!(!hidden(&h.app), "{panel} did not change its saved size");
-        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
-        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        if panel == "character" {
+            assert!(!disabled, "the panel shows new type's settings");
+            h.click(point);
+            assert!(hidden(&h.app));
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!hidden(&h.app));
+        } else {
+            assert!(disabled, "{panel} cannot change size without selected text");
+            h.click(point);
+            assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+            assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+            assert!(!hidden(&h.app), "{panel} did not change its saved size");
+            let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+            assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        }
         let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
         h.app.run("select.set", json!({"ids": [id]})).unwrap();
         h.frames(3);
@@ -1179,9 +1792,11 @@ fn text_panel_sizes_accept_caret_and_group_text_contexts() {
         h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
         assert!(!hidden(&h.app));
         h.app.run("select.none", json!({})).unwrap();
-        assert!(!sizes::button(&h.app, panel).unwrap().0);
-        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
-        assert!(!hidden(&h.app));
+        // Character sets new type then.
+        let new_type = panel == "character";
+        assert_eq!(sizes::button(&h.app, panel).unwrap().0, new_type);
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).is_ok(), new_type);
+        assert_eq!(hidden(&h.app), new_type);
     }
 }
 
@@ -1209,6 +1824,96 @@ fn panels_without_visible_options_do_not_cycle_display_sizes() {
     for panel in ["transform", crate::panels::flattener_preview::ID] {
         assert!(!sizes::button(&h.app, panel).unwrap().0);
         assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
+}
+
+/// #14310: Align has display sizes and Pathfinder has none. Bringing either to the front of a group they share, docked,
+/// floating or in an icon column's flyout, leaves both tabs where they were, with the button after them.
+#[test]
+fn tabs_keep_their_places_when_only_some_panels_have_display_sizes() {
+    let onto_align = || json!({"panel": "pathfinder", "onto": "align"});
+    let docks = vec![("window.panel.dock", json!({"panel": "align", "below": "layers"})), ("window.panel.dock", onto_align())];
+    let floats = vec![("window.panel.float", json!({"panel": "align"})), ("window.panel.float", onto_align())];
+    // The default icon column holds Transform, Align and Pathfinder in one group.
+    let flyout = vec![("window.panel.close", json!({"panel": "transform"}))];
+    for (place, setup) in [("docked", docks), ("floating", floats), ("flyout", flyout)] {
+        let mut h = Harness::new();
+        for (command, params) in setup {
+            h.app.run(command, params).unwrap_or_else(|error| panic!("{place}: {error}"));
+        }
+        h.frames(3);
+        let mut tabs_with = |front: &str| {
+            h.app.run("window.panel.activate", json!({"panel": front})).unwrap();
+            h.frames(3);
+            let button = h.node_named("Cycle Display Sizes").filter(|_| front == "align").and_then(|node| node.bounds());
+            let tabs =
+                ["align", "pathfinder"].map(|panel| h.tab(panel).unwrap_or_else(|| panic!("{place}: the {panel} tab shows with {front} in front")));
+            (tabs, button)
+        };
+        let (with_align, button) = tabs_with("align");
+        let button = button.unwrap_or_else(|| panic!("{place}: Align in front shows its display-size button"));
+        for tab in with_align {
+            assert!(tab.right() <= button.x0 as f32 + 0.5, "{place}: the tab {tab:?} is before the button {button:?}");
+        }
+        let (with_pathfinder, _) = tabs_with("pathfinder");
+        for (before, after) in with_align.into_iter().zip(with_pathfinder) {
+            assert!((before.left() - after.left()).abs() < 0.5, "{place}: the tab moved from {before:?} to {after:?}");
+            assert!((before.right() - after.right()).abs() < 0.5, "{place}: the tab was resized from {before:?} to {after:?}");
+        }
+    }
+}
+
+/// In a docked group too narrow for its tabs, the display-size button stays whole beside them: it is clear of every tab
+/// and of the panel menu button, and a click near either side of it changes the panel's size.
+#[test]
+fn the_display_size_button_takes_clicks_in_a_narrow_crowded_group() {
+    use egui::accesskit::Role;
+
+    let mut h = Harness::new();
+    let docks = [
+        json!({"panel": "transform", "below": "layers"}),
+        json!({"panel": "align", "onto": "transform"}),
+        json!({"panel": "pathfinder", "onto": "align"}),
+    ];
+    for params in docks {
+        h.app.run("window.panel.dock", params).unwrap();
+    }
+    h.app.run("window.panel.activate", json!({"panel": "align"})).unwrap();
+    for wider in [0.0, 10.0, 20.0, 40.0] {
+        let mut layout = h.layout();
+        for column in end_dock_mut(&mut layout).expect("the default layout has an end dock").iter_mut().filter(|column| !column.iconic) {
+            column.width = Some(PANEL_MIN_WIDTH + wider);
+        }
+        h.set_layout(layout);
+        h.frames(3);
+        let button = h.named("Cycle Display Sizes", Role::Button).expect("Align in front shows its display-size button");
+        for panel in ["transform", "align", "pathfinder"] {
+            if let Some(tab) = h.tab(panel) {
+                assert!(tab.right() <= button.left() + 0.5, "{wider} points over the least: the tab {tab:?} is before the button {button:?}");
+            }
+        }
+        let on_line = |r: &Rect| r.y_range().contains(button.center().y) && r.left() > button.center().x;
+        let menus: Vec<Rect> = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Panel Menu"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .filter(on_line)
+            .collect();
+        assert!(!menus.is_empty(), "the group's panel menu button follows the display-size button");
+        for menu in menus {
+            assert!(button.right() <= menu.left() + 0.5, "{wider} points over the least: the button {button:?} is before the menu {menu:?}");
+        }
+        for x in [button.left() + button.width() * 0.1, button.right() - button.width() * 0.1] {
+            let hidden = crate::panels::part_hidden(&h.app, "align-hide-options");
+            h.click(pos2(x, button.center().y));
+            assert_ne!(
+                crate::panels::part_hidden(&h.app, "align-hide-options"),
+                hidden,
+                "{wider} points over the least: a click at {x} on {button:?}"
+            );
+        }
     }
 }
 
@@ -1309,7 +2014,7 @@ fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
 }
 
 /// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
-/// the Cycle Display Sizes button at the start of the group's tab strip.
+/// the Cycle Display Sizes button after the group's tabs.
 #[test]
 fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
     let mut h = Harness::new();
@@ -1326,14 +2031,25 @@ fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
-/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
-/// between the body's top and bottom, none scrolled or clipped away.
+/// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
+/// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
+/// none scrolled or clipped away.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in
-        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
-    {
+    for (panel, title, until) in [
+        ("assetExport", "Asset Export", None),
+        ("foldLines", "Fold Lines", None),
+        ("imageTrace", "Image Trace", Some("Advanced")),
+        ("threeD", "3D and Materials", None),
+    ] {
         let mut h = Harness::new();
+        if panel == "threeD" {
+            // A window with room for the whole panel, and an extruded object for it to show.
+            h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
+            h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+            h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+            h.frames(3);
+        }
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
         h.frames(3);
@@ -1366,7 +2082,44 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
+        if panel == "threeD" {
+            let export = drawn.iter().any(|(node, _)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Export 3D Object"));
+            assert!(export, "the panel's last button is drawn");
+        }
     }
+}
+
+/// Export 3D Object opens Asset Export large enough to show its export settings, down to the 3D format, above the
+/// Export button, and no larger than a small laptop's window.
+#[test]
+fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.frames(3);
+    crate::panels::three_d::export_3d_object(&mut h.app).unwrap();
+    h.frames(3);
+    let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
+    let export = h.nodes.iter().find(|(_, node)| node.label() == Some("Export")).and_then(|(_, node)| node.bounds()).expect("Export is drawn");
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area, so a cut off row passes.
+    for label in ["+ Add Scale", "3D Format:"] {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        assert!(text.bottom() <= export.y0 as f32 + 0.5, "{label} at {text:?} is above Export at {export:?}");
+    }
+}
+
+/// In a small laptop's window, shorter than the size 3D and Materials floats at, the panel opens inside the window.
+#[test]
+fn the_three_d_panel_opens_inside_a_small_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "threeD"})).unwrap();
+    let rect = floating_window(&h.layout(), "threeD").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(rect), "the panel opens at {rect:?}, inside {:?}", h.screen);
 }
 
 /// An unknown panel, a panel without display sizes or a missing `panel` is an error, and the
@@ -1801,6 +2554,9 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 #[test]
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
+    // The end of the installed-font scan would build the menus again without the key.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(2);
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
     h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
@@ -1841,6 +2597,132 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             h.frames(1);
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
+    }
+}
+
+#[test]
+fn the_window_menu_opens_attributes_in_its_default_icon_group() {
+    let mut h = Harness::new();
+    h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("attributes"), "the command activates the requested tab");
+    h.frames(2);
+    let layout = h.layout();
+    assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
+    assert!(floating_window(&layout, "attributes").is_none());
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"));
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.open_panel.is_none(), "the same Window menu command still closes the flyout");
+}
+
+/// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
+/// the panel its open binding names, so the binding follows the pick.
+#[test]
+fn a_tab_picked_in_an_open_flyout_is_the_panel_it_draws() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn");
+        h.click(tab.center());
+        h.frames(2);
+        assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: in front");
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: drawn");
+    }
+}
+
+/// "Opacity:" and "Characters" in the Appearance panel's flyout open their panel's popover and it stays open: the
+/// flyout also draws its body in a pass that shows no rows, which must not put the popover away.
+#[test]
+fn the_appearance_flyout_links_keep_their_popover_open() {
+    for (link, panel) in [("Opacity:", "transparency"), ("Characters", "character")] {
+        let mut h = Harness::new();
+        let text = h.app.run("text.create", json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [text]})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(link))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{link} is drawn"));
+        h.click(at);
+        h.frames(5);
+        assert_eq!(h.app.ui.transient_panel.as_deref(), Some(panel), "{link}: the popover stays open");
+    }
+}
+
+/// Hiding the panels puts the Appearance flyout's popovers away: reopening it, as its shortcut does, with no press
+/// that would dismiss one, must not draw them again.
+#[test]
+fn a_popover_does_not_come_back_when_the_hidden_appearance_flyout_shows_again() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel, None, "{label}: hiding the panels closes the flyout");
+        h.app.run("window.panels", json!({})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "appearance"})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{label}: the flyout opens again");
+        assert!(!open(&h), "{label}: without its popover");
+    }
+}
+
+/// The Appearance body replays, without running, while the pointer is elsewhere: that is not the panel hidden, and
+/// its popover is still open when the pointer comes back.
+#[test]
+fn a_popover_survives_the_pointer_leaving_the_appearance_flyout_and_returning() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        let away = h.canvas().center();
+        h.frame(vec![Event::PointerMoved(away)]);
+        h.frames(10);
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frames(3);
+        assert!(open(&h), "{label}: still open");
     }
 }
 
@@ -2016,7 +2898,7 @@ fn a_discarded_stroke_link_click_opens_stroke_options() {
 fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     use craft::ui::docking::{ColumnBar, group_rects, stacked_height};
     let app = VectorcraftApp::new(Session::new(), Default::default());
-    let specs = Specs::of(&app);
+    let specs = Specs::of(&app, false);
     let spec = |panel: &String| specs.spec(panel);
     let groups = crate::state::ICON_PANEL_GROUPS.iter().map(|group| Group::new(group.iter().map(|panel| (*panel).to_owned()).collect(), 0));
     let column = Column::new(groups.collect());
@@ -2028,6 +2910,10 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
             let body = rect.height() - sizes.strip;
             assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
         }
+        if group.panels.iter().any(|panel| panel == "glyphs") {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= GLYPHS_MIN_HEIGHT - 0.5, "the Glyphs group keeps {body} pt below its tabs");
+        }
     }
     // A panel outside the list groups still fits a shorter cell.
     let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
@@ -2035,4 +2921,221 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+#[test]
+fn the_glyphs_flyout_has_room_for_the_grid() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 10, "y": 40, "text": "A", "font": "Source Sans 3"})).unwrap();
+    h.app.ui.open_panel = Some("glyphs".into());
+    h.frames(8);
+    let grid = h.named("Glyphs", egui::accesskit::Role::ListBox).expect("the glyph grid is shown");
+    assert!(grid.height() >= 32.0, "the glyph grid has at least a row of space: {grid:?}");
+}
+
+thread_local! {
+    /// How many times this thread built a panel's menu rows and ran a group's header.
+    static DOCK_RUNS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn count_dock_run(at: usize) {
+    DOCK_RUNS.with(|runs| {
+        let mut now = runs.get();
+        if let Some(n) = now.get_mut(at) {
+            *n += 1;
+        }
+        runs.set(now);
+    });
+}
+
+pub(super) fn count_panel_rows() {
+    count_dock_run(0);
+}
+
+pub(super) fn count_group_header() {
+    count_dock_run(1);
+}
+
+/// The menu rows built and the group headers run on this thread so far.
+fn dock_runs() -> [u64; 2] {
+    DOCK_RUNS.with(std::cell::Cell::get)
+}
+
+/// What `frames` runs of the docked columns: the menu rows built and the group headers run.
+fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] {
+    let before = dock_runs();
+    frames(h);
+    let after = dock_runs();
+    [after[0] - before[0], after[1] - before[1]]
+}
+
+/// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
+/// settle.
+fn settled() -> Harness {
+    let mut h = Harness::new();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
+    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(10);
+    h
+}
+
+/// How each docked column took part in the last pass: whether it ran, for each column shown as a memoized view.
+fn column_runs(h: &Harness) -> Vec<bool> {
+    use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+    last_pass_memo_runs(&h.ctx).into_iter().filter(|(name, _, _)| name.contains("ColumnView<")).map(|(_, _, run)| run == MemoRun::Ran).collect()
+}
+
+/// While no panel changes, idle passes and pointer moves over the canvas replay the Tools column, the Properties column
+/// and the closed icon column: none runs, the group's header does not run and the panel's menu rows are not built.
+#[test]
+fn idle_passes_and_canvas_moves_replay_the_docked_columns() {
+    let mut h = settled();
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(10)), [0, 0], "idle passes replay the docked columns");
+    assert_eq!(column_runs(&h), [false; 3], "the Tools, Properties and icon columns replay in an idle pass");
+    let canvas = h.canvas();
+    let moves = dock_runs_in(&mut h, |h| {
+        for k in 0..10 {
+            h.frame(vec![Event::PointerMoved(canvas.center() + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
+            assert_eq!(column_runs(h), [false; 3], "move {k} over the canvas replays the three docked columns");
+        }
+    });
+    assert_eq!(moves, [0, 0], "pointer moves over the canvas replay the docked columns");
+}
+
+/// A change made with no input at the dock still shows in the next pass: a command that draws and selects a
+/// rectangle runs the Properties column, which shows the rectangle's width. A click in the dock runs the column in the
+/// passes of its press and release and in the pass after, and the column replays again after that.
+#[test]
+fn a_change_without_input_runs_the_columns_that_show_it() {
+    let mut h = settled();
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 137, "height": 41})).unwrap();
+    let edit = dock_runs_in(&mut h, |h| h.frames(1));
+    assert!(edit[1] > 0, "the edit runs the Properties column's header: {edit:?}");
+    assert!(painted_text(&h, |t| t.starts_with("137")).is_some(), "the Properties panel shows the new rectangle's width");
+    h.frames(10);
+    let tab = h.tab("properties").expect("the Properties tab is drawn");
+    let click = dock_runs_in(&mut h, |h| h.click(tab.center()));
+    assert!(click[1] >= 3, "the press, the release and the pass after run the column: {click:?}");
+    let canvas = h.canvas().center();
+    h.frame(vec![Event::PointerMoved(canvas)]);
+    h.frames(2);
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again once the click is over");
+}
+
+/// A replayed column paints the text and places of the last pass that ran it: the docked columns beside the canvas
+/// show what they showed. The bars above and below them are not in the columns.
+#[test]
+fn a_replayed_docked_column_paints_what_its_last_run_painted() {
+    let mut h = settled();
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 137, "height": 41})).unwrap();
+    let texts = |h: &Harness| {
+        let canvas = h.canvas();
+        crate::tests_labels::painted_shapes(&h.shapes)
+            .into_iter()
+            .filter_map(|(shape, transform, _)| match shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), transform * t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            })
+            .filter(|(_, rect)| {
+                let beside = rect.min.x >= canvas.right() || rect.max.x <= canvas.left();
+                beside && rect.min.y >= canvas.top() && rect.max.y <= canvas.bottom()
+            })
+            .collect::<Vec<_>>()
+    };
+    // The frames that follow the edit run the columns until what they show settles.
+    let mut ran = None;
+    for _ in 0..20 {
+        if dock_runs_in(&mut h, |h| h.frames(1)) != [0, 0] {
+            ran = Some(texts(&h));
+        }
+    }
+    let ran = ran.expect("the edit ran the docked columns");
+    assert!(ran.iter().any(|(text, _)| text.starts_with("137")), "the run shows the rectangle's width");
+    for _ in 0..3 {
+        assert_eq!(dock_runs_in(&mut h, |h| h.frames(1)), [0, 0], "the pass replays the docked columns");
+        assert_eq!(texts(&h), ran, "the replayed columns paint the text of their last run, in the same places");
+    }
+}
+
+/// A right click on an icon of the closed icon column opens the icon's menu in the passes after it, with no further
+/// input, while the column otherwise replays.
+#[test]
+fn a_right_click_on_a_replayed_icon_column_opens_the_icon_menu() {
+    let mut h = settled();
+    h.frames(5);
+    assert_eq!(column_runs(&h), [false; 3], "the three docked columns replay before the click");
+    let icon = h.icon("color").expect("the Color icon is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: icon, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(icon), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    let rows = h.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem).count();
+    assert!(rows > 0, "the icon's menu is open");
+}
+
+/// While the Properties column replays, it still asks for a pass at the Recently Added font list's recheck time. When
+/// that time passes and no shown body reads the list again, the column runs once and then replays again.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_passed_recently_added_deadline_runs_the_column_once() {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    let mut h = settled();
+    let now = SystemTime::now();
+    let generation = vectorcraft_text::FontDb::global().generation();
+    h.app.ui.font_filters.sets.push("recently-added".into());
+    h.app.canvas.recently_added = Some((generation, now, Arc::from(vec!["Test Family".into()]), Some(now + Duration::from_secs(1234))));
+    h.frames(10);
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays before the recheck time");
+    // The replayed column still asks for a pass at the recheck time.
+    let before = dock_runs();
+    h.time += 0.05;
+    let input = egui::RawInput { time: Some(h.time), screen_rect: Some(h.screen), ..Default::default() };
+    let out = crate::testing::app_frame(&mut h.app, &h.ctx, input);
+    assert_eq!(dock_runs(), before, "the frame replays the column");
+    let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    // An idle frame with nothing due asks for no pass (`Duration::MAX`). The time left only shrinks while the test runs.
+    assert!(delay <= Duration::from_secs(1234), "a pass is asked for by the recheck time: {delay:?}");
+    // The clock passes the same recheck time: the time is in the column's version too, so a changed one would run it.
+    crate::font_menu::ADDED_CLOCK_AHEAD.set(Duration::from_secs(1235));
+    let passed = dock_runs_in(&mut h, |h| h.frames(1));
+    assert!(passed[1] > 0, "the passed recheck time runs the Properties column: {passed:?}");
+    assert_eq!(dock_runs_in(&mut h, |h| h.frames(5)), [0, 0], "the column replays again after that run");
+}
+
+/// How many times `frames` runs the body of the Properties panel, the panel in front of the default workspace.
+fn properties_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> u64 {
+    let before = crate::dock::tests::runs();
+    frames(h);
+    crate::dock::tests::runs() - before
+}
+
+/// Text typed on the canvas runs the docked Properties panel once for each character, in the frame that shows it: the
+/// frame after it replays the body.
+#[test]
+fn a_character_typed_on_the_canvas_runs_the_docked_properties_panel_once() {
+    let mut h = settled();
+    let text = h.app.run("text.create", json!({"x": 100, "y": 140, "text": "HHHH", "size": 36})).unwrap();
+    let text = text["id"].as_u64().expect("text.create answers the new type's id");
+    h.app.run("select.set", json!({"ids": [text]})).unwrap();
+    h.app.select_tool("type");
+    h.app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    h.frames(12);
+    // The first character also publishes the states the menus have while typing.
+    h.frame(vec![Event::Text("x".into())]);
+    h.frames(5);
+    let (mut on_keys, mut after_keys) = (0, 0);
+    for _ in 0..20 {
+        on_keys += properties_runs_in(&mut h, |h| h.frame(vec![Event::Text("x".into())]));
+        after_keys += properties_runs_in(&mut h, |h| h.frames(1));
+    }
+    let typed = match &h.app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert_eq!(typed, format!("HHHH{}", "x".repeat(21)), "the canvas took the keys");
+    assert!(on_keys >= 20, "each character runs the Properties body: {on_keys}");
+    assert_eq!(after_keys, 0, "the frames after a character replay it");
 }

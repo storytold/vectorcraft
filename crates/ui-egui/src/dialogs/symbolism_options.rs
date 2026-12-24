@@ -41,7 +41,7 @@ fn tools_but(without: &[&str]) -> Vec<&'static str> {
 
 /// The rows of the dialog. The Symbol Sprayer uses neither Intensity nor pen pressure, and it and
 /// the Symbol Shifter have no Method.
-fn params(lengths: LengthUnits) -> Vec<Param> {
+pub(crate) fn params(lengths: LengthUnits) -> Vec<Param> {
     let tools = SYMBOLISM.iter().filter_map(|id| Some((id.to_string(), Label::from(tl!(vectorcraft_tools::tool_info(id)?.label))))).collect();
     let modes = || vec![("average".to_string(), Label::from(tl!("Average"))), ("userDefined".to_string(), Label::from(tl!("User Defined")))];
     let methods = vec![
@@ -161,7 +161,7 @@ impl DensityTarget {
 }
 
 /// The selected editable sets as they exist now. Undo may reuse their IDs for newly created art.
-fn selected_sets(app: &VectorcraftApp) -> Vec<(NodeId, Weak<Node>)> {
+pub(crate) fn selected_sets(app: &VectorcraftApp) -> Vec<(NodeId, Weak<Node>)> {
     let Some(st) = app.session.active() else { return vec![] };
     let editable = st.doc.editable();
     st.selection

@@ -12,7 +12,7 @@ use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, Grad
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, perceptual_diff, render_artboard};
 
 /// The exported SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
@@ -47,6 +47,32 @@ fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
     n
 }
 
+/// A symbol whose art's root is hidden is written shown, as the canvas draws its instances: in the
+/// shared definition of a plain instance and in the art of a stained one, with hidden layers left
+/// out or kept.
+#[test]
+fn a_symbol_whose_root_is_hidden_is_written_shown() {
+    let mut d = symbol_doc(0.0, &[Affine::translate((60.0, 60.0))]);
+    let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::translate((140.0, 60.0)) });
+    stained.appearance.set_fill(Paint::solid(Color::rgb8(220, 30, 30)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, stained).unwrap();
+    Arc::make_mut(&mut d.symbols[0].art).visible = false;
+    let canvas = render_artboard(&d);
+    for hidden_layers in [false, true] {
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        assert!(!svg.contains("display"), "{svg}");
+        let readback = resvg_render(&svg, 200, 120);
+        for x in [60, 140] {
+            let (got, want) = (readback.over_white(x, 60), canvas.over_white(x, 60));
+            assert!(want[1] < 128, "the canvas draws the instance at {x}: {want:?}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.abs_diff(*b) <= 2, "{x}: {got:?} vs {want:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
@@ -59,6 +85,29 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let readback = resvg_render(&svg, 200, 120);
     let canvas = render_artboard(&d);
     for image in [&canvas, &readback] {
+        assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
+        assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
+    }
+}
+
+/// A pattern stays on the page when an instance enlarges the art it paints, and so does the distance
+/// of a contour gradient in its tile.
+#[test]
+fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
+    let mut d = symbol_doc(0.0, &[]);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
+    let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
+    let mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf });
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![Arc::new(mark)]) });
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(art) });
+    instance(&mut d, "Filled", Affine::scale(2.0));
+    let svg = export(&d, &ExportOptions::default());
+    for image in [render_artboard(&d), resvg_render(&svg, 200, 120)] {
         assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
         assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
     }
@@ -400,6 +449,118 @@ fn three_instances_give_one_symbol_and_three_uses() {
     assert!(boxes.iter().any(|b| (b.x0 - 90.0).abs() < 1e-3 && (b.y0 - 30.0).abs() < 1e-3), "{boxes:?}");
 }
 
+#[test]
+fn nested_instances_with_scaled_art_strokes_share_their_svg_symbol() {
+    let mut d = symbol_doc(4.0, &[]);
+    let children = [Affine::IDENTITY, Affine::translate((30.0, 0.0))]
+        .map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf })));
+    let pair = Node::group(d.alloc_id(), children.into());
+    d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(pair) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(nested) });
+    let outer = instance(&mut d, "Outer", Affine::translate((30.0, 60.0)));
+    d.node_mut(outer.id).unwrap().scale_art_strokes(2.0);
+
+    let svg = export(&d, &ExportOptions::default());
+    let tree = resvg::usvg::roxmltree::Document::parse(&svg).unwrap();
+    let mut child_defs = tree.descendants().filter(|n| n.has_tag_name("symbol") && n.descendants().any(|art| art.has_tag_name("rect")));
+    let child = child_defs.next().expect("scaled child definition");
+    assert!(child_defs.next().is_none(), "{svg}");
+    let id = child.attribute("id").unwrap();
+    let href = format!("#{id}");
+    let child_uses =
+        tree.descendants().filter(|n| n.has_tag_name("use") && n.attribute(("http://www.w3.org/1999/xlink", "href")) == Some(href.as_str()));
+    assert_eq!(child_uses.count(), 2, "{svg}");
+    assert!(child.descendants().any(|n| n.has_tag_name("rect") && n.attribute("stroke-width") == Some("8")), "{svg}");
+}
+
+#[test]
+fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
+    let mut d = symbol_doc(1.0, &[]);
+    let same_ink = Color::lab(30.0, 12.0, -6.0);
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().repeater_color = Some(Box::new(Paint::solid(same_ink)));
+    d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(nested) });
+    instance(&mut d, "Holder", Affine::translate((30.0, 60.0)));
+    for (x, color) in [(80.0, same_ink), (130.0, Color::lab(70.0, 5.0, 6.0))] {
+        let node = instance(&mut d, "My Mark", Affine::translate((x, 60.0)));
+        d.node_mut(node.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(color)));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 3, "{svg}");
+    assert_eq!(svg.matches("<use ").count(), 4, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut d = symbol_doc(4.0, &[]);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols[0].dynamic = true;
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(nested), dynamic: false });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((120.0, 60.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 1, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_inline_symbols_share_a_definition_with_the_stroke_scaled_by_the_type() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
+
+    let mut d = symbol_doc(4.0, &[]);
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
+    // The type shows the 24 pt high art at 1.5 times its size.
+    text.runs[0].style.size = 12.0;
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 3.0, baseline_shift: 0.0, bounds: None });
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Inline Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    d.resolve_inline_art();
+    let svg = export(&d, &ExportOptions::default());
+    // An instance that scales the type scales the strokes in its inline graphics too, so the scaled
+    // copy shares the sampled definition, where the 4 pt stroke is 6 pt wide.
+    assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"6\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
+    let mut d = symbol_doc(1.0, &[]);
+    let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
+    let leaf = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
+    let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+    held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
+    // The first placement reaches nesting 8, where the sampled symbol can be written but its
+    // child cannot. The matching page-level placement has room for the whole definition.
+    for level in 0..8 {
+        let name = format!("Holder {level}");
+        d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
+        held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+    }
+    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
+    instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
+    let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
+    d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
+
+    let svg = export(&d, &ExportOptions::default());
+    let rendered = resvg_render(&svg, 200, 120);
+    let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
+    assert_eq!(red_at(30), 255, "the deep placement omits its child");
+    assert!(red_at(130) < 150, "the shallow placement draws its child: {svg}");
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square with a black stroke, then a blue one) and
 /// "Holder", holding an instance of "Mark". Instances: "Mark" moved, "Mark" stretched (written as
 /// its own art) and "Holder". With `second` the blue square's symbol is named that instead.
@@ -573,12 +734,15 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// objects, as on the canvas: of two instances whose art placed through the guides could hold
 /// about 9,009,000 objects each (a gradient square in all nine cells, each copy with a disabled
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
-/// second is left out. With a small mask both are written. One such instance over a square in a
-/// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. Of
+/// second is left out. With a small mask both are written. One such instance at half opacity over a
+/// square in a knockout group is written twice, as itself and in the group's knockout mask, which
+/// copies it with the count it was written with: after another such instance, it is left out of
+/// both. The same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
 /// past the limit, is written as its own art without the instance.
+/// An omitted opacity mask still counts toward its knockout shape's symbol budget.
 #[test]
 fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
@@ -603,7 +767,27 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         let l = d.layers[0].id;
         if layout == "knockout" {
             let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
-            let top = panel(&mut d, 60.0);
+            let mut top = panel(&mut d, 60.0);
+            // At full opacity it would be drawn over the square without a mask.
+            top.opacity = 0.5;
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "masked" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 20.0, 160.0, 120.0)), Appearance::default());
+            square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let beside = panel(&mut d, 40.0);
+            let mut top = Node::group(d.alloc_id(), vec![square.into(), beside.into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "own_mask" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut top = Node::group(d.alloc_id(), vec![panel(&mut d, 40.0).into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            top.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
@@ -627,6 +811,13 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let svg = export(&doc(1_000, &[20.0], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 9);
+    for layout in ["masked", "own_mask"] {
+        for (mask_objects, clip_paths) in [(2, 27), (1_000, 9)] {
+            let svg = export(&doc(mask_objects, &[], layout), &ExportOptions::default());
+            assert_eq!(svg.matches("<mask").count(), 2, "{layout}: {mask_objects}");
+            assert_eq!(svg.matches("<clipPath").count(), clip_paths, "{layout}: {mask_objects}");
+        }
+    }
     let svg = export(&doc(2, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     assert_eq!(svg.matches("<clipPath").count(), 9);
@@ -676,6 +867,30 @@ fn mirrored_symbol_width_profile_matches_the_canvas() {
     stroke.profile = Some(WidthProfile::lens());
     let svg = export(&d, &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "a symmetric profile still reuses the symbol: {svg}");
+}
+
+#[test]
+fn mirrored_scaled_inline_width_profile_matches_the_canvas() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_text::{FontDb, layout};
+
+    let (mut d, text, arc, mut stroke, _) = inline_arc(30.0, 150.0, true);
+    stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+    *Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap() = stroke.clone();
+    let NodeKind::Text(t) = &text.kind else { panic!("the fixture is text") };
+    let lay = layout(FontDb::global(), &d.inline_resolved(t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let outer = Affine::translate((240.0, 60.0)) * Affine::scale_non_uniform(-4.0, 4.0);
+    let xf = outer * t.xf * inline.xf;
+    let doc = inline_arc_doc(&d, &text, Some(outer));
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+    with_trim_inner_lobes(true, || {
+        let mut placed = stroke.clone();
+        placed.width *= xf.determinant().abs().sqrt();
+        assert!(loses_inner_lobe(&(xf * arc.clone()), &placed));
+        assert_eq!(path_data(&export(&doc, &opts)), placed_stroke_paths(&arc, &stroke, xf, &opts));
+    });
 }
 
 #[test]
@@ -783,65 +998,134 @@ fn scaled_symbol_gradient_covers_trimmed_stroke() {
     assert!(edge("x1") <= outline.x0 + 0.05 && edge("x2") >= outline.x1 - 0.05, "{svg}");
 }
 
-/// Direct strokes in a reduced inline graphic trim in symbol space, even inside a scaled instance.
-#[test]
-fn reduced_inline_graphics_trim_in_symbol_space() {
+/// A reduced inline graphic `width` wide around a 3/4 arc of `radius`, in type at (20, 20): the
+/// document with symbol "Arc", the type, the arc, its stroke and the inline graphic's placement.
+fn inline_arc(radius: f64, width: f64, profiled: bool) -> (Document, Node, craft_geom::BezPath, vectorcraft_doc::StrokeLayer, Affine) {
     use craft_geom::{BezPath, PathData, Point, kurbo};
     use vectorcraft_doc::{AppearanceItem, CharStyle, InlineArt, LineCap, StrokeLayer, TextObject, TextRun, WidthProfile};
-    use vectorcraft_effects::stroke::{WrittenShape, for_writer, with_trim_inner_lobes};
-    use vectorcraft_svg::Profile;
     use vectorcraft_text::{FontDb, layout};
 
+    let mut arc = BezPath::new();
+    arc.move_to((radius, 0.0));
+    let curve = kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    curve.to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let path = PathData::from_bezpath(&arc);
+    let arc = path.to_bezpath();
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    stroke.cap = LineCap::Butt;
+    stroke.profile = profiled.then(|| WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    let mut d = Document::new(400.0, 400.0);
+    let art = Node::path(d.alloc_id(), path, ap);
+    d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
+    let style = CharStyle { size: 12.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
+    let lay = layout(FontDb::global(), &d.inline_resolved(&t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let inline_xf = t.xf * inline.xf;
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    (d, text, arc, stroke, inline_xf)
+}
+
+/// [`inline_arc`]'s document with the type on the page, or (with `outer_xf`) in symbol "Type"
+/// placed by an instance.
+fn inline_arc_doc(d: &Document, text: &Node, outer_xf: Option<Affine>) -> Document {
+    let mut doc = d.clone();
+    if let Some(xf) = outer_xf {
+        doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+        instance(&mut doc, "Type", xf);
+    } else {
+        doc.insert(Some(d.layers[0].id), usize::MAX, text.clone()).unwrap();
+    }
+    doc
+}
+
+/// The `d` attributes of an SVG's paths.
+fn path_data(svg: &str) -> Vec<String> {
+    svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect()
+}
+
+/// An inline graphic drawn at half its natural size, which is twice its size in symbol space, is only
+/// moved from there. Its strokes and dashes are half those of an instance that is only moved, so the
+/// two do not share a definition. At the natural size of its symbol space they do.
+#[test]
+fn inline_strokes_scale_with_the_type_and_not_with_the_natural_size() {
+    use vectorcraft_doc::{CharStyle, Dash, InlineArt, SYMBOL_SIZES, TextObject};
+
+    // The art and its 4 pt stroke are 24 pt high in symbol space.
+    for (natural, widths, dashes, uses) in [(Some(40.0), vec![2.0, 4.0], 2, 1), (None, vec![4.0], 1, 2)] {
+        let mut d = symbol_doc(4.0, &[Affine::translate((150.0, 60.0))]);
+        Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().dash =
+            Some(Dash { pattern: vec![8.0, 4.0], offset: 0.0, align_corners: false });
+        if let Some(side) = natural {
+            d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "My Mark": [side, side] }));
+        }
+        let mut text = TextObject::point(craft_geom::Point::new(30.0, 70.0), "\u{fffc}", CharStyle { size: 24.0, ..Default::default() });
+        text.runs[0].inline = Some(InlineArt::new("My Mark"));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let mut written = stroke_widths(&svg);
+        written.sort_by(f64::total_cmp);
+        assert_eq!(written, widths, "{natural:?}: {svg}");
+        assert_eq!(svg.matches("stroke-dasharray=").count(), dashes, "{svg}");
+        assert_eq!(svg.contains("stroke-dasharray=\"4 2\""), natural.is_some(), "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"#My_Mark\"").count(), uses, "{svg}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.005);
+    }
+}
+
+/// The `stroke-width` attributes of an SVG.
+fn stroke_widths(svg: &str) -> Vec<f64> {
+    svg.split("stroke-width=\"").skip(1).map(|s| s.split_once('"').unwrap().0.parse().unwrap()).collect()
+}
+
+/// The paths of what the canvas draws for `stroke` along `arc` placed by `xf` (its weight scaled
+/// with it), exported with `opts`: its outline, or the placed arc itself when a plain stroke draws
+/// the same.
+fn placed_stroke_paths(arc: &craft_geom::BezPath, stroke: &vectorcraft_doc::StrokeLayer, xf: Affine, opts: &ExportOptions) -> Vec<String> {
+    use craft_geom::PathData;
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer};
+
+    let mut placed_stroke = stroke.clone();
+    placed_stroke.width *= xf.determinant().abs().sqrt();
+    let placed = xf * arc.clone();
+    let written = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
+        WrittenShape::Fill(outlines) => outlines,
+        WrittenShape::Stroke { .. } => vec![placed],
+    };
+    let mut expected = Document::new(400.0, 400.0);
+    for outline in written {
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(&outline), ap);
+        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
+    }
+    path_data(&export(&expected, opts))
+}
+
+/// Direct strokes in a reduced inline graphic trim as placed, even inside a scaled instance.
+#[test]
+fn reduced_inline_graphics_trim_as_placed() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    use vectorcraft_svg::Profile;
+
     let opts = ExportOptions { outline_text: true, profile: Profile::Tiny12, ..Default::default() };
-    let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
     for profiled in [false, true] {
         for (radius, tight) in [(120.0, false), (30.0, true)] {
-            let mut arc = BezPath::new();
-            arc.move_to((radius, 0.0));
-            let curve = kurbo::Arc::new(Point::ZERO, (radius, radius), 0.0, 1.5 * std::f64::consts::PI, 0.0);
-            curve.to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
-            let path = PathData::from_bezpath(&arc);
-            let arc = path.to_bezpath();
-            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
-            stroke.cap = LineCap::Butt;
-            stroke.profile = profiled.then(|| WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
-            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
-            let mut d = Document::new(400.0, 400.0);
-            let art = Node::path(d.alloc_id(), path, ap);
-            d.symbols.push(Symbol { dynamic: false, name: "Arc".into(), art: Arc::new(art) });
-            let style = CharStyle { size: 12.0, ..Default::default() };
-            let mut t = TextObject::point(Point::new(20.0, 20.0), "", style.clone());
-            t.runs = vec![TextRun::inline(InlineArt::new("Arc"), style)];
-            let lay = layout(FontDb::global(), &d.inline_resolved(&t));
-            let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
-            let inline_xf = t.xf * inline.xf;
-            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-
-            for (outer_xf, nested) in [(Affine::IDENTITY, false), (Affine::scale(4.0), true)] {
-                let mut doc = d.clone();
-                if nested {
-                    doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
-                    instance(&mut doc, "Type", outer_xf);
-                } else {
-                    doc.insert(Some(d.layers[0].id), usize::MAX, text.clone()).unwrap();
-                }
+            let (d, text, arc, stroke, inline_xf) = inline_arc(radius, 150.0, profiled);
+            for outer_xf in [None, Some(Affine::scale(4.0))] {
+                let doc = inline_arc_doc(&d, &text, outer_xf);
                 let off = with_trim_inner_lobes(false, || export(&doc, &opts));
                 with_trim_inner_lobes(true, || {
                     let on = export(&doc, &opts);
                     if tight {
-                        let WrittenShape::Fill(outlines) = for_writer(&arc, &stroke).shape else { panic!("the tight arc trims") };
-                        let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
-                        let mut expected = Document::new(400.0, 400.0);
-                        let placed = PathData::from_bezpath(outline).transformed(outer_xf * inline_xf);
-                        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-                        let shape = Node::path(expected.alloc_id(), placed, ap);
-                        expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
-                        let trimmed = paths(&on);
+                        let trimmed = path_data(&on);
                         assert_eq!(trimmed.len(), 1, "{on}");
-                        assert_eq!(trimmed, paths(&export(&expected, &opts)));
-                        assert_ne!(trimmed, paths(&off));
+                        assert_eq!(trimmed, placed_stroke_paths(&arc, &stroke, outer_xf.unwrap_or_default() * inline_xf, &opts));
+                        assert_ne!(trimmed, path_data(&off));
                     } else {
-                        assert_eq!(paths(&on).len(), 1, "{on}");
+                        assert_eq!(path_data(&on).len(), 1, "{on}");
                         assert_eq!(on, off);
                     }
                 });
@@ -850,7 +1134,97 @@ fn reduced_inline_graphics_trim_in_symbol_space() {
     }
 }
 
-/// A stretched inline graphic can gain a lobe in placed space.
+/// A uniformly scaled inline graphic leaves out the lobes its placed stroke loses on the canvas,
+/// written directly and through a symbol definition, when its own size would decide otherwise.
+#[test]
+fn scaled_inline_graphics_decide_lobes_as_placed() {
+    use vectorcraft_effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_svg::Profile;
+
+    for profiled in [false, true] {
+        for outer_xf in [None, Some(Affine::scale(4.0))] {
+            // A stroke about as wide as the arc: a lobe whose length is on one side of the cutoff
+            // at the symbol's size and on the other once placed.
+            let found = (0..2000).map(|k| 59.0 + 0.0005 * f64::from(k)).find_map(|width| {
+                let (d, text, arc, stroke, inline_xf) = inline_arc(30.0, width, profiled);
+                let xf = outer_xf.unwrap_or_default() * inline_xf;
+                let mut placed = stroke.clone();
+                placed.width *= xf.determinant().abs().sqrt();
+                with_trim_inner_lobes(true, || loses_inner_lobe(&arc, &stroke) != loses_inner_lobe(&(xf * arc.clone()), &placed))
+                    .then_some((d, text, arc, stroke, xf))
+            });
+            let Some((d, text, arc, stroke, xf)) = found else { panic!("no width decides differently once placed") };
+            let doc = inline_arc_doc(&d, &text, outer_xf);
+            for profile in [Profile::Tiny12, Profile::default()] {
+                let opts = ExportOptions { outline_text: true, profile, ..Default::default() };
+                let (on, expected) = with_trim_inner_lobes(true, || (export(&doc, &opts), placed_stroke_paths(&arc, &stroke, xf, &opts)));
+                assert!(!on.contains("<use"), "{on}");
+                assert_eq!(path_data(&on), expected, "profiled {profiled}, {outer_xf:?}, {profile:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_inline_graphics_with_contours_trim_as_placed() {
+    use vectorcraft_effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+    use vectorcraft_text::{FontDb, layout};
+
+    let (mut d, text, arc, stroke, _) = inline_arc(1.0, 3.0, true);
+    let mut appearance = clear_contour_appearance(false, false);
+    *appearance.stroke_mut().unwrap() = stroke.clone();
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = appearance;
+    let NodeKind::Text(t) = &text.kind else { panic!("the fixture has inline text") };
+    let lay = layout(FontDb::global(), &d.inline_resolved(t));
+    let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
+    let outer = Affine::scale(4.0);
+    let xf = outer * t.xf * inline.xf;
+    let doc = inline_arc_doc(&d, &text, Some(outer));
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+
+    with_trim_inner_lobes(true, || {
+        let mut placed = stroke.clone();
+        placed.width *= xf.determinant().abs().sqrt();
+        let centerline = xf * arc.clone();
+        assert!(!loses_inner_lobe(&centerline, &stroke));
+        assert!(loses_inner_lobe(&centerline, &placed));
+        let svg = export(&doc, &opts);
+        assert!(!svg.contains("<use"), "{svg}");
+        assert_eq!(path_data(&svg), placed_stroke_paths(&arc, &stroke, xf, &opts));
+    });
+}
+
+#[test]
+fn scaled_inline_graphics_without_lobes_share_the_definition() {
+    use craft_geom::Point;
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let opts = ExportOptions { outline_text: true, ..Default::default() };
+    for profiled in [false, true] {
+        let (mut d, text, _, _, _) = inline_arc(30.0, 6.0, false);
+        let line = shapes::line(Point::ZERO, Point::new(80.0, 60.0));
+        let art = &mut d.symbols[0].art;
+        let mut appearance = (*art.appearance).clone();
+        appearance.stroke_mut().unwrap().profile = profiled.then(|| WidthProfile { points: vec![(0.0, 1.0, 0.25), (1.0, 0.5, 1.0)] });
+        *art = Arc::new(Node::path(art.id, line, appearance));
+        let mut doc = inline_arc_doc(&d, &text, Some(Affine::scale(2.0)));
+        instance(&mut doc, "Type", Affine::translate((80.0, 0.0)) * Affine::scale(3.0));
+        let svg = with_trim_inner_lobes(true, || export(&doc, &opts));
+        assert_eq!((svg.matches("<symbol ").count(), svg.matches("<use ").count()), (1, 2), "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"#Type\"").count(), 2, "{svg}");
+        assert_eq!(svg.matches("stroke-width=").count(), usize::from(!profiled), "{svg}");
+
+        if profiled {
+            for scale in [1.0, 4.0] {
+                instance(&mut doc, "Type", Affine::translate((240.0, 60.0)) * Affine::scale_non_uniform(-scale, scale));
+            }
+            let svg = with_trim_inner_lobes(true, || export(&doc, &opts));
+            assert_eq!(svg.matches("xlink:href=\"#Type\"").count(), 2, "{svg}");
+        }
+    }
+}
+
 #[test]
 fn stretched_inline_graphic_trims_in_placed_space() {
     use craft_geom::{BezPath, PathData, Point, kurbo};
@@ -874,20 +1248,22 @@ fn stretched_inline_graphic_trims_in_placed_space() {
     let lay = layout(FontDb::global(), &doc.inline_resolved(&t));
     let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
     let stretch = Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(1.0, 0.125);
-    let xf = stretch * (t.xf * inline.xf * doc.symbol_natural_xf("Arc"));
+    let xf = stretch * (t.xf * inline.xf);
+    let in_type = 150.0 * (t.xf * inline.xf).determinant().abs().sqrt();
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     instance(&mut doc, "Type", stretch);
 
     let opts = ExportOptions { outline_text: true, decimals: 2, ..Default::default() };
     let off = with_trim_inner_lobes(false, || export(&doc, &opts));
-    assert!(off.contains("stroke-width=\"150\"") && off.contains("xlink:href=\"#Type\""), "{off}");
+    let [width] = stroke_widths(&off)[..] else { panic!("one stroke: {off}") };
+    assert!((width - in_type).abs() < 0.01 && off.contains("xlink:href=\"#Type\""), "{in_type}: {off}");
 
     with_trim_inner_lobes(true, || {
         let arc = path.to_bezpath();
         assert!(!loses_inner_lobe(&arc, &stroke));
         stroke.width *= xf.determinant().abs().sqrt();
-        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), &stroke).shape else { panic!("the placed arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), FillRule::NonZero, &stroke).shape else { panic!("the placed arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
 
         let mut expected = Document::new(600.0, 400.0);
@@ -942,7 +1318,7 @@ fn inline_graphics_keep_nested_instance_stroke_placement() {
     with_trim_inner_lobes(true, || {
         let tiny = ExportOptions { profile: Profile::Tiny12, ..opts.clone() };
         let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
-        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), &stroke).shape else { panic!("the tight arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), FillRule::NonZero, &stroke).shape else { panic!("the tight arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
         let mut expected = Document::new(400.0, 400.0);
         let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -1202,6 +1578,48 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     // Both instances paint the one page-fixed tiling.
     assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+}
+
+/// A pattern stays on the page while an instance places the art it paints, and with it what stays
+/// put in the art of an instance in its tile: a pattern paint and an unlinked opacity mask.
+#[test]
+fn an_instance_in_a_tile_keeps_its_pattern_and_unlinked_mask_in_place() {
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    let solid = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let mut differ = Vec::new();
+    for masked in [false, true] {
+        for (placed, xf) in [("moved", Affine::translate((15.0, 8.0))), ("squeezed", Affine::scale_non_uniform(0.5, 1.0))] {
+            let mut d = Document::new(200.0, 120.0);
+            let stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 15.0, 120.0)), solid(Color::BLACK));
+            let tile = Rect::new(0.0, 0.0, 30.0, 120.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Stripes", vec![Arc::new(stripe)]) });
+            let paint = if masked { Paint::solid(Color::BLACK) } else { pattern_paint("Stripes") };
+            let mark = shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0));
+            let mut mark = Node::path(d.alloc_id(), mark, Appearance::basic(paint, Paint::None, 0.0));
+            if masked {
+                let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 40.0, 110.0, 80.0)), solid(Color::WHITE));
+                let mut mask = vectorcraft_doc::OpacityMask::new(shape, true);
+                mask.linked = false;
+                mark.extras_mut().mask = Some(Box::new(mask));
+            }
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let mark = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((30.0, 30.0)) };
+            let mark = Node::new(d.alloc_id(), mark);
+            d.patterns.push(PatternDef { tile: page + craft_geom::Vec2::new(10.0, 5.0), ..PatternDef::new("Marks", vec![Arc::new(mark)]) });
+            let filled = Appearance::basic(pattern_paint("Marks"), Paint::None, 0.0);
+            let filled = Node::path(d.alloc_id(), shapes::rectangle(page), filled);
+            d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(filled) });
+            instance(&mut d, "Filled", xf);
+            let svg = export(&d, &ExportOptions::default());
+            let canvas = render_artboard(&d);
+            assert!(canvas.ink() > 500, "masked {masked}, {placed}: the canvas draws the tile");
+            let unlike = perceptual_diff(&canvas, &resvg_render(&svg, 200, 120), 24.0).bad_pixels;
+            if unlike > canvas.ink() / 50 {
+                differ.push(format!("masked {masked}, {placed}: {unlike} pixels differ"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
 }
 
 /// A page-pinned pattern trims its tile strokes in the same space inside and outside a scaled symbol.

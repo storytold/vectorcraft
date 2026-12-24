@@ -27,9 +27,17 @@ pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
 #[derive(Default)]
 pub(crate) struct WindowsClipboardKeys {
     deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
-    editor_copies: egui::ViewportIdMap<Option<Arc<clipboard::ClipboardStamp>>>,
+    editor_copies: egui::ViewportIdMap<EditorCopy>,
     native_pending: egui::ViewportIdMap<KeyReceipts>,
     native_ready: egui::ViewportIdMap<KeyReceipts>,
+}
+
+/// A Copy or Cut delivered to a text field or to a drawing tool's open value box.
+#[cfg(any(windows, test))]
+struct EditorCopy {
+    value_box: bool,
+    /// The clipboard once its text was published.
+    offer: Option<Arc<clipboard::ClipboardStamp>>,
 }
 
 #[cfg(any(windows, test))]
@@ -207,7 +215,7 @@ impl EditorPastes {
                 Ok(Ok(text)) => raw
                     .events
                     .push(text.map_or_else(|| egui::Event::PasteImage(Arc::new(egui::ColorImage::new([0, 0], Vec::new()))), egui::Event::Paste)),
-                Ok(Err(error)) => clipboard_key_error(ctx, &error.to_string()),
+                Ok(Err(error)) => clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error).to_string()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => clipboard_key_error(ctx, "Clipboard text read stopped"),
             }
@@ -261,11 +269,10 @@ impl egui::plugin::Plugin for WindowsClipboardRouting {
                 },
             )
         });
+        vectorcraft_ui_egui::VectorcraftApp::remember_routed_value_input(ctx, raw);
         if let Some(offer) = offer {
             let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
-            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
-                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
-            });
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_| clipboard::prepare_shortcut_paste(Arc::clone(&offer), true));
         }
     }
 }
@@ -315,8 +322,8 @@ impl WindowsClipboardKeys {
     }
 
     pub(crate) fn publication_finished(&mut self, viewport: egui::ViewportId, offer: Option<clipboard::ClipboardStamp>) {
-        if let (Some(checkpoint), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
-            *checkpoint = Some(Arc::new(offer));
+        if let (Some(copy), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
+            copy.offer = Some(Arc::new(offer));
         }
     }
 
@@ -392,7 +399,7 @@ impl WindowsClipboardKeys {
                 (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
                     .then(|| PasteKey {
                         offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
-                        follows_copy: text_paste && follows_copy,
+                        follows_copy,
                     })
             })
             .collect();
@@ -443,8 +450,10 @@ impl WindowsClipboardKeys {
             ctx.request_repaint_of(viewport);
         }
         let typing = typing(raw);
-        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
-            self.editor_copies.insert(viewport, None);
+        // The box can have opened since the keys arrived, so this reads it as the Copy or Cut is delivered.
+        let value_box = !typing && vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
+        if (typing || value_box) && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+            self.editor_copies.insert(viewport, EditorCopy { value_box, offer: None });
         }
         let canvas_offer =
             raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
@@ -457,13 +466,18 @@ impl WindowsClipboardKeys {
             None
         };
         route_clipboard_keys(&mut raw.events, typing, || {
-            text(text_offer.as_deref()).map(|result| result.inspect_err(|error| clipboard_key_error(ctx, &error.to_string())))
+            text(text_offer.as_deref()).map(|result| {
+                result
+                    .inspect_err(|error| clipboard_key_error(ctx, &vectorcraft_ui_egui::sysclip::ClipboardReadError::from(error.clone()).to_string()))
+            })
         });
         canvas_offer
     }
 
+    /// Gives the clipboard an [`EditorCopy`] published to the waiting pastes that follow it: a text field's to its own
+    /// paste keys, the value box's to every paste binding, since the box also takes Paste without Formatting.
     fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
-        let Some(publication) = self.editor_copies.remove(&viewport) else { return };
+        let Some(copy) = self.editor_copies.remove(&viewport) else { return };
         let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
         for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
             if windows_clipboard_write(event).is_some() {
@@ -471,7 +485,8 @@ impl WindowsClipboardKeys {
             }
             let Some(paste) = paste else { continue };
             if paste.follows_copy
-                && let Some(offer) = &publication
+                && (copy.value_box || windows_text_paste_key(event))
+                && let Some(offer) = &copy.offer
             {
                 paste.offer = Some(Arc::clone(offer));
             }
@@ -537,10 +552,9 @@ fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap:
     let platform = Platform::Windows;
     matches!(event, egui::Event::Key { pressed: true, .. })
         && KeyInput::from_egui(event, platform).is_some_and(|input| {
-            bindings.iter().any(|binding| {
-                let chord = &binding.trigger.chord;
-                layout.matches(chord, &input, platform)
-                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            bindings.iter().filter_map(|binding| binding.trigger.chord()).any(|chord| {
+                layout.matches(&chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(&chord, &input.with_shift_needed(false), platform))
             })
         })
 }
@@ -618,15 +632,23 @@ fn route_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: i
 /// session's picks chose, so a pick of this one starts where that ended.
 pub(crate) fn file_service(wake: Wake, folders: HashMap<String, PathBuf>) -> (FileService, FilePanels) {
     let (service, panels) = FileService::new(wake);
-    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(marking_dialogs(&BEACON));
+    let hook = marking_dialogs(&BEACON, showing_dialog_on(std::env::consts::OS));
+    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(hook);
     (service.with_last_folders(folders), panels)
 }
 
-/// A hook that marks `beacon` as in a dialog while the dialog shows: it waits for the user, so the
-/// hang report (`hang_watch`) doesn't take the wait for a stall. Making the dialog stays timed.
-fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
+/// What the interface thread does during a dialog's show on `os` ([`std::env::consts::OS`]). On
+/// macOS the show makes the panel and begins it, then returns before the user answers, so all of it
+/// is timed. Elsewhere a show may last until the user answers.
+fn showing_dialog_on(os: &str) -> Activity {
+    if os == "macos" { Activity::DialogOpening } else { Activity::Dialog }
+}
+
+/// A hook that marks `beacon` as in `showing` ([`showing_dialog_on`]) during a dialog's show, for
+/// the hang report (`hang_watch`).
+fn marking_dialogs(beacon: &'static Beacon, showing: Activity) -> ShowHook {
     Box::new(move |show: &mut dyn FnMut()| {
-        let _mark = beacon.activity(Activity::Dialog);
+        let _mark = beacon.activity(showing);
         show();
     })
 }
@@ -671,13 +693,36 @@ pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPe
 
 #[cfg(test)]
 #[test]
-fn a_dialog_is_marked_while_it_shows_and_not_after() {
-    let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
-    let mut hook = marking_dialogs(beacon);
-    let mut showing = None;
-    hook(&mut || showing = Some(beacon.sample().activity));
-    assert_eq!(showing, Some(Activity::Dialog), "a dialog waiting for the user is not a stall");
-    assert_eq!(beacon.sample().activity, Activity::None, "the mark ends with the dialog");
+fn a_dialog_that_is_slow_to_open_is_a_stall_on_macos_and_a_wait_for_the_user_elsewhere() {
+    use super::hang_watch::{Event, STALL, Watch};
+    use std::time::Duration;
+    use vectorcraft_ui_egui::hang_beacon::Stage;
+
+    // What the watch finds during a show on `os` that lasts STALL, and the activity it reads then.
+    let slow_show = |os: &str| {
+        let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
+        beacon.enter(Stage::Interface);
+        let mut watch = Watch::new(STALL);
+        let mut hook = marking_dialogs(beacon, showing_dialog_on(os));
+        let mut found = None;
+        hook(&mut || {
+            assert_eq!(watch.check(Duration::ZERO, beacon.sample()), None, "{os}: the show has just begun");
+            found = Some((watch.check(STALL, beacon.sample()), beacon.sample().activity));
+        });
+        assert_eq!(beacon.sample().activity, Activity::None, "{os}: the mark ends with the show");
+        // The frame ends with the dialog open, and the window waits for the user.
+        beacon.enter(Stage::Idle);
+        watch.check(STALL * 2, beacon.sample());
+        assert_eq!(watch.check(STALL * 4, beacon.sample()), None, "{os}: an open dialog that waits for the user");
+        found
+    };
+    let (stall, activity) = slow_show("macos").unwrap();
+    assert_eq!(stall, Some(Event::Stalled(STALL)), "the system does not finish opening the panel");
+    let opening = activity.describe().unwrap();
+    assert!(opening.contains("opening") && !opening.contains("user"), "the report says the dialog is opening: {opening}");
+    for os in ["windows", "linux"] {
+        assert_eq!(slow_show(os), Some((None, Activity::Dialog)), "{os}: the show may be waiting for the user");
+    }
 }
 
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
@@ -818,15 +863,23 @@ fn read_file_refuses_what_is_not_a_regular_file() {
     assert!(read_file("/dev/zero").is_err());
 }
 
+fn open_reader(path: &str) -> Result<Box<dyn std::io::Read>, String> {
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    Ok(Box::new(file))
+}
+
 /// Read the first `max` bytes of a file (all of it when it is shorter), and nothing past them. Only
 /// a regular file is read.
 fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{path}: not a file"));
-    }
     let mut out = vec![];
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| e.to_string())?;
+    open_reader(path)?.take(max as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -847,17 +900,26 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
+/// Create an unapproved export destination without replacing a file that appeared meanwhile.
+fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
+    use std::io::Write;
+    match fileio::write_new_file_with(path, |f| f.write_all(bytes)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// The host's services. File dialogs, the clipboard, URLs, the pen and the screen color picker are
 /// the framework's.
 pub(crate) fn services(window: Parent) -> Services {
     let probe_window = window.clone();
+    let print = printing::SystemPrint::new(&window);
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
-        #[cfg(windows)]
-        clipboard_written_sequence: Some(clipboard::written_sequence),
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
@@ -868,12 +930,14 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard_probe: cfg!(target_os = "linux")
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
+        open_reader: Some(Box::new(open_reader)),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),
         exists: Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists())),
         // Background Save and Export write from a worker thread.
         write_shared: Some(std::sync::Arc::new(write_file)),
+        write_new: Some(std::sync::Arc::new(write_new_file)),
         save_write: Some(std::sync::Arc::new(fileio::write_save_file)),
         save_stream: Some(std::sync::Arc::new(fileio::write_save_file_with)),
         // Native saves stream into the file as they are encoded.
@@ -890,7 +954,7 @@ pub(crate) fn services(window: Parent) -> Services {
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
-        print: Some(Box::new(printing::SystemPrint::default())),
+        print: Some(Box::new(print)),
         // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
         // only while the active tool uses the wheel.
         #[cfg(all(windows, not(target_vendor = "win7")))]
@@ -1533,15 +1597,17 @@ mod editor_paste_tests {
 
     #[test]
     fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
-        for error in [
-            Some(craft::platform::clipboard::ClipboardError::Busy),
-            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
-            None,
+        for (error, expected) in [
+            (Some(craft::platform::clipboard::ClipboardError::Busy), "another app is using the clipboard. Try pasting again."),
+            (
+                Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+                "the system clipboard changed. Try pasting again.",
+            ),
+            (None, "Clipboard text read stopped"),
         ] {
             let (ctx, _) = focused();
             let mut pastes = EditorPastes::default();
             let (sender, result) = mpsc::channel();
-            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
             if let Some(error) = error {
                 sender.send(Err(error)).unwrap();
             }
@@ -1554,7 +1620,8 @@ mod editor_paste_tests {
             let mut raw = egui::RawInput::default();
             pastes.deliver(&ctx, &mut raw);
             assert!(raw.events.is_empty());
-            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
+            let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+            assert_eq!(reported.as_deref(), Some(expected));
         }
     }
 
@@ -1590,4 +1657,34 @@ mod editor_paste_tests {
         }
         ctx.set_text_cut_publisher(None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writes_preserve_existing_files_and_report_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.svg");
+    let name = path.to_string_lossy();
+    assert!(write_new_file(&name, b"new export").unwrap());
+    assert!(!write_new_file(&name, b"replacement").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new export");
+    let missing = dir.path().join("missing").join("export.svg");
+    assert!(write_new_file(&missing.to_string_lossy(), b"new export").is_err());
+    assert!(!missing.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writer_obeys_automation_write_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let roots = AutomationRoots::new(&[], &[&root]).unwrap();
+    confine(roots.as_ref(), || {
+        assert!(write_new_file(&root.join("export.svg").to_string_lossy(), b"new").unwrap());
+        let outside = dir.path().join("outside.svg");
+        assert!(write_new_file(&outside.to_string_lossy(), b"refused").is_err());
+        assert!(!outside.exists());
+    });
 }

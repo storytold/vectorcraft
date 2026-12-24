@@ -5,13 +5,16 @@ use vectorcraft_doc::Effect;
 use super::*;
 
 mod clipfx;
+mod envelopefx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
 mod transformfx;
+mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
@@ -424,13 +427,13 @@ fn warped_images_stay_within_the_object_budget() {
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 1);
     let max = art.count() + cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(!crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (2, k()));
     // With room for both, each is cut into 200 pieces once, however many warps it took.
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 3);
     let max = art.count() + 2 * cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
@@ -452,6 +455,74 @@ fn warped_images_stay_within_the_object_budget() {
     assert_eq!(at, 4);
     crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
     assert_eq!(warp_test_images(&art), (203, k()));
+}
+
+/// A projected type node for tests that supply its outline art directly.
+fn projected_type_for_warp() -> Node {
+    use vectorcraft_doc::{NodeId, PerspectiveAttachment, text::TextObject};
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "A", Default::default()))));
+    let mut attachment = PerspectiveAttachment::new("right", 0.0);
+    attachment.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(attachment));
+    n
+}
+
+/// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
+#[test]
+fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
+    // With a shadow before the Transform effect, each copy carries it.
+    for before in [vec![], vec![fx("stylize.dropShadow", json!({}))]] {
+        let shadows = before.len();
+        let mut type_node = projected_type_for_warp();
+        let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+        type_node.appearance.effects = before;
+        type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "{shadows} shadows: the copies alone fit");
+        type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "{shadows} shadows: the mesh pieces do not fit");
+    }
+}
+
+/// A Warp refused because a supplied image has a linked mask is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_warp_that_leaves_a_linked_mask() {
+    let mut type_node = projected_type_for_warp();
+    let mut image = (*warp_test_image(2)).clone();
+    let mask = Node::path(image.id, square(), Appearance::default());
+    image.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(image)]);
+    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
+}
+
+/// An Outline Stroke effect whose stroke is too complex to outline completely is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_a_stroke_too_complex_to_outline() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_doc::color::{Color, Paint};
+    for (subpaths, fits) in [(1, true), (2048, false)] {
+        let mut type_node = projected_type_for_warp();
+        let mut path = craft_geom::BezPath::new();
+        for _ in 0..subpaths {
+            path.move_to((0.0, 0.0));
+            path.line_to((1.0, 0.0));
+            path.line_to((1.0, 1.0));
+        }
+        let mut letter = Node::path(type_node.id, PathData::from_bezpath(&path), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+        letter.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(letter)]);
+        type_node.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        assert_eq!(reshape_type_checked(None, &type_node, &outlines).is_some(), fits, "{subpaths} subpaths");
+    }
+}
+
+/// Bitmap-only outlines have no path on which a missing plug-in run could report failure.
+#[test]
+fn checked_bitmap_type_outlines_refuse_a_missing_plugin() {
+    let mut type_node = projected_type_for_warp();
+    let outlines = Node::group(type_node.id, vec![warp_test_image(2)]);
+    type_node.appearance.effects.push(fx("plugin.test.effects.absentbitmap", json!({})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
 }
 
 /// An image key from the document that looks like a key of the table is not read as one, and a
@@ -824,6 +895,54 @@ fn within(effects: &[Effect], path: &PathData, budget: Budget) -> PathData {
 /// What `effects` make of `path` within a budget of `max` anchors (and any number of lines).
 fn anchors_within(effects: &[Effect], path: &PathData, max: usize) -> PathData {
     within(effects, path, Budget { anchors: max, lines: usize::MAX })
+}
+
+/// An evaluation that requires whole effects fails when one does not fit its budget, makes fewer
+/// copies than it asks for, can't work on the path or is a missing plug-in, and passes when the
+/// same effect fits.
+#[test]
+fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let zigzag: Vec<Point> = (0..50_001).map(|i| Point::new(f64::from(i), f64::from(i % 2))).collect();
+    let long = PathData::single(SubPath::polyline(&zigzag, false));
+    let far = square.transformed(Affine::translate((1e13, 0.0)));
+    let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
+    for (effect, path, budget, whole) in [
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
+        (fx("convertToShape.ellipse", json!({})), &square, Budget { anchors: 0, lines: 4 }, false),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 1})), &square, few, true),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 5})), &square, few, false),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &square, all, true),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &long, all, false),
+        (fx(crate::addons::path::REVERSE, json!({})), &far, all, false),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 2, "gap1": 1})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 0, "gap1": 0})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 1, "gap1": 1})), &endless, all, false),
+        (fx("plugin.test.effects.absent", json!({})), &square, all, false),
+    ] {
+        let drawn = within(std::slice::from_ref(&effect), path, budget);
+        let got = crate::try_whole_effects(|| within(std::slice::from_ref(&effect), path, budget));
+        assert_eq!(got, if whole { Ok(drawn) } else { Err(crate::IncompleteEffect) }, "{effect:?} within {budget:?}");
+    }
+}
+
+/// An incomplete effect in a trial, or in an evaluation of whole effects inside another, does not
+/// fail the evaluation around it.
+#[test]
+fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let draw = || within(&absent, &square, Budget::EFFECTS);
+    let outer = crate::try_whole_effects(|| {
+        assert_eq!(crate::trial_effects(draw), (square.clone(), true));
+        assert_eq!(crate::try_whole_effects(draw), Err(crate::IncompleteEffect));
+    });
+    assert_eq!(outer, Ok(()));
+    assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
+    assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
 }
 
 /// #3578: stacked Roughens multiply their points (up to 2000 a segment); the anchors they make
@@ -1367,6 +1486,32 @@ fn transform_on_a_group_moves_and_copies_its_symbol_instances() {
     let mut g = Node::group(id, vec![Arc::new(instance())]);
     g.appearance.effects.push(fx("distort.transform", json!({"moveH": 70})));
     assert_eq!(xs(&evaluate_container(None, &g).unwrap()), [75.0]);
+}
+
+/// The art a geometry effect makes of an image or a symbol instance is hidden and locked as the
+/// object is, and the copies in it that each carry a shadow are shown and unlocked.
+#[test]
+fn art_of_an_image_or_instance_keeps_its_visibility_and_lock() {
+    use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
+    let symbol_art = Node::group(NodeId(1), vec![std::sync::Arc::new(Node::path(NodeId(2), square(), Appearance::default()))]);
+    let image = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut image = Node::new(NodeId(9), NodeKind::Image(Box::new(image)));
+    let mut n = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    for (object, symbol_art) in [(&mut image, None), (&mut n, Some(&symbol_art))] {
+        object.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        for state in [(true, false), (false, false), (true, true)] {
+            (object.visible, object.locked) = state;
+            let art = crate::expand_outlined(None, object, symbol_art).unwrap();
+            assert_eq!((art.visible, art.locked), state, "{}", object.kind_label());
+        }
+    }
+    n.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 70, "copies": 2}))];
+    (n.visible, n.locked) = (false, true);
+    let art = crate::expand_outlined(None, &n, Some(&symbol_art)).unwrap();
+    assert_eq!((art.visible, art.locked), (false, true));
+    let copies = art.children().unwrap();
+    assert_eq!(copies.len(), 3);
+    assert!(copies.iter().all(|c| c.visible && !c.locked), "unlocking the art unlocks its copies");
 }
 
 /// Images and symbol instances share the copy budget: copies of one leave less room for the other.
@@ -2113,8 +2258,8 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
-    assert_eq!(outset(&[], craft_geom::Rect::ZERO), 0.0);
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
 }
 
 #[test]
@@ -2174,6 +2319,41 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         .map(|c| c.0)
         .collect();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A turned raster pixel takes about one point an image pixel of the image it is given, whatever
+/// resolution the effect has: a 2 × 2 image over one point, drawn into one 72 ppi raster pixel
+/// turned a quarter, reads all four image pixels.
+#[test]
+fn rasterize_compose_samples_the_grid_it_is_given() {
+    let r = match raster_effects(&[fx(RASTERIZE, json!({"useDocumentResolution": false, "resolution": 72}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let turn = Affine::translate((0.5, 0.5)) * Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::translate((-0.5, -0.5));
+    let space = PixelSpace {
+        to_doc: turn,
+        px: 1.0,
+        center: Point::new(0.5, 0.5),
+        size: craft_geom::Vec2::new(1.0, 1.0),
+        channels: pixel::Channels::Rgb,
+        line: 1.0,
+        extent: std::f64::consts::FRAC_1_SQRT_2,
+    };
+    // Opaque white with the bottom-right pixel clear.
+    let image = [[255; 4], [255; 4], [255; 4], [0; 4]].concat();
+    let mut data = vec![0; 4];
+    r.compose(&mut data, 1, 1, &space, &image, 2, 2, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(data, [191; 4], "three of the four image pixels are opaque white");
+    // A part outside the image, or rows past the last one a usize counts, leave the raster alone.
+    let rect = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for (name, first_row, at, whole) in
+        [("columns", 0, (1, 0), (rect, 2, 2)), ("rows", 0, (0, 1), (rect, 2, 2)), ("last row", usize::MAX, (0, 0), (rect, 2, 2))]
+    {
+        let mut data = vec![7; 8];
+        r.compose_part(&mut data, 1, 2, first_row, &space, &image, (2, 2), at, whole);
+        assert_eq!(data, [7; 8], "{name}");
+    }
 }
 
 /// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
@@ -2351,6 +2531,42 @@ fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("no.such", "edgeWidth"), None);
 }
 
+/// A number documented with a range and no unit has that range, and Radial Blur draws an amount past an end as that end.
+#[test]
+fn a_number_parameters_range_comes_from_its_documentation() {
+    assert_eq!(number_range("blur.radial", "amount"), Some(1.0..=100.0));
+    for (past, end) in [(0.0, 1.0), (250.0, 100.0)] {
+        let drawn = |amount: f64| crate::pixel::parse("blur.radial", &json!({"amount": amount}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, raster pixels, numbers without a range, and unknown effects and parameters have none.
+    assert_eq!(number_range("stylize.glowingEdges", "edgeWidth"), None);
+    assert_eq!(number_range("pixelate.colorHalftone", "maxRadius"), None);
+    assert_eq!(number_range("blur.gaussian", "radius"), None);
+    assert_eq!(number_range("blur.radial", "method"), None);
+    assert_eq!(number_range("no.such", "amount"), None);
+}
+
+/// The effects that draw a texture surface have the range they keep its scaling and relief within.
+#[test]
+fn a_texture_surfaces_scaling_and_relief_have_a_range() {
+    for id in ["artistic.roughPastels", "artistic.underpainting", "sketch.conteCrayon", "texture.texturizer"] {
+        assert_eq!(texture_surface_range(id, "scaling"), Some(50.0..=200.0), "{id}");
+        assert_eq!(texture_surface_range(id, "relief"), Some(0.0..=50.0), "{id}");
+        // The effect draws a number past an end as that end.
+        for (key, past, end) in [("scaling", 20.0, 50.0), ("scaling", 300.0, 200.0), ("relief", -5.0, 0.0), ("relief", 80.0, 50.0)] {
+            assert_eq!(crate::pixel::parse(id, &json!({key: past})), crate::pixel::parse(id, &json!({key: end})), "{id}: {key} {past}");
+        }
+    }
+    assert_eq!(texture_surface_range("distort.glass", "scaling"), Some(50.0..=200.0));
+    assert_eq!(texture_surface_range("distort.glass", "relief"), None, "Glass has no relief");
+    // Other parameters, a relief without a texture and unknown effects have none.
+    assert_eq!(texture_surface_range("distort.glass", "distortion"), None);
+    assert_eq!(texture_surface_range("sketch.notePaper", "relief"), None);
+    assert_eq!(texture_surface_range("texture.patchwork", "relief"), None);
+    assert_eq!(texture_surface_range("no.such", "scaling"), None);
+}
+
 #[test]
 fn color_halftones_radius_is_in_raster_pixels_not_a_distance() {
     // Pixels of the Document Raster Effects resolution, as public documentation gives it (#3260):
@@ -2450,4 +2666,61 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert_eq!(charged.get(), 200);
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
+
+/// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
+/// it stops at the first refusal, as the mask's art itself and in a group in it.
+#[test]
+fn projecting_a_linked_mask_charges_a_repeat_with_effects_while_it_is_made() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    // The calls that charge objects, as (count, accepted), when `allowed` objects fit.
+    let charges = |effects: bool, grouped: bool, allowed: usize| {
+        let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        let kind = vectorcraft_doc::RepeatKind::Grid {
+            h_spacing: 2.0,
+            v_spacing: 2.0,
+            rows: 10,
+            cols: 10,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let mut mask = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+        if effects {
+            mask.appearance.effects.push(fx("path.offsetPath", json!({ "offset": 0.25 })));
+        }
+        if grouped {
+            mask = Node::group(NodeId(5), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+        let (left, calls) = (std::cell::Cell::new(allowed), std::cell::RefCell::new(vec![]));
+        let reserve = |nodes: usize| {
+            let rest = left.get().checked_sub(nodes);
+            if nodes > 0 {
+                calls.borrow_mut().push((nodes, rest.is_some()));
+            }
+            left.set(rest.unwrap_or(left.get()));
+            rest.is_some()
+        };
+        let complete = project_leaves_reserving(&mut art, &h, None, &reserve);
+        (complete, calls.into_inner())
+    };
+    for grouped in [false, true] {
+        let (complete, plain) = charges(false, grouped, 250);
+        assert!(complete, "in a group: {grouped}");
+        let total: usize = plain.iter().map(|(nodes, _)| nodes).sum();
+        assert_eq!(charges(true, grouped, 250), (true, plain), "in a group: {grouped}");
+        // One object too few: the call that refuses is the one the Repeat makes, not a charge for
+        // all of its finished art.
+        let short = charges(false, grouped, total - 1);
+        assert!(!short.0, "in a group: {grouped}");
+        assert_eq!(charges(true, grouped, total - 1), short, "in a group: {grouped}");
+        assert_eq!(short.1.iter().filter(|(_, accepted)| !accepted).count(), 1, "in a group: {grouped}");
+    }
 }

@@ -490,6 +490,23 @@ fn baked_type_frame_keeps_one_text_identity() {
     }
 }
 
+#[test]
+fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::FillLayer;
+
+    let items = vec![
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))),
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 60, 200)))),
+    ];
+    let mut doc = doc_of(point("A"), items);
+    doc.node_mut_at(&[0, 0]).unwrap().appearance.set_contents_at(2);
+
+    let source = crate::source::project(&doc).source;
+    assert_eq!(source.matches("<path ").count(), 2, "{source}");
+    assert!(!source.contains(crate::source::PATH_KEY), "{source}");
+}
+
 /// Pattern definitions keep independent artwork attributes when first used by a frame.
 #[test]
 fn review13_frame_pattern_preserves_tile_attributes() {

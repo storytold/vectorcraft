@@ -68,6 +68,31 @@ fn matching_fonts_rank_by_how_many_shapes_each_matches() {
 }
 
 #[test]
+fn outlined_shapes_without_exact_matches_can_rank_a_loaded_font() {
+    let db = bundled();
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let glyph = |ch| {
+        let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
+        db.outline(&face, gid)
+    };
+    let exact = glyph('A');
+    let curved = glyph('q');
+    let mut flattened = kurbo::BezPath::new();
+    kurbo::flatten(curved.iter(), 0.5, |el| flattened.push(el));
+    let shapes = [&*exact, &flattened];
+    let keys = shapes.iter().filter_map(|s| vectorcraft_text::retype::shape_key(s)).collect();
+    let index = vectorcraft_text::retype::RetypeIndex::build(db, [face.clone()], &keys);
+    assert!(!index.all_matches(&exact).is_empty());
+    assert!(index.all_matches(&flattened).is_empty(), "flattened outline has no exact match");
+
+    let (ranked, found) = super::rank_fonts(db, vec![face], &shapes, &[], false, None).unwrap();
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].matched, 2, "both the exact and near glyph count");
+    assert!(ranked[0].residual > 0.0);
+    assert_eq!((found.read, found.skipped), (0, 0));
+}
+
+#[test]
 fn count_lists_the_first_fonts_and_more_says_others_match() {
     let mut s = session();
     let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Aa", "size": 30, "font": "Source Sans 3", "style": "Regular"}));
@@ -104,6 +129,23 @@ fn shapes_that_are_no_glyph_list_no_font() {
     let t = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "live"})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
     assert!(s.execute("type.retypeFonts", &json!({})).is_err());
+}
+
+#[test]
+fn matching_enablement_requires_a_closed_outline_in_the_selection() {
+    let mut s = session();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    let open = s.execute("path.create", &json!({"d": "M10 10 L50 10 L50 60"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [open]})).unwrap();
+    assert!(enabled(&s).is_err(), "open-only paths are not searchable");
+
+    let closed = s.execute("path.create", &json!({"d": "M10 100 L50 100 L50 140 Z"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [closed]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a closed path is searchable");
+    s.execute("select.set", &json!({"ids": [open, closed]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a group with a closed path is searchable");
 }
 
 #[test]

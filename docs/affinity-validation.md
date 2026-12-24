@@ -128,6 +128,18 @@ Tests must distinguish supported behavior, approximated behavior with warnings,
 rejected input and unvalidated behavior. Keep the unmet rows above visible when
 reporting results: there is no evidence for universal `.af` compatibility.
 
+## Current validation status (2026-12-22 UTC)
+
+The native reader now uses the shared `craft-affinity` crate (#6764). The existing VectorCraft
+compatibility crate and the corpus tests remain in `crates/affinity`. Special shapes covered by the
+shared reader retain their outlines. Unsupported operations still require explicit warnings and
+coverage checks.
+
+The pixel regression tests added in #10441 compare retained image pixels with the expected pixel
+data in the fixture itself. Structural signatures retain feature counts, artboards, fonts and
+warnings. The October audit's independent paired typography and complex-document coverage remains
+outstanding, as does `.af` export.
+
 ## Checks added in this change
 
 The pinned corpus contains 51 documents, including 33 current `.af` files with

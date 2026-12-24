@@ -50,6 +50,23 @@ fn circle_from_center_persists() {
     assert_eq!(next.tool_options(), want);
 }
 
+#[test]
+fn circle_tangent_to_start_path_persists() {
+    let mut s = session();
+    select(&mut s, "circle");
+    assert_eq!(s.tool_options()["tangentToStartPath"], json!(false));
+    s.set_tool_option("tangentToStartPath", &json!(true));
+    select(&mut s, "selection");
+    select(&mut s, "circle");
+    assert_eq!(s.tool_options()["tangentToStartPath"], json!(true));
+
+    let saved = serde_json::to_string(&s.prefs).unwrap();
+    let mut next = session();
+    next.apply_prefs(serde_json::from_str(&saved).unwrap());
+    select(&mut next, "circle");
+    assert_eq!(next.tool_options()["tangentToStartPath"], json!(true));
+}
+
 /// An option set during a press (`tool.setOption`, or a Control bar change) is kept when the press
 /// is dropped: the drop gives back only what the press itself changed.
 #[test]

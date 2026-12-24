@@ -152,6 +152,43 @@ fn style_names_are_unique() {
 }
 
 #[test]
+fn renaming_a_style_to_its_own_name_records_no_undo_step() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "X"}));
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    for to in ["X", " X "] {
+        assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": to}))["name"], "X");
+        assert_eq!(steps(&s), before, "{to:?}");
+    }
+    assert!(s.execute("graphicStyle.rename", &json!({"name": "Z", "to": "Z"})).is_err());
+    run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": "Y"}));
+    assert_eq!(steps(&s), before + 1);
+}
+
+/// A style added from a library keeps the spaces around its name, and giving that name back changes nothing. The name
+/// without the spaces is another name: it renames the style, or is refused while another style has it.
+#[test]
+fn renaming_a_style_whose_name_has_spaces_around_it() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "X"}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).graphic_styles.push(GraphicStyle::new(" X ", Default::default()));
+    let names = |s: &Session| s.doc().unwrap().doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let (listed, before) = (names(&s), steps(&s));
+    assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": " X ", "to": " X "}))["name"], " X ");
+    assert!(s.execute("graphicStyle.rename", &json!({"name": " X ", "to": "X"})).is_err());
+    assert_eq!((names(&s), steps(&s)), (listed, before));
+    run(&mut s, "graphicStyle.delete", json!({"name": "X"}));
+    let before = steps(&s);
+    assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": " X ", "to": "X"}))["name"], "X");
+    assert_eq!(names(&s).last().map(String::as_str), Some("X"));
+    assert_eq!(steps(&s), before + 1);
+}
+
+#[test]
 fn duplicate_puts_the_copy_at_the_end_of_the_list_in_one_undo_step() {
     let mut s = session();
     let a = rect(&mut s, 10.0);
@@ -497,6 +534,94 @@ fn unused_styles_and_sort_by_name() {
     run(&mut s, "graphicStyle.sortByName", json!({}));
     let names: Vec<String> = s.doc().unwrap().doc.graphic_styles.iter().map(|g| g.name.clone()).collect();
     assert_eq!(names, ["Default Graphic Style", "Black Outline", "Heavy Ink", "S", "Sunshine"]);
+}
+
+#[test]
+fn select_same_graphic_style_uses_the_targeted_layers_link() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let child = rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Child style"}));
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "graphicStyle.new", json!({"id": layer.0, "name": "Layer style"}));
+    let other_layer = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    let other = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"id": other.0, "name": "Layer style"}));
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "the layer's style takes precedence over its child's");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay uses the layer's style");
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Layer style"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "an empty layer supplies its own linked style");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "replay restores the empty layer target");
+
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.execute("select.similar", &json!({"by": "fillColor"})).is_err());
+    run(&mut s, "select.similar", json!({"by": "graphicStyle"}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    run(&mut s, "graphicStyle.breakLink", json!({"id": empty.0}));
+    run(&mut s, "select.none", json!({}));
+    let error = s.execute("select.reselect", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("the selection has no graphic style"), "{error}");
+    assert_eq!(s.doc().unwrap().selection, Default::default(), "a failed replay clears the temporary reference");
+
+    run(&mut s, "select.set", json!({"ids": [child.0]}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child]);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "ordinary object references still replay");
+
+    run(&mut s, "layer.target", json!({"id": layer.0}));
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.breakLink", json!({"id": layer.0}));
+    let active_layer = s.doc().unwrap().active_layer;
+    assert!(s.execute("select.reselect", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().active_layer, active_layer, "temporary selection does not change layers on failure");
+    run(&mut s, "graphicStyle.apply", json!({"id": layer.0, "name": "Layer style"}));
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    assert!(s.execute("select.reselect", &json!({})).is_err(), "a locked layer is not targeted again");
+    assert_eq!(s.doc().unwrap().selection, Default::default());
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": false}));
+    run(&mut s, "node.move", json!({"id": child.0, "parent": other_layer.0, "index": 0}));
+    run(&mut s, "layer.delete", json!({"id": layer.0}));
+    run(&mut s, "select.reselect", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![child], "a surviving object is used if the saved layer was deleted");
+}
+
+#[test]
+fn select_same_graphic_style_from_a_targeted_layer_uses_the_compounds_style_for_members() {
+    let mut s = session();
+    let separate = rect(&mut s, 10.0);
+    set_fill(&mut s, separate, "#ff0000");
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    let member = rect(&mut s, 100.0);
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    let sibling = rect(&mut s, 130.0);
+    set_fill(&mut s, sibling, "#0000ff");
+    run(&mut s, "graphicStyle.new", json!({"name": "Blue"}));
+    run(&mut s, "select.set", json!({"ids": [member.0, sibling.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Blue"}));
+    assert!(linked(&mut s, "Red").contains(&member.0));
+
+    let empty = NodeId(run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "graphicStyle.apply", json!({"id": empty.0, "name": "Red"}));
+    run(&mut s, "layer.target", json!({"id": empty.0}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    run(&mut s, "select.same.graphicStyle", json!({}));
+    assert_eq!(s.doc().unwrap().selection.objects, [separate]);
 }
 
 #[test]

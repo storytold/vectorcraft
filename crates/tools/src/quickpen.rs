@@ -12,17 +12,19 @@
 //! an aimed or held arc stays until the path ends. [ and ] make the arc size 15°
 //! smaller or larger, for the last sharp-corner arc and the ones after it; during a drag they
 //! change the arc being dragged. A dragged piece ends where the press is let go. A click on the first
-//! point closes the path, a click on an end of an open path goes on drawing from it, and Escape
-//! or Enter ends the path. The path's points show as circles, without handles, and a preview
-//! shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step.
-//! While no path is being drawn, the tool edits the selected paths ([`edit`]).
+//! point closes the path, and a click on an end of another open path joins the two and ends the
+//! drawing, when it is let go; a press there that drags off the end adds a piece as anywhere else. With
+//! no path being drawn, a click on an end of an open path goes on drawing from it. Escape or Enter
+//! ends the path. The path's points show as circles, without handles, and a preview shows the piece
+//! the next click adds. Points snap to Smart Guides. Each piece is one undo step. While no path is
+//! being drawn, the tool edits the selected paths ([`edit`]).
 //!
 //! A handle stands beyond each end of the path being drawn, or, while none is, of the selected
 //! path, where that end is a straight line or a circular arc. Dragging it makes the line or arc
 //! longer or shorter, as one undo step (`path.quickPenLength`): a line keeps its direction, and
 //! an arc keeps its circle. The dragged end stays on its line or circle and does not snap to Smart
 //! Guides. A click on a handle that does not drag is an ordinary click: it adds a point, closes the
-//! path or starts one.
+//! path, joins it to another or starts one.
 //!
 //! While an arc is drawn, by a drag or as the piece the next click adds, the tool shows a
 //! protractor around the arc's center: a tick across its circle every 15° from where the arc
@@ -39,17 +41,20 @@
 
 mod edit;
 
+use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
-use craft_geom::{Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, MAX_COORD, Node, NodeId, NodeKind};
+use vectorcraft_doc::canvas::coord_limit;
+use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::draw2::FEEDBACK;
 use crate::guides::{DrawSnap, Leave, SnapSettings};
 use crate::pen::{continue_from, open_end_at};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use edit::{Edit, Grab};
 use length::EndPiece;
 
@@ -254,7 +259,8 @@ pub fn arc_circle(sp: &SubPath, piece: &Piece) -> Option<ArcCircle> {
     // The center lies on the chord's perpendicular bisector, on the side away from the bulge for
     // less than a half circle and on the bulge's side for more.
     let center = a + c / 2.0 + rot(c / l, FRAC_PI_2) * (radius * half.cos() * s.signum());
-    (radius <= MAX_COORD && center.x.abs() <= MAX_COORD && center.y.abs() <= MAX_COORD).then_some(ArcCircle { center, radius, start: a, sweep: s })
+    let limit = coord_limit();
+    (radius <= limit && center.x.abs() <= limit && center.y.abs() <= limit).then_some(ArcCircle { center, radius, start: a, sweep: s })
 }
 
 /// The protractor tick nearest the end of a continuous arc ending at `piece.to`: the point on the
@@ -272,7 +278,7 @@ pub fn tick_end(sp: &SubPath, piece: &Piece) -> Option<Point> {
     let s = (arc.sweep / step).round() * step;
     (s.abs() > step / 2.0 && s.abs() < 2.0 * PI - step / 2.0)
         .then(|| arc.center + rot(arc.start - arc.center, s))
-        .filter(|b| b.x.abs() <= MAX_COORD && b.y.abs() <= MAX_COORD)
+        .filter(|b| b.x.abs() <= coord_limit() && b.y.abs() <= coord_limit())
 }
 
 /// The protractor around `arc`'s center: a tick across its circle every [`TICK_STEP`] from where
@@ -305,7 +311,8 @@ fn tail(sp: &SubPath, kept: usize) -> Option<SubPath> {
 }
 
 /// Closes `sp`: a last point that lies on the first joins it (the first point takes its incoming
-/// handle); otherwise a straight segment closes the path. Fewer than two points stay open.
+/// handle); otherwise a straight segment closes the path, and the two points lose their handles on
+/// that side. Fewer than two points stay open.
 pub fn close(sp: &mut SubPath) {
     let n = sp.anchors.len();
     if n < 2 {
@@ -318,6 +325,15 @@ pub fn close(sp: &mut SubPath) {
         sp.anchors.pop();
         if let Some(f) = sp.anchors.first_mut() {
             f.h_in = last.h_in;
+        }
+    } else {
+        if let Some(l) = sp.anchors.last_mut().filter(|l| l.h_out != l.p) {
+            l.h_out = l.p;
+            l.kind = AnchorKind::Corner;
+        }
+        if let Some(f) = sp.anchors.first_mut().filter(|f| f.h_in != f.p) {
+            f.h_in = f.p;
+            f.kind = AnchorKind::Corner;
         }
     }
     sp.closed = true;
@@ -337,7 +353,8 @@ pub fn build(base: &SubPath, pieces: &[Piece], closed: bool) -> SubPath {
 
 /// The path being drawn: subpath `si` of `id` (none until the engine made a new path, which starts
 /// at `start`), and the `pieces` the tool added to it, each after the number of points in `kept`
-/// the subpath had before it. `seen` is the path object as the document had it after the tool's
+/// the subpath had before it. The pieces end where the canvas draws the path, which a blend can
+/// draw away from where it is stored. `seen` is the path object as the document had it after the tool's
 /// last edit, pixel alignment and other changes the engine makes after each edit included, and
 /// `before_press` as it was when the press under way began. A piece is drawn again on the points
 /// the document holds before it, so the points before it stay as they are.
@@ -351,8 +368,8 @@ struct Drawing {
     start: Option<Point>,
     pieces: Vec<Piece>,
     kept: Vec<usize>,
-    seen: Option<Arc<Node>>,
-    before_press: Option<Arc<Node>>,
+    seen: Option<Seen>,
+    before_press: Option<Seen>,
     /// The document's revision ([`ToolContext::revision`]) after the tool's last edit.
     revision: (u64, u64),
 }
@@ -371,6 +388,31 @@ fn shared_node(doc: &Document, id: NodeId) -> Option<&Arc<Node>> {
 /// Is `now` the node `then` was: the same shared node, or one equal to it?
 fn same_node(now: &Node, then: &Arc<Node>) -> bool {
     std::ptr::eq(now, Arc::as_ptr(then)) || *now == **then
+}
+
+/// An object as the document had it, with the transform to where the canvas drew it then
+/// ([`drawn_transform`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    node: Arc<Node>,
+    place: Affine,
+}
+
+impl Seen {
+    fn of(doc: &Document, id: NodeId) -> Option<Self> {
+        Some(Self { node: shared_node(doc, id)?.clone(), place: drawn_transform(doc, id) })
+    }
+
+    /// Whether `doc` has the object `id` as it was seen, drawn in the same place.
+    fn unchanged(&self, doc: &Document, id: NodeId) -> bool {
+        doc.node(id).is_some_and(|now| same_node(now, &self.node)) && drawn_transform(doc, id) == self.place
+    }
+
+    /// [`tail`] of the first `kept` points of subpath `si`, where the canvas drew them.
+    fn tail(&self, si: usize, kept: usize) -> Option<SubPath> {
+        let sp = tail(self.node.path_data()?.subpaths.get(si)?, kept)?;
+        Some(SubPath::new(sp.anchors.iter().map(|a| a.transform(self.place)).collect::<Vec<_>>(), false))
+    }
 }
 
 impl Drawing {
@@ -412,16 +454,28 @@ impl Drawing {
 
 /// The press in progress: where it went down, whether it has dragged, and whether it began an undo
 /// step (a piece it adds). `end` is the pointer for the end of the piece it adds and where the
-/// snap put that end, before the protractor's tick.
+/// snap put that end, before the protractor's tick. `join` is the path end a press waits on: let go
+/// there, it joins or closes the path, and a drag off the end adds a piece instead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Press {
     at: Point,
     dragged: bool,
     begun: bool,
     end: Option<(Point, Point)>,
+    join: Option<JoinEnd>,
 }
 
-/// A length handle: the line or arc at one end of subpath `si` of `id`, and where its handle is.
+/// A path end that a click joins the path being drawn to: where the canvas draws it, and the open
+/// subpath it belongs to with whether it is that subpath's first point. With no `other`, it is the
+/// first point of the path being drawn, which the click closes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct JoinEnd {
+    at: Point,
+    other: Option<(NodeId, usize, bool)>,
+}
+
+/// A length handle: the line or arc at one end of subpath `si` of `id` as the canvas draws it, and
+/// where its handle is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LengthHandle {
     id: NodeId,
@@ -443,7 +497,7 @@ struct LengthDrag {
     /// The last piece of the path being drawn as it was before the drag, when the handle is at the
     /// end of that piece: the drag changes the piece, so C and [ ] still shape it afterwards.
     last: Option<Piece>,
-    /// The subpath as the press found it, and its last piece as that subpath held it.
+    /// The subpath as the canvas drew it at the press, and its last piece as that subpath held it.
     before: SubPath,
     tail: Option<SubPath>,
     /// The document's revision ([`ToolContext::revision`]) after the drag's last edit. A press
@@ -499,10 +553,14 @@ fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
 /// Whether `sp` lies on the canvas: every point and handle does, or else the curve itself (its
 /// extrema, not its handles) does.
 pub fn on_canvas(sp: &SubPath) -> bool {
-    let within = |v: f64| v.abs() <= MAX_COORD;
+    let limit = coord_limit();
+    let within = |v: f64| v.abs() <= limit;
     sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| within(q.x) && within(q.y)))
         || PathData::new(vec![sp.clone()]).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].into_iter().all(within))
 }
+
+/// How near a path end, in document units, a snapped point lands on it.
+const LANDED: f64 = 1e-6;
 
 fn point_tol(cx: &ToolContext) -> f64 {
     cx.tol(5.0).max(cx.point_tol())
@@ -525,27 +583,24 @@ fn drawn() -> Action {
 }
 
 impl QuickPenTool {
-    /// The subpath being drawn, while it is selected, editable, open and its path still exactly as
-    /// the tool's last edit left it: an edit made to the path outside the tool (a point moved, its
-    /// look changed, the path it went on from changed), also during a press, ends the drawing, so
-    /// the next piece does not undo it.
-    fn active<'a>(&self, cx: &'a ToolContext) -> Option<(NodeId, &'a SubPath)> {
+    /// The subpath being drawn where the canvas draws it, while it is selected, editable, open and
+    /// its path still exactly as the tool's last edit left it: an edit made to the path outside the
+    /// tool (a point moved, its look changed, the path it went on from changed, the blend it is a key
+    /// of draws it elsewhere), also during a press, ends the drawing, so the next piece does not undo
+    /// it.
+    fn active<'a>(&self, cx: &'a ToolContext) -> Option<(NodeId, Cow<'a, SubPath>)> {
         let dr = self.drawing.as_ref()?;
         let id = dr.id?;
-        if !selected_alone(cx, id) || !cx.doc.is_editable(id) {
+        if !selected_alone(cx, id) || !cx.doc.is_editable(id) || !dr.seen.as_ref()?.unchanged(cx.doc, id) {
             return None;
         }
-        let node = cx.doc.node(id)?;
-        if !same_node(node, dr.seen.as_ref()?) {
-            return None;
-        }
-        let sp = node.path_data()?.subpaths.get(dr.si)?;
+        let sp = drawn::subpath(cx.doc, id, dr.si)?;
         (!sp.closed).then_some((id, sp))
     }
 
     /// `path.quickPen`'s params for the path being drawn: its last piece on the points before it,
     /// closed when `closed`.
-    fn params(&self, closed: bool) -> Value {
+    fn params(&self, cx: &ToolContext, closed: bool) -> Value {
         let Some(dr) = &self.drawing else { return json!({}) };
         let pieces: Vec<Value> = dr.pieces.last().map(Piece::to_json).into_iter().collect();
         let mut v = json!({"pieces": pieces});
@@ -561,7 +616,7 @@ impl QuickPenTool {
         if closed {
             v["closed"] = json!(true);
         }
-        v
+        drawn::on_canvas(cx, dr.id, v)
     }
 
     /// The last piece, while it is a sharp-corner arc: the one drawn last while no press is under
@@ -582,7 +637,7 @@ impl QuickPenTool {
         let piece = *dr.pieces.last()?;
         let before = match self.press {
             Some(pr) if pr.begun && self.held(cx) => self.before_piece()?,
-            None => tail(sp, *dr.kept.last()?)?,
+            None => tail(&sp, *dr.kept.last()?)?,
             _ => return None,
         };
         Some((before, piece))
@@ -603,25 +658,27 @@ impl QuickPenTool {
         let (_, sp) = self.active(cx)?;
         let dr = self.drawing.as_ref()?;
         if self.press.is_none() && dr.aiming && self.action != Stroke::Line {
-            return can_flip(self.action, sp).then_some(FlipTarget::Next);
+            return can_flip(self.action, &sp).then_some(FlipTarget::Next);
         }
         if self.flippable_piece(cx).is_some() {
             return Some(FlipTarget::Last);
         }
-        (self.press.is_none() && can_flip(self.action, sp)).then_some(FlipTarget::Next)
+        ((self.press.is_none() || self.waiting_end().is_some()) && can_flip(self.action, &sp)).then_some(FlipTarget::Next)
     }
 
     /// The chord whose side Up and Down can choose. A placed arc is edited with C only.
     fn aimed_chord(&self, cx: &ToolContext) -> Option<(FlipTarget, Vec2)> {
-        let (target, start, end) = if self.press.is_some() {
+        let waiting = self.waiting_end();
+        let (target, start, end) = if self.press.is_some() && waiting.is_none() {
             let (before, piece) = self.flippable_piece(cx)?;
             (FlipTarget::Last, before.anchors.last()?.p, piece.to)
         } else {
             let (_, sp) = self.active(cx)?;
-            if !can_flip(self.action, sp) {
+            if !can_flip(self.action, &sp) {
                 return None;
             }
-            (FlipTarget::Next, sp.anchors.last()?.p, self.hover_end(cx, sp)?)
+            let end = waiting.map(|end| end.at).or_else(|| self.hover_end(cx, &sp))?;
+            (FlipTarget::Next, sp.anchors.last()?.p, end)
         };
         let chord = end - start;
         (chord.hypot() > 1e-9).then_some((target, chord))
@@ -657,7 +714,7 @@ impl QuickPenTool {
         }
         match target {
             FlipTarget::Next => vec![],
-            FlipTarget::Last => self.redraw(),
+            FlipTarget::Last => self.redraw(cx),
         }
     }
 
@@ -695,7 +752,7 @@ impl QuickPenTool {
             return vec![];
         }
         *last = piece;
-        vec![Action::Preview(COMMAND.into(), self.params(false)), drawn()]
+        vec![Action::Preview(COMMAND.into(), self.params(cx, false)), drawn()]
     }
 
     /// Where `piece`, which a press draws, ends with the pointer at `p` that the snap put at `q`:
@@ -726,15 +783,93 @@ impl QuickPenTool {
         q == p && self.snap.lands_on_target(cx, p, from)
     }
 
-    /// Where the next click's piece after `sp` ends while the pointer hovers: the hover's snapped
-    /// point, on the protractor's tick when [`Self::on_tick`] puts it there. None before the
-    /// pointer moves after a press, and while the hover is stale ([`Self::hover_stale`]).
+    /// Where the next click's piece after `sp` ends while the pointer hovers: the path end the click
+    /// joins ([`Self::join_end`]), or else the hover's snapped point, on the protractor's tick when
+    /// [`Self::on_tick`] puts it there. None before the pointer moves after a press, and while the
+    /// hover is stale ([`Self::hover_stale`]).
     fn hover_end(&self, cx: &ToolContext, sp: &SubPath) -> Option<Point> {
         let (&(p, landed, _), q) = (self.pointer.as_ref()?, self.hover?);
         if self.hover_stale(cx) {
             return None;
         }
-        Some(self.on_tick(cx, sp, self.piece_to(q), p, q, landed))
+        Some(self.join_end(cx, sp, p, q).map_or_else(|| self.on_tick(cx, sp, self.piece_to(q), p, q, landed), |end| end.at))
+    }
+
+    /// The path end a click at `p`, which the snap puts at `q`, joins `sp`, the path being drawn, to:
+    /// the one at the pointer, or else the one the snap lands on. A click on the last point of `sp`
+    /// joins nothing.
+    fn join_end(&self, cx: &ToolContext, sp: &SubPath, p: Point, q: Point) -> Option<JoinEnd> {
+        let on_last = sp.anchors.last().is_some_and(|l| l.p.distance(p) <= point_tol(cx));
+        self.join_end_at(cx, sp, p, point_tol(cx)).or_else(|| if q == p || on_last { None } else { self.join_end_at(cx, sp, q, LANDED) })
+    }
+
+    /// The path end within `tol` of `p`: the first point of `sp`, the path being drawn, or an end of
+    /// another open path that can be edited, whichever is nearest. None where the last point of `sp`
+    /// is nearer. At the same distance the points of `sp` come first.
+    fn join_end_at(&self, cx: &ToolContext, sp: &SubPath, p: Point, tol: f64) -> Option<JoinEnd> {
+        let within = |at: Point| Some(p.distance(at)).filter(|d| *d <= tol);
+        let first = sp.anchors.first()?.p;
+        let to_first = if sp.anchors.len() >= 2 { within(first) } else { None };
+        let to_last = within(sp.anchors.last()?.p);
+        let own = to_first.into_iter().chain(to_last).reduce(f64::min);
+        if let Some(end) = self.other_end_at(cx, p, tol)
+            && own.is_none_or(|d| p.distance(end.at) < d)
+        {
+            return Some(end);
+        }
+        to_first.filter(|d| to_last.is_none_or(|l| *d <= l)).map(|_| JoinEnd { at: first, other: None })
+    }
+
+    /// An end of an open path other than the subpath being drawn within `tol` of `p`.
+    fn other_end_at(&self, cx: &ToolContext, p: Point, tol: f64) -> Option<JoinEnd> {
+        let dr = self.drawing.as_ref()?;
+        let (id, si, at_first) = open_end_at(cx, p, tol, Some((dr.id?, dr.si)))?;
+        let other = drawn::subpath(cx.doc, id, si)?;
+        let end = if at_first { other.anchors.first() } else { other.anchors.last() }?;
+        Some(JoinEnd { at: end.p, other: Some((id, si, at_first)) })
+    }
+
+    /// The path end that the press under way joins when it is let go there.
+    fn waiting_end(&self) -> Option<JoinEnd> {
+        self.press.and_then(|pr| pr.join)
+    }
+
+    /// Is `end`, as a press found it, still there: the first point of `sp`, the path being drawn, or
+    /// an end of another open path that can be edited?
+    fn join_end_stands(cx: &ToolContext, end: &JoinEnd, sp: &SubPath) -> bool {
+        let Some((id, si, at_first)) = end.other else { return sp.anchors.first().is_some_and(|a| a.p == end.at) };
+        let there = |other: &SubPath| if at_first { other.anchors.first() } else { other.anchors.last() }.is_some_and(|a| a.p == end.at);
+        cx.doc.is_editable(id) && drawn::subpath(cx.doc, id, si).is_some_and(|other| !other.closed && there(&other))
+    }
+
+    /// The release of a press on `end` that did not drag off it: joins or closes the path there. An
+    /// edit made outside the tool during the press ends the drawing when it changed the path being
+    /// drawn, and when it moved the end the press adds nothing.
+    fn release_join(&mut self, cx: &ToolContext, end: JoinEnd) -> Vec<Action> {
+        let Some((_, sp)) = self.active(cx) else {
+            self.drawing = None;
+            return vec![];
+        };
+        if Self::join_end_stands(cx, &end, &sp) { self.join_to(cx, end, &sp) } else { vec![] }
+    }
+
+    /// Adds the piece from the end of `sp`, the path being drawn, to `end`, joins the two there as one
+    /// undo step, and ends the drawing. A piece that reaches past the canvas is refused, and the
+    /// drawing goes on.
+    fn join_to(&mut self, cx: &ToolContext, end: JoinEnd, sp: &SubPath) -> Vec<Action> {
+        let (piece, kept) = (self.piece_to(end.at), sp.anchors.len());
+        if !tail(sp, kept).is_some_and(|before| on_canvas(&build(&before, &[piece], false))) {
+            return vec![];
+        }
+        if let Some(dr) = self.drawing.as_mut() {
+            dr.push(piece, kept);
+        }
+        let mut params = self.params(cx, end.other.is_none());
+        if let Some((id, si, at_first)) = end.other {
+            params["connect"] = json!({"id": id.0, "subpath": si, "end": if at_first { "start" } else { "end" }});
+        }
+        self.drawing = None;
+        vec![Action::Exec(COMMAND.into(), params)]
     }
 
     /// Whether the snap settings changed since the pointer last moved: the hover's snapped point
@@ -745,19 +880,19 @@ impl QuickPenTool {
     }
 
     /// During a press that adds a piece: the points before that piece, as the press found them
-    /// (the last two, see [`tail`]).
+    /// (the last two, see [`tail`]), where the canvas drew them.
     fn before_piece(&self) -> Option<SubPath> {
         let dr = self.drawing.as_ref()?;
-        tail(dr.before_press.as_ref()?.path_data()?.subpaths.get(dr.si)?, *dr.kept.last()?)
+        dr.before_press.as_ref()?.tail(dr.si, *dr.kept.last()?)
     }
 
     /// Draws the path again after its last piece changed: a preview while a press draws that
     /// piece, else a step of its own.
-    fn redraw(&self) -> Vec<Action> {
+    fn redraw(&self, cx: &ToolContext) -> Vec<Action> {
         if self.press.is_some_and(|pr| pr.begun) {
-            vec![Action::Preview(COMMAND.into(), self.params(false)), drawn()]
+            vec![Action::Preview(COMMAND.into(), self.params(cx, false)), drawn()]
         } else {
-            vec![Action::Exec(COMMAND.into(), self.params(false)), drawn()]
+            vec![Action::Exec(COMMAND.into(), self.params(cx, false)), drawn()]
         }
     }
 
@@ -771,9 +906,10 @@ impl QuickPenTool {
         sp.anchors.last().map(|a| (id, Leave::segment(cx, a.p, false).without_contact()))
     }
 
-    /// What a press draws: a piece on the path being drawn, its closing piece, or a new path (from
-    /// an end of an open path, the path goes on). With no path being drawn, a press on an anchor
-    /// or a segment of a selected path waits to see whether it drags ([`edit`]).
+    /// What a press draws: a piece on the path being drawn, or a new path (from an end of an open
+    /// path, the path goes on). A press where a click closes the path, or joins it to an end of
+    /// another open path, waits to see whether it drags. With no path being drawn, a press on an
+    /// anchor or a segment of a selected path waits to see whether it drags ([`edit`]).
     fn press_down(&mut self, cx: &ToolContext, p: Point, shift: bool) -> Vec<Action> {
         if self.drawing.is_some() && self.active(cx).is_none() {
             self.drawing = None;
@@ -781,12 +917,12 @@ impl QuickPenTool {
         // A press on a length handle waits to see whether it drags; one let go without dragging is
         // the click `click` makes.
         if let Some(handle) = self.length_handle_at(cx, p)
-            && let Some(before) = cx.doc.node(handle.id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(handle.si)).cloned()
+            && let Some(before) = drawn::subpath(cx.doc, handle.id, handle.si).map(Cow::into_owned)
         {
             let last = self.drawn_last_piece(cx, &handle);
             let tail = last.and(self.drawing.as_ref()).and_then(|dr| dr.last_tail(&before));
             if let Some(dr) = self.drawing.as_mut().filter(|dr| dr.id == Some(handle.id)) {
-                dr.before_press = shared_node(cx.doc, handle.id).cloned();
+                dr.before_press = Seen::of(cx.doc, handle.id);
             }
             let drag = LengthDrag {
                 handle,
@@ -812,33 +948,24 @@ impl QuickPenTool {
     fn click(&mut self, cx: &ToolContext, p: Point, shift: bool) -> Vec<Action> {
         let tol = point_tol(cx);
         if let Some((id, sp)) = self.active(cx) {
-            let (first, last) = match (sp.anchors.first(), sp.anchors.last()) {
-                (Some(f), Some(l)) => (f.p, l.p),
-                _ => return vec![],
-            };
-            if sp.anchors.len() >= 2 && p.distance(first) <= tol && p.distance(first) <= p.distance(last) {
-                let (piece, kept) = (self.piece_to(first), sp.anchors.len());
-                if let Some(dr) = self.drawing.as_mut() {
-                    dr.push(piece, kept);
-                }
-                let out = vec![Action::Exec(COMMAND.into(), self.params(true))];
-                self.drawing = None;
-                return out;
+            let Some(last) = sp.anchors.last().map(|a| a.p) else { return vec![] };
+            let waits = |end| Press { at: p, dragged: false, begun: false, end: None, join: Some(end) };
+            if let Some(end) = self.join_end_at(cx, &sp, p, tol) {
+                self.press = Some(waits(end));
+                return vec![];
             }
             if p.distance(last) <= tol {
                 return vec![];
             }
             let from = self.leave(cx).map(|l| l.1);
             let snapped = self.snap.press(cx, p, &[id], from.as_ref());
-            let landed = self.action == Stroke::ContinuousArc && self.landed(cx, p, snapped, from.as_ref());
-            let q = self.on_tick(cx, sp, self.piece_to(snapped), p, snapped, landed);
-            let (piece, kept) = (self.piece_to(q), sp.anchors.len());
-            if let Some(dr) = self.drawing.as_mut() {
-                dr.push(piece, kept);
-                dr.before_press = shared_node(cx.doc, id).cloned();
+            if snapped != p
+                && let Some(end) = self.join_end_at(cx, &sp, snapped, LANDED)
+            {
+                self.press = Some(waits(end));
+                return vec![];
             }
-            self.press = Some(Press { at: p, dragged: false, begun: true, end: Some((p, snapped)) });
-            return vec![Action::Begin("Quick Pen".into()), Action::Preview(COMMAND.into(), self.params(false)), drawn()];
+            return self.begin_piece(cx, id, &sp, p, snapped);
         }
         // An anchor of a selected path comes first, then an open end, then a selected path's
         // segment.
@@ -857,6 +984,48 @@ impl QuickPenTool {
             return vec![];
         }
         self.start_path(cx, p)
+    }
+
+    /// Begins the piece a press adds to `sp`, the path `id` being drawn: to `snapped`, where the snap
+    /// put the pointer at `p`, or the protractor's tick.
+    fn begin_piece(&mut self, cx: &ToolContext, id: NodeId, sp: &SubPath, p: Point, snapped: Point) -> Vec<Action> {
+        let from = self.leave(cx).map(|l| l.1);
+        let landed = self.action == Stroke::ContinuousArc && self.landed(cx, p, snapped, from.as_ref());
+        let q = self.on_tick(cx, sp, self.piece_to(snapped), p, snapped, landed);
+        let (piece, kept) = (self.piece_to(q), sp.anchors.len());
+        if let Some(dr) = self.drawing.as_mut() {
+            dr.push(piece, kept);
+            dr.before_press = Seen::of(cx.doc, id);
+        }
+        self.press = Some(Press { at: p, dragged: false, begun: true, end: Some((p, snapped)), join: None });
+        vec![Action::Begin("Quick Pen".into()), Action::Preview(COMMAND.into(), self.params(cx, false)), drawn()]
+    }
+
+    /// A press that waits on a path end has the pointer at `p`: once that drags off the end, the press
+    /// adds a piece that ends there. None while it has not: the pointer is within the drag distance or
+    /// within reach of the end, or the snap still puts it there. An edit made to the path outside the
+    /// tool during the press ends the drawing.
+    fn drag_from_end(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let Press { at, join: Some(end), .. } = self.press? else { return None };
+        if p.distance(at) < cx.tol(DRAG_PX) || p.distance(end.at) <= point_tol(cx) {
+            return None;
+        }
+        let Some((id, sp)) = self.active(cx) else {
+            self.drawing = None;
+            self.press = None;
+            self.snap.clear();
+            return Some(vec![]);
+        };
+        let from = self.leave(cx).map(|l| l.1);
+        let snapped = self.snap.press(cx, p, &[id], from.as_ref());
+        if snapped.distance(end.at) <= LANDED {
+            return None;
+        }
+        let out = self.begin_piece(cx, id, &sp, p, snapped);
+        if let Some(pr) = self.press.as_mut() {
+            pr.dragged = true;
+        }
+        Some(out)
     }
 
     /// Goes on drawing from an end of subpath `si` of path `id`.
@@ -878,7 +1047,7 @@ impl QuickPenTool {
     fn start_path(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         let q = self.snap.press(cx, p, &[], None);
         self.drawing = Some(Drawing { start: Some(q), ..Drawing::default() });
-        vec![Action::Exec(COMMAND.into(), self.params(false)), Action::Notify("created".into())]
+        vec![Action::Exec(COMMAND.into(), self.params(cx, false)), Action::Notify("created".into())]
     }
 
     /// Ends the path being drawn; a press that added a piece, or moved part of a path, is taken
@@ -946,13 +1115,26 @@ impl QuickPenTool {
 
     /// The length handles: at both ends of the path being drawn, or, while none is, of each open
     /// subpath of the one editable path selected, wherever the end is a line or an arc.
-    fn length_handles(&self, cx: &ToolContext) -> Vec<LengthHandle> {
+    fn visit_length_handles(&self, cx: &ToolContext, mut visit: impl FnMut(LengthHandle)) {
+        let off = cx.tol(LENGTH_HANDLE_PX);
+        let mut emit = |id, si, sp: &SubPath, tail: Option<&SubPath>| {
+            for at_start in [false, true] {
+                let piece = match tail {
+                    Some(t) if !at_start => length::end_piece(t, false),
+                    _ => length::end_piece(sp, at_start),
+                };
+                if let Some(piece) = piece {
+                    visit(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+                }
+            }
+        };
         // At the end of the path being drawn, the handle changes the last piece drawn alone, even
         // where the piece before it goes on around the same circle.
-        let mut tail = None;
-        let subpaths: Vec<(NodeId, usize, &SubPath)> = if let Some((id, sp)) = self.active(cx) {
-            tail = self.drawing.as_ref().and_then(|dr| dr.last_tail(sp));
-            self.drawing.as_ref().map(|dr| (id, dr.si, sp)).into_iter().collect()
+        if let Some((id, sp)) = self.active(cx) {
+            if let Some(dr) = &self.drawing {
+                let tail = dr.last_tail(&sp);
+                emit(id, dr.si, &sp, tail.as_ref());
+            }
         } else if let [id] = cx.selection.objects.as_slice()
             && cx.doc.is_editable(*id)
             && let Some(node) = cx.doc.node(*id)
@@ -964,34 +1146,47 @@ impl QuickPenTool {
             } else {
                 vec![node]
             };
-            members
-                .into_iter()
-                .filter_map(|n| Some((n.id, n.path_data()?)))
-                .flat_map(|(id, pd)| pd.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed).map(move |(si, sp)| (id, si, sp)))
-                .collect()
-        } else {
-            vec![]
-        };
-        let off = cx.tol(LENGTH_HANDLE_PX);
-        let mut out = vec![];
-        for (id, si, sp) in subpaths {
-            for at_start in [false, true] {
-                let piece = match &tail {
-                    Some(t) if !at_start => length::end_piece(t, false),
-                    _ => length::end_piece(sp, at_start),
-                };
-                if let Some(piece) = piece {
-                    out.push(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+            for n in members {
+                let Some(pd) = drawn::path(cx.doc, n.id) else { continue };
+                for (si, sp) in pd.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+                    emit(n.id, si, sp, None);
                 }
             }
         }
-        out
     }
 
     /// The length handle under `p`, the nearest when several are.
     fn length_handle_at(&self, cx: &ToolContext, p: Point) -> Option<LengthHandle> {
         let tol = point_tol(cx);
-        self.length_handles(cx).into_iter().filter(|h| h.at.distance(p) <= tol).min_by(|a, b| a.at.distance(p).total_cmp(&b.at.distance(p)))
+        let mut best: Option<(f64, LengthHandle)> = None;
+        self.visit_length_handles(cx, |handle| {
+            let distance = handle.at.distance(p);
+            if distance <= tol && best.as_ref().is_none_or(|(nearest, _)| distance.total_cmp(nearest).is_lt()) {
+                best = Some((distance, handle));
+            }
+        });
+        best.map(|(_, handle)| handle)
+    }
+
+    /// Draw the available handles and report whether the pointer is on one of them.
+    fn length_overlays(&self, cx: &ToolContext, out: &mut Vec<Overlay>) -> bool {
+        let mut on_handle = false;
+        let mut draw_handle = |a: Point, b: Point| {
+            on_handle = on_handle || self.hover.is_some_and(|h| b.distance(h) <= point_tol(cx));
+            out.push(Overlay::Line { a, b, color: FEEDBACK, dashed: false });
+            out.push(Overlay::Handle { p: b, color: FEEDBACK });
+        };
+        match &self.length {
+            Some(drag) => {
+                let h = &drag.handle;
+                if let Some(piece) = drawn::subpath(cx.doc, h.id, h.si).and_then(|sp| length::end_piece(&sp, h.at_start)) {
+                    draw_handle(piece.end, piece.end + piece.out * cx.tol(LENGTH_HANDLE_PX));
+                }
+            }
+            None if self.press.is_none() && self.edit.is_none() => self.visit_length_handles(cx, |h| draw_handle(h.piece.end, h.at)),
+            None => {}
+        }
+        on_handle
     }
 
     /// The last piece of the path being drawn, when `handle` is at its end and the piece is the
@@ -1019,9 +1214,10 @@ impl QuickPenTool {
     }
 
     /// `path.quickPenLength`'s params for the length drag.
-    fn length_params(drag: &LengthDrag) -> Value {
+    fn length_params(cx: &ToolContext, drag: &LengthDrag) -> Value {
         let h = &drag.handle;
-        json!({"id": h.id.0, "subpath": h.si, "end": if h.at_start { "start" } else { "end" }, "length": drag.length})
+        let params = json!({"id": h.id.0, "subpath": h.si, "end": if h.at_start { "start" } else { "end" }, "length": drag.length});
+        drawn::on_canvas(cx, [h.id], params)
     }
 
     /// Moves the end of the line or arc a length drag changes to follow the pointer at `p` and
@@ -1085,9 +1281,9 @@ impl QuickPenTool {
                 if let Some(l) = self.drawing.as_mut().and_then(|dr| dr.pieces.last_mut()) {
                     *l = pc;
                 }
-                out.push(Action::Preview(COMMAND.into(), self.params(false)));
+                out.push(Action::Preview(COMMAND.into(), self.params(cx, false)));
             }
-            None => out.push(Action::Preview(LENGTH_COMMAND.into(), Self::length_params(&drag))),
+            None => out.push(Action::Preview(LENGTH_COMMAND.into(), Self::length_params(cx, &drag))),
         }
         // The drawing sees the path as the preview left it.
         out.push(drawn());
@@ -1113,8 +1309,10 @@ impl QuickPenTool {
             if let Some(e) = self.edit.take() {
                 out.extend(self.release_edit(cx, e, drag.press));
             }
-            if self.press.take().is_some_and(|pr| pr.begun) {
-                out.extend([Action::Commit, Action::Notify(PLACED.into())]);
+            match self.press.take() {
+                Some(Press { join: Some(end), .. }) => out.extend(self.release_join(cx, end)),
+                Some(pr) if pr.begun => out.extend([Action::Commit, Action::Notify(PLACED.into())]),
+                _ => {}
             }
             if let Some(dr) = self.drawing.as_mut() {
                 dr.before_press = None;
@@ -1210,6 +1408,9 @@ impl Tool for QuickPenTool {
                 if !pr.dragged && p.distance(pr.at) < cx.tol(DRAG_PX) {
                     return vec![];
                 }
+                if pr.join.is_some() {
+                    return self.drag_from_end(cx, p).unwrap_or_default();
+                }
                 pr.dragged = true;
                 self.press = Some(pr);
                 if !pr.begun {
@@ -1229,6 +1430,16 @@ impl Tool for QuickPenTool {
                     return out;
                 }
                 let out = match self.press {
+                    Some(Press { join: Some(end), .. }) => match self.drag_from_end(cx, p) {
+                        None => self.release_join(cx, end),
+                        // Let go off the end with no drag event before.
+                        Some(mut out) => {
+                            if !out.is_empty() {
+                                out.extend([Action::Commit, Action::Notify(PLACED.into())]);
+                            }
+                            out
+                        }
+                    },
                     // The piece ends where the press is let go, also past the last drag.
                     Some(pr) if pr.begun => {
                         let mut out = vec![];
@@ -1270,23 +1481,33 @@ impl Tool for QuickPenTool {
         let Some(dr) = self.drawing.as_mut() else { return };
         if what == "created"
             && let [id] = cx.selection.objects.as_slice()
-            && let Some(node) = shared_node(cx.doc, *id).filter(|n| n.path_data().is_some_and(|pd| !pd.subpaths.is_empty()))
+            && let Some(seen) = Seen::of(cx.doc, *id).filter(|s| s.node.path_data().is_some_and(|pd| !pd.subpaths.is_empty()))
             && dr.id.is_none()
         {
-            (dr.id, dr.si, dr.start, dr.seen) = (Some(*id), 0, None, Some(node.clone()));
+            (dr.id, dr.si, dr.start, dr.seen) = (Some(*id), 0, None, Some(seen));
         } else if (what == DRAWN || what == PLACED)
             && let Some(id) = dr.id
         {
-            dr.seen = shared_node(cx.doc, id).cloned();
+            dr.seen = Seen::of(cx.doc, id);
             dr.revision = cx.revision;
             // Once committed, a piece that added no point to the path (the command refused it) is
             // not kept for C and [ ] to change.
-            let points = dr.seen.as_ref().and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(dr.si)).map(|sp| sp.anchors.len());
+            let points = dr.seen.as_ref().and_then(|s| s.node.path_data()).and_then(|pd| pd.subpaths.get(dr.si)).map(|sp| sp.anchors.len());
             if what == PLACED
                 && let (Some(points), Some(&kept)) = (points, dr.kept.last())
                 && points <= kept
             {
                 dr.pop();
+            }
+            // A piece that moves the center of a key moves the end of the blend's spine, which can
+            // turn the key. The piece then ends where the canvas draws it.
+            if self.press.is_none()
+                && self.length.is_none()
+                && let Some(last) = dr.pieces.last_mut()
+                && let Some(end) = drawn::subpath(cx.doc, id, dr.si).and_then(|sp| sp.anchors.last().map(|a| a.p))
+                && end.distance(last.to) > 1e-9
+            {
+                last.to = end;
             }
         }
     }
@@ -1298,7 +1519,7 @@ impl Tool for QuickPenTool {
 
     fn drawing_end(&self, cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
         let (_, sp) = self.active(cx)?;
-        Some((sp.anchors.last()?.p, arrival(sp)))
+        Some((sp.anchors.last()?.p, arrival(&sp)))
     }
 
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
@@ -1337,8 +1558,8 @@ impl Tool for QuickPenTool {
             if let Some(dr) = self.drawing.as_mut() {
                 let before = dr.before_press.take();
                 if drag.begun {
-                    match (dr.id.and_then(|id| cx.doc.node(id)), before) {
-                        (Some(now), Some(before)) if same_node(now, &before) => dr.seen = Some(before),
+                    match (dr.id, before) {
+                        (Some(id), Some(before)) if before.unchanged(cx.doc, id) => dr.seen = Some(before),
                         _ => self.drawing = None,
                     }
                 }
@@ -1348,9 +1569,8 @@ impl Tool for QuickPenTool {
             && let Some(dr) = self.drawing.as_mut()
         {
             dr.pop();
-            let now = dr.id.and_then(|id| cx.doc.node(id));
-            match (now, dr.before_press.take()) {
-                (Some(now), Some(before)) if same_node(now, &before) => dr.seen = Some(before),
+            match (dr.id, dr.before_press.take()) {
+                (Some(id), Some(before)) if before.unchanged(cx.doc, id) => dr.seen = Some(before),
                 _ => self.drawing = None,
             }
         }
@@ -1409,7 +1629,7 @@ impl Tool for QuickPenTool {
                 if let Some(last) = self.drawing.as_mut().and_then(|dr| dr.pieces.last_mut()) {
                     last.turn = turn;
                 }
-                self.redraw()
+                self.redraw(cx)
             }
             ToolKey::AltTap => {
                 let action = self.action.next();
@@ -1430,7 +1650,7 @@ impl Tool for QuickPenTool {
                     if let (Some(piece), Some(last)) = (piece, self.drawing.as_mut().and_then(|dr| dr.pieces.last_mut())) {
                         *last = piece;
                     }
-                    return vec![Action::Preview(COMMAND.into(), self.params(false)), drawn()];
+                    return vec![Action::Preview(COMMAND.into(), self.params(cx, false)), drawn()];
                 }
                 self.action = action;
                 vec![]
@@ -1477,30 +1697,19 @@ impl Tool for QuickPenTool {
         }
         // The length handles: a line from each end to a handle circle beyond it; during a drag, the
         // one being dragged, where the changed end is.
-        let handles: Vec<(Point, Point)> = match &self.length {
-            Some(drag) => {
-                let h = &drag.handle;
-                let sp = cx.doc.node(h.id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(h.si));
-                let piece = sp.and_then(|sp| length::end_piece(sp, h.at_start));
-                piece.map(|pc| (pc.end, pc.end + pc.out * cx.tol(LENGTH_HANDLE_PX))).into_iter().collect()
-            }
-            None if self.press.is_none() && self.edit.is_none() => self.length_handles(cx).iter().map(|h| (h.piece.end, h.at)).collect(),
-            None => vec![],
-        };
-        for &(a, b) in &handles {
-            o.push(Overlay::Line { a, b, color: FEEDBACK, dashed: false });
-            o.push(Overlay::Handle { p: b, color: FEEDBACK });
-        }
+        let on_handle = self.length_overlays(cx, &mut o);
         let Some((id, sp)) = self.active(cx) else { return o };
-        let end = if self.press.is_none() { self.hover_end(cx, sp) } else { None };
+        // A press that waits on a path end shows the piece that joins it, as the hover did.
+        let waiting = self.waiting_end();
+        let end = if self.press.is_none() { self.hover_end(cx, &sp) } else { waiting.map(|end| end.at) };
         // The arc being drawn: the piece a press drags, or the piece the next click adds while the
-        // rubber band shows it.
+        // rubber band shows it. A dragged arc's protractor stays where the press found the path, also
+        // when the arc turns a blend key: the pointer snaps to its ticks there ([`Self::press_end`]).
         let arc = match self.press {
             Some(pr) if pr.begun => {
                 self.before_piece().zip(self.drawing.as_ref().and_then(|dr| dr.pieces.last())).and_then(|(sp, piece)| arc_circle(&sp, piece))
             }
-            Some(_) => None,
-            None => end.filter(|_| cx.pen_rubber_band).and_then(|h| arc_circle(sp, &self.piece_to(h))),
+            _ => end.filter(|_| cx.pen_rubber_band).and_then(|h| arc_circle(&sp, &self.piece_to(h))),
         };
         if let Some(arc) = arc {
             o.push(Overlay::Path { path: protractor(cx, &arc), color: FEEDBACK, width: 1.0, dashed: false });
@@ -1508,15 +1717,14 @@ impl Tool for QuickPenTool {
             o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color: FEEDBACK, dashed: false });
             o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color: FEEDBACK, dashed: false });
         }
-        let on_handle = self.hover.is_some_and(|h| handles.iter().any(|&(_, at)| at.distance(h) <= point_tol(cx)));
-        if self.press.is_none()
+        if (self.press.is_none() || waiting.is_some())
             && self.length.is_none()
             && !on_handle
             && !self.hover_stale(cx)
             && let Some(h) = end.or(self.hover)
         {
             if cx.pen_rubber_band
-                && let Some(path) = self.rubber_band(sp, h)
+                && let Some(path) = self.rubber_band(&sp, h)
             {
                 o.push(Overlay::Path { path, color: cx.doc.layer_color(id), width: 1.0, dashed: false });
             }
@@ -1540,8 +1748,19 @@ impl Tool for QuickPenTool {
             return Cursor::Move;
         }
         if let Some((_, sp)) = self.active(cx) {
-            let close = sp.anchors.len() >= 2 && sp.anchors.first().is_some_and(|f| f.p.distance(p) <= tol);
-            return if close { Cursor::PenClose } else { Cursor::PenDrawing };
+            // A held piece ends where it is let go and joins nothing.
+            let waiting = self.waiting_end();
+            if self.press.is_some() && waiting.is_none() {
+                return Cursor::PenDrawing;
+            }
+            // Where the last hover put the pointer, when it is still there.
+            let hovered = self.pointer.as_ref().is_some_and(|(at, ..)| *at == p) && !self.hover_stale(cx);
+            let q = self.hover.filter(|_| hovered).unwrap_or(p);
+            return match waiting.or_else(|| self.join_end(cx, &sp, p, q)) {
+                Some(JoinEnd { other: None, .. }) => Cursor::PenClose,
+                Some(_) => Cursor::PenJoin,
+                None => Cursor::PenDrawing,
+            };
         }
         if let Some(e) = &self.edit {
             return if e.began { Cursor::Move } else { edit::cursor(cx, e.grab) };

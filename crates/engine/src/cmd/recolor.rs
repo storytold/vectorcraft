@@ -9,13 +9,14 @@ use std::collections::{BTreeSet, HashMap};
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::{
-    ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_ink, weigh as weigh_rows,
+    ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_color, same_ink, unrounded, weigh as weigh_rows,
 };
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::swatches::{node_colors, node_paints, override_paints};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::colorcmds::{NotChanged, Recolor, Scope, edit_if_changed, keeping_series_paint, left_out};
+use super::colormgmt::ImageSampleSpace;
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, color_value, has_doc, index, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -43,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recolor Artwork",
             ["Edit", "Edit Colors"],
             None,
-            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo or swatch, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`), swatch?: {name, library?: swatch library id or name; \"document\" (default)} (the swatch the new color was picked from: of the swatches with the name, the first with the row's new color (as a color key); while it is a global or spot swatch and there is no globalAdjust (or limitTo is given), the row's art takes the swatch as with limitTo, linked to it at its tints; a process swatch, or a swatch or library that is not there, links nothing; with limitTo the library's swatch of the row's new color comes first; a global swatch of `group` that is rewritten with another color links nothing, and the row's art keeps the row's new color; a null `swatch` is no swatch, and any other `swatch` that is not {name, library?} is an error)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces (model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode)), except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], swatchesNotFound?: [names of rows' `swatch` that are not there, which linked nothing], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
+            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo or swatch, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`), swatch?: {name, library?: swatch library id or name; \"document\" (default)} (the swatch the new color was picked from: of the swatches with the name, the first with the row's new color (as a color key); while it is a global or spot swatch and there is no globalAdjust (or limitTo is given), the row's art takes the swatch as with limitTo, linked to it at its tints; a process swatch, or a swatch or library that is not there, links nothing; with limitTo the library's swatch of the row's new color comes first; a global swatch of `group` that is rewritten with another color links nothing, and the row's art keeps the row's new color; a null `swatch` is no swatch, and any other `swatch` that is not {name, library?} is an error)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode), includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces unless `model` says otherwise, except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). A colour its row leaves as it is (its colour key stays the same) keeps its stored value, tint and swatch link, unless the row links it to a swatch at another tint or to another swatch, or `group` rewrites its swatch with another colour, and it is not counted in `changed` while it keeps them. On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], swatchesNotFound?: [names of rows' `swatch` that are not there, which linked nothing], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
             has_doc,
             apply
         ),
@@ -254,7 +255,8 @@ impl<'a> Theme<'a> {
         }
         let count: usize = by_image.iter().map(|(_, g)| g.len()).sum();
         let budget = (THEME_TOTAL_PIXELS / count.max(1)).clamp(1, THEME_PIXELS);
-        let mut pixels: HashMap<[u8; 3], ([f64; 3], f64)> = HashMap::new();
+        // Identical byte bins can represent different colors in display and raw working RGB.
+        let mut pixels: HashMap<([u8; 3], ImageSampleSpace), ([f64; 3], f64)> = HashMap::new();
         // The clipping-path elements the pixels read have been tested against.
         let tested = std::cell::Cell::new(0usize);
         let elements =
@@ -322,8 +324,11 @@ impl<'a> Theme<'a> {
                     (box_uv, if r.clip.is_some() { clipped } else { budget }, keep.as_ref())
                 })
                 .collect();
-            let Some(each) = group[0].blob.sample_pixels(&picks) else { continue };
-            for (px, read) in each.into_iter().zip(&group) {
+            let Some((each, profile, model)) = group[0].blob.sample_pixels_with_profile(&picks) else { continue };
+            let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), model == vectorcraft_color::cms::ProfileKind::Rgb);
+            let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
+            let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
+            for (mut px, read) in each.into_iter().zip(&group) {
                 if let Some(colors) = &read.colorize {
                     // Ink: an opaque pixel darker than white takes the colorize paint.
                     if !colors.is_empty() && px.iter().any(|p| p[3] >= 128 && p[..3].iter().any(|v| *v < 255)) {
@@ -333,6 +338,7 @@ impl<'a> Theme<'a> {
                     }
                     continue;
                 }
+                profile.convert_rgba(&mut px, &mut scratch);
                 let mut cells: HashMap<[u8; 3], ([u64; 3], u64)> = HashMap::new();
                 for [r, g, b, _] in px.into_iter().filter(|p| p[3] >= 128) {
                     let cell = cells.entry([r >> 4, g >> 4, b >> 4]).or_default();
@@ -346,7 +352,7 @@ impl<'a> Theme<'a> {
                     continue;
                 }
                 for (key, (sum, n)) in cells {
-                    let cell = pixels.entry(key).or_default();
+                    let cell = pixels.entry((key, space)).or_default();
                     for (acc, s) in cell.0.iter_mut().zip(sum) {
                         *acc += s as f64 / total as f64;
                     }
@@ -358,9 +364,9 @@ impl<'a> Theme<'a> {
         let mut cells: Vec<_> = pixels.into_iter().collect();
         // The same order on every run.
         cells.sort_unstable_by_key(|c| c.0);
-        for (_, (sum, w)) in cells {
+        for ((_, space), (sum, w)) in cells {
             let [r, g, b] = sum.map(|s| (s / w).round().clamp(0.0, 255.0) as u8);
-            self.samples.push((Color::rgb8(r, g, b), w as f32));
+            self.samples.push((space.color([r, g, b].map(|v| f32::from(v) / 255.0)), w as f32));
         }
         tested.get()
     }
@@ -441,8 +447,10 @@ impl<'a> Theme<'a> {
                     // it has them, else by the instance's transform. All the instances read share
                     // one limit on the objects they place, counted as the renderer counts them: an
                     // instance whose art would pass it shows nothing and is left out.
+                    // The art shows whatever its root's visibility.
+                    let shown = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
                     let dynamic = (!n.extras().symbol_overrides.is_empty()).then(|| vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n));
-                    let (d, art) = (self.d, dynamic.as_ref().unwrap_or(&s.art));
+                    let (d, art) = (self.d, dynamic.as_ref().unwrap_or(&shown));
                     let placed = match d.symbol_slice_map(symbol, *xf) {
                         Some(m) => vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, m.most_placed(art, d), || {
                             let placed = d.place_symbol_art(symbol, art, *xf);
@@ -1656,12 +1664,15 @@ struct Link {
     tint: f32,
 }
 
-/// A global swatch of the color group `recolor.apply` rewrites: its name, the color it is
-/// rewritten with and the color art linked to it shows afterwards.
+/// A global swatch of the color group `recolor.apply` rewrites: its name, its own color, the color
+/// it is rewritten with, the color art linked to it shows afterwards and whether that is another
+/// color than before.
 struct GroupSwatch {
     name: String,
+    own: Color,
     color: Color,
     shown: Color,
+    changes: bool,
 }
 
 /// A parsed map ready to recolour: the row of each current colour, and the swatch of each row's
@@ -1745,33 +1756,67 @@ impl ColorMap {
         if r.converts(c) {
             self.converted.set(true);
         }
-        self.adjust.apply(r.map(c))
+        let new = self.adjust.apply(r.map(c));
+        // Keys round, so a color its row leaves as it is keeps the value the art stores.
+        if same_color(new, c) { c } else { new }
     }
 
-    /// Recolour a colour that can link to a swatch: a row whose new colour is a global or spot
-    /// swatch links its colours to it (at their tints times the row's tint; shades and other hues
-    /// stay unlinked), a
-    /// process swatch gives its colour in its own model; a color linked to a global swatch of the
-    /// rewritten group that takes the row's new color keeps its link (at its tint in the row) when
-    /// the row gives it the new color in that color's model and the Global Adjust gives it the
-    /// swatch's new color at that tint;
-    /// other rows map the colour, which loses its link when it changes or when the group's rewrite
-    /// would change it; a color of a row whose new color was removed keeps its color and loses its
-    /// link to a swatch of the group whose rewrite would change it. True when anything changed.
+    /// Whether the rewritten group gives a color linked to swatch `link`, `c` at `tint` of it,
+    /// another color. Compared exactly: tints of two swatch colors can round to one color key.
+    fn rewrites(&self, link: Option<&str>, tint: f32, c: Color) -> bool {
+        link.and_then(|n| self.group.iter().find(|g| g.name == n)).is_some_and(|g| g.changes && g.shown.tinted(tint) != c)
+    }
+
+    /// Recolour a colour that can link to a swatch: a color its row leaves as it is (compared as
+    /// color keys) keeps its stored value, tint and link, unless the row links it to another swatch
+    /// or tint or the group's rewrite would change it, which only takes its link; a row whose new
+    /// colour is a global or spot swatch links its colours to it (at their tints times the row's
+    /// tint; shades and other hues stay unlinked), a process swatch gives its colour in its own
+    /// model; a color linked to a global swatch of the rewritten group that takes the row's new
+    /// color keeps its link (at its tint in the row) when the row gives it the new color in that
+    /// color's model and the Global Adjust gives it the swatch's new color at that tint; other rows
+    /// map the colour, which loses its link when it changes; a color of a row whose new color was
+    /// removed keeps its color and loses its link to a swatch of the group whose rewrite would
+    /// change it. True when anything changed.
     fn map_link(&self, c: &mut Color, link: &mut Option<String>, tint: &mut f32) -> bool {
         let Some(i) = self.row_of(*c) else {
             let removed = self.removed_keys.contains(&ColorKey::of(c)) || self.removed_hexes.contains(&c.to_hex());
-            let rewritten = link.as_deref().and_then(|n| self.group.iter().find(|g| g.name == n)).is_some_and(|g| g.shown.tinted(*tint) != *c);
-            if removed && rewritten {
+            if removed && self.rewrites(link.as_deref(), *tint, *c) {
                 *link = None;
                 return true;
             }
             return false;
         };
         let (Some(row), Some(l)) = (self.rows.get(i), self.links.get(i)) else { return false };
+        // The row leaves the color as it is.
+        let same = same_color(self.adjust.apply(row.map(*c)), *c);
+        let rewritten = self.rewrites(link.as_deref(), *tint, *c);
+        if same && !rewritten {
+            match l {
+                // The color is linked to the row's swatch already, at its tint. Exact asks for the
+                // swatch in full, which the color alone does not show: every tint of white is white.
+                Some(l)
+                    if l.global
+                        && l.tint >= 1.0
+                        && link.as_deref() == Some(l.name.as_str())
+                        && (*tint >= 1.0 || !row.in_full())
+                        && near(l.color.tinted(*tint), *c) =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+                None => {
+                    if row.converts(*c) {
+                        self.converted.set(true);
+                    }
+                    return false;
+                }
+            }
+        }
         if l.is_none()
             && let Some(g) = link.as_deref().and_then(|n| self.group.iter().find(|g| g.name == n))
-            && self.tos.get(i) == Some(&g.color)
+            // The key of the swatch's own color is that color, as for the group.
+            && self.tos.get(i).is_some_and(|to| unrounded(*to, g.own) == g.color)
             && !row.converts(*c)
             && let Some(t) = row.tint(*c).map(|t| t.clamp(0.0, 1.0))
             && (self.adjust.is_identity() || same_ink(self.adjust.apply(row.map(*c)), g.shown.tinted(t)))
@@ -1797,16 +1842,21 @@ impl ColorMap {
                 self.adjust.apply(row.map(*c))
             }
         };
-        // A color its row leaves as it is still loses its link to a swatch of the rewritten group
-        // when the rewrite would give it another color.
-        let rewritten = link.as_deref().and_then(|n| self.group.iter().find(|g| g.name == n)).is_some_and(|g| g.shown.tinted(*tint) != new);
-        if new == *c && !rewritten {
-            return false;
+        // A color its row leaves as it is, also as a tint of the row's process swatch, keeps its
+        // stored value. It still loses its link to a swatch of the rewritten group when the rewrite
+        // would give it another color.
+        if same_color(new, *c) || (same && new.model() == c.model()) {
+            return rewritten && link.take().is_some();
         }
         *c = new;
         *link = None;
         true
     }
+}
+
+/// Whether `a` and `b` are the same color but for the rounding of color keys.
+fn near(a: Color, b: Color) -> bool {
+    ColorKey::of(&a).near(&ColorKey::of(&b))
 }
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1834,7 +1884,6 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // spot swatch and no Global Adjust changes the colors the row maps. A swatch or library that is
     // not there (deleted since the pick) links nothing, and the result names it. Limit to Library's
     // swatch of that color comes first.
-    let same = |a: Color, b: Color| ColorKey::of(&a) == ColorKey::of(&b);
     let mut not_found: Vec<String> = vec![];
     let picked: Vec<Option<Swatch>> = rows
         .iter()
@@ -1845,7 +1894,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 not_found.push(name.clone());
             }
             let to = r.new_color()?;
-            let w = list?.into_iter().find(|w| w.name == *name && w.paint.color().is_some_and(|c| same(c, to)))?;
+            let w = list?.into_iter().find(|w| w.name == *name && w.paint.color().is_some_and(|c| same_color(c, to)))?;
             Some(w).filter(|w| (w.global || w.spot) && mapped_adjust.is_identity())
         })
         .collect();
@@ -1910,9 +1959,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 Value::Null => Ok(None),
                 // Past the group's color swatches it adds nothing.
                 Value::String(k) if k == "keep" => Ok(own.get(i).copied()),
+                // In the order a row's new color takes them, so the same color given to both stays
+                // the same: the library's nearest color, the document's model, the adjustment.
                 v => color_value(v)
-                    .map(|c| adjust.apply(c))
-                    .map(|c| Some(in_doc_model(palette.as_ref().map_or(c, |pl| pl.nearest(c)))))
+                    .map(|c| palette.as_ref().map_or(c, |pl| pl.nearest(adjust.apply(c))))
+                    .map(|c| Some(mapped_adjust.apply(in_doc_model(c))))
                     .ok_or_else(|| bad(C, format!("bad colour {v} in groupColors"))),
             })
             .collect::<Result<_>>()?,
@@ -1926,6 +1977,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|c| Some(mapped_adjust.apply(c)))
             .collect(),
     };
+    // A color key rounds, so the key of a swatch's own color leaves the swatch that color.
+    let new: Vec<Option<Color>> = new.into_iter().enumerate().map(|(i, c)| c.map(|c| own.get(i).map_or(c, |o| unrounded(c, *o)))).collect();
     let rename = text_param(p, "rename", C)?;
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let (changed, edit, added, converted, not_changed, committed) = edit_if_changed(s, label, |now, d| {
@@ -1966,11 +2019,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|g| {
                 g.swatches
                     .iter()
-                    .filter(|w| w.paint.color().is_some())
+                    .filter_map(|w| Some((w, w.paint.color()?)))
                     .zip(&new)
-                    .filter(|(w, _)| w.global && !w.is_reserved())
-                    .filter_map(|(w, c)| Some((w, (*c)?)))
-                    .map(|(w, c)| GroupSwatch { name: w.name.clone(), color: c, shown: d.linked_color(c, w.spot) })
+                    .filter(|((w, _), _)| w.global && !w.is_reserved())
+                    .filter_map(|((w, own), c)| {
+                        let color = (*c)?;
+                        let shown = d.linked_color(color, w.spot);
+                        Some(GroupSwatch { name: w.name.clone(), own, color, shown, changes: shown != d.linked_color(own, w.spot) })
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -2422,16 +2478,178 @@ mod tests {
         }
     }
 
+    #[test]
+    fn image_theme_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_display_rgb_in_working_space") {
+            return;
+        }
+        let opaque = blob([200, 60, 40, 255], 16);
+        let transparent = blob([0, 255, 0, 127], 16);
+        assert!(opaque.grid_samples_with_profile(1, 1).unwrap().1.is_none(), "the fixture is untagged");
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+                s.execute("edit.assignProfile", &json!({"rgb": profile})).unwrap();
+                for (name, image) in [("opaque.png", &opaque), ("transparent.png", &transparent)] {
+                    s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&image.bytes), "link": false}))
+                        .unwrap();
+                }
+                assert_eq!(cms::active_settings().rgb, profile);
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb8(200, 60, 40).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                }
+                let result = s.execute("recolor.pickTheme", &json!({"picks": [{"rect": [-1000, -1000, 1000, 1000]}], "colors": 5})).unwrap();
+                assert_eq!(result["objects"], json!(1), "the translucent image contributes no samples");
+                let palette = result["colors"].as_array().unwrap();
+                assert_eq!(palette.len(), 1);
+                let color = ColorKey::parse(palette[0].as_str().unwrap()).unwrap().color();
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn image_theme_preserves_tagged_working_rgb() {
+        image_theme_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+    }
+
+    #[test]
+    fn image_theme_uses_displayed_colors_of_other_rgb_profiles() {
+        image_theme_tagged_rgb(vectorcraft_color::cms::SRGB);
+        image_theme_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+    }
+
+    fn image_theme_tagged_rgb(working: &str) {
+        use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+        use vectorcraft_color::cms;
+
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_tagged_working_rgb") {
+            return;
+        }
+        let [r, g, b] = TAGGED_INK;
+        let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+            let png = prophoto_png(16, 16, |x, _| if x < 8 { [r, g, b, 255] } else { [0, 255, 0, 127] });
+            s.execute("file.place", &json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+            let st = s.doc().unwrap();
+            let NodeKind::Image(image) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("expected a placed image") };
+            let expected = tagged_working_display(&st.doc.images[&image.key]);
+            let undo = st.history.undo.len();
+            let result = s.execute("recolor.pickTheme", &json!({"picks": [{"rect": [-1000, -1000, 1000, 1000]}], "colors": 5})).unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(result["objects"], json!(1));
+            let palette = result["colors"].as_array().unwrap();
+            assert_eq!(palette.len(), 1);
+            let color = ColorKey::parse(palette[0].as_str().unwrap()).unwrap().color();
+            assert_tagged_ink(color, expected);
+        });
+    }
+
+    #[test]
+    fn image_theme_keeps_display_and_working_sample_bins_distinct() {
+        use crate::tests::{TAGGED_INK, prophoto_png};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let profile = cms::icc_bytes(cms::SRGB).unwrap();
+        let pixels = craft_image_codecs::Image::from_u8(16, 16, craft_image_codecs::ChannelLayout::Rgba, [r, g, b, 255].repeat(256))
+            .unwrap()
+            .with_icc(Some(profile.to_vec()));
+        let display = ImageBlob::png(craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap());
+        let working = ImageBlob::png(prophoto_png(16, 16, |_, _| [r, g, b, 255]));
+        let (_, embedded, model) = display.grid_samples_with_profile(1, 1).unwrap();
+        assert_eq!(embedded.as_deref(), Some(profile.as_ref()));
+        assert_eq!(model, cms::ProfileKind::Rgb);
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let d = Document::new(100.0, 100.0);
+            let mut theme = Theme::new(&d);
+            theme.images = vec![clipped(&display, 16.0, 1), clipped(&working, 16.0, 1)];
+            theme.read_images();
+            let raw = Color::rgb8(r, g, b);
+            let expected = Color::from_display_rgb(TAGGED_INK.map(|v| f32::from(v) / 255.0));
+            assert_ne!(ColorKey::of(&raw), ColorKey::of(&expected));
+            assert_eq!(theme.objects, 2);
+            assert_eq!(theme.samples.len(), 2);
+            assert!(has(&theme, raw));
+            assert!(has(&theme, expected));
+            assert!(theme.samples.iter().all(|(_, weight)| (*weight - 1.0).abs() < 1e-6));
+        });
+    }
+
+    #[test]
+    fn image_theme_keeps_other_profile_samples_distinct_from_identical_raw_bytes() {
+        use crate::tests::{TAGGED_INK, prophoto_png};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let display = blob([r, g, b, 255], 16);
+        let tagged = ImageBlob::png(prophoto_png(16, 16, |_, _| [r, g, b, 255]));
+        let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let d = Document::new(100.0, 100.0);
+            let mut theme = Theme::new(&d);
+            theme.images = vec![clipped(&display, 16.0, 1), clipped(&tagged, 16.0, 1)];
+            theme.read_images();
+            let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+            let image = image::load_from_memory(&tagged.bytes).unwrap();
+            let converted = vectorcraft_doc::source_icc::in_srgb(image, Some(&src)).into_rgba8();
+            let [r2, g2, b2, _] = converted.get_pixel(0, 0).0;
+            let raw = Color::rgb8(r, g, b);
+            let expected = Color::rgb8(r2, g2, b2);
+            assert_ne!(ColorKey::of(&raw), ColorKey::of(&expected));
+            assert_eq!(theme.objects, 2);
+            assert_eq!(theme.samples.len(), 2);
+            assert!(has(&theme, raw));
+            assert!(has(&theme, expected));
+            assert!(theme.samples.iter().all(|(_, weight)| (*weight - 1.0).abs() < 1e-6));
+        });
+    }
+
     /// The reads of one image inside clip groups share the work limit: three reads of a 64 px
     /// image, each inside a clipping path of 3,000 elements, test at most [`THEME_WORK`] elements
     /// in all and still read the image.
     #[test]
     fn reads_of_one_image_share_the_clip_work_limit() {
+        read_one_image_clip_budget();
+    }
+
+    #[test]
+    fn clip_budget_fixture_keeps_its_rgb_expectations_under_another_active_profile() {
+        use vectorcraft_color::cms;
+
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            assert_ne!(ColorKey::of(&Color::from_display_rgb([1.0, 0.0, 0.0])), ColorKey::of(&RED));
+            read_one_image_clip_budget();
+        });
+    }
+
+    /// These direct image-read fixtures use exact sRGB ColorKeys. Scope the conversion so
+    /// concurrent document-profile tests cannot change the working space underneath them.
+    fn read_images_in_srgb(theme: &mut Theme) -> usize {
+        use vectorcraft_color::cms;
+
+        let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || theme.read_images())
+    }
+
+    fn read_one_image_clip_budget() {
         let d = Document::new(100.0, 100.0);
         let red = blob([255, 0, 0, 255], 64);
         let mut t = Theme::new(&d);
         t.images = (0..3).map(|_| clipped(&red, 64.0, 3000)).collect();
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested > 0 && tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, RED));
     }
@@ -2485,7 +2703,7 @@ mod tests {
         let whole = ImageRead { clip: None, ..clipped(&corner, 64.0, 4) };
         // The red read leaves 6,400 elements of work; 3,200 elements a pixel leave two pixels.
         t.images = vec![clipped(&red, 64.0, 3900), whole, clipped(&corner, 64.0, 3200)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, BLUE), "the read outside clip groups samples the whole image");
     }
@@ -2499,7 +2717,7 @@ mod tests {
         let (red, blue) = (blob([255, 0, 0, 255], 64), blob([0, 0, 255, 255], 64));
         let mut t = Theme::new(&d);
         t.images = vec![clipped(&red, 64.0, 3900), clipped(&blue, 64.0, 5000), clipped(&blue, 64.0, 2000)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, BLUE), "the read that fits is read");
     }
@@ -2513,7 +2731,7 @@ mod tests {
         let (red, blue) = (blob([255, 0, 0, 255], 64), blob([0, 0, 255, 255], 64));
         let mut t = Theme::new(&d);
         t.images = vec![clipped(&red, 64.0, 3900), clipped(&blue, 64.0, 100_000)];
-        let tested = t.read_images();
+        let tested = read_images_in_srgb(&mut t);
         assert!(tested <= THEME_WORK, "{tested} elements tested");
         assert!(has(&t, RED));
         assert!(!has(&t, BLUE), "the blue image is past the limit");

@@ -13,6 +13,21 @@ use crate::images;
 /// paints them. An opaque colorized image ([`Node::colorize_opaque`]) also has paper white as `ink`
 /// paints it.
 pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>) -> Option<images::Tint> {
+    tint_of(doc, n, ink, proof, n.colorize_opaque())
+}
+
+/// [`image_tint`] for image node `n` as frame `f` draws it: an image that draws its white pixels
+/// clear on screen ([`Node::colorize_clear_on_screen`]) is not opaque in a screen view (one that
+/// keeps templates, unlike exports and thumbnails) while overprinting does not show
+/// ([`proof::overprints`]).
+pub(crate) fn frame_image_tint(f: &Frame, n: &Node) -> Option<images::Tint> {
+    let screen = !f.opts.skip_templates && !proof::overprints(f.opts);
+    let opaque = n.colorize_opaque() && !(screen && n.colorize_clear_on_screen());
+    tint_of(f.doc, n, f.ink, f.opts.proof.as_ref(), opaque)
+}
+
+/// [`image_tint`], opaque (paper white under the color) when `opaque` is.
+fn tint_of(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>, opaque: bool) -> Option<images::Tint> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
@@ -25,13 +40,9 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proo
         Some(images::Tint {
             rgb: rgb(&c),
             direct: false,
-            conversion: n.colorize_opaque().then(|| images::TintConversion(cms, ink::conversion_identity())),
-            plates: if n.colorize_opaque() {
-                proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink))
-            } else {
-                None
-            },
-            paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
+            conversion: opaque.then(|| images::TintConversion(cms, ink::conversion_identity())),
+            plates: if opaque { proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink)) } else { None },
+            paper: opaque.then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
         })
     })
 }
@@ -158,14 +169,44 @@ impl Renderer {
         // every image of the stack is black and white, so no pixel edge shows what is below.
         let stack = self.stacked.take().filter(|_| tint.is_some());
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+        let in_stack = stack.is_some();
+        let deferred = self.stats.stacks_deferred;
+        // A frame of made stacks only is of no use once it has left an image out: the stacks of the
+        // images after it are not looked up.
+        if in_stack && self.leaves_stacks_out() {
+            self.stats.stacks_deferred += 1;
+            return;
+        }
         let (stacked, hard) = match (stack, tint.clone()) {
             (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
             (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
             _ => (None, false),
         };
+        if self.made_stacks_only && self.stats.stacks_deferred > deferred {
+            return;
+        }
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
         // an undecoded image.
         let mut pending = false;
+        // A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full
+        // pixels is never smoothed, as a RIP prints it: smoothing invents grey edges a screen
+        // print can't hold (and PDF export doesn't let viewers smooth it either). Drawn reduced
+        // (a mip, or its full pixels below their size) it is smoothed as other images are, so a
+        // fine dither shows its tone instead of aliasing. The key of the full pixels drawn, and
+        // the pixels when this frame decoded them: a frame that draws only kept pixels uses the
+        // answer an earlier frame found ([`Self::image_bilevel`]). In a stack, the stack decides.
+        // An ordinary opaque colorized image is an image in one ink: it is smoothed. A stencil
+        // made opaque by Flatten Transparency with Preserve Overprints keeps the original binary
+        // coverage in the canvas's Overprint and Separations previews, if it is still a stencil.
+        let preserved_stencil = !f.opts.skip_templates
+            && proof::overprints(f.opts)
+            && extras.colorize_opaque
+            && extras.colorize_overprint
+            && extras.colorize_clear_on_screen
+            && tint.as_ref().is_some_and(|t| t.paper.is_some());
+        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
+        let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
+        let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         let shown = if let Some(pm) = stacked {
             Some(pm)
         } else if outline && !self.shows_outline_images(f) {
@@ -173,6 +214,14 @@ impl Renderer {
         } else if f.opts.kept_images_only {
             let kept = self.nearest_kept(f, im, embedded, outline, tint.clone(), unit);
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
+            // The full pixels drawn (whole or the tiles in view): nothing is scanned here.
+            if magnified
+                && let Some(Shown { level, .. }) = &kept
+                && let Some((key, (w, h))) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, outline)
+                && level.size == (u32::from(w), u32::from(h))
+            {
+                full = Some((key, None));
+            }
             if pending {
                 // Not decoded: a light box where the image will be, as a placed document's
                 // bitmap shows while it is made (`placed_document`).
@@ -208,10 +257,14 @@ impl Renderer {
                     let window = in_view(f, im, &key, grid, outline, Some(tint.clone()));
                     return opaque_mip(key, pm, tint, level, window);
                 }
+                let whole = magnified.then(|| (key.clone(), pm.clone()));
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
                 let source = (pm.width(), pm.height());
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
+                if key.mip == 0 {
+                    full = whole.map(|(key, pm)| (key, Some(pm)));
+                }
                 let level = ImageLevel::new(source, key.mip);
                 let blob = f.doc.image_blob(im);
                 // Zoomed in on it, only the tiles in view.
@@ -221,8 +274,10 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
+        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
+            crate::fx::note_band_fallback_image(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
             let sx = im.width as f64 * level.pixel.0;
             let sy = im.height as f64 * level.pixel.1;
@@ -234,7 +289,8 @@ impl Renderer {
                 f64::from(ay + u32::from(pm.height())) * sy,
             )
             .intersect(rect);
-            let quality = if f.opts.smooth_images && !pixelated && !hard { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+            let quality =
+                if f.opts.smooth_images && !pixelated && !hard && !bilevel { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
             let sampler = peniko::ImageSampler { quality, ..Default::default() };
             ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
             match area {
@@ -327,7 +383,7 @@ impl Renderer {
         if let Some(keys) = self.stack_keys(f.doc, stack) {
             let &(_, (w, h)) = keys.own.get(stack.at)?;
             let level = mip_level(m, w, h).max(1);
-            if f.opts.kept_images_only {
+            if f.opts.kept_images_only && !self.made_stacks_only {
                 let s = images::store();
                 return (1..=level)
                     .rev()
@@ -343,6 +399,10 @@ impl Renderer {
                 return None;
             }
             charged = true;
+        } else if self.made_stacks_only {
+            // An image never decoded is in no stack made.
+            self.stats.stacks_deferred += 1;
+            return None;
         } else if f.opts.kept_images_only {
             return None;
         }
@@ -388,6 +448,24 @@ impl Renderer {
         made
     }
 
+    /// Whether the full pixels kept as `key` (decoded, not colorized or shrunk) are black and white
+    /// once colorized ([`images::bilevel`]), worked out once from `pm` and kept in the image
+    /// store, where every renderer reads it. Without `pm` (a frame
+    /// that draws only kept pixels, as the canvas's quick fill does on its own renderer) only a
+    /// kept answer is given, else `false`. The pixels are scanned outside the store's lock.
+    fn image_bilevel(mut key: images::ImageKey, pm: Option<&Pixmap>, preserved_stencil: bool) -> bool {
+        if preserved_stencil {
+            key.tint = Some(images::Tint::OPAQUE);
+        }
+        if let Some(b) = images::store().kept_bilevel(&key) {
+            return b;
+        }
+        let Some(pm) = pm else { return false };
+        let b = if preserved_stencil { images::opaque_stencil_bilevel(pm) } else { images::bilevel(pm, false) };
+        images::store().keep_bilevel(key, b);
+        b
+    }
+
     /// Whether every image of `stack` has binary coverage, including opaque members' source alpha
     /// ([`images::bilevel`]), worked out once for
     /// the stack ([`Self::stack_memo`]) and once per image's decoded pixels. `false`, not kept,
@@ -428,6 +506,11 @@ impl Renderer {
                     entry.1 = stamp;
                     Some(entry.0)
                 }
+                None if self.made_stacks_only => {
+                    let undecodable = self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref());
+                    self.stats.stacks_deferred += usize::from(!undecodable);
+                    undecodable.then_some(false)
+                }
                 None if f.opts.kept_images_only => None,
                 None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
                     Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
@@ -438,7 +521,9 @@ impl Renderer {
                     }
                     Some(_) => {
                         self.stats.stacks_deferred += 1;
-                        if let Some(memo) = self.stack_memo(stack) {
+                        if self.rasterize_band.is_none()
+                            && let Some(memo) = self.stack_memo(stack)
+                        {
                             memo.deferred = stamp;
                         }
                         None
@@ -485,9 +570,12 @@ impl Renderer {
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
     /// ([`Self::stack_budget`]): `false`, spending nothing, when it would pass the budget and some
-    /// was spent already. The first work of a frame is always done, so every frame makes some.
-    fn charge_stack_work(&mut self, work: u64) -> bool {
-        if self.stack_work > 0 && self.stack_work.saturating_add(work) > self.stack_budget {
+    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work. A
+    /// frame that draws only the stacks made ([`Self::set_made_stacks_only`]) spends nothing.
+    pub(crate) fn charge_stack_work(&mut self, work: u64) -> bool {
+        let past = (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget;
+        if past || self.made_stacks_only {
+            self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
             return false;
         }
         self.stack_work = self.stack_work.saturating_add(work);
@@ -902,9 +990,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
         let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
             Ok(pm) => pm,
             Err(why) => {
-                if why == crate::paint::Undecoded::Unreadable {
-                    images::store().set_undecodable(key.content.clone());
-                }
+                crate::paint::note_undecoded(&key.content, why);
                 return None;
             }
         };

@@ -1,0 +1,1 @@
+Dragging picked points with the Mesh tool selects the meshes and envelopes whose points move. Shift-clicking away the last picked point deselects its mesh or envelope. Recalling a saved selection clears picked mesh points and selects the saved objects whole.

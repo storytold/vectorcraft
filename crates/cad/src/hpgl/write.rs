@@ -223,6 +223,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
     // crop marks).
     let shown = plotted(&doc.layers, false).map(|layers| {
@@ -539,6 +541,7 @@ struct Run {
 struct Walk<'a> {
     doc: &'a Document,
     symbols: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The region the art is cut at.
     region: Rect,
     edge: Option<Region>,
@@ -563,6 +566,8 @@ struct Walk<'a> {
     symbol_nodes: u64,
     /// Objects the live art written made, together ([`MAX_GENERATED`]).
     generated: u64,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
     /// A copy of the document without its layers, to bake symbol art in ([`Walk::baked`]).
     scratch: Option<Document>,
     /// The symbols whose art holds geometry effects ([`Walk::baked`]), or instances of such
@@ -575,6 +580,7 @@ impl<'a> Walk<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
+            brushes: Default::default(),
             region,
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
             range: None,
@@ -588,6 +594,7 @@ impl<'a> Walk<'a> {
             clip_tests: 0,
             warnings: vec![],
             nest: 0,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             #[cfg(test)]
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
@@ -641,8 +648,12 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
+        {
             self.warn(RASTER_FX);
         }
         match &n.kind {
@@ -703,6 +714,10 @@ impl<'a> Walk<'a> {
                     self.generated = MAX_GENERATED;
                     self.warn(LIVE_LEFT_OUT);
                     return;
+                }
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
                 self.generated += count;
                 self.nest += 1;
@@ -873,7 +888,14 @@ impl<'a> Walk<'a> {
                 &s.paint
             }
             (None, Some(f)) => f,
-            (None, None) => return,
+            (None, None) => {
+                // An open path that Document Setup leaves unfilled: a plot draws a fill as its
+                // outline, so this one is drawn as the path itself, which stays open.
+                if n.appearance.keeps_outline() {
+                    self.draw([0; 3], bp, false);
+                }
+                return;
+            }
         };
         let rgb = self.flat(paint);
         self.draw(rgb, bp, fill.is_some() || self.closing);
@@ -1009,7 +1031,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// visible Crop Marks effect, or with a Vector Halftone effect that makes dots, is not one of them.
 /// A clipping path still clips when the plot draws nothing of it.
 pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none();
+    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none() && !n.appearance.keeps_outline();
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0

@@ -130,6 +130,7 @@ fn bug_huge_transform_makes_document_unloadable() {
         ("object.scale", json!({"sx": 1e308})),
         ("object.transformEach", json!({"scaleH": 1e308})),
         ("object.distributeSpacing", json!({"spacing": 1e308})),
+        ("object.pushTogether", json!({"spacing": 1e308})),
     ] {
         let mut s = Fixture::Multi.session();
         if no_panic(s.execute(id, &p)).is_ok() {
@@ -378,6 +379,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("errorLogPath", Location::File),
     ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
@@ -406,6 +408,10 @@ const NOT_LOCATIONS: &[&str] = &[
     "requireSavePath",
     "linksFolder",
     "typePath",
+    "alongPath",
+    "offsetPath",
+    "rotateByPath",
+    "scaledPath",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -889,6 +895,9 @@ fn structured_junk() {
         ("object.distribute", json!({"vertical": "center", "bounds": "geometric"})),
         ("object.distribute", json!({"horizontal": "right", "to": "artboard", "artboard": u64::MAX, "bounds": "preview"})),
         ("object.distributeSpacing", json!({"axis": "vertical", "to": "artboard", "artboard": -1, "spacing": null})),
+        ("object.pushTogether", json!({"axis": "horizontal", "spacing": 1e308, "bounds": "preview"})),
+        ("object.pushTogether", json!({"axis": "vertical", "spacing": -1e308, "bounds": "geometric"})),
+        ("object.pushTogether", json!({"axis": 1, "spacing": null})),
         ("artboard.setProps", json!({"index": 0, "width": -1, "height": 0})),
         ("artboard.setProps", json!({"index": 0, "width": 1e300, "height": 1e-300, "scaleArt": true, "strokes": true, "corners": true})),
         ("artboard.setProps", json!({"index": 0, "x": -1e308, "width": 0, "height": 1, "scaleArt": true, "patterns": true})),
@@ -989,6 +998,10 @@ fn structured_junk() {
         ("addon.pathtools.shape.set", json!({"id": 2, "center": [1, 2, 3], "radius": "big"})),
         ("addon.pathtools.shape.convert", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
         ("addon.pathtools.shape.convert", json!({"ids": "all"})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": {"a": 1}})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": null})),
         // Path Precision Tools: the Corner Tool and Slide Anchor Along Path.
         ("addon.pathtools.cornerSet", json!({"ids": [2], "radius": 1e6, "kind": "chamfer"})),
         ("addon.pathtools.cornerSet", json!({"ids": [2, 3], "anchors": [0, 1, u64::MAX], "radius": 5})),

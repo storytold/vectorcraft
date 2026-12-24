@@ -66,7 +66,7 @@ const ERASER_END: Vec2 = Vec2::new(4.0, 20.0);
 /// The middle of the magic wand's tip, at its upper left.
 const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
 /// The end of the lasso's rope, below its loop.
-const ROPE_END: Vec2 = Vec2::new(4.3, 21.4);
+const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// Where the scissors' blades cross.
 const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
 /// The middle of the Anchor Point caret's square.
@@ -151,8 +151,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        // The framework draws the hand closed while the primary button is down.
-        Cursor::HandGrab => PaintedCursor::Hand.into(),
+        Cursor::HandGrab => PaintedCursor::Grabbing.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", HELD_TIP, None),

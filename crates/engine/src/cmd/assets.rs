@@ -3,7 +3,7 @@
 //! settings Export for Screens shares (`document.exportSettings`). File → Export Selection collects
 //! the selection this way and opens Export for Screens on its Assets tab (a UI command).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
@@ -11,9 +11,9 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, check_screen_settings, create_dir, export_crop, export_screens,
-    image_maps, mesh_file_names, mesh_files, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
-    write_file,
+    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_files_not_lossy_overwrite,
+    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names, mesh_files_in, replaced,
+    replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Collect for Export",
             ["Object", "Collect for Export"],
             None,
-            "{ids?: [id…] (default: the selected objects; a layer id collects the art under it, including in its sublayers), multiple?: true (an asset per object; false: one asset of them all), name?: (the asset's name, when it makes one)} collect art as assets for Window › Asset Export and Export for Screens' Assets tab, named after the object (else Asset 1, Asset 2…); art already collected as such an asset keeps it → {assets: [asset id…] (in order), added: n}. Assets follow their art: moving it moves the crop, deleting it removes it from the asset",
+            "{ids?: [id…] (default: the selected objects; a layer id collects the art under it, including in its sublayers), multiple?: true (an asset per object, where an object inside another collected object is part of that object's asset and a path of a compound path stands for the compound path; false: one asset of them all), name?: (the asset's name, when it makes one)} collect art as assets for Window › Asset Export and Export for Screens' Assets tab, named after the object (else Asset 1, Asset 2…); art already collected as such an asset keeps it → {assets: [asset id…] (in order), added: n}. Assets follow their art: moving it moves the crop, deleting it removes it from the asset",
             has_doc,
             add
         ),
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, antiAlias?} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false every file goes into the folder itself, mobile and density rows too → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false every file goes into the folder itself, mobile and density rows too → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Object",
             [],
             None,
-            "{ids?: [id…] (default: the selected objects), format?: usda|usdz|gltf|obj (default usda)} collect each object with an Extrude & Bevel, Revolve, Inflate or Rotate effect as a 3D asset of Window › Asset Export, named after the object (else Asset 1, Asset 2…): assets.export3D writes it as a mesh file. An object already collected as a 3D asset keeps it; an object in ids without such an effect is refused. Without ids, the selected objects without one (on a group or layer, one on its fill or stroke draws nothing and does not count), and a selected object inside another selected object that has one, are left out; refused when none is left → {assets: [asset id…] (in order), added: n}",
+            "{ids?: [id…] (default: the selected objects), format?: usda|usdz|gltf|obj (default usda, or gltf for an object using a library surface)} collect each object with an Extrude & Bevel, Revolve, Inflate or Rotate effect as a 3D asset of Window › Asset Export, named after the object (else Asset 1, Asset 2…): assets.export3D writes it as a mesh file. An object already collected as a 3D asset keeps it; an object in ids without such an effect is refused. Without ids, the selected objects without one (on a group or layer, one on its fill or stroke draws nothing and does not count), and a selected object inside another selected object that has one, are left out; refused when none is left → {assets: [asset id…] (in order), added: n}",
             has_doc,
             add_3d
         ),
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Assets",
             [],
             None,
-            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each face's texture)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its color with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or textures of more than 67,108,864 pixels in one export, is refused → {files: [path…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
+            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each face's texture), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its color with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Library surfaces preserve their PBR maps and UV transforms in glTF; exporting an asset with a library surface as USDA, USDZ or OBJ is refused. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or textures of more than 67,108,864 pixels in one export, is refused → {files: [path…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
             has_doc,
             export_3d
         ),
@@ -162,17 +162,22 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }
     // A 3D asset of the same art is another asset.
-    let existing =
-        |d: &vectorcraft_doc::Document, nodes: &[NodeId]| d.assets.iter().find(|a| a.nodes == nodes && a.format_3d.is_none()).map(|a| a.id);
     let d = &s.doc()?.doc;
+    let wanted: HashSet<&[NodeId]> = sets.iter().map(Vec::as_slice).collect();
+    let mut existing = HashMap::new();
+    for a in &d.assets {
+        if a.format_3d.is_none() && wanted.contains(a.nodes.as_slice()) {
+            existing.entry(a.nodes.clone()).or_insert(a.id);
+        }
+    }
     // Nothing new: no undo step.
-    if sets.iter().all(|set| existing(d, set).is_some()) {
-        return Ok(json!({ "assets": sets.iter().filter_map(|set| existing(d, set)).collect::<Vec<_>>(), "added": 0 }));
+    if sets.iter().all(|set| existing.contains_key(set)) {
+        return Ok(json!({ "assets": sets.iter().filter_map(|set| existing.get(set)).collect::<Vec<_>>(), "added": 0 }));
     }
     s.edit("Collect for Export", |d, _| {
         let (mut out, mut added) = (vec![], 0);
         for nodes in sets {
-            if let Some(id) = existing(d, &nodes) {
+            if let Some(&id) = existing.get(&nodes) {
                 out.push(id);
                 continue;
             }
@@ -182,6 +187,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let name = name.clone().or(own).unwrap_or_else(|| d.next_asset_name());
             let id = d.alloc_id().0;
+            existing.insert(nodes.clone(), id);
             d.assets.push(ExportAsset { id, name, nodes, format_3d: None });
             out.push(id);
             added += 1;
@@ -251,28 +257,43 @@ fn add_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let mut ids = d.paint_order(ids);
     ids.dedup();
+    let mut textured = HashSet::new();
     for id in &ids {
         let n = d.node(*id).ok_or_else(|| bad(C, format!("no such object {0}", id.0)))?;
-        if let Err(e) = vectorcraft_render::effects::three_d_meshes_in(Some(d), n) {
+        let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), n).map_err(|e| {
             let what = n.name.clone().unwrap_or_else(|| format!("#{}", id.0));
-            return Err(bad(C, format!("{what} can't be exported in 3D: {e}")));
+            bad(C, format!("{what} can't be exported in 3D: {e}"))
+        })?;
+        if parts.iter().any(|part| part.surface.is_some()) {
+            textured.insert(*id);
         }
     }
-    let existing = |d: &vectorcraft_doc::Document, id: NodeId| d.assets.iter().find(|a| a.nodes == [id] && a.format_3d.is_some()).map(|a| a.id);
+    let wanted: HashSet<NodeId> = ids.iter().copied().collect();
+    let mut existing = HashMap::new();
+    for a in &d.assets {
+        if let [node] = a.nodes.as_slice()
+            && a.format_3d.is_some()
+            && wanted.contains(node)
+        {
+            existing.entry(*node).or_insert(a.id);
+        }
+    }
     // Nothing new: no undo step.
-    if ids.iter().all(|id| existing(d, *id).is_some()) {
-        return Ok(json!({ "assets": ids.iter().filter_map(|id| existing(d, *id)).collect::<Vec<_>>(), "added": 0 }));
+    if ids.iter().all(|id| existing.contains_key(id)) {
+        return Ok(json!({ "assets": ids.iter().filter_map(|id| existing.get(id)).collect::<Vec<_>>(), "added": 0 }));
     }
     s.edit("Export 3D Object", |d, _| {
         let (mut out, mut added) = (vec![], 0);
         for node in ids {
-            if let Some(id) = existing(d, node) {
+            if let Some(&id) = existing.get(&node) {
                 out.push(id);
                 continue;
             }
             let name = d.node(node).and_then(|n| n.name.as_deref()).and_then(clean_name).unwrap_or_else(|| d.next_asset_name());
             let id = d.alloc_id().0;
-            d.assets.push(ExportAsset { id, name, nodes: vec![node], format_3d: Some(format.clone()) });
+            let format = if p.get("format").is_none() && textured.contains(&node) { "gltf".into() } else { format.clone() };
+            existing.insert(node, id);
+            d.assets.push(ExportAsset { id, name, nodes: vec![node], format_3d: Some(format) });
             out.push(id);
             added += 1;
         }
@@ -311,11 +332,15 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let folder = text_param(p, "folder", C)?.filter(|f| !f.is_empty());
     let zip = switch_or(p, "zip", false, C)?;
+    switch_or(p, "acknowledgeLoss", false, C)?;
+    let lossy = lossy_source(s.doc()?, p);
     let size = texture_size_param(p, C)?;
     let mut pixels = 0u64;
+    let mut reads = TextureReads::default();
     // Every file's name, compared without case: a later file that would take one gets -2, -3…
     let mut taken: HashSet<String> = HashSet::new();
     let mut files: Vec<(String, Vec<u8>)> = vec![];
+    let mut material_warnings = vec![];
     for id in ids {
         let Some(a) = d.asset(id) else { continue };
         let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
@@ -325,7 +350,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         let what = &a.name;
         let parts =
             vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
-        let pictures = textures(d, &parts, size, &mut pixels).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let pictures = textures(d, &parts, size, &mut pixels, &mut reads).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
         let images = image_maps(&pictures);
         let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
         let mut stem = base.clone();
@@ -338,40 +363,67 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             k += 1;
             stem = format!("{base}-{k}");
         }
-        let made = mesh_files(&stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
+        let (made, warnings) = mesh_files_in(d, &stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
+        material_warnings.extend(warnings);
         taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
         files.extend(made);
     }
     let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    material_warnings.sort();
+    material_warnings.dedup();
+    let warned = |mut result: Value| {
+        if !material_warnings.is_empty() {
+            result["warnings"] = json!(material_warnings);
+        }
+        result
+    };
     if zip {
         let archive = super::fileio::zip::store(&files).map_err(|e| bad(C, e))?;
         // "-3D" keeps it apart from the picture assets' ZIP, which is named after the document.
         let name = Some(safe_file_name(&d.title)).filter(|t| !t.is_empty()).map_or_else(|| "3D Assets.zip".into(), |t| format!("{t}-3D.zip"));
         return match folder {
             Some(dir) => {
-                create_dir(dir)?;
                 let path = format!("{dir}/{name}");
-                write_file(&path, &archive)?;
-                Ok(json!({ "path": path, "bytes": archive.len(), "files": names }))
+                let replaced = replaced(s.replace_check.as_ref(), [path.as_str()]);
+                if !replaced.is_empty() {
+                    return Ok(replaces_reply(&replaced));
+                }
+                if let Some(source) = &lossy {
+                    check_files_not_lossy_overwrite(source, [path.as_str()], C)?;
+                }
+                create_dir(dir)?;
+                if !super::fileio::write_export_file(&path, &archive, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
+                    return Ok(replaces_reply(&[path]));
+                }
+                Ok(warned(json!({ "path": path, "bytes": archive.len(), "files": names })))
             }
-            None => Ok(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(&archive), "bytes": archive.len(), "files": names })),
+            None => {
+                Ok(warned(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(&archive), "bytes": archive.len(), "files": names })))
+            }
         };
     }
     match folder {
         Some(dir) => {
-            create_dir(dir)?;
-            let mut written = vec![];
-            for (name, bytes) in &files {
-                let path = format!("{dir}/{name}");
-                write_file(&path, bytes)?;
-                written.push(path);
+            let paths: Vec<String> = names.iter().map(|name| format!("{dir}/{name}")).collect();
+            let replaced = replaced(s.replace_check.as_ref(), paths.iter().map(String::as_str));
+            if !replaced.is_empty() {
+                return Ok(replaces_reply(&replaced));
             }
-            Ok(json!({ "files": written }))
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, paths.iter().map(String::as_str), C)?;
+            }
+            create_dir(dir)?;
+            for (path, (_, bytes)) in paths.iter().zip(&files) {
+                if !super::fileio::write_export_file(path, bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
+                    return Ok(replaces_reply(std::slice::from_ref(path)));
+                }
+            }
+            Ok(warned(json!({ "files": paths })))
         }
         None => {
             let files: Vec<Value> =
                 files.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
-            Ok(json!({ "files": files }))
+            Ok(warned(json!({ "files": files })))
         }
     }
 }

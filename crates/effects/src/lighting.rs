@@ -63,14 +63,20 @@ fn parse_lights(v: &Value) -> Result<vectorcraft_three_d::Lights, String> {
     Lights::new(&out)
 }
 
+/// The color `c` shows under light `rgb`, channel by channel of its display color.
 pub(crate) fn shade(c: Color, rgb: [f64; 3]) -> Color {
-    let [r, g, b] = c.to_rgb();
-    Color::rgb(r * rgb[0] as f32, g * rgb[1] as f32, b * rgb[2] as f32)
+    Color::from_display_rgb(lit_rgb(c.to_rgb(), rgb))
+}
+
+/// The display color `[r, g, b]` under light `rgb`, as a display color.
+pub(crate) fn lit_rgb([r, g, b]: [f32; 3], rgb: [f64; 3]) -> [f32; 3] {
+    [r * rgb[0] as f32, g * rgb[1] as f32, b * rgb[2] as f32]
 }
 
 pub(crate) fn smooth_paint(g: vectorcraft_three_d::LightGradient, color: Color) -> Paint {
     use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-    let stops = g.stops().into_iter().map(|(at, rgb)| GradientStop::new(at, shade(color, rgb))).collect();
+    let shown = color.to_rgb();
+    let stops = g.stops().into_iter().map(|(at, rgb)| GradientStop::new(at, Color::from_display_rgb(lit_rgb(shown, rgb)))).collect();
     let mut p = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     p.geom = Some(GradientGeom { start: g.diffuse.start, end: g.diffuse.end, aspect: 1.0, focal: None });
     Paint::Gradient(Box::new(p))
@@ -150,7 +156,7 @@ fn highlight_fills(highlight: vectorcraft_three_d::Highlight) -> Vec<AppearanceI
     let lit = |g: &vectorcraft_three_d::ShadeGradient| g.brightness.iter().any(|b| *b > 0.0);
     let Some(ramp) = highlight.ramp else {
         let [r, g, b] = highlight.flat.map(|v| v.clamp(0.0, 1.0) as f32);
-        return if r > 0.0 || g > 0.0 || b > 0.0 { vec![screen(Paint::solid(Color::rgb(r, g, b)))] } else { vec![] };
+        return if r > 0.0 || g > 0.0 || b > 0.0 { vec![screen(Paint::solid(Color::from_display_rgb([r, g, b])))] } else { vec![] };
     };
     let [r, g, b] = ramp.channels;
     if r == g && g == b {
@@ -730,6 +736,21 @@ mod tests {
     use craft_geom::Point;
     use serde_json::json;
     use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+
+    /// Under a working RGB space other than sRGB, the one flat color a highlight screens shows as
+    /// the light it stands for.
+    #[test]
+    fn a_flat_highlight_shows_its_light_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let fills = highlight_fills(vectorcraft_three_d::Highlight { flat: [0.4, 0.3, 0.2], ramp: None });
+            let [AppearanceItem::Fill(fill)] = fills.as_slice() else { panic!("one fill: {fills:?}") };
+            let got = fill.paint.color().unwrap().to_rgb();
+            let want = [0.4, 0.3, 0.2];
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}");
+        });
+    }
 
     #[test]
     fn command_contract_is_strict_and_loaded_invalid_colors_fall_back_to_white() {

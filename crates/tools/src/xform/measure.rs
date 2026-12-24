@@ -542,7 +542,8 @@ mod tests {
         let end = |c: &ToolContext| measured(&mut MeasureTool::default(), c, start, to, false).1;
         assert_eq!(end(&on), to, "5 pt is out of reach at 100%");
         assert_eq!(end(&ToolContext { zoom: 0.25, ..on }), Point::new(to.x, base));
-        let frame = |origin: Point| ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0) };
+        let frame =
+            |origin: Point| ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
         let near = Point::new(to.x, base + 2.0);
         let end = |c: &ToolContext| measured(&mut MeasureTool::default(), c, start, near, false).1;
         assert_eq!(end(&ToolContext { screen: Some(frame(Point::ZERO)), ..on }), Point::new(to.x, base));

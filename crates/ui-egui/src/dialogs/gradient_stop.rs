@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use craft::behavior::IconId;
+use craft::color_ui::palette::SwatchKind;
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, PickedColor,
     SwatchPalette,
@@ -36,6 +37,7 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::text::NumberField;
 use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
@@ -47,7 +49,7 @@ use vectorcraft_engine::GradientEditPaints;
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
-use crate::panels::color::model_values;
+use crate::panels::color::{indicator_color, model_values};
 use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
@@ -332,8 +334,8 @@ pub(crate) fn finish_mode_command(app: &VectorcraftApp, succeeded: bool) {
 /// comes from: a linked color's tint swatch for that tint, or its global swatch at 100%; an unlinked color's process
 /// swatch of that very color. Where several entries qualify, `picked`, the swatch last picked in the popover for this
 /// target, is the one.
-fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> (Vec<(String, Color)>, Option<usize>) {
-    let Some(st) = app.session.active() else { return (vec![], None) };
+fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> (Vec<(String, Color)>, Vec<SwatchKind>, Option<usize>) {
+    let Some(st) = app.session.active() else { return (vec![], vec![], None) };
     let picked = picked.filter(|p| p.target.matches(app, target));
     let (link, color) = match target {
         Target::Stop(paint, i) => {
@@ -343,6 +345,8 @@ fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSw
         Target::Point(_, point, _) => (None, point.color),
     };
     let mut colors = Vec::new();
+    let mut kinds = Vec::new();
+    let index = crate::panels::swatches::index_of(app);
     let mut selected = None;
     for swatch in st.doc.swatches_iter() {
         let is_picked = picked.is_some_and(|p| p.name == swatch.name);
@@ -357,8 +361,16 @@ fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSw
             selected = Some(colors.len());
         }
         colors.push((swatch.name.clone(), own));
+        let (_, global, spot) = crate::panels::swatches::shown(&st.doc, &index, swatch);
+        kinds.push(if spot {
+            SwatchKind::Spot
+        } else if global {
+            SwatchKind::Global
+        } else {
+            SwatchKind::Process
+        });
     }
-    (colors, selected)
+    (colors, kinds, selected)
 }
 
 /// Whether two tints are the same: stop commands carry a tint as a floating-point percentage.
@@ -414,11 +426,13 @@ struct Feed {
     /// Percent: the stop's location or the point's spread.
     amount: f64,
     swatches: Vec<(String, Color)>,
+    /// The kinds of the solid swatches, in the same order as the swatch values and tiles.
+    swatch_kinds: Vec<SwatchKind>,
     /// The entry of `swatches` the target's color comes from.
     selected_swatch: Option<usize>,
     /// Picking the displayed swatch changes at least one edited paint.
     displayed_swatch_changes_paints: bool,
-    /// `swatches` as the palette draws them, in the same order.
+    /// `swatches` as the palette draws them, in the same order: each color as [`indicator_color`] gives it.
     tiles: Vec<(Label, Srgba)>,
     shown: ColorPanelShown,
 }
@@ -493,6 +507,12 @@ impl StackDialog for GradientStopPopover {
 
     fn id(&self) -> DialogId {
         dialog_id(KIND)
+    }
+
+    /// A popover rather than a window: opening it leaves open the popover it was opened from (a Fill or Stroke chip's
+    /// popover, or an Appearance row's Gradient popover).
+    fn modeless(&self) -> bool {
+        true
     }
 
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<PopoverAnswer>> {
@@ -704,8 +724,11 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
     }
     // Only the entry the target's color comes from is selected, and none when no entry is: a swatch that only draws
     // the same color, such as a spot ink an unlinked stop has the color of, is not.
-    let shown =
-        SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles).selected_swatch(feed.selected_swatch).select_by_color(false).show(ui);
+    let shown = SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles)
+        .swatch_kinds(&feed.swatch_kinds)
+        .selected_swatch(feed.selected_swatch)
+        .select_by_color(false)
+        .show(ui);
     // Every click remembers the pick. The displayed swatch applies only when an edited paint differs at this stop or point.
     // Other swatches apply even when they have the same color.
     if let Some(i) = shown.picked_swatch
@@ -783,15 +806,16 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
 /// for the popover's body.
 fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> Feed {
     let shown = crate::panels::color::shown(app, &target.panel_target(app));
-    let (swatches, selected_swatch) = swatch_colors(app, target, picked);
+    let (swatches, swatch_kinds, selected_swatch) = swatch_colors(app, target, picked);
     Feed {
         point: matches!(target, Target::Point(..)),
         color: target.color(),
         current: Srgba::from(c32(&target.color())),
         opacity: f64::from(target.opacity()) * 100.0,
         amount: f64::from(target.amount()) * 100.0,
-        tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(c)))).collect(),
+        tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(&indicator_color(app, *c))))).collect(),
         swatches,
+        swatch_kinds,
         selected_swatch,
         displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
             !paints.all_paints_match(|paint| {
@@ -862,6 +886,18 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };
+    // Panel controls report local points, while the dialog host draws in the main window's points.
+    let host = WindowHost::of(&ctx);
+    let source = host.current();
+    let anchor = if let Anchor::Opener(rect) = anchor
+        && source != egui::ViewportId::ROOT
+        && let Some(source) = host.facts(source)
+        && let Some(root) = host.facts(egui::ViewportId::ROOT)
+    {
+        Anchor::Opener(rect.translate(source.inner.min - root.inner.min))
+    } else {
+        anchor
+    };
     if let Paint::Gradient(g) = active_paint(app)
         && !edits_points(app, &g)
         && app.session.selected_stop() != Some(index)
@@ -1130,6 +1166,110 @@ mod tests {
         assert!(is_open(app), "the popover opened");
     }
 
+    /// The window system reports desktop rectangles, while each pass draws in its own local points.
+    /// Click the actual Gradient panel chip, then measure the popover rendered by the main dialog host.
+    fn panel_chip_popup(floating: bool, freeform: bool) -> (egui::Rect, egui::Rect) {
+        use craft::ui::runtime::windows::WindowHost;
+        use egui::{Event, PointerButton, ViewportId, ViewportInfo};
+
+        let mut app = app();
+        if freeform {
+            app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+            app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        }
+        let ctx = ctx(&app);
+        ctx.set_embed_viewports(false);
+        let host = WindowHost::of(&ctx);
+        host.keep_access_tree();
+        let root = ViewportId::ROOT;
+        let panel = ViewportId::from_hash_of("floating Gradient panel");
+        let source = if floating { panel } else { root };
+        let main = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), vec2(1800.0, 1200.0));
+        let palette = egui::Rect::from_min_size(egui::pos2(760.0, 280.0), vec2(400.0, 700.0));
+        let input = |viewport, events| {
+            let info = |rect, focused, parent| ViewportInfo {
+                inner_rect: Some(rect),
+                outer_rect: Some(rect),
+                native_pixels_per_point: Some(1.0),
+                focused: Some(focused),
+                parent,
+                ..Default::default()
+            };
+            let mut raw = egui::RawInput {
+                viewport_id: viewport,
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, if viewport == root { main.size() } else { palette.size() })),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            raw.viewports.insert(root, info(main, viewport == root, None));
+            if floating {
+                raw.viewports.insert(panel, info(palette, viewport == panel, Some(root)));
+            }
+            raw
+        };
+        let named_rect = |viewport, name: &str| {
+            let tree = host.access_tree_view(viewport).expect("the window's access tree");
+            tree.keys()
+                .into_iter()
+                .find_map(|key| (tree.name_of(key) == Some(name)).then(|| tree.bounds_of(key)).flatten())
+                .unwrap_or_else(|| panic!("no {name:?} in viewport {viewport:?}"))
+        };
+        let draw_panel = |app: &mut VectorcraftApp, ui: &mut egui::Ui| {
+            assert_eq!(WindowHost::of(ui.ctx()).current(), source);
+            ui.allocate_ui_with_layout(vec2(320.0, 650.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_max_width(320.0);
+                crate::panels::gradient::show(app, ui);
+            });
+        };
+        // The main host has already drawn a frame when the floating panel opens.
+        crate::testing::part_frame(&mut app, &ctx, input(root, vec![]), |_, _| {});
+        for _ in 0..2 {
+            crate::testing::part_frame(&mut app, &ctx, input(source, vec![]), draw_panel);
+        }
+        assert_eq!(host.facts(root).unwrap().inner, main);
+        let origin = if floating { palette.min } else { main.min };
+        assert_eq!(host.facts(source).unwrap().inner.min, origin);
+        let chip = named_rect(source, if freeform { "Edit the point" } else { "Edit the stop" });
+        let source_room = egui::Rect::from_min_size(Pos2::ZERO, if floating { palette.size() } else { main.size() });
+        assert!(source_room.contains_rect(chip), "the opener {chip:?} is in the source window");
+        let at = chip.center();
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        ] {
+            crate::testing::part_frame(&mut app, &ctx, input(source, events), draw_panel);
+        }
+        assert!(is_open(&app), "the panel chip opened the gradient stop popover");
+        for _ in 0..4 {
+            crate::testing::part_frame(&mut app, &ctx, input(root, vec![]), |app, ui| {
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                host::pump(app, ui.ctx());
+            });
+        }
+        let popup = named_rect(root, "Gradient stop");
+        // Both measured rectangles are now expressed in desktop points for the assertion.
+        (chip.translate(origin.to_vec2()), popup.translate(main.min.to_vec2()))
+    }
+
+    #[test]
+    fn a_floating_gradient_stop_chip_anchors_the_main_popup() {
+        let (root_chip, root_popup) = panel_chip_popup(false, false);
+        assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
+        let (floating_chip, floating_popup) = panel_chip_popup(true, false);
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
+    }
+
+    #[test]
+    fn a_floating_freeform_point_chip_anchors_the_main_popup() {
+        let (root_chip, root_popup) = panel_chip_popup(false, true);
+        assert!(root_popup.expand(24.0).intersects(root_chip), "root popup {root_popup:?} beside {root_chip:?}");
+        let (floating_chip, floating_popup) = panel_chip_popup(true, true);
+        assert!(floating_popup.expand(24.0).intersects(floating_chip), "floating popup {floating_popup:?} should be beside {floating_chip:?}");
+    }
+
     fn is_open(app: &VectorcraftApp) -> bool {
         app.dialogs().unwrap().with(|host| host.is_open::<GradientStopPopover>())
     }
@@ -1231,6 +1371,28 @@ mod tests {
         set(&panel.app(), "tab", json!("swatches")).unwrap();
         panel.frame();
         panel
+    }
+
+    /// In a CMYK document the Swatches view shows an out-of-gamut swatch as its nearest CMYK reproduction; picking it
+    /// gives the stop the swatch's own color.
+    #[test]
+    fn a_cmyk_documents_swatches_view_shows_printable_colors() {
+        use crate::tests::panel_harness::assert_shown_printable;
+
+        let blue = Color::rgb8(0, 0, 255);
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        {
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            doc.swatches.clear();
+            doc.swatch_groups.clear();
+        }
+        app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+        let mut panel = swatches_view(app);
+        assert_shown_printable(&mut panel, blue, 1);
+        panel.click("Vivid Blue");
+        let Paint::Gradient(g) = active_paint(&panel.app()) else { panic!("a gradient fill") };
+        assert_eq!(g.gradient.stops[1].color, blue, "the pick gives the stop the stored color");
     }
 
     /// Popup options can compact the Color view without moving an open Swatches view or changing its width.
@@ -1410,6 +1572,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Same-color swatches must still expose their own kinds. The same palette is used for a freeform
+    // point, so its ordered feed carries the kind of each solid swatch, including linked tints.
+    #[test]
+    fn the_gradient_palette_describes_each_solid_swatch_kind() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Ordinary teal", "color": "#008080"})).unwrap();
+        app.run("swatch.new", json!({"name": "Linked teal", "color": "#008080", "global": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Teal ink", "color": "#008080", "spot": true})).unwrap();
+        let tint = app.run("swatch.new", json!({"swatch": "Teal ink", "tint": 40})).unwrap()["name"].as_str().unwrap().to_owned();
+        let linked_tint = app.run("swatch.new", json!({"swatch": "Linked teal", "tint": 40})).unwrap()["name"].as_str().unwrap().to_owned();
+        let mut panel = swatches_view(app);
+        panel.frame();
+        panel.frame();
+        let description = |name| panel.description(name).unwrap_or_default().to_lowercase();
+        assert!(panel.shows("Ordinary teal"));
+        assert!(!description("Ordinary teal").contains("global"));
+        assert!(!description("Ordinary teal").contains("spot"));
+        assert!(description("Linked teal").contains("global"));
+        assert!(description("Teal ink").contains("spot"));
+        assert!(description(&tint).contains("spot"));
+        assert!(description(&linked_tint).contains("global"));
     }
 
     #[test]

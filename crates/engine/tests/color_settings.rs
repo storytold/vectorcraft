@@ -2301,3 +2301,327 @@ fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its
     assert!(near_rgb(middle_color(&mut r, &unflagged), other), "{:?} vs {other:?}", middle_color(&mut r, &unflagged));
     assert!(near_rgb(middle_color(&mut r, &flagged), own_now), "{:?} vs {own_now:?}", middle_color(&mut r, &flagged));
 }
+
+/// The dimension options a test draws with: red lines, blue extension lines and a green label.
+fn dimension_options(precision: u32, line: [u8; 3]) -> serde_json::Value {
+    json!({"precision": precision, "lineColor": line, "extensionColor": [0, 0, 255], "textColor": [0, 160, 0]})
+}
+
+/// A dimension of a new line in a new CMYK document.
+fn cmyk_dimension(s: &mut Session) -> (vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+    exec(s, "file.new", json!({"width": 600, "height": 500, "colorMode": "cmyk"}));
+    let line = id_of(&exec(s, "shape.line", json!({"x1": 100, "y1": 100, "x2": 172, "y2": 100})));
+    let edge = json!({"node": line.0, "subpath": 0, "segment": 0});
+    let dim = id_of(&exec(s, "dimension.create", json!({"source": {"kind": "segment", "edge": edge}, "options": dimension_options(2, [255, 0, 0])})));
+    (line, dim)
+}
+
+fn dimension_recipe(s: &Session, id: vectorcraft_doc::NodeId) -> Result<&vectorcraft_doc::dimension::Dimension, &'static str> {
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    let node = doc.doc.node(id).ok_or("the dimension object is missing")?;
+    node.extras().dimension.as_deref().ok_or("the dimension recipe is missing")
+}
+
+/// The solid colors of a dimension's art, part by part: strokes, fills and the label's characters.
+fn dimension_inks(s: &Session, id: vectorcraft_doc::NodeId) -> Result<Vec<Color>, &'static str> {
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    let node = doc.doc.node(id).ok_or("the dimension object is missing")?;
+    let mut v = Vec::new();
+    node.walk(&mut |n| {
+        v.extend([n.appearance.fill_paint(), n.appearance.stroke_paint()].iter().filter_map(|p| p.color()));
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            v.extend(t.runs.iter().filter_map(|r| r.style.fill.color()));
+        }
+    });
+    Ok(v)
+}
+
+/// `rgb` separated through the active color settings.
+fn separated(rgb: [u8; 3]) -> Color {
+    let active = cms::active();
+    active.convert(&Color::rgb8(rgb[0], rgb[1], rgb[2]), cms::Model::Cmyk, active.settings().intent)
+}
+
+fn separated_in(s: &Session, rgb: [u8; 3]) -> Result<Color, &'static str> {
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    let context = vectorcraft_engine::cmd::colormgmt::doc_cms(&doc.doc);
+    Ok(cms::with_active(context, || separated(rgb)))
+}
+
+#[test]
+fn a_dimension_pasted_from_rgb_keeps_its_separated_inks() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    let red = [255, 0, 0];
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    exec(&mut s, "file.new", json!({"width": 600, "height": 500, "colorMode": "rgb"}));
+    let dim = id_of(&exec(&mut s, "dimension.create", json!({"a": [100, 100], "b": [172, 100], "options": dimension_options(2, red)})));
+    assert!(dimension_recipe(&s, dim)?.inks.line.is_none());
+    select(&mut s, &[dim]);
+    exec(&mut s, "edit.copy", json!({}));
+
+    exec(&mut s, "file.new", json!({"width": 600, "height": 500, "colorMode": "cmyk"}));
+    let pasted = exec(&mut s, "edit.paste", json!({}));
+    let dim = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().ok_or("the paste returned no object")?);
+    let drawn = dimension_inks(&s, dim)?;
+    let separated = separated_in(&s, red)?;
+    assert!(drawn.contains(&separated), "paste separates the drawn red");
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated_in(&s, red)?, separated);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, red)}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn);
+    Ok(())
+}
+
+#[test]
+fn a_dimension_keeps_its_inks_when_opened_as_cmyk() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    let red = [255, 0, 0];
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    exec(&mut s, "file.new", json!({"width": 600, "height": 500, "colorMode": "rgb"}));
+    let dim = id_of(&exec(&mut s, "dimension.create", json!({"a": [100, 100], "b": [172, 100], "options": dimension_options(2, red)})));
+    let dir = fresh_dir("dimension-converted-on-open");
+    let path = dir.join("dimension.vectorcraft");
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    std::fs::write(&path, vectorcraft_format::save(&doc.doc, false)).unwrap();
+
+    exec(&mut s, "document.open", json!({"path": path, "colorMode": "cmyk"}));
+    let drawn = dimension_inks(&s, dim)?;
+    let separated = separated_in(&s, red)?;
+    assert!(drawn.contains(&separated));
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated_in(&s, red)?, separated);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, red)}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn);
+    Ok(())
+}
+
+/// Dimension edits retain unchanged inks and separate changed colors through the active settings,
+/// including extension colors changed while the lines are hidden.
+#[test]
+fn a_dimension_keeps_its_inks_when_the_color_settings_change() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    let (line, dim) = cmyk_dimension(&mut s);
+    let drawn = dimension_inks(&s, dim)?;
+    let (red, blue) = (separated([255, 0, 0]), separated([0, 0, 255]));
+    assert!(drawn.contains(&red) && drawn.contains(&blue) && drawn.contains(&separated([0, 160, 0])), "{drawn:?}");
+
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated([255, 0, 0]), red, "the new CMYK space separates red into other inks");
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "a new precision keeps the inks");
+    select(&mut s, &[line]);
+    let before = dimension_recipe(&s, dim)?.a;
+    exec(&mut s, "object.move", json!({"dx": 20, "dy": 0}));
+    assert_eq!(dimension_recipe(&s, dim)?.a, before + craft_geom::Vec2::new(20.0, 0.0));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "following the measured art keeps the inks");
+    // The dimension line sent behind its extension lines keeps its own ink when it is drawn again.
+    let parts: Vec<vectorcraft_doc::NodeId> = s.doc().unwrap().doc.node(dim).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    let main = *parts.iter().find(|id| s.doc().unwrap().doc.node(**id).unwrap().appearance.stroke_paint().color() == Some(red)).unwrap();
+    assert_ne!(parts.first(), Some(&main), "the dimension line starts above an extension line");
+    select(&mut s, &[main]);
+    exec(&mut s, "object.arrange.sendToBack", json!({}));
+    assert_eq!(s.doc().unwrap().doc.node(dim).unwrap().children().unwrap().first().map(|n| n.id), Some(main));
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(2, [255, 0, 0])}));
+    let count = |v: &[Color], c: Color| v.iter().filter(|x| **x == c).count();
+    let again = dimension_inks(&s, dim)?;
+    assert_eq!(again.len(), drawn.len());
+    for c in &drawn {
+        assert_eq!(count(&again, *c), count(&drawn, *c), "{c:?} in {again:?}");
+    }
+    // Moving the dimension on its own, and hiding its extension lines and showing them again.
+    select(&mut s, &[dim]);
+    let bounds = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(dim).unwrap();
+        node.children().unwrap().iter().find(|n| n.appearance.stroke_paint().color() == Some(red)).unwrap().geometric_bounds().unwrap()
+    };
+    let before = bounds(&s);
+    exec(&mut s, "object.move", json!({"dx": 0, "dy": 15}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "moving the dimension keeps the inks");
+    assert!((bounds(&s).y0 - before.y0 - 15.0).abs() < 1e-6, "the dimension art moved down 15 pt");
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "changing precision after the move keeps the inks");
+    let mut hidden = dimension_options(3, [255, 0, 0]);
+    hidden["hideExtensions"] = json!(true);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": hidden}));
+    assert_eq!(dimension_inks(&s, dim)?.iter().filter(|c| **c == blue).count(), 0, "the extension lines are hidden");
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "extension lines shown again keep their inks");
+
+    // A new line color separates through the active settings. The other colors keep their inks.
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 128, 0])}));
+    let changed = dimension_inks(&s, dim)?;
+    let orange = separated([255, 128, 0]);
+    assert!(changed.contains(&orange) && !changed.contains(&red), "{changed:?}");
+    let kept: Vec<Color> = drawn.iter().copied().filter(|c| *c != red).collect();
+    assert_eq!(changed.iter().copied().filter(|c| *c != orange).collect::<Vec<_>>(), kept, "the extension and label inks are kept");
+
+    let mut options = dimension_options(3, [255, 128, 0]);
+    options["hideExtensions"] = json!(true);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": options}));
+    let magenta = separated([255, 0, 255]);
+    options["extensionColor"] = json!([255, 0, 255]);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": options}));
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    assert_ne!(separated([255, 0, 255]), magenta);
+    options["hideExtensions"] = json!(false);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": options}));
+    assert_eq!(count(&dimension_inks(&s, dim)?, magenta), count(&drawn, blue), "the extensions keep the ink set while hidden");
+    Ok(())
+}
+
+/// A profile conversion updates the CMYK inks used when the dimension is redrawn.
+#[test]
+fn a_dimension_keeps_its_inks_after_profile_conversion() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let dir = fresh_dir("dimension-profile-conversion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let tagged = dir.join("tagged.vectorcraft");
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let (_, dim) = cmyk_dimension(&mut s);
+    let original = dimension_inks(&s, dim)?;
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+    exec(&mut s, "file.saveAs", json!({"path": tagged.to_str().unwrap()}));
+
+    let (r, mut converted) = open_with(&tagged, json!({"profileChoice": "convert"}));
+    assert_eq!(r.unwrap()["profileChoice"]["choice"], "convert");
+    let inks = dimension_inks(&converted, dim)?;
+    assert_ne!(inks, original, "the profile conversion changes the inks");
+    exec(&mut converted, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&converted, dim)?, inks, "a new precision keeps the converted inks");
+    Ok(())
+}
+
+/// Hidden extension lines use their converted saved ink when shown again.
+#[test]
+fn hidden_dimension_extensions_keep_their_ink_after_profile_conversion() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let dir = fresh_dir("dimension-hidden-profile-conversion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let tagged = dir.join("tagged.vectorcraft");
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let (_, dim) = cmyk_dimension(&mut s);
+    let mut options = dimension_options(2, [255, 0, 0]);
+    options["hideExtensions"] = json!(true);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": options}));
+    let original = dimension_recipe(&s, dim)?.inks.extension.unwrap().color;
+    assert!(!dimension_inks(&s, dim)?.contains(&original), "the extension lines are hidden");
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+    exec(&mut s, "file.saveAs", json!({"path": tagged.to_str().unwrap()}));
+
+    let (r, mut converted) = open_with(&tagged, json!({"profileChoice": "convert"}));
+    assert_eq!(r.unwrap()["profileChoice"]["choice"], "convert");
+    let extension = dimension_recipe(&converted, dim)?.inks.extension.unwrap().color;
+    assert_ne!(extension, original, "the profile conversion changes the hidden extension ink");
+    options["hideExtensions"] = json!(false);
+    exec(&mut converted, "dimension.update", json!({"ids": [dim.0], "options": options}));
+    assert_eq!(dimension_inks(&converted, dim)?.iter().filter(|c| **c == extension).count(), 2, "both extension lines use the converted saved ink");
+    Ok(())
+}
+
+/// A black dimension line starts at 100% K and keeps its converted ink on redraw.
+#[test]
+fn a_black_dimension_line_keeps_its_ink_after_profile_conversion() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let dir = fresh_dir("dimension-black-profile-conversion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let tagged = dir.join("tagged.vectorcraft");
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "intent": "relative", "bpc": true}));
+    let (_, dim) = cmyk_dimension(&mut s);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(2, [0, 0, 0])}));
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let black_index = dimension_inks(&s, dim)?.iter().position(|c| *c == black).expect("the black line starts at 100% K");
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+    exec(&mut s, "file.saveAs", json!({"path": tagged.to_str().unwrap()}));
+
+    let (r, mut converted) = open_with(&tagged, json!({"profileChoice": "convert"}));
+    assert_eq!(r.unwrap()["profileChoice"]["choice"], "convert");
+    let inks = dimension_inks(&converted, dim)?;
+    assert_ne!(inks[black_index], black, "the conversion changes the black line's ink");
+    exec(&mut converted, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [0, 0, 0])}));
+    assert_eq!(dimension_inks(&converted, dim)?, inks, "a new precision keeps the converted black ink");
+    Ok(())
+}
+
+/// Assign Profile leaves a dimension's inks as they are too, and Apply to All keeps the inks of
+/// the colors the style shares with the dimension it restyles.
+#[test]
+fn a_dimension_keeps_its_inks_after_assign_profile_and_apply_to_all() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let (_, dim) = cmyk_dimension(&mut s);
+    let drawn = dimension_inks(&s, dim)?;
+    let red = separated_in(&s, [255, 0, 0])?;
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated_in(&s, [255, 0, 0])?, red, "the assigned profile separates red into other inks");
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "a new precision keeps the inks");
+
+    let line = id_of(&exec(&mut s, "shape.line", json!({"x1": 100, "y1": 200, "x2": 172, "y2": 200})));
+    let edge = json!({"node": line.0, "subpath": 0, "segment": 0});
+    let mut options = dimension_options(4, [255, 0, 0]);
+    options["textColor"] = json!([255, 0, 255]);
+    let other = id_of(&exec(&mut s, "dimension.create", json!({"source": {"kind": "segment", "edge": edge}, "options": options})));
+    let first_inks = dimension_recipe(&s, dim)?.inks;
+    let other_inks = dimension_recipe(&s, other)?.inks;
+    assert_ne!(other_inks.line.unwrap().color, first_inks.line.unwrap().color);
+    assert_ne!(other_inks.extension.unwrap().color, first_inks.extension.unwrap().color);
+    let mut expected = dimension_inks(&s, other)?;
+    let old_text = other_inks.text.unwrap().color;
+    let new_text = separated_in(&s, [0, 160, 0])?;
+    assert_ne!(new_text, old_text);
+    assert_ne!(new_text, first_inks.text.unwrap().color);
+    assert!(expected.contains(&old_text));
+    for color in &mut expected {
+        if *color == old_text {
+            *color = new_text;
+        }
+    }
+
+    exec(&mut s, "dimension.applyToAll", json!({"id": dim.0}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "Apply to All with the same colors keeps the inks");
+    let applied = dimension_recipe(&s, other)?.inks;
+    assert_eq!(applied.line, other_inks.line);
+    assert_eq!(applied.extension, other_inks.extension);
+    assert_eq!(dimension_inks(&s, other)?, expected, "only the label takes a new ink");
+
+    let doc = &s.doc().unwrap().doc;
+    let inks = |d: &vectorcraft_doc::Document| d.node(dim).unwrap().extras().dimension.as_ref().unwrap().inks;
+    assert_eq!(inks(doc).line.map(|ink| ink.color), Some(red));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    assert_eq!(inks(&back), inks(doc), "the native file keeps the dimension's CMYK colors");
+    Ok(())
+}
+
+/// An older CMYK document's RGB dimensions separate through its assigned profile on open.
+#[test]
+fn an_rgb_dimension_in_an_old_cmyk_document_uses_its_assigned_profile() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    let (_, dim) = cmyk_dimension(&mut s);
+    let before = separated_in(&s, [255, 0, 0])?;
+    let mut old = (*s.doc().unwrap().doc).clone();
+    old.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+    let node = old.node_mut(dim).unwrap();
+    node.extras_mut().dimension.as_deref_mut().unwrap().inks = Default::default();
+    vectorcraft_doc::inks::map_node_colors(node, &mut |c, _| {
+        let [r, g, b] = c.to_rgb();
+        Color::Rgb { r, g, b }
+    });
+
+    s.add_document(old, None);
+    let red = separated_in(&s, [255, 0, 0])?;
+    assert_ne!(red, before, "the assigned profile separates red into other inks");
+    let drawn = dimension_inks(&s, dim)?;
+    assert!(drawn.contains(&red) && !drawn.contains(&before), "{drawn:?}");
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(3, [255, 0, 0])}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn, "a new precision keeps the assigned-profile inks");
+    Ok(())
+}

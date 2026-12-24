@@ -603,6 +603,9 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
     };
     for case in ["slider", "slider between clicks", "line"] {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.now_override = Some(0.0);
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         if case != "slider" {
             app.select_tool("dimension");
@@ -618,6 +621,10 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
         start(&mut app, "/art/Second.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false));
         open_ready(&mut app);
         assert!(app.session.documents().len() == 1 && app.session.in_interaction(), "the file waits for the preview: {case}");
+        age(&mut app);
+        progress(&mut app, &ctx); // The first pass measures a new window.
+        assert_eq!(progress(&mut app, &ctx), "", "the opening window would block the preview: {case}");
+        assert!(!app.any_dialog_open(), "the preview must still receive input: {case}");
         if case == "line" {
             click(&mut app, 50.0);
         } else {
@@ -738,6 +745,9 @@ fn a_file_read_off_the_ui_thread_has_its_links_and_type_as_one_read_at_once() {
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     for (name, format) in [("a.tif", Tiff), ("b.bmp", Bmp), ("c.jpg", Jpeg), ("gone.png", Png), ("changed.png", Png)] {
         std::fs::write(file(&before, name), picture(format, [200, 40, 40])).unwrap();
+        // The two opens compared below read the files at different times: with old file times, the
+        // links of both keep the same times.
+        crate::tests_folder::settle(file(&before, name));
         app.session.execute("file.place", &json!({"path": file(&before, name), "at": [200, 150]})).unwrap();
     }
     let area = json!({"width": 150, "height": 20, "fit": "autoHeight"});
@@ -768,6 +778,8 @@ fn a_file_read_off_the_ui_thread_has_its_links_and_type_as_one_read_at_once() {
         start(&mut app, &path, bytes.clone());
         open_ready(&mut app);
         let st = app.session.doc().unwrap();
+        let times = crate::tests_folder::link_times(&at_once);
+        assert!(times.len() == 5 && times.iter().all(Option::is_some), "{update}: each link keeps its file's time: {times:?}");
         assert!(*st.doc == *at_once, "{update}: the same document");
         assert!(st.history.undo.is_empty() && !st.is_dirty(), "{update}");
         assert_eq!(asked(&app), question, "{update}");

@@ -135,8 +135,10 @@ impl StackDialog for FindLinksDialog {
         }
         let state = text(&self.fields, "state").to_string();
         let searching = state == "searching";
-        let (missing, found) = (rows(&self.fields, "missing"), rows(&self.fields, "found"));
-        let progress = super::missing_fonts::progress(&Value::Object(self.fields.clone()));
+        // The result rows are read only during drawing. Keep the editable picks separate.
+        let displayed_rows = |key| self.fields.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let (missing, found) = (displayed_rows("missing"), displayed_rows("found"));
+        let progress = super::missing_fonts::progress(&self.fields);
         let mut edit = Edit { picks: rows(&self.fields, "picks"), touched: rows(&self.fields, "touched"), copy: flag(&self.fields, "copy") };
         edit.picks.resize(missing.len(), Value::Null);
         let (can_pick, copy_folder) = (self.can_pick, self.copy_folder.clone());
@@ -153,7 +155,7 @@ impl StackDialog for FindLinksDialog {
                         let (name, path) = (row["name"].as_str().unwrap_or_default(), row["path"].as_str().unwrap_or_default());
                         Text::new(label(name)).role(TypeRole::BodyStrong).show(ui);
                         Text::new(label(path)).shade(Shade::Muted).elide(Elide::Path).tooltip(path.to_string()).show(ui);
-                        let files = files_for(&found, row);
+                        let files = files_for(found, row);
                         let current = files.iter().position(|f| edit.picks.get(i) == Some(&f["path"]));
                         let mut chosen = current;
                         RadioGroup::new(label(name), Bind::bound(&mut chosen)).show(ui, |ui, _| {
@@ -518,12 +520,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    let Some((mut fields, request)) = dialogs.with(|h| h.get_mut::<FindLinksDialog>().map(|d| (d.fields.clone(), d.request.take()))) else {
+    let taken = dialogs.with(|h| {
+        let d = h.get_mut::<FindLinksDialog>()?;
+        if d.request.is_none() && text(&d.fields, "state") != "searching" {
+            return None;
+        }
+        Some((d.fields.clone(), d.request.take()))
+    });
+    let Some((mut fields, request)) = taken else {
         return;
     };
-    if request.is_none() && text(&fields, "state") != "searching" {
-        return;
-    }
     let before = fields.clone();
     let done = match request {
         Some(Request::Search(folder)) => start_search(app, &mut fields, &folder),

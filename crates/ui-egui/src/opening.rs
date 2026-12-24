@@ -141,6 +141,9 @@ pub struct Opening {
     /// Open documents asked for again while the active one couldn't change: their tabs come to
     /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
     pub activate: Vec<(String, ScopeHandle)>,
+    /// While [`drain_activations`] replays an activation: the replayed request comes forward at
+    /// once and leaves the newer queued requests alone.
+    pub(crate) replaying_activation: bool,
     /// Files picked together, waiting to open one at a time ([`open_queued`]).
     pub queued: Vec<Queued>,
     pub(crate) queued_in_background: bool,
@@ -302,11 +305,17 @@ pub(crate) fn start_then(
     start_with_then(app, path, bytes, params, hidden, Some(Box::new(then)))
 }
 
-/// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
-/// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
-/// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
-/// status}`.
-pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, hidden: bool, then: Option<Then>) -> Value {
+/// Resume the read after an open question on a worker under `scope`. The file then returns to
+/// the normal open flow, which can ask its next question before installing it.
+pub(crate) fn continue_read(
+    app: &mut VectorcraftApp,
+    path: &str,
+    file: ReadFile,
+    scope: ScopeHandle,
+    hidden: bool,
+    then: Option<Then>,
+    read: impl FnOnce(&mut ReadFile) -> vectorcraft_engine::Result<()> + Send + 'static,
+) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
     let token = CancelToken::new();
@@ -320,7 +329,7 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
             let r = run
                 .run(|| {
                     vectorcraft_engine::guard::catch_panic(|| {
-                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || file.finish_read().map_err(|e| e.to_string()))
+                        cancel::scope(&raised, Some(PageCount::sink(&counted)), || read(&mut file).map_err(|e| e.to_string()))
                     })
                 })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
@@ -411,8 +420,33 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     {
         return false;
     }
-    let s = &app.session;
-    !(s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    !crate::canvas::edit_in_progress(app)
+}
+
+/// Replays queued activations in order and returns whether the active document may still change.
+/// While a script is running, leaves the queue untouched and returns `false`.
+pub(crate) fn drain_activations(app: &mut VectorcraftApp) -> bool {
+    // One at a time: a document that opens again (closed meanwhile) may ask about its links or
+    // fonts, and the rest wait for that dialog too.
+    loop {
+        if app.session.script_running() || !may_switch(app) {
+            return false;
+        }
+        if app.opening.activate.is_empty() {
+            return true;
+        }
+        let (path, scope) = app.opening.activate.remove(0);
+        let was_replaying = std::mem::replace(&mut app.opening.replaying_activation, true);
+        // Restore the flag before the frame's panic handler takes over.
+        let replay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Closed meanwhile, it opens again; a failure is reported to the user there.
+            let _ = scope.run(|| crate::io::open_reporting(app, &path));
+        }));
+        app.opening.replaying_activation = was_replaying;
+        if let Err(payload) = replay {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// Open the files that are ready (each frame). Not while a dialog is open: a document that opens
@@ -425,18 +459,8 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
 /// waiting between its clicks (the Dimension tool after its first point): the file opens, and the
 /// tool starts afresh, as when the user switches documents.
 pub fn poll(app: &mut VectorcraftApp) {
-    // One at a time: a document that opens again (closed meanwhile) may ask about its links or
-    // fonts, and the rest wait for that dialog too.
-    loop {
-        if !may_switch(app) {
-            return;
-        }
-        if app.opening.activate.is_empty() {
-            break;
-        }
-        let (path, scope) = app.opening.activate.remove(0);
-        // Closed meanwhile, it opens again; a failure is reported to the user there.
-        let _ = scope.run(|| crate::io::open_reporting(app, &path));
+    if !drain_activations(app) {
+        return;
     }
     // A DWG drawing that has been converted asks for its import options.
     let mut i = 0;

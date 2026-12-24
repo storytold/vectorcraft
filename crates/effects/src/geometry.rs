@@ -8,6 +8,11 @@ use std::sync::Arc;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
+/// Whether a visible effect uses the object's ID as its random seed.
+pub fn is_id_seeded(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform" && util::flag(&e.params, "random", false)
+}
+
 /// Context the geometry effects may need from the object's appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GeomContext<'a> {
@@ -234,6 +239,11 @@ enum CarryStep {
 }
 
 impl Carry {
+    /// Bytes owned by the steps and skipped-effect index allocations, excluding the value itself.
+    pub fn allocated_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<CarryStep>() + self.1.capacity() * std::mem::size_of::<usize>()
+    }
+
     /// Does effect `id` with merged params `p` on geometry with reference box `b` (`seed` for
     /// Random) move placed gradients? Free Distort does unless it leaves every corner in place, a
     /// Warp effect unless it has no bend and no distortion, and the Transform effect does without
@@ -513,8 +523,10 @@ pub(crate) fn chain(
                     None
                 }
             }
-            (Some((_, steps)), None) => steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit)),
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+            (Some((_, steps)), None) => {
+                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+            }
+            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
@@ -539,9 +551,44 @@ pub fn apply_geometry_bez(effects: &[Effect], path: &BezPath, bounds: Rect, ctx:
 }
 
 /// Geometry effect `id` with params `p` on `path`, whose reference box is `b`; `None` when its
-/// result would not fit `budget` (the effects that multiply anchors build within its anchors).
-pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget) -> Option<PathData> {
-    let out = apply_unchecked(id, p, path, b, ctx, budget.anchors);
+/// result would not fit `budget` (the effects that multiply anchors build within its anchors),
+/// or a plug-in fails to return geometry when `strict`. An effect left incomplete is reported to the
+/// enclosing evaluation that requires whole effects ([`try_whole_effects`]), except a plug-in whose
+/// pieces name a swatch or pattern when `ctx` has no document to look it up in. Roughen, Zig Zag and
+/// the other effects that space their points to fit the anchors they are given are whole.
+pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    let out = apply_one_unreported(id, p, path, b, ctx, budget, strict);
+    if requires_whole_effects() && out.as_ref().is_none_or(|out| makes_fewer_copies(id, p, path, b, ctx, out)) {
+        note_incomplete_effect();
+    }
+    out
+}
+
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
+    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+}
+
+/// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
+fn apply_one_unreported(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    let out = if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
+        crate::params::check_returned_effects();
+        let paints = Paints { at: ctx.stage, ..ctx.paints() };
+        match vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc) {
+            Some(out) => out,
+            None if strict => return None,
+            None => {
+                if requires_whole_effects()
+                    && (ctx.doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, p, path, b, ctx.rule, paints))
+                {
+                    note_incomplete_effect();
+                }
+                path.clone()
+            }
+        }
+    } else {
+        apply_unchecked(id, p, path, b, ctx, budget.anchors)
+    };
     let cost = Budget::of(&out);
     if budget.fits(cost) {
         return Some(out);
@@ -562,6 +609,142 @@ thread_local! {
     pub(crate) static OFFSET_SUBPATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Whether the current caller requires complete live stroke outlines, and whether one failed.
+    static LIVE_OUTLINE_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Is this thread evaluating an edit that requires complete live stroke outlines?
+/// Shared render caches must allow it to check the source geometry.
+pub fn requires_complete_outlines() -> bool {
+    LIVE_OUTLINE_FAILED.get().is_some()
+}
+
+/// Evaluate live geometry for an edit that requires complete outlines. Report failures from the
+/// geometry pass itself, including effects evaluated inside transformed copies.
+pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::TooComplex> {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_OUTLINE_FAILED.set(self.0);
+        }
+    }
+
+    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(Some(false)));
+    let output = evaluate();
+    if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
+}
+
+thread_local! {
+    /// Is the art evaluated now art that does not draw ([`HiddenArt`])?
+    static HIDDEN_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, the art evaluated does not draw. When the caller requires complete outlines
+/// ([`try_live_outlines`]), an envelope then leaves a stroke too complex to outline completely as it
+/// is, and the evaluation does not fail for it ([`Self::bake`]).
+pub(crate) struct HiddenArt(bool);
+
+impl HiddenArt {
+    pub(crate) fn enter() -> Self {
+        Self(HIDDEN_ART.replace(true))
+    }
+
+    /// The art of `bake`, which outlines strokes for an envelope to bend; `None` in hidden art when
+    /// the caller requires complete outlines and one of them is not.
+    pub(crate) fn bake(bake: impl FnOnce() -> Option<vectorcraft_doc::Node>) -> Option<vectorcraft_doc::Node> {
+        if HIDDEN_ART.get() && requires_complete_outlines() { try_live_outlines(bake).ok().flatten() } else { bake() }
+    }
+}
+
+impl Drop for HiddenArt {
+    fn drop(&mut self) {
+        HIDDEN_ART.set(self.0);
+    }
+}
+
+/// Has a live stroke outline failed in the current evaluation that requires complete outlines
+/// ([`try_live_outlines`])? `false` outside one.
+pub fn live_outlines_failed() -> bool {
+    LIVE_OUTLINE_FAILED.get() == Some(true)
+}
+
+/// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
+/// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
+/// is reported as a failure of the enclosing evaluation.
+pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    if !requires_complete_outlines() {
+        return stroke::outline_region(path, rule, st);
+    }
+    stroke::try_outline_region(path, rule, st).unwrap_or_else(|_| {
+        LIVE_OUTLINE_FAILED.set(Some(true));
+        PathData::default()
+    })
+}
+
+thread_local! {
+    /// Whether the current caller requires whole geometry effects, and whether one was left
+    /// incomplete.
+    static EFFECT_INCOMPLETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A geometry effect that could not be applied in full ([`try_whole_effects`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncompleteEffect;
+
+/// Run `evaluate` with [`EFFECT_INCOMPLETE`] set to `state`, and return what it leaves there. The
+/// enclosing evaluation gets its own state back.
+fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EFFECT_INCOMPLETE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(EFFECT_INCOMPLETE.replace(state));
+    let output = evaluate();
+    (output, EFFECT_INCOMPLETE.get())
+}
+
+/// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
+/// geometry effect in it could not be applied in full: its result passed the geometry budget, a
+/// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
+/// is turned off, or an object's linked opacity mask could not take the effect with it.
+pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
+    let (output, state) = with_effect_state(Some(false), evaluate);
+    if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }
+}
+
+/// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?
+pub(crate) fn requires_whole_effects() -> bool {
+    EFFECT_INCOMPLETE.get().is_some()
+}
+
+/// Report a geometry effect left incomplete as a failure of the enclosing evaluation that requires
+/// whole effects ([`try_whole_effects`]); nothing outside one.
+pub(crate) fn note_incomplete_effect() {
+    if requires_whole_effects() {
+        EFFECT_INCOMPLETE.set(Some(true));
+    }
+}
+
+/// Evaluate geometry whose result may be dropped (a trial or a measurement): whether an effect in it
+/// was left incomplete is returned instead of failing the enclosing evaluation. Always `false`
+/// outside an evaluation that requires whole effects.
+pub(crate) fn trial_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
+    let state = requires_whole_effects().then_some(false);
+    let (output, state) = with_effect_state(state, evaluate);
+    (output, state == Some(true))
+}
+
+/// Measure art whose effects are evaluated only for the measurement, such as its bounds: one left
+/// incomplete does not fail the enclosing evaluation that requires whole effects
+/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn.
+pub fn measuring_effects<T>(measure: impl FnOnce() -> T) -> T {
+    trial_effects(measure).0
+}
+
 /// Does geometry effect `id` build within the anchors it is given?
 fn builds_within(id: &str) -> bool {
     matches!(id, "distort.freeDistort" | "distort.roughen" | "distort.transform" | "distort.twist" | "distort.zigZag") || id.starts_with("warp.")
@@ -570,11 +753,6 @@ fn builds_within(id: &str) -> bool {
 /// [`apply_one`] whose result may pass `max` when the effect doesn't build within it.
 fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, max: usize) -> PathData {
     use util::{join, num};
-    if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
-        crate::params::check_returned_effects();
-        let paints = Paints { at: ctx.stage, ..ctx.paints() };
-        return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
-    }
     match id {
         "distort.freeDistort" => distort::free_distort(path, b, p, max),
         "distort.puckerBloat" => distort::pucker_bloat(path, b, num(p, "amount", 0.0)),
@@ -611,7 +789,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             if st.width.is_nan() || st.width <= 0.0 {
                 return path.clone();
             }
-            stroke::outline_region(path, ctx.rule, &st)
+            live_outline_region(path, ctx.rule, &st)
         }
         "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => stylize::convert_to_shape(id, b, p),
         "stylize.roundCorners" => stylize::round_corners(path, num(p, "radius", 10.0)),
@@ -619,7 +797,8 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         _ if id.starts_with(crate::addons::path::PREFIX) => crate::addons::path::apply(id, p, path, max),
         _ => match id.strip_prefix("warp.").and_then(WarpStyle::from_id) {
             Some(style) => warp::warp(path, b, style, p, max),
-            None => path.clone(),
+            // Don't Fill Open Paths draws a path's open and closed subpaths apart.
+            None => vectorcraft_doc::open_fills::parts(id, path).unwrap_or_else(|| path.clone()),
         },
     }
 }

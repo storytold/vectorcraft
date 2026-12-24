@@ -169,6 +169,57 @@ fn learn_show_opens_a_tutorial_and_learn_list_lists_them() {
     assert_eq!((skills[2]["done"].clone(), skills[2]["total"].clone()), (json!(0), json!(3)));
 }
 
+/// Localized tutorial content and search share the catalog, while the Learn commands keep their English payloads.
+#[test]
+fn spanish_tutorials_keep_their_links_ids_and_search_results() {
+    use crate::i18n::{Lang, LangExt as _, tr};
+    let es = Lang::from_code("es").unwrap();
+    for skill in catalog::SKILLS {
+        assert_ne!(tr(es, skill.title), skill.title);
+        for tutorial in skill.tutorials {
+            assert_ne!(tr(es, tutorial.title), tutorial.title);
+            for step in tutorial.steps {
+                let text = tr(es, step.text);
+                assert_ne!(text, step.text);
+                assert_eq!(text.matches(['[', ']']).count(), if step.tool.is_some() { 2 } else { 0 });
+            }
+        }
+    }
+    let mut app = app();
+    let (skill, tutorial) = catalog::tutorial("draw-and-color").unwrap();
+    crate::i18n::set_current(es);
+    let shown_link = tutorial.steps[0].shown_tool_name().map(|(_, name, _)| name.to_owned());
+    let shown_plain = tutorial.steps[0].shown_plain();
+    let found = app.run("help.discover.search", json!({"query": tr(es, tutorial.title)}));
+    let opened = app.run("learn.show", json!({"tutorial": tutorial.id}));
+    let english_search = app.run("help.discover.search", json!({"query": tutorial.title}));
+    crate::i18n::set_current(Lang::EN);
+    let refreshed = app.run("help.discover.back", json!({})).unwrap();
+    assert_eq!(shown_link.as_deref(), Some("herramienta Rectángulo"));
+    assert_eq!(shown_plain, "Elige la herramienta Rectángulo en la barra de herramientas.");
+    let opened = opened.unwrap();
+    assert_eq!(opened["title"], tutorial.title);
+    assert_eq!(opened["steps"][0], "Choose the Rectangle tool in the toolbar.");
+    assert_eq!(opened["steps"], json!(tutorial.steps.iter().map(catalog::Step::plain).collect::<Vec<_>>()));
+    let hit = |results: Value| {
+        results["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["kind"] == "tutorial" && hit["id"] == tutorial.id)
+            .cloned()
+            .expect("tutorial result")
+    };
+    for results in [found.unwrap(), english_search.unwrap()] {
+        let result = hit(results);
+        assert_eq!(result["label"], tr(es, tutorial.title));
+        assert_eq!(result["path"][0], tr(es, skill.title));
+    }
+    let refreshed = hit(refreshed);
+    assert_eq!(refreshed["label"], tutorial.title);
+    assert_eq!(refreshed["path"][0], skill.title);
+}
+
 /// Every tutorial has one sample of its own, in the catalog's order, each one small and read
 /// without warnings into art of its own.
 #[test]

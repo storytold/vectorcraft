@@ -1693,7 +1693,16 @@ fn pasted_brushes_are_not_matched_to_brushes_that_use_another_style() {
     let mut lib = vectorcraft_brush::library(d);
     lib.push(brush);
     vectorcraft_brush::store(d, &lib);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| doc(s).unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let stored = doc_mut(&mut s).unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
     let v = s.execute("edit.paste", &json!({})).unwrap();
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after.len(), before.len() + 1, "{v}");
     let names = renamed(&v);
     let copied = names.iter().find(|(k, from, _)| k == "brush" && *from == name).map(|(_, _, to)| to.clone());
     assert!(names.contains(&("charStyle".to_string(), "Accent".to_string(), "Accent 2".to_string())), "{v}");
@@ -1713,6 +1722,96 @@ fn pasted_brushes_are_not_matched_to_brushes_that_use_another_style() {
     assert_eq!((style_of(&s, &name).as_deref(), style_of(&s, &copied).as_deref()), (Some("Accent"), Some("Accent 2")));
     let v = s.execute("edit.paste", &json!({})).unwrap();
     assert_eq!(v["added"], 0, "{v}");
+}
+
+/// Paste `ids` into a document, save it, open the saved file and paste again. The document's own
+/// objects hold the ids of the pasted definitions' art, so opening the file gives that art new
+/// ids. Returns what the second paste gave.
+fn pasted_again_after_reopening(s: &mut Session, ids: &[NodeId]) -> Value {
+    let held = |s: &Session| {
+        let mut held = std::collections::BTreeSet::new();
+        doc(s).visit_stored(|n, place| {
+            if !place.in_layers() {
+                held.insert(n.id);
+            }
+        });
+        held
+    };
+    let last = held(s).last().unwrap().0;
+    copy(s, ids);
+    new_doc(s);
+    while rect(s, 350.0, 250.0, 5.0, 5.0).0 <= last {}
+    s.execute("edit.paste", &json!({})).unwrap();
+    let before = held(s);
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(s)));
+    s.execute("document.open", &json!({"name": "again.vectorcraft", "dataBase64": saved})).unwrap();
+    assert!(held(s).is_disjoint(&before), "opening the file gives the art new ids");
+    s.execute("edit.paste", &json!({})).unwrap()
+}
+
+/// [`pasted_again_after_reopening`] for an instance of a symbol "Mark" made from `art`: the second
+/// paste uses the symbol the first one added.
+fn symbol_is_added_once(s: &mut Session, art: &[NodeId]) {
+    sel(s, art);
+    let mark = id_of(&s.execute("symbol.new", &json!({"name": "Mark"})).unwrap());
+    let v = pasted_again_after_reopening(s, &[mark]);
+    let names: Vec<&str> = doc(s).symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!((names, renamed(&v)), (vec!["Mark"], vec![]), "{v}");
+}
+
+#[test]
+fn a_symbol_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 50.0, 50.0), rect(&mut s, 40.0, 20.0, 50.0, 50.0));
+    symbol_is_added_once(&mut s, &[a, b]);
+}
+
+#[test]
+fn a_symbol_of_type_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ink"})).unwrap());
+    symbol_is_added_once(&mut s, &[t]);
+}
+
+#[test]
+fn a_symbol_of_objects_on_a_path_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let path = ellipse(&mut s);
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    let group = id_of(&s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [a.0, b.0]})).unwrap());
+    symbol_is_added_once(&mut s, &[group]);
+}
+
+#[test]
+fn a_symbol_of_a_tracing_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let tracing = doc_mut(&mut s).node_mut(group).unwrap();
+    tracing.extras_mut().trace = Some(Box::new(json!({"preset": "default", "params": {}})));
+    tracing.set_trace_made(&vectorcraft_doc::TraceMade::of([b]));
+    symbol_is_added_once(&mut s, &[group]);
+}
+
+#[test]
+fn a_symbol_of_a_connector_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 90.0, 20.0, 10.0, 10.0));
+    let link = json!({"start": {"object": a.0, "port": "right"}, "end": {"object": b.0, "port": "left"}});
+    let wire = id_of(&s.execute("connector.create", &link).unwrap());
+    symbol_is_added_once(&mut s, &[a, b, wire]);
+}
+
+#[test]
+fn a_pattern_pasted_again_after_reopening_is_added_once() {
+    let mut s = session();
+    dots(&mut s, 10.0, "#ff0000");
+    let r = rect(&mut s, 20.0, 20.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Dots"})).unwrap();
+    let v = pasted_again_after_reopening(&mut s, &[r]);
+    let names: Vec<&str> = doc(&s).patterns.iter().map(|p| p.name.as_str()).filter(|n| n.starts_with("Dots")).collect();
+    assert_eq!((names, renamed(&v)), (vec!["Dots"], vec![]), "{v}");
 }
 
 #[test]
@@ -1777,6 +1876,46 @@ fn clipboard_svg_carries_its_own_patterns() {
     assert!(svg.contains("<pattern"), "{svg}");
 }
 
+/// The clipboard's SVG draws a symbol whose art is a filled layer without the shapes of the layer's
+/// template sublayer, as an exported SVG does.
+#[test]
+fn clipboard_svg_leaves_template_sublayers_out_of_symbol_art() {
+    use vectorcraft_doc::{Appearance, LayerColor, Symbol};
+
+    let svg = |template: bool, empty: bool| {
+        let mut s = session();
+        let id = s
+            .edit("Symbol", |d, _| {
+                let solid = |c| Appearance::basic(Paint::solid(c), Paint::None, 0.0);
+                let square = |d: &mut Document, x: f64| {
+                    let rect = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                    Node::path(d.alloc_id(), rect, solid(Color::rgb(0.0, 0.0, 1.0)))
+                };
+                let (shown, noted) = (square(d, 0.0), square(d, 20.0));
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+                    *is_template = template;
+                    if !empty {
+                        children.push(std::sync::Arc::new(noted));
+                    }
+                }
+                let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+                art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                *art.children_mut().unwrap() = vec![std::sync::Arc::new(shown), std::sync::Arc::new(notes)];
+                d.symbols.push(Symbol { name: "S".into(), art: std::sync::Arc::new(art), dynamic: false });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+                let layer = d.layers[0].id;
+                Ok(d.insert(Some(layer), 0, instance)?)
+            })
+            .unwrap();
+        copy(&mut s, &[id]);
+        s.clipboard_svg().unwrap()
+    };
+    let empty = svg(true, true);
+    assert_eq!(svg(true, false), empty);
+    assert_ne!(svg(false, false), empty, "an ordinary sublayer is drawn");
+}
+
 /// The number in `attr="…"` of the first `<tag …>` of `svg`, and its unit suffix.
 fn svg_length<'a>(svg: &'a str, tag: &str, attr: &str) -> (f64, &'a str) {
     let el = &svg[svg.find(&format!("<{tag} ")).unwrap_or_else(|| panic!("no <{tag}> in {svg}"))..];
@@ -1836,11 +1975,33 @@ fn clipboard_svg_keeps_a_millimeter_documents_size() {
 }
 
 #[test]
-fn clipboard_svg_of_a_points_document_stays_one_pixel_per_point() {
+fn clipboard_svg_of_a_points_document_is_sized_in_points() {
     let mut s = session();
     let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
     copy(&mut s, &[r]);
-    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width").1, "");
+    let svg = s.clipboard_svg().unwrap();
+    // Bare numbers would read as CSS pixels, 75% of the size.
+    assert_eq!(svg_length(&svg, "svg", "width"), (100.0, "pt"));
+    assert_eq!(svg_length(&svg, "svg", "height"), (80.0, "pt"));
+
+    // VectorCraft reads it back at the same size.
+    let mut t = session();
+    t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap();
+    t.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let st = t.doc().unwrap();
+    let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
+    assert!((b.width() - 100.0).abs() < 1e-3 && (b.height() - 80.0).abs() < 1e-3, "{b:?}");
+}
+
+#[test]
+fn clipboard_svg_of_a_pixel_document_stays_one_pixel_per_point() {
+    let mut s = session();
+    s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+    let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
+    copy(&mut s, &[r]);
+    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width"), (100.0, ""));
 }
 
 #[test]

@@ -21,6 +21,55 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
 }
 
 #[test]
+fn retype_menus_open_the_panel_without_converting_the_artwork() {
+    for context in [false, true] {
+        let mut app = crate::testing::windowed(app());
+        assert!(!has_command(&app, "ui.retype"), "the context menu needs a selection");
+        app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        assert!(menus::enabled(&app, "type.retype"));
+        let entries = if context {
+            menus::context_entries(&app)
+        } else {
+            let entries = menus::menu_entries(&app);
+            assert!(entries.iter().any(|e| e.path.first().is_some_and(|p| p == "Type") && e.command.as_deref() == Some("type.retype") && e.enabled));
+            entries.into_iter().filter(|e| e.path.first().is_some_and(|p| p == "Type")).collect()
+        };
+        let entry = entries.into_iter().find(|e| e.command.as_deref() == Some("ui.retype")).expect("the Retype panel command");
+        assert!(entry.enabled);
+        let st = app.session.active().unwrap();
+        let (before, selection) = (st.doc.clone(), st.selection.clone());
+        assert!(!crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+        assert!(crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.selection, selection);
+    }
+}
+
+#[test]
+fn readable_image_selection_offers_matching_and_conversion() {
+    let mut app = app();
+    let image =
+        craft_image_codecs::Image::from_raw(8, 8, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 8 * 8 * 4])
+            .unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    assert!(has_command(&app, "ui.retype"));
+    assert!(menus::enabled(&app, "type.retype"));
+    assert!(menus::enabled(&app, "type.retypeFonts"));
+    // A readable image may have no letters. The panel remains available, with no matches.
+    let result = app.run("type.retypeFonts", json!({"installed": false})).unwrap();
+    assert_eq!(result["fonts"], json!([]));
+    assert_eq!(result["shapes"], 0);
+
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow"})).unwrap();
+    assert!(!has_command(&app, "ui.retype"));
+    assert!(menus::enabled(&app, "type.retype"));
+    assert!(!menus::enabled(&app, "type.retypeFonts"));
+}
+
+#[test]
 fn a_selected_graph_offers_data() {
     let mut app = crate::testing::windowed(app());
     let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
@@ -43,6 +92,40 @@ fn a_selected_graph_offers_data() {
 
     app.run("select.none", json!({})).unwrap();
     assert!(data_entry(&app).is_none());
+}
+
+/// The context menu uses the same mutually exclusive Expand actions as the Object menu.
+#[test]
+fn the_context_menu_offers_the_applicable_expand_action() {
+    let mut app = crate::testing::windowed(app());
+    assert!(!has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let rectangle = rect(&mut app, 10.0, 10.0);
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    assert!(has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    app.run("path.create", json!({"d": "M 20 100 L 180 100"})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+    app.run("effect.apply", json!({"effect": "distort.zigZag", "params": {"size": 10, "ridges": 6, "relative": false}})).unwrap();
+    assert!(!has_command(&app, "ui.expandDialog"));
+    let appearance = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("effect.expandAppearance"))
+        .expect("the applied effect can be expanded");
+    assert!(appearance.enabled);
+    menus::invoke(&mut app, appearance.command.as_deref().unwrap(), appearance.params);
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let expand = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("ui.expandDialog"))
+        .expect("the remaining stroke can be expanded");
+    assert!(expand.enabled);
+    menus::invoke(&mut app, expand.command.as_deref().unwrap(), expand.params);
+    assert!(app.any_dialog_open());
 }
 
 /// One headless frame of the canvas on an 800 × 600 window.

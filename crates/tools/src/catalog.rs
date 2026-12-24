@@ -156,13 +156,34 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
     &[t("zoom", "Zoom Tool", Some("Z"), "tool-zoom")],
 ];
 
-/// Every tool: the toolbar's, then the add-ons' ([`crate::addons::GROUPS`]).
+/// Every built-in tool: the toolbar's, then the add-ons' ([`crate::addons::GROUPS`]). The tools the
+/// installed plug-ins add come from [`plugin_tools`].
 pub fn all_tools() -> impl Iterator<Item = &'static ToolInfo> {
     TOOL_GROUPS.iter().chain(crate::addons::GROUPS).flat_map(|g| g.iter())
 }
 
+/// The tools the installed plug-ins add ([`crate::plugin_tool::installed`]).
+pub fn plugin_tools() -> Vec<&'static ToolInfo> {
+    crate::plugin_tool::installed()
+}
+
+/// Every tool there is now: the built-in ones ([`all_tools`]), then the installed plug-ins'
+/// ([`plugin_tools`]).
+pub fn tools() -> impl Iterator<Item = &'static ToolInfo> {
+    all_tools().chain(plugin_tools())
+}
+
+/// The groups of [`tools`]: the toolbar's, the add-ons', then one with the installed plug-ins' tools
+/// when there are any.
+pub fn groups() -> Vec<Vec<ToolInfo>> {
+    let plugins: Vec<ToolInfo> = plugin_tools().into_iter().copied().collect();
+    let built_in = TOOL_GROUPS.iter().chain(crate::addons::GROUPS).map(|g| g.to_vec());
+    built_in.chain((!plugins.is_empty()).then_some(plugins)).collect()
+}
+
+/// The tool with `id`: a built-in one, or an installed plug-in's.
 pub fn tool_info(id: &str) -> Option<&'static ToolInfo> {
-    all_tools().find(|t| t.id == id)
+    all_tools().find(|t| t.id == id).or_else(|| crate::plugin_tool::tool_info(id))
 }
 
 /// One sentence on what each tool does, by tool id, for the tool card that General › Show Tool Cards
@@ -213,8 +234,9 @@ pub fn tool_for_shortcut(s: &str) -> Option<&'static ToolInfo> {
     all_tools().find(|t| t.shortcut == Some(s))
 }
 
-/// Index of the group containing `id`.
+/// Index of the group containing `id`, or the one an installed plug-in's tool joins.
 pub fn group_of(id: &str) -> Option<usize> {
+    let id = crate::plugin_tool::joins(id).unwrap_or(id);
     TOOL_GROUPS.iter().position(|g| g.iter().any(|t| t.id == id))
 }
 

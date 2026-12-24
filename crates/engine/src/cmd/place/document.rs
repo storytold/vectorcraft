@@ -6,7 +6,8 @@
 //! The object keeps the file's bytes (in the document's images, like image data) and the link; the
 //! art it shows is read from them the way placing the file without Link reads it
 //! ([`document_art`]: the artboard's or page's art, with the file's own linked images found), so
-//! Break Link and Object › Expand ([`expand`]) give exactly that editable copy. The Links commands
+//! Break Link and Object › Expand ([`expand`]) give exactly that editable copy. What is drawn leaves
+//! out the template sublayers that an appearance would read ([`for_drawing`]). The Links commands
 //! ([`super::super::links`]) tell when the file changed and read it again.
 //!
 //! Each placed file also gets a preview ([`PREVIEW_PX_PER_PT`]; JPEG when opaque, else PNG), kept
@@ -179,7 +180,24 @@ fn opened_document_art(
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
-    let mut l = fileio::load(name, bytes)?;
+    // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
+    // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
+    let l = Box::new(fileio::load(name, bytes)?);
+    loaded_art(l, &file, bytes, base, page, bounding, cmd)
+}
+
+/// The art of the document `l`, read from the file `file` (`bytes`), as [`opened_document_art`]
+/// gives it.
+#[inline(never)]
+fn loaded_art(
+    mut l: Box<fileio::Loaded>,
+    file: &str,
+    bytes: &[u8],
+    base: Option<LinkBase<'_>>,
+    page: u32,
+    bounding: bool,
+    cmd: &str,
+) -> Result<DocumentArt> {
     // Its linked images show their files; its placed documents stay as they are, unless their
     // stored bytes are lost, when resolving reads their files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
@@ -211,7 +229,8 @@ fn opened_document_art(
         l.doc = filled;
     }
     let layers = std::mem::take(&mut l.doc.layers);
-    let symbols = l.doc.symbol_boxes();
+    let drawn = l.doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
     let nodes = super::on_artboard(&symbols, &layers, board);
     let frame = if bounding { super::shown_bounds(&symbols, &nodes) } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
@@ -276,6 +295,33 @@ fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     Node::new(NodeId(0), NodeKind::Group { children, clip: clip.is_some() })
 }
 
+/// The document of a placed file, `doc`, and the art it shows, `art`, as drawing reads them: the
+/// art, symbols, patterns and graph designs without the template sublayers that an appearance would
+/// read ([`Document::without_template_sublayers`]), and the art of its stored brushes mounted, whose
+/// placed documents are read too. When that leaves something out, the document keeps `doc` and `art`
+/// for editable copies ([`Document::keep_editable_read`]).
+fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
+    let stored = vectorcraft_brush::stored_art::StoredArt::read(&doc);
+    let art = Arc::new(art);
+    let mut drawn = [art.clone()];
+    Document::empty_template_sublayers(&mut drawn);
+    let [drawn_art] = drawn;
+    let filtered = match doc.without_template_sublayers() {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(filtered) => Some(filtered),
+    };
+    if filtered.is_none() && Arc::ptr_eq(&art, &drawn_art) {
+        stored.mount_as_stored(&mut doc);
+        drop(drawn_art);
+        return (doc, Arc::unwrap_or_clone(art));
+    }
+    let mut drawn_doc = filtered.unwrap_or_else(|| doc.clone());
+    stored.mount_as_stored(&mut drawn_doc);
+    stored.mount_as_stored(&mut doc);
+    drawn_doc.keep_editable_read(doc, art);
+    (drawn_doc, Arc::unwrap_or_clone(drawn_art))
+}
+
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
 /// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
@@ -284,10 +330,10 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Documen
     let _drawing = Drawing::enter()?;
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-    let mut a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
-    // Resource preparation must also see placements kept only in stored brush art.
-    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
-    Some((a.doc, group(a.nodes, a.clip), a.frame))
+    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+    let (doc, art) = doc.read_with_open_fills_hidden(art);
+    Some((doc, art, a.frame))
 }
 
 #[cfg(test)]
@@ -403,9 +449,10 @@ fn read_source(
         vectorcraft_doc::cancel::check()?;
         return Ok(s);
     }
-    let mut a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
-    // Primed reads need the same stored brush roots as reads through the loader.
-    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
+    let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+    // Primed reads are the same as reads through the loader.
+    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+    let (doc, art) = doc.read_with_open_fills_hidden(art);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
@@ -418,12 +465,11 @@ fn read_source(
         xf: Affine::IDENTITY,
         placement: PlacementOptions::default(),
     };
-    let art = group(a.nodes, a.clip);
-    blob.proxy = preview(&a.doc, &art, a.frame).map(Arc::new);
-    let (color_mode, editing_data) = (a.doc.color_mode, a.editing_data);
+    blob.proxy = preview(&doc, &art, a.frame).map(Arc::new);
+    let (color_mode, editing_data) = (doc.color_mode, a.editing_data);
     // Drawing it needn't read it again.
     vectorcraft_doc::cancel::check()?;
-    vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (a.doc, art, a.frame));
+    vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
     let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
     if !confined {
         let mut m = lock_memo();
@@ -520,11 +566,20 @@ pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool)
 /// files back, else output as their previews, with a warning. The art of the stored brushes counts
 /// too.
 pub(crate) fn full_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
-    use super::super::links::{OutputArt, full_linked_images};
+    full_documents_for(d, super::super::links::OutputArt::All)
+}
 
+/// [`full_documents`] for a copy whose placed documents become editable groups
+/// ([`vectorcraft_format::placed_as_groups`]): the files linked in the template sublayers that
+/// drawing leaves out of a placed file's art are found too.
+pub(in crate::cmd) fn editable_documents(d: &Document) -> (Cow<'_, Document>, Vec<String>) {
+    full_documents_for(d, super::super::links::OutputArt::Editable)
+}
+
+fn full_documents_for<'a>(d: &'a Document, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let base = LinkBase::default();
-    let (mut out, mut warnings) = full_linked_images(d, d, base);
-    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), OutputArt::All);
+    let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
+    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
     (out, warnings)
 }
 
@@ -665,7 +720,7 @@ fn recover_placed(
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All) {
+        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable) {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -749,6 +804,13 @@ fn load_placed_file(
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
     let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
+    // Files linked only in the template sublayers that drawing leaves out are not looked for.
+    if !matches!(art, super::super::links::OutputArt::Editable) {
+        opened.doc = match opened.doc.without_template_sublayers() {
+            Cow::Borrowed(_) => opened.doc,
+            Cow::Owned(drawn) => drawn,
+        };
+    }
     let needs_images =
         opened.doc.images.values().any(|blob| {
             blob.is_proxy() || (matches!(art, super::super::links::OutputArt::AllWithReadableLinks(_)) && !blob.plate_files().is_empty())
@@ -838,8 +900,9 @@ fn finish_placed_file(
     if let Cow::Owned(prepared) = prepared {
         source = prepared;
     }
-    vectorcraft_brush::stored_art::StoredArt::read(&source).mount_as_stored(&mut source);
     let art = Arc::unwrap_or_clone(source.layers.pop()?);
+    let (source, art) = for_drawing(source, art);
+    let (source, art) = source.read_with_open_fills_hidden(art);
     Some(RecoveredFile { link, blob, art: (source, art, opened.frame) })
 }
 
@@ -926,15 +989,16 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", id.0)))?;
     let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-    let a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
+    let mut a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
+    super::symbols::fit(&mut a.doc, &mut nodes, m, cmd)?;
     super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
     }
-    let art = super::transformed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
+    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
     let mut out = n.clone();
     out.kind = art.kind;
     if d.node(id).is_none() {

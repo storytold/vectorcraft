@@ -3,7 +3,45 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect};
+
+/// The clipping child and separated paint excluded from its parent's geometry effects.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClipPaintBounds {
+    pub clip: NodeId,
+    #[serde(deserialize_with = "super::wire::counted_list")]
+    pub paint: Vec<NodeId>,
+}
+
+impl ClipPaintBounds {
+    /// Whether this child supplies paint without enlarging the clipping bounds.
+    pub fn excludes(&self, id: NodeId) -> bool {
+        id != self.clip && self.paint.contains(&id)
+    }
+
+    /// A plain group made solely of separated paint contributes no new reference geometry.
+    /// The original paint IDs remain the source of truth. If ordinary art enters the group,
+    /// it becomes a normal measured group, and ungrouping retains the original paint exclusions.
+    pub fn excludes_node(&self, node: &Node) -> bool {
+        if node.id == self.clip {
+            return false;
+        }
+        self.excludes(node.id)
+            || matches!(node.kind, NodeKind::Group { clip: false, .. })
+                && node.children().is_some_and(|children| !children.is_empty() && children.iter().all(|child| self.excludes_node(child)))
+    }
+
+    /// Match the clipping child and separated paint to their reassigned IDs.
+    pub fn rename(&mut self, renamed: &std::collections::HashMap<NodeId, NodeId>) {
+        let rename = |id: &mut NodeId| {
+            if let Some(new) = renamed.get(id) {
+                *id = *new;
+            }
+        };
+        rename(&mut self.clip);
+        self.paint.iter_mut().for_each(rename);
+    }
+}
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -18,6 +56,14 @@ pub struct NodeExtras {
     /// Export preparation kept the lobes of a stroke baked into this artwork.
     /// Documents do not save this flag.
     pub baked_stroke_lobes: bool,
+    /// Which run of an effect or projection linked the object's unlinked opacity mask for its time,
+    /// so that the mask of a graph's design copy follows the art. Copies keep it, also those
+    /// without ids. Documents do not save it.
+    pub design_mask_link: Option<std::num::NonZeroUsize>,
+    /// While an effect runs on art whose masked objects share ids: whether a Transform effect's
+    /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
+    /// Copies keep it. Documents do not save it.
+    pub mask_copied_whole: Option<bool>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -26,12 +72,17 @@ pub struct NodeExtras {
     pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
+    /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
+    /// Documents do not save this flag.
+    pub compact_unlinked_mask: bool,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
     /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
     /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
+    /// Number of an EPS-generated page layer while its name remains automatic.
+    pub auto_layer_name: Option<u64>,
     /// Graph object: the group's children are generated from this spec (Object → Graph).
     pub graph: Option<Box<crate::graph::GraphSpec>>,
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
@@ -42,13 +93,20 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// The group holds the art of one inline graphic in a group of type's glyph outlines
+    /// ([`Self::type_outlines`]): effects on the type measure its letters without it, its placed
+    /// gradients follow its own paths, and Outline view draws it hollow. Documents do not save
+    /// this flag.
+    pub inline_art: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
-    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
-    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    /// A filled path that was a stroke, in temporary art: a text stroke on the print copy, or a
+    /// stroke that an Envelope with Distort Appearance outlines in a symbol's art. Inherited symbol
+    /// effects still use the stroke row after an Envelope maps this path. Documents do not save
+    /// this flag.
     pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
@@ -104,6 +162,11 @@ pub struct NodeExtras {
     /// pixels knock out what is below instead of being clear. It counts only while
     /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
     pub colorize_opaque: bool,
+    /// An opaque colorized image ([`Self::colorize_opaque`]) that Object › Flatten Transparency
+    /// made opaque to keep its overprint: with Overprint Preview off the canvas draws its white
+    /// pixels clear, as it drew them before. Printing and export keep it opaque. It counts only
+    /// while the image is opaque and overprints ([`crate::Node::colorize_clear_on_screen`]).
+    pub colorize_clear_on_screen: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -112,11 +175,23 @@ pub struct NodeExtras {
     /// As an instance of a dynamic symbol, its own appearance changes to objects of the symbol's
     /// art (see [`crate::symbol_overrides`]); empty for none.
     pub symbol_overrides: Vec<crate::SymbolOverride>,
+    /// As a symbol instance, a multiplier for stroke weights, dash lengths and dash offsets in
+    /// the symbol's art ([`Node::art_stroke_scale`]). Character strokes scale with the instance's
+    /// transform alone. Scaling the instance with Scale Strokes & Effects multiplies this factor
+    /// by the transform's mean scale while General › Scale Strokes in Symbol Instances is on.
+    /// `None` uses a factor of 1.
+    pub art_stroke_scale: Option<f64>,
+    /// Generated Repeater color, applied when symbol artwork is resolved. Kept separate from
+    /// ordinary symbol staining so gradient paints follow direct copies too.
+    pub repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
     /// The source stain when this instance's colors have been separated for a print plate.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
+    /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
+    /// print plate. Brush evaluation separates it for the sampled brush strokes.
+    pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -148,6 +223,8 @@ pub struct NodeExtras {
     /// apart and put its members back where it was. Groups with settings of their own, or without
     /// this mark (such as imported ones), stay as plain groups after Release.
     pub clip_wrapper: bool,
+    /// The frame and strokes excluded from geometry bounds when clipping type becomes outlines.
+    pub clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -166,6 +243,20 @@ pub struct NodeExtras {
     /// path's effects draw (a path keeps it in its kind). Read and set with
     /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
     pub clipping: bool,
+    /// The group holds the copies of a distorted Repeater and carries its boundary's effects. Only
+    /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
+    /// save it.
+    pub repeater_copies: bool,
+    /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
+    /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
+    /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
+    /// Documents do not save it.
+    pub slicing_box: Option<Rect>,
+    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
+    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
+    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
+    /// with those squares here. Documents do not save it.
+    pub layout_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -173,15 +264,20 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
     baked_stroke_lobes: false,
+    design_mask_link: None,
+    mask_copied_whole: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
+    compact_unlinked_mask: false,
     trace: None,
     wrap: None,
+    auto_layer_name: None,
     graph: None,
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
     pixelated: false,
@@ -202,11 +298,15 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     colorize: None,
     colorize_overprint: false,
     colorize_opaque: false,
+    colorize_clear_on_screen: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
+    art_stroke_scale: None,
+    repeater_color: None,
     plate_override_strokes: None,
     plate_stain: None,
+    plate_repeater_color: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,
@@ -217,10 +317,14 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
+    clip_paint_bounds: None,
     image_quad: None,
     embedded_profile: false,
     generated: None,
     clipping: false,
+    repeater_copies: false,
+    slicing_box: None,
+    layout_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
@@ -284,6 +388,30 @@ impl Node {
     pub fn with_mask(mut self, mask: Option<Box<OpacityMask>>) -> Self {
         self.extras_mut().mask = mask;
         self
+    }
+
+    /// What symbol instance `self` multiplies the stroke weights and dash lengths of its symbol's
+    /// art by ([`NodeExtras::art_stroke_scale`]): 1 for an instance without one and for every
+    /// other object.
+    pub fn art_stroke_scale(&self) -> f64 {
+        match self.kind {
+            NodeKind::SymbolInstance { .. } => self.extras().art_stroke_scale.unwrap_or(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// Multiply [`Self::art_stroke_scale`] by `k`. A product that is 1 again (within 1e-9) clears
+    /// it. Objects other than symbol instances, and a `k` or a product that is not finite and
+    /// positive, leave it as it is.
+    pub fn scale_art_strokes(&mut self, k: f64) {
+        if !matches!(self.kind, NodeKind::SymbolInstance { .. }) {
+            return;
+        }
+        let scale = self.art_stroke_scale() * k;
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.extras_mut().art_stroke_scale = ((scale - 1.0).abs() > 1e-9).then_some(scale);
     }
 
     /// The extras, if this node has them allocated (for [`crate::mem`]'s estimate).

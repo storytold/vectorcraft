@@ -310,6 +310,70 @@ fn gltf_and_usda_write_each_parts_roughness_and_metallic() {
     assert_eq!(o.lines().filter(|line| line.starts_with("usemtl ")).collect::<Vec<_>>(), ["usemtl Material_1", "usemtl Material_1"]);
 }
 
+/// The faces of one effect read their symbols within one work limit, as the canvas reads them: with
+/// a front graphic and a back graphic whose symbols each take more than half of it, only the front
+/// is drawn, though either symbol alone draws.
+#[test]
+fn the_faces_of_one_effect_share_one_symbol_work_limit() {
+    let mut doc = Document::new(612.0, 792.0);
+    let shape = |side: f64, paint: Paint| {
+        Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let square = |paint: Paint| Arc::new(shape(10.0, paint));
+    // More than half of the 262,144 objects one effect's symbol reads may visit.
+    let blank = square(Paint::None);
+    for name in ["A", "B"] {
+        let mut art = vec![blank.clone(); (1 << 17) + 1000];
+        art.push(square(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(2), art)), dynamic: false });
+    }
+    let drawn = |graphics: Value| {
+        let mut n = shape(100.0, Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
+        let params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "graphics": graphics});
+        n.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.extrude", &params).unwrap());
+        let parts = vectorcraft_render::effects::three_d_meshes_in(Some(&doc), &n).unwrap();
+        let faces: Vec<_> = parts.iter().filter_map(|p| p.graphics.as_ref().map(|g| g.face)).collect();
+        let pictures = textures(&doc, &parts, 64, &mut 0, &mut TextureReads::default()).unwrap();
+        let drawn: Vec<_> = parts.iter().zip(&pictures).filter_map(|(p, t)| t.as_ref().and(p.graphics.as_ref()).map(|g| g.face)).collect();
+        (faces, drawn)
+    };
+    let (front, back) = (vectorcraft_render::effects::PlanarFace::Front, vectorcraft_render::effects::PlanarFace::Back);
+    assert_eq!(drawn(json!([{"symbol": "B"}])), (vec![front], vec![front]), "B alone draws");
+    assert_eq!(drawn(json!([{"symbol": "A"}, {"symbol": "B", "face": "back"}])), (vec![front, back], vec![front]));
+}
+
+/// An export keeps the symbol readers of the last effects only, however many lists of graphics
+/// their parts carry, and a list read again keeps its reader.
+#[test]
+fn texture_reads_keep_the_readers_used_last() {
+    let doc = Document::new(612.0, 792.0);
+    let list = |x: f64| MeshGraphics {
+        face: vectorcraft_render::effects::PlanarFace::Front,
+        graphics: vec![MappedGraphic {
+            symbol: "Mark".into(),
+            face: vectorcraft_render::effects::PlanarFace::Front,
+            x,
+            y: 0.0,
+            scale: 100.0,
+            rotation: 0.0,
+        }],
+        center: craft_geom::Point::ZERO,
+        art: vec![],
+        opacity: 1.0,
+        object: 1.0,
+    };
+    let mut reads = TextureReads::default();
+    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|(l, _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
+    for x in [1.0, 2.0, 3.0, 1.0] {
+        reads.reader(&doc, &list(x));
+    }
+    assert_eq!(kept(&reads), [2.0, 3.0, 1.0], "a list read again is used last");
+    for x in 4..1000 {
+        reads.reader(&doc, &list(f64::from(x)));
+    }
+    assert_eq!(kept(&reads), [997.0, 998.0, 999.0], "only the readers used last are kept");
+}
+
 /// Parts in the default material write what they wrote before materials existed.
 #[test]
 fn the_default_material_writes_the_earlier_factors() {

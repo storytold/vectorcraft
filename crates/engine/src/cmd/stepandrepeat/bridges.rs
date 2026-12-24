@@ -1614,21 +1614,46 @@ pub(super) fn check_hpgl_bridges(open: &PathData) -> Result<(), &'static str> {
             return Err(BRIDGE_BELOW_HPGL_STEP);
         }
         // The same rule keeps each retained cut from rounding to a single plotter point.
-        let bounds = after.anchors.iter().skip(1).fold(Rect::from_points(start.p, start.p), |bounds, anchor| bounds.union_pt(anchor.p));
+        let mut bounds = after.anchors.iter().skip(1).fold(Rect::from_points(start.p, start.p), |bounds, anchor| bounds.union_pt(anchor.p));
         if exceeds_step(Vec2::new(bounds.width(), bounds.height())) {
             continue;
         }
 
-        // Measure the cut after flattening at the cutter's maximum curve tolerance.
+        // Measure the cut after flattening at the cutter's maximum curve tolerance. The cutter
+        // traces a curve along one line through the points where it turns back, and counts it
+        // that way at every tolerance when it does so at the finest one.
+        // Placement rounding can change the farthest point and tilt the reference line. No
+        // point is farther from the start than the new farthest point, so the tilt can add at
+        // most that point's distance from the old line. Use a quarter of the finest tolerance
+        // as the off-line limit and subtract a margin for rounding.
         let mut cut = BezPath::new();
         after.to_bezpath_into(&mut cut);
+        // A tilt of the reference line within the off-line limit moves where the curve turns
+        // back by less than this margin on each axis.
+        let turn_margin_pt = *vectorcraft_cut::TOLERANCE_MM.start() / (2.0 * MM_PER_PT);
+        let straight_tolerance_pt = turn_margin_pt - 2.0 * ACCURACY;
         let tolerance_pt = *vectorcraft_cut::TOLERANCE_MM.end() / MM_PER_PT;
-        let mut bounds = Rect::from_points(start.p, start.p);
-        kurbo::flatten(cut.elements().iter().copied(), tolerance_pt, |element| {
-            if let kurbo::PathEl::LineTo(point) = element {
-                bounds = bounds.union_pt(point);
+        let mut from = start.p;
+        for element in cut.elements().iter().copied() {
+            let trace = vectorcraft_cut::straight_curve(from, element, straight_tolerance_pt)
+                .and_then(|_| vectorcraft_cut::straight_curve(from, element, tolerance_pt));
+            match trace {
+                Some(trace) => {
+                    for point in trace.into_iter().rev().skip(1) {
+                        bounds.x0 = bounds.x0.min(point.x + turn_margin_pt);
+                        bounds.x1 = bounds.x1.max(point.x - turn_margin_pt);
+                        bounds.y0 = bounds.y0.min(point.y + turn_margin_pt);
+                        bounds.y1 = bounds.y1.max(point.y - turn_margin_pt);
+                    }
+                }
+                None => kurbo::flatten([kurbo::PathEl::MoveTo(from), element], tolerance_pt, |element| {
+                    if let kurbo::PathEl::LineTo(point) = element {
+                        bounds = bounds.union_pt(point);
+                    }
+                }),
             }
-        });
+            from = element.end_point().unwrap_or(from);
+        }
         if !exceeds_step(Vec2::new(bounds.width(), bounds.height())) {
             return Err(CUT_BELOW_HPGL_STEP);
         }
@@ -1783,6 +1808,28 @@ mod tests {
 
         // The curve's bounds span more than a step, but its flattened chord does not.
         let open = PathData::from_bezpath(&BezPath::from_svg("M0 0Q.1 -.1 .055 .055M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        // A curve along one line is cut through the point where it turns back, past its end.
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 0Q.2 0 .05 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Ok(()));
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 0Q.08 0 .05 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+        // Moving a copy into its cell can round a curve this close to the limit off the line.
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 0C.2 0 .2 .00709106699750377 0 0M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        // Placement rounding can change which control point defines the cutter's reference line.
+        let open = PathData::from_bezpath(&BezPath::from_svg("M0 0C.135 0 -.1349666625504238 .003 .059 .0065M30 0L30 0.5").unwrap());
+        assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+
+        let open = PathData::from_bezpath(
+            &BezPath::from_svg(concat!(
+                "M0 0C.060482134866648746 -.02930174266422932 -.05892512744000146 .03231888174685999",
+                " -.05359789449348058 .022184241352605452M30 0L30 0.5",
+            ))
+            .unwrap(),
+        );
         assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
     }
 

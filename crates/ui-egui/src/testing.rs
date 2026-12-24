@@ -11,6 +11,7 @@ use craft::ui::shell::embed;
 /// gets the fonts alone.
 pub(crate) fn install(ctx: &egui::Context) {
     let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
     if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
         fonts.install(ctx);
     }
@@ -66,6 +67,18 @@ pub(crate) fn ui_context() -> egui::Context {
     ctx
 }
 
+/// What `run` gives in a run during which no placed file was read: tests run in parallel, and a read by another one makes
+/// the document be hit-tested again ([`vectorcraft_doc::placed_document::reads_revision`]), which a count must not include.
+pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let before = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == before {
+            return out;
+        }
+    }
+}
+
 /// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
 /// hand it when they create the app, gives the input of the frame
 /// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime
@@ -104,6 +117,14 @@ pub(crate) fn part_frame_uploads(
     let out = ctx.run_ui(raw, |ui| draw(app, ui));
     run_fired(app, ctx);
     out
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
@@ -217,6 +238,31 @@ pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool
     false
 }
 
+/// Writes forty fonts, "Menu Face 00" to "Menu Face 39", to a folder of their own and has the font scan read it, so that
+/// a font menu has more rows than it shows. Each has the letter H alone, 500 thousandths of an em wide and ten more for
+/// each family after the first. The folder lasts as long as what this returns. The scanned folders are the whole
+/// process's: a caller runs in a process of its own ([`in_own_process`]).
+pub(crate) fn add_menu_faces() -> tempfile::TempDir {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    for n in 0..40 {
+        let mut glyph = FileGlyph { ch: 'H', outline: Default::default(), advance: 500.0 + 10.0 * f64::from(n) };
+        glyph.outline.move_to((50.0, 0.0));
+        glyph.outline.line_to((50.0, 700.0));
+        glyph.outline.line_to((450.0, 700.0));
+        glyph.outline.line_to((450.0, 0.0));
+        glyph.outline.close_path();
+        let info =
+            FileFontInfo { family: format!("Menu Face {n:02}"), style: "Regular".into(), ascent: 800.0, descent: -200.0, ..Default::default() };
+        let font = build_file_font(&info, &[glyph]).expect("the test font builds");
+        std::fs::write(dir.path().join(format!("{n:02}.ttf")), font).expect("the test font is written");
+    }
+    vectorcraft_text::set_user_font_dirs(vec![dir.path().to_path_buf()]);
+    let listed = FontDb::global().catalog().listed_families();
+    assert_eq!(listed.iter().filter(|family| family.starts_with("Menu Face ")).count(), 40, "the font scan lists the test fonts");
+    dir
+}
+
 /// The default proof view, held: View › Proof Colors, Overprint Preview and Separations Preview are the whole process's
 /// and the canvas draws through them, so a test that sets them, or that compares the canvas's renders, holds this. It
 /// leaves the default view when it is dropped.
@@ -290,4 +336,74 @@ pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
         d.insert(layer, i + 1, n).unwrap();
     }
     d
+}
+
+/// A 100 × 100 pt document whose one layer has a red fill of its own and holds a sublayer, a template
+/// layer when `template` is true, with a blue square.
+pub(crate) fn filled_layer_with_sublayer(template: bool) -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+        *is_template = template;
+        children.push(Arc::new(square));
+    }
+    let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+    art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    art.children_mut().unwrap().push(Arc::new(notes));
+    d.layers = vec![Arc::new(art)];
+    d
+}
+
+/// [`filled_layer_with_sublayer`] with an artboard of 10 × 10 pt, which the square lies past.
+pub(crate) fn filled_layer_past_the_artboard(template: bool) -> vectorcraft_doc::Document {
+    let mut d = filled_layer_with_sublayer(template);
+    d.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    d
+}
+
+/// A 100 × 100 pt document with a black square on the artboard and squares far below and to the right
+/// of it, one on a sublayer of the same layer and one on a layer above it: template layers when
+/// `template` is true.
+pub(crate) fn art_with_far_layers(template: bool) -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let mut layer = |name: &str, templates: bool, at: f64| {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + 60.0, at + 60.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut layer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+            *template = templates;
+            children.push(Arc::new(square));
+        }
+        layer
+    };
+    let (mut art, notes, sketch) = (layer("Art", false, 20.0), layer("Notes", template, 500.0), layer("Sketch", template, 900.0));
+    art.children_mut().unwrap().push(Arc::new(notes));
+    d.layers = vec![Arc::new(art), Arc::new(sketch)];
+    d
+}
+
+/// The desktop exclusive writer for filesystem-backed export fixtures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_file_writer() -> crate::services::WriteNewFn {
+    std::sync::Arc::new(|path, bytes| {
+        use std::io::Write;
+        match vectorcraft_engine::cmd::fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    })
 }

@@ -30,7 +30,9 @@ fn face_id(db: &FontDb, family: &str) -> u32 {
 #[test]
 fn composite_runs_split_by_class() {
     let db = FontDb::with_font_dirs(vec![]);
-    db.set_composite_font(&mixed("Mixed"));
+    let font = mixed("Mixed");
+    db.set_composite_font(&font);
+    let _lent = db.lend_composite_fonts(std::slice::from_ref(&font));
     let mut t = TextObject::point(Point::ZERO, "Ae\u{301}12\u{304B}\u{3099}国", style("Mixed", 20.0));
     t.runs.insert(0, TextRun::new("x", style("Inter", 12.0)));
     let (split, from) = db.composite_split(&t).expect("split");
@@ -41,6 +43,8 @@ fn composite_runs_split_by_class() {
     );
     assert_eq!(from, [0, 1, 1, 1, 1]);
     assert_eq!(split.plain_text(), t.plain_text());
+    let font = db.composite_font("Mixed").expect("composite font");
+    assert_eq!(db.composite_run_count_for_font(&font, "Ae\u{301}12か"), Some(3), "adjacent graphemes in one class share a composite run");
     let roman = &split.runs[1].style;
     assert_eq!((roman.size, roman.baseline_shift, roman.h_scale, roman.v_scale), (10.0, 2.0, 100.0, 100.0));
     let numerals = &split.runs[2].style;
@@ -179,25 +183,30 @@ fn ruby_over_composite_type_is_set_in_its_own_parts() {
 }
 
 /// Lent composite fonts are available while a guard lends them, in place of a font of the same name
-/// the database holds, which the database keeps. A font named like an installed family is not
-/// lent, and of two fonts of one name the first is.
+/// the database holds, which the database keeps. A font named like an installed family is lent, in
+/// place of the installed one, and of two fonts of one name the first is.
 #[test]
 fn lent_composite_fonts_last_as_long_as_a_guard() {
     let db = FontDb::with_font_dirs(vec![]);
     db.set_composite_font(&mixed("Held"));
     let mut held = mixed("Held");
     held.parts.roman.size = 75.0;
-    let fonts = [mixed("Lent"), held, CompositeFont::new("Inter", "Source Sans 3", "Regular")];
+    db.add_font(crate::test_fonts::named_copy(true, ("CF Installed", "Regular", "1.0", "CFInstalled")).unwrap());
+    assert!(db.has_installed_family("CF Installed"));
+    let (installed, part) = (advance(&db, "CF Installed", 20.0), advance(&db, "JetBrains Mono", 10.0));
+    assert!((installed - part).abs() > 1e-6, "the installed font draws otherwise");
+    let fonts = [mixed("Lent"), held, mixed("CF Installed")];
     let first = db.lend_composite_fonts(&fonts);
     assert!(db.composite_font("lent").is_some());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 75.0);
-    assert!(db.composite_font("Inter").is_none());
+    assert!((advance(&db, "CF Installed", 20.0) - part).abs() < 1e-9, "the lent font, not the installed one");
     assert_eq!(db.composite_font_names(), ["Held"], "the database's own fonts stay");
     let second = db.lend_composite_fonts(&fonts);
     drop(first);
     assert!(db.composite_font("Lent").is_some());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 75.0);
     drop(second);
+    assert!((advance(&db, "CF Installed", 20.0) - installed).abs() < 1e-9);
     assert!(db.composite_font("Lent").is_none());
     assert_eq!(db.composite_font("Held").unwrap().parts.roman.size, 50.0);
     // A font set in the database while one of that name is lent doesn't change the one in use, and
@@ -214,6 +223,50 @@ fn lent_composite_fonts_last_as_long_as_a_guard() {
     let lent = db.lend_composite_fonts(&[mixed("Lent"), other]);
     assert_eq!(db.composite_font("lent").unwrap().parts.roman.size, 50.0);
     drop(lent);
+}
+
+/// Work handed to a thread with a deep stack uses the composite fonts lent where it was handed
+/// over, the latest loan of a database last, and the caller's loans stay as they are.
+#[test]
+fn a_deep_stack_thread_has_the_callers_loans() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("CF Front"));
+    let (outer, mut inner) = (mixed("CF Deep"), mixed("CF Deep"));
+    inner.parts.roman.size = 75.0;
+    let seen = || (db.composite_font("CF Deep").map(|f| f.parts.roman.size), db.composite_font("CF Front").is_some(), db.generation());
+    let unlent = seen();
+    assert_eq!((unlent.0, unlent.1), (None, true));
+    assert_eq!(with_deep_stack(seen), unlent);
+    let first = db.lend_composite_fonts(std::slice::from_ref(&outer));
+    let second = db.lend_composite_fonts(std::slice::from_ref(&inner));
+    let lent = seen();
+    assert_eq!((lent.0, lent.1), (Some(75.0), false));
+    assert_eq!(with_deep_stack(seen), lent);
+    assert_eq!(seen(), lent, "the caller's loans stay");
+    drop(second);
+    assert_eq!(with_deep_stack(|| seen().0), Some(50.0));
+    let none = db.lend_document_composite_fonts(&[]);
+    assert_eq!(with_deep_stack(|| (seen().0, seen().1)), (None, false), "a loan of no fonts too");
+    drop(none);
+    drop(first);
+    assert_eq!(seen(), unlent);
+}
+
+/// A composite font named like the font a part set in a composite font falls back to is looked up
+/// once: a file whose definitions name each other, or themselves, still lays out.
+#[test]
+fn a_composite_font_named_like_the_fallback_font_does_not_lead_back_to_itself() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let plain = db.face(FALLBACK_FAMILY, "Regular").unwrap().id();
+    let own = CompositeFont::new(FALLBACK_FAMILY, FALLBACK_FAMILY, "Regular");
+    let to_it = CompositeFont::new("CF To Fallback", FALLBACK_FAMILY, "Regular");
+    let _lent = db.lend_composite_fonts(&[own, to_it]);
+    for family in [FALLBACK_FAMILY, "CF To Fallback"] {
+        assert_eq!(db.face(family, "Regular").map(|f| f.id()), Some(plain), "{family}");
+        assert_eq!(db.resolve(family, "Regular").map(|(f, _)| f.id()), Some(plain), "{family}");
+        assert_eq!(db.similar_families(family, &[family.to_string()]), [family], "{family}");
+        assert!(advance(&db, family, 20.0) > 0.0, "{family}");
+    }
 }
 
 /// A composite font `name` whose Roman part is set at `size` percent.
@@ -238,7 +291,7 @@ fn nested_loans_of_one_name_use_each_documents_definition() {
     let (a, b) = (roman_at("CF Shared", 50.0), roman_at("CF Shared", 75.0));
     db.set_composite_font(&a);
     let (half, three_quarters) = (advance(&db, "JetBrains Mono", 10.0), advance(&db, "JetBrains Mono", 15.0));
-    // Lending looks the name up among the installed families, which catalogs them the first time.
+    // Looking a name up among the installed families catalogs them the first time.
     assert!(!db.has_installed_family("CF Shared"));
     let plain = db.generation();
     let outer = db.lend_composite_fonts(std::slice::from_ref(&a));
@@ -283,7 +336,7 @@ fn a_lent_document_does_not_use_another_documents_composite_font() {
     assert!((advance(&db, "CF Only B", 20.0) - half).abs() < 1e-9);
     let missing = advance(&db, "CF Nowhere", 20.0);
     assert!((missing - half).abs() > 1e-6, "the missing font draws otherwise");
-    // Lending looks the name up among the installed families, which catalogs them the first time.
+    // Looking a name up among the installed families catalogs them the first time.
     assert!(!db.has_installed_family("CF Only A"));
     let plain = db.generation();
     {
@@ -387,6 +440,25 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     assert_eq!(db.stored_family("No Such Kana Font", "Regular"), None);
 }
 
+/// Coverage in a case setting is checked on the characters drawn: the capitals in All Caps, and in
+/// place of the lowercase letters in Small Caps.
+#[test]
+fn composite_cased_coverage_checks_the_characters_drawn() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'a'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Cased Roman Test".into(), style: "Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let mut f = mixed("Cased");
+    f.parts.roman.font = "Cased Roman Test".into();
+    db.set_composite_font(&f);
+    let lacking = |st: &CharStyle| db.composite_cased_coverage("Cased", &["hHa"], st).unwrap().lacking;
+    let plain = CharStyle::default();
+    assert_eq!(lacking(&plain), ['h']);
+    assert_eq!(lacking(&CharStyle { all_caps: true, ..plain.clone() }), ['A']);
+    assert_eq!(lacking(&CharStyle { small_caps: Some(70.0), ..plain }), ['A']);
+}
+
 /// A composite font resolves to its base font as an exact match, lists first in the font menus,
 /// and is gone from them once removed.
 #[test]
@@ -399,6 +471,19 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
     assert_eq!((face.family.as_str(), how), ("Source Sans 3", FontMatch::Exact));
     assert!(db.has_family("Zeta Mixed"));
     assert_eq!(db.menu_family_list().first().map(String::as_str), Some("Zeta Mixed"));
+    // While a guard lends other fonts, the menus list those instead, and an empty loan lists none.
+    let starts = |names: &[&str]| {
+        let menu = db.menu_family_list();
+        assert_eq!(menu[..names.len()], *names);
+        assert!(!menu[names.len()..].iter().any(|f| f.ends_with(" Mixed")), "{menu:?}");
+    };
+    {
+        let _lent = db.lend_document_composite_fonts(&[mixed("Omega Mixed"), mixed("Alpha Mixed")]);
+        starts(&["Alpha Mixed", "Omega Mixed"]);
+        let _none = db.lend_document_composite_fonts(&[]);
+        starts(&[]);
+    }
+    starts(&["Zeta Mixed"]);
     // Registering the same definition again changes nothing.
     let generation = db.generation();
     db.set_composite_font(&mixed("Zeta Mixed"));

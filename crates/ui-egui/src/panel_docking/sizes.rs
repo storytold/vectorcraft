@@ -67,6 +67,11 @@ fn sizes_of(panel: &str) -> Option<&'static Sizes> {
     PANELS.iter().find(|s| s.panel == panel)
 }
 
+/// Whether `panel` has display sizes, whether or not it can change size in the current context.
+pub(crate) fn has_sizes(panel: &str) -> bool {
+    sizes_of(panel).is_some()
+}
+
 /// Why the panel cannot change display size in the current context.
 fn unavailable(app: &VectorcraftApp, panel: &str) -> Option<&'static str> {
     use crate::panels::{character, flattener_preview, paragraph, transform};
@@ -120,16 +125,24 @@ fn next_size(app: &VectorcraftApp, sizes: &Sizes) -> usize {
 
 /// The button's availability and the action its tooltip previews.
 pub(crate) fn button(app: &VectorcraftApp, panel: &str) -> Option<(bool, TooltipSpec)> {
+    let (enabled, text) = button_state(app, panel)?;
+    let tooltip = TooltipSpec::new(text);
+    Some((enabled, if enabled { tooltip } else { tooltip.disabled_text(text) }))
+}
+
+/// What [`button`] shows: whether it is enabled, and its tooltip's text (the reason it is not, or the action it
+/// previews).
+pub(crate) fn button_state(app: &VectorcraftApp, panel: &str) -> Option<(bool, &'static str)> {
     let sizes = sizes_of(panel)?;
     if let Some(reason) = unavailable(app, panel) {
-        return Some((false, TooltipSpec::new(reason).disabled_text(reason)));
+        return Some((false, reason));
     }
     let action = match (panel, next_size(app, sizes)) {
         (_, 0) => tl!("Show all options"),
         ("transparency", 2) => tl!("Hide thumbnails"),
         (_, _) => tl!("Show fewer options"),
     };
-    Some((true, TooltipSpec::new(action)))
+    Some((true, action))
 }
 
 /// `window.panel.cycleOptions {panel}`: show `panel` at its next display size, as the double

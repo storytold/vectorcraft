@@ -35,7 +35,7 @@ fn arc(r: f64) -> BezPath {
 
 /// What the writers fill for `st` along `path`, or `None` for a plain stroke.
 fn written(path: &BezPath, st: &StrokeLayer) -> Option<BezPath> {
-    match for_writer(path, st).shape {
+    match for_writer(path, FillRule::NonZero, st).shape {
         WrittenShape::Stroke { .. } => None,
         WrittenShape::Fill(fills) => Some(fills.into_iter().fold(BezPath::new(), |mut all, f| {
             all.extend(f.iter());

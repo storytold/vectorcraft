@@ -9,7 +9,7 @@ description = "VectorCraft engine: sessions, history, selection, the command reg
 workspace = true
 
 [features]
-default = ["bundled-fonts", "heif"]
+default = ["bundled-fonts", "heif", "avif", "craft-objects", "material-archives"]
 # The fonts vectorcraft-text bundles (see its `bundled-fonts`). Embedders that supply every font at
 # run time (`vectorcraft_text::FontDb::add_font`) build with `default-features = false`.
 bundled-fonts = ["vectorcraft-text/bundled-fonts"]
@@ -17,14 +17,38 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
 heif = ["dep:heic-rs", "dep:rayon"]
+# AVIF images open and place, decoded by craft-image-codecs's `avif-decode` (craft-video's pure-Rust
+# AV1 decoder). The decoder is built for native targets only, so the web build refuses AVIF files as
+# a build without this feature does, with a message. The apps list it beside `heif`.
+avif = ["craft-image-codecs/avif-decode"]
+# Copy and paste with the other Craft apps through the craft-objects clipboard format
+# (`cmd::clipboard::objects`). Its bundles are zip files, and zip picks getrandom's wasm source, so
+# the feature belongs to the apps, not to a library build of the engine. vectorcraft-ui-egui turns it
+# on for the apps that use its clipboard.
+craft-objects = ["dep:craft-objects", "dep:md-5"]
+# The upstream ZIP writer selects the browser random source on wasm32. Native archives remain
+# available in all engine builds; the browser-facing apps opt in on wasm, while an engine-only
+# embedder can supply its own randomness backend and use non-archive material formats.
+material-archives = ["dep:craft-zip"]
 
 [dependencies]
 craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
+craft-font-features = { workspace = true }
+craft-font-cff2 = { workspace = true }
+craft-font-cmap = { workspace = true }
+craft-font-color = { workspace = true }
+craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+craft-texture = { workspace = true }
+craft-materialx = { workspace = true }
+craft-mesh = { workspace = true }
+craft-mesh-ops = { workspace = true }
+craft-pbr = { workspace = true, features = ["mesh", "materialx"] }
+craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
@@ -54,6 +78,7 @@ vectorcraft-eps = { workspace = true }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-plugins = { workspace = true }
 vectorcraft-affinity = { workspace = true }
+vectorcraft-freehand = { workspace = true }
 craft-cdr = { workspace = true }
 # `.pcraft` documents opened and placed as images (cmd/fileio/pcraftread.rs).
 craft-doc = { workspace = true }
@@ -75,11 +100,14 @@ chrono = { workspace = true }
 # The XML parts of Word documents placed as type (place/docx.rs).
 craft-xml = { workspace = true }
 # The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
-cfb = "0.15"
+craft-cfb = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
 # Cargo.lock (vectorcraft-eps), so this adds no new crate.
 encoding_rs = { workspace = true }
 kurbo = { workspace = true }
+# The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
+# (vectorcraft-pdf).
+md-5 = { version = "0.10", default-features = false, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -101,14 +129,24 @@ rustix = { workspace = true, features = ["std", "process", "fs"] }
 # (walkdir), so this adds no new crate.
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
+# The volume and index of a file, to tell two names of one file (`fileio::same_file`) and to
+# recognize a file that a batch wrote (`file_access`), and how many names a file has
+# (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds no new crate.
+winapi-util = "0.1.11"
 # Credential Manager, the system key store of grant_keys.rs on Windows (see keyring-core below).
 windows-native-keyring-store = "1.1"
 
-# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+craft-zip = { workspace = true, optional = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
+craft-zip = { workspace = true, features = ["lenient"] }
+# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
 craft-font-catalog = { workspace = true }
+craft-material-source = { workspace = true, features = ["net"] }
 # The MAC that `grants.json` carries (grant_keys.rs) and the random key it is made with, which the
 # user's key store keeps: Keychain on macOS, Credential Manager on Windows, the Secret Service on
 # Linux. All MIT OR Apache-2.0.
@@ -125,6 +163,8 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# Generate independent Word fixtures and damaged compound files for the reader tests.
+cfb = "0.15"
 # DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.
@@ -137,6 +177,7 @@ craft-jxl = { workspace = true }
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
 # The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
 vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }

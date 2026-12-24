@@ -1,13 +1,15 @@
 //! An in-process engine session that answers the control-channel methods itself.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use craft::platform::open::same_file;
 use craft_geom::Point;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
@@ -36,7 +38,11 @@ const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser"
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
 const HOST_COMMANDS: &[(&str, &str, &str)] = &[
-    ("file.open", "Open…", "{path} open any readable file (see document.formats) as a new document; templates open untitled"),
+    (
+        "file.open",
+        "Open…",
+        "{path} open any readable file (see document.formats) as a new document; when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again (document.open reads it again); a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) always opens as a new document; templates open untitled",
+    ),
     (
         "file.save",
         "Save",
@@ -48,7 +54,11 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
         "Export for Screens…",
         "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
-    ("tool.select", "Select Tool", "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment"),
+    (
+        "tool.select",
+        "Select Tool",
+        "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -167,6 +177,9 @@ impl Headless {
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
+                if id == "type.addSessionFonts" {
+                    return Err("`type.addSessionFonts` is available only in the VectorCraft web app".into());
+                }
                 return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
             None => self.session.check_params(id, params).map_err(|e| e.to_string())?,
@@ -315,6 +328,29 @@ impl Headless {
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app, and Select All,
+        // Copy and Cut keys act on the value it shows. Automation without the app has no system clipboard, so a paste
+        // key fails instead of pasting objects, and while the box shows a value a Copy or Cut key fails instead of
+        // acting on objects and Select All selects the typed value. With no value shown they act on the document.
+        if self.session.tool_value_box_open()
+            && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
+        {
+            let shows = self.session.overlays(self.view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::ValueBox { .. }));
+            match c.id {
+                "edit.paste" | "edit.pasteWithoutFormatting" => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+                }
+                "edit.copy" | "edit.cut" if shows => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box", c.id));
+                }
+                "select.all" if shows => {
+                    let edit = vectorcraft_tools::value_box::ValueEdit::SelectAll;
+                    self.session.tool_value_box_edit(edit, self.view).map_err(|e| e.to_string())?;
+                    return Ok(json!({"handledBy": "tool", "requests": []}));
+                }
+                _ => {}
+            }
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
         let mut tk = tool_key(key);
@@ -368,13 +404,20 @@ impl Headless {
         vectorcraft_render::raster_size(r, scale)?;
         // Rendered with the options of a PNG export on white, so its pixels are the exported file's.
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
-        let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
+        let mut opts = png_export_render_options(&self.session, [255; 3]);
         opts.trace_views = trace_views;
-        let img = self.renderer.render_region_with(&doc, r, scale, &opts);
+        // Linked images and placed documents are drawn from their files, the artboard's background
+        // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+        let renderer = &mut self.renderer;
+        let (img, warnings) = with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
         let mut out = json!({"width": img.width, "height": img.height});
+        // The notes a PNG export of the artboard gives, in its order.
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
         match s(p, "path") {
             Some(path) => {
                 file_access::check_write(path)?;
@@ -392,16 +435,40 @@ impl Headless {
 
     /// `app.open {path, importer?, params?}`: any readable file as a new active document
     /// (`document.open`, with the importer plug-in `importer` names and its parameters `params`).
+    /// An open document whose own file this is comes to the front with its unsaved edits instead,
+    /// as in the app; `importer` (File › Open With) always reads the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
         let path = s(p, "path").ok_or("missing `path`")?;
+        let roots = self.roots.clone();
+        if p.get("importer").is_none_or(Value::is_null)
+            && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path))?
+        {
+            return Ok(r);
+        }
         let mut params = json!({"path": path});
         for k in ["importer", "params"] {
             if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                 params[k] = v.clone();
             }
         }
-        let roots = self.roots.clone();
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
+    }
+
+    /// The open document whose own file is `path`, made active →
+    /// [`Session::activated_reply`], or `None` when there is none. A document that Save does not write
+    /// back to the file it was read from has no file of its own.
+    fn activate_open(&mut self, path: &str) -> Result<Option<Value>, String> {
+        // A folder the agent may not read stays out of reach, open or not.
+        file_access::check_read(path)?;
+        let canonical = std::fs::canonicalize(path).ok();
+        let Some(index) = self.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical.as_deref())) else {
+            return Ok(None);
+        };
+        let Some(r) = self.session.activated_reply(index) else {
+            return Ok(None);
+        };
+        self.session.execute("document.activate", &json!({"index": index})).map_err(|e| e.to_string())?;
+        Ok(Some(r))
     }
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
@@ -456,10 +523,7 @@ impl Headless {
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
             "ui.tool.select" => self.select_tool(p),
-            "ui.tool.list" => {
-                let groups: Vec<_> = TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-                Ok(serde_json::to_value(groups).unwrap_or_default())
-            }
+            "ui.tool.list" => Ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
             "ui.pointer" => self.pointer(p),
             "ui.key" => self.key(p),
             "ui.render" | "ui.screenshot" => self.render(p),

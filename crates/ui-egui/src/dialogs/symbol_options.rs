@@ -140,7 +140,7 @@ fn open_dialog(app: &mut VectorcraftApp, fields: DialogFields, edit: Option<Stri
             if from != name {
                 params["newName"] = json!(name);
             }
-            app.run("symbol.options", params)
+            app.run("symbol.options", params).inspect(|_| crate::panels::symbols::renamed(app, from, &name))
         } else {
             if keep_art {
                 params["keepArt"] = json!(true);

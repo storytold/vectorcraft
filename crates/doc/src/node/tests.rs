@@ -12,6 +12,7 @@ fn extras_are_written_flat_in_order() {
         let mut e = n.extras_mut();
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
+        e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
         e.type_outlines = true;
@@ -21,6 +22,7 @@ fn extras_are_written_flat_in_order() {
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
         e.colorize_opaque = true;
+        e.colorize_clear_on_screen = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -60,6 +62,7 @@ fn extras_are_written_flat_in_order() {
         "appearance",
         "mask",
         "trace",
+        "auto_layer_name",
         "series_index",
         "graph_design_art",
         "type_outlines",
@@ -71,6 +74,7 @@ fn extras_are_written_flat_in_order() {
         "perspective",
         "live_paint_gaps",
         "colorize_opaque",
+        "colorize_clear_on_screen",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -81,6 +85,7 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
+    assert_eq!(v["colorize_clear_on_screen"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);
@@ -283,8 +288,124 @@ fn a_polygon_reports_and_takes_its_radius_angle_and_equal_sides() {
     let LiveShape::Polygon { xf, .. } = &p else { panic!("polygon") };
     assert_eq!(*xf * Point::ZERO, Point::new(100.0, 50.0));
     // Other shapes have none of it.
-    let e = LiveShape::Ellipse { w: 1.0, h: 1.0, pie: (0.0, 360.0), xf: Affine::IDENTITY };
+    let e = LiveShape::Ellipse { w: 1.0, h: 1.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 };
     assert_eq!((e.polygon_radius(), e.polygon_angle()), (None, None));
+}
+
+/// An ellipse's arc anchors: those of `pie` on a 200 × 100 ellipse with `anchors` anchors, without
+/// the slice's center, each with its angle in degrees counterclockwise from the right.
+fn arc_anchor_angles(pie: (f64, f64), anchors: u32) -> Vec<f64> {
+    let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie, xf: Affine::translate((-100.0, -50.0)), anchors }.to_path();
+    let sp = &path.subpaths[0];
+    assert!(sp.closed && path.subpaths.len() == 1);
+    assert_eq!(sp.anchors[0].p, Point::ZERO, "a slice starts at the center");
+    sp.anchors
+        .iter()
+        .skip(1)
+        .map(|a| {
+            let (x, y) = (a.p.x / 100.0, -a.p.y / 50.0);
+            assert!((x.hypot(y) - 1.0).abs() < 1e-9, "{:?} is off the ellipse", a.p);
+            y.atan2(x).to_degrees().rem_euclid(360.0)
+        })
+        .collect()
+}
+
+/// A pie of a live ellipse with another count than 4 has that many anchors on its arc, evenly
+/// spaced from its start angle to its end, the ones between smooth. 4 keeps an anchor at each end
+/// and one more per quarter turn passed.
+#[test]
+fn a_pie_spreads_an_ellipses_anchors_along_its_arc() {
+    let apart = |a: f64, b: f64| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs();
+    let close = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| apart(*a, *b) < 1e-9);
+    for (pie, anchors, want) in [
+        ((0.0, 90.0), 6, vec![0.0, 18.0, 36.0, 54.0, 72.0, 90.0]),
+        ((300.0, 60.0), 5, vec![300.0, 330.0, 0.0, 30.0, 60.0]),
+        ((0.0, 90.0), 2, vec![0.0, 90.0]),
+        ((0.0, 90.0), 4, vec![0.0, 90.0]),
+        ((10.0, 190.0), 4, vec![10.0, 100.0, 190.0]),
+        // Too wide for the curves of 2 or 3 anchors: one more.
+        ((0.0, 270.0), 2, vec![0.0, 135.0, 270.0]),
+        ((0.0, 300.0), 3, vec![0.0, 100.0, 200.0, 300.0]),
+    ] {
+        let got = arc_anchor_angles(pie, anchors);
+        assert!(close(&got, &want), "{pie:?} with {anchors}: {got:?}");
+    }
+    let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 90.0), xf: Affine::IDENTITY, anchors: 6 }.to_path();
+    let kinds: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.kind).collect();
+    use craft_geom::AnchorKind::{Corner, Smooth};
+    assert_eq!(kinds, [Corner, Corner, Smooth, Smooth, Smooth, Smooth, Corner]);
+    // The curves between the anchors stay on the ellipse.
+    for seg in path.to_bezpath().segments().skip(1).take(5) {
+        let p = craft_geom::kurbo::ParamCurve::eval(&seg, 0.5);
+        let on = ((p.x - 100.0) / 100.0).hypot((p.y - 50.0) / 50.0);
+        assert!((on - 1.0).abs() < 1e-5, "{p:?}: {on}");
+    }
+}
+
+#[test]
+fn a_pie_with_two_anchors_stays_within_the_ellipse_bounds() {
+    use craft_geom::Shape as _;
+
+    for (height, angles) in [(100.0, (45.0, 404.0)), (1e-10, (0.0, 120.0))] {
+        let ellipse = Rect::new(0.0, 0.0, 200.0, height);
+        let pie = LiveShape::Ellipse { w: 200.0, h: height, pie: angles, xf: Affine::IDENTITY, anchors: 2 }.to_path();
+        let bounds = pie.to_bezpath().bounding_box();
+        assert!(ellipse.inflate(1e-9, height * 1e-10).contains_rect(bounds), "{bounds:?} protrudes past {ellipse:?}");
+    }
+}
+
+/// A whole ellipse, whether its angles run all the way around, meet or aren't finite, has its full
+/// count of smooth anchors and no center; as an open arc it closes on itself with both ends.
+#[test]
+fn a_whole_ellipse_keeps_its_anchor_count() {
+    use craft_geom::shapes::EllipseMode;
+    let r = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let whole = shapes::ellipse_with_anchors(r, 7);
+    for pie in [(0.0, 360.0), (45.0, 45.0), (f64::NAN, 90.0)] {
+        let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie, xf: Affine::IDENTITY, anchors: 7 }.to_path();
+        assert_eq!(path, whole, "{pie:?}");
+    }
+    assert_eq!(ellipse_arc_with_anchors(r, 0.0, 90.0, EllipseMode::Whole, 7), whole);
+    let open = ellipse_arc_with_anchors(r, 0.0, 360.0, EllipseMode::Arc, 7);
+    let sp = &open.subpaths[0];
+    assert!(!sp.closed && sp.anchors.len() == 8, "{sp:?}");
+    assert!(sp.anchors[0].p.distance(sp.anchors[7].p) < 1e-9, "{sp:?}");
+    // A chord is closed and has no center anchor.
+    let chord = ellipse_arc_with_anchors(r, 0.0, 90.0, EllipseMode::Chord, 7);
+    assert!(chord.subpaths[0].closed && chord.subpaths[0].anchors.len() == 7);
+}
+
+/// An arc uses the angles within one turn, even when their difference would overflow.
+#[test]
+fn an_ellipse_arc_wraps_large_angles() {
+    use craft_geom::shapes::EllipseMode;
+    let r = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let arc = |start, end| ellipse_arc_with_anchors(r, start, end, EllipseMode::Arc, 6);
+    let extreme = arc(-1e308, 1e308);
+    assert_eq!(extreme.anchor_count(), 6);
+    for a in &extreme.subpaths[0].anchors {
+        for p in [a.p, a.h_in, a.h_out] {
+            assert!(p.x.is_finite() && p.y.is_finite(), "{p:?}");
+        }
+    }
+    assert_eq!(arc(3_600_090.0, 3_600_180.0), arc(90.0, 180.0));
+}
+
+/// An ellipse's anchor count is saved unless it is 4, so a file with 4 is what it was before the
+/// count was kept. A file without one reads as 4, and one out of range is brought into 2 to 1000.
+#[test]
+fn an_ellipses_anchor_count_is_saved_and_read() {
+    let ellipse = |anchors| LiveShape::Ellipse { w: 20.0, h: 10.0, pie: (0.0, 90.0), xf: Affine::IDENTITY, anchors };
+    let six = serde_json::to_value(ellipse(6)).unwrap();
+    assert_eq!(serde_json::from_value::<LiveShape>(six.clone()).unwrap(), ellipse(6));
+    let four = serde_json::to_value(ellipse(4)).unwrap();
+    assert!(four.get("anchors").is_none(), "{four}");
+    assert_eq!(serde_json::from_value::<LiveShape>(four).unwrap(), ellipse(4));
+    for (count, want) in [(0u32, 2), (1, 2), (1001, 1000), (u32::MAX, 1000)] {
+        let mut v = six.clone();
+        v["anchors"] = serde_json::json!(count);
+        assert_eq!(serde_json::from_value::<LiveShape>(v).unwrap(), ellipse(want), "{count}");
+    }
 }
 
 /// A very large angle turns a rectangle to that angle modulo 360, whatever angle it had before.
@@ -344,8 +465,44 @@ fn assert_round_corners(n: &Node, back: Affine, r: f64) {
     }
 }
 
-const KEEP_CORNERS: Scaling =
-    Scaling { strokes: false, effects: None, keep_type_strokes: false, keep_corners: true, patterns: false, keep_fit_when_flat: false };
+const KEEP_CORNERS: Scaling = Scaling {
+    strokes: false,
+    effects: None,
+    keep_type_strokes: false,
+    symbol_art_strokes: false,
+    keep_corners: true,
+    patterns: false,
+    pattern_frame: None,
+    keep_fit_when_flat: false,
+    repeater_extent: false,
+    stroke_scale: None,
+    keep_box_angle: false,
+};
+
+#[test]
+fn a_stroke_scale_replaces_the_mean_scale_for_weights_and_dashes() {
+    let scaling = |strokes, stroke_scale| Scaling { strokes, stroke_scale, ..Scaling::default() };
+    let a = Affine::scale_non_uniform(2.0, 8.0);
+    assert_eq!(scaling(true, None).stroke_factor(a), Some(4.0));
+    assert_eq!(scaling(true, Some(3.0)).stroke_factor(a), Some(3.0));
+    assert_eq!(scaling(true, Some(1.0)).stroke_factor(a), None);
+    assert_eq!(scaling(false, Some(3.0)).stroke_factor(a), None);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut n = Node::path(NodeId(1), square, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    for item in &mut n.appearance.items {
+        if let crate::AppearanceItem::Stroke(s) = item {
+            s.dash = Some(crate::Dash { pattern: vec![4.0, 1.0], offset: 1.0, align_corners: false });
+        }
+    }
+    n.transform(a, scaling(true, Some(3.0)));
+    assert_eq!(n.geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 80.0)));
+    let dash = n.appearance.items.iter().find_map(|i| match i {
+        crate::AppearanceItem::Stroke(s) => s.dash.clone(),
+        crate::AppearanceItem::Fill(_) => None,
+    });
+    assert_eq!(n.appearance.stroke_width(), 6.0);
+    assert_eq!(dash, Some(crate::Dash { pattern: vec![12.0, 3.0], offset: 3.0, align_corners: false }));
+}
 
 #[test]
 fn uneven_scales_keep_live_corners_circular() {
@@ -416,16 +573,24 @@ fn rotated_and_reflected_live_rectangles_scale_along_their_own_sides() {
 }
 
 #[test]
-fn shears_and_moves_keep_the_old_transform() {
-    // Scaling a rotated rectangle along the page axes shears it: `xf` takes it all, as before.
+fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
+    // Scaling a rotated rectangle along the page axes shears it: its corners are cut on its
+    // outline in the document, with its radii scaled by the mean scale (#12608).
     let rot = Affine::rotate(30f64.to_radians());
     let mut n = live_rect(100.0, 50.0, 10.0, rot);
-    let before = n.clone();
     let a = Affine::scale_non_uniform(2.0, 1.0);
     n.transform(a, Scaling::default());
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("not live") };
     assert_eq!(live_of(&n), (100.0, 50.0, [10.0; 4], a * rot));
-    let (NodeKind::Path { path, .. }, NodeKind::Path { path: old, .. }) = (&n.kind, &before.kind) else { panic!() };
-    assert_eq!(*path, old.transformed(a));
+    assert_eq!(*path, live.to_path());
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0 * 2f64.sqrt()), 4);
+    let mut kept = live_rect(100.0, 50.0, 10.0, rot);
+    kept.transform(a, KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
+    kept.transform(Affine::scale_non_uniform(1.5, 1.0), KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
     // A file saved with an uneven scale in `xf` keeps its exact geometry when moved...
     let legacy = Affine::translate((5.0, 5.0)) * Affine::scale_non_uniform(2.0, 1.0);
     let mut n = live_rect(100.0, 100.0, 20.0, legacy);
@@ -601,6 +766,59 @@ fn type_path_gradients_follow_rotation() {
                 assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed}: {moved:?}");
             }
             assert_eq!(after.appearance.gradients().count(), geoms.len());
+        }
+    }
+}
+
+/// Gradients kept for a print plate follow a rotation and a move when the fills and strokes
+/// themselves have no gradient, on an object and on a type path, placed or fitted to the bounds.
+#[test]
+fn plate_source_gradients_alone_follow_transforms() {
+    use crate::appearance::AppearanceItem;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let keep_sources = |ap: &mut Appearance| {
+        for item in &mut ap.items {
+            match item {
+                AppearanceItem::Fill(f) => f.plate_source = Some(Box::new(std::mem::replace(&mut f.paint, Paint::None))),
+                AppearanceItem::Stroke(s) => s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::solid(Color::BLACK)))),
+            }
+        }
+    };
+    for a in [Affine::rotate(std::f64::consts::FRAC_PI_2), Affine::translate((40.0, 30.0))] {
+        for placed in [false, true] {
+            for type_path in [false, true] {
+                let mut n = if type_path {
+                    gradient_type_path_node(false, placed)
+                } else {
+                    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+                    if placed {
+                        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+                    }
+                    Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), ap)
+                };
+                // The object its fills and strokes paint: the type path, or the path itself.
+                let painted = |n: &Node| if type_path { n.type_path_shape().unwrap() } else { n.clone() };
+                match &mut n.kind {
+                    NodeKind::Text(t) => keep_sources(t.type_path_paint.as_deref_mut().unwrap()),
+                    _ => keep_sources(&mut n.appearance),
+                }
+                let drawn = |n: &Node| {
+                    let shape = painted(n);
+                    let bounds = shape.geometric_bounds().unwrap();
+                    let stroke_bounds = shape.appearance.stroke().unwrap().paint_bounds(bounds);
+                    assert_eq!(shape.appearance.gradients().count(), 0, "only the plate sources are gradients");
+                    shape.appearance.drawing_gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect::<Vec<_>>()
+                };
+                let before = drawn(&n);
+                n.transform(a, false);
+                let after = drawn(&n);
+                assert_eq!((before.len(), after.len()), (2, 2));
+                for (old, new) in before.iter().zip(&after) {
+                    assert!(new.start.distance(a * old.start) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                    assert!(new.end.distance(a * old.end) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                }
+            }
         }
     }
 }
@@ -978,6 +1196,39 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
     assert!(read(reordered).is_ok(), "no budget outside a read");
 }
 
+#[test]
+fn repeat_kind_rejects_duplicate_type_tags() {
+    let read = serde_json::from_str::<crate::RepeatKind>;
+    assert!(matches!(read(r#"{"hSpacing":1,"vSpacing":2,"type":"grid","futureField":true}"#).unwrap(), crate::RepeatKind::Grid { .. }));
+    for json in [
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"type":"mirror"}"#,
+        r#"{"hSpacing":1,"type":"grid","type":"grid","vSpacing":2}"#,
+        r#"{"type":"repeater","type":"grid"}"#,
+        r#"{"type":"grid","hSpacing":1,"vSpacing":2,"typ\u0065":"mirror"}"#,
+    ] {
+        let why = read(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
+#[test]
+fn node_kind_rejects_duplicate_type_tags() {
+    let json = r#"{"id":1,"kind":{"type":"group","children":[],"type":"compound"}}"#;
+    let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+    assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+}
+
+#[test]
+fn reordered_node_rejects_duplicate_type_tags_in_buffered_maps() {
+    for json in [
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"group","children":[],"type":"compound"}}],"type":"group"}}"#,
+        r#"{"id":1,"kind":{"children":[{"id":2,"kind":{"type":"repeat","kind":{"type":"mirror","hSpacing":1,"vSpacing":2,"type":"grid"},"source":[]}}],"type":"group"}}"#,
+    ] {
+        let why = serde_json::from_str::<Node>(json).unwrap_err().to_string();
+        assert!(why.contains("duplicate field `type`"), "{json}: {why}");
+    }
+}
+
 /// A compound path's path is its members' paths one after another, open and closed, empty
 /// members and single anchors included.
 #[test]
@@ -1297,16 +1548,32 @@ fn clipping_marks_read_only_for_their_container_kind() {
     let plain = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
     let mut clip = plain.clone();
     clip.set_clips(true);
-    for (node, overlap, wrapper) in [(path, false, false), (plain, true, false), (clip, false, true)] {
+    let frame = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let paint = Node::group(NodeId(3), vec![Arc::new(clip.clone()), Arc::new(frame)]);
+    for (node, overlap, wrapper, paint_bounds) in
+        [(path, false, false, false), (plain, true, false, false), (clip, false, true, false), (paint, true, false, true)]
+    {
         let mut value = serde_json::to_value(&node).unwrap();
         let old: Node = serde_json::from_value(value.clone()).unwrap();
-        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper, "old files have no marks");
+        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper && old.extras().clip_paint_bounds.is_none(), "old files have no marks");
         value["clip_intersect"] = true.into();
         value["clip_wrapper"] = true.into();
+        value["clip_paint_bounds"] = serde_json::json!({"clip": NodeId(2), "paint": [NodeId(4)]});
         let back: Node = serde_json::from_value(value.clone()).unwrap();
         assert_eq!((back.extras().clip_intersect, back.extras().clip_wrapper), (overlap, wrapper));
+        assert_eq!(back.clip_paint_bounds().is_some(), paint_bounds);
         let roundtrip: Node = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
         assert_eq!(roundtrip, back);
+        if paint_bounds {
+            let copy = crate::Document::new(10.0, 10.0).reid(&back);
+            let bounds = copy.clip_paint_bounds().unwrap();
+            let children = copy.children().unwrap();
+            assert_eq!(bounds.clip, children[0].id);
+            assert_eq!(bounds.paint, vec![children[1].id]);
+            let read = || serde_json::from_value::<Node>(value.clone());
+            assert!(with_node_budget(5, read).is_ok(), "four objects and one paint reference");
+            assert!(with_node_budget(4, read).is_err(), "the paint reference counts against the budget");
+        }
         value["clip_intersect"] = "invalid".into();
         assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
     }
@@ -1360,6 +1627,45 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
     let mut plain = path.clone();
     plain.drop_marks_of_other_kinds();
     assert_eq!(plain, path);
+}
+
+/// The parts a clipping path paints share its mask, and pieces of its fills and strokes share
+/// those of their group. A mask with other options, a disabled one, one that a single object uses
+/// and those in the art of another mask are not shared.
+#[test]
+fn the_parts_of_a_clipping_path_share_its_masks() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mask = OpacityMask::new(square(1), true);
+    let mut path = square(2);
+    path.extras_mut().mask = Some(Box::new(mask.clone()));
+    let paint = path.clip_paint();
+    let (fill, stroke) = (Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap()));
+    let shared = OpacityMask::shared_by([&fill, &stroke]);
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[&mask.id()].len(), 2);
+    assert!(OpacityMask::shared_by([&fill]).is_empty(), "one part draws its mask once");
+
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(Node::group(NodeId(4), vec![Arc::new(path.clone())]))]);
+    pieces.extras_mut().clip_pieces = true;
+    let paint = pieces.clip_paint();
+    let parts = [Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap())];
+    assert_eq!(OpacityMask::shared_by(&parts)[&mask.id()].len(), 2, "the piece in each part");
+
+    let changed = [
+        ("clip", OpacityMask { clip: false, ..mask.clone() }),
+        ("invert", OpacityMask { invert: true, ..mask.clone() }),
+        ("disabled", OpacityMask { disabled: true, ..mask.clone() }),
+    ];
+    for (what, m) in changed {
+        let other = (*stroke).clone().with_mask(Some(Box::new(m)));
+        assert!(OpacityMask::shared_by([&fill, &Arc::new(other)]).is_empty(), "{what}");
+    }
+
+    let mut outer = [square(5), square(6)];
+    for n in &mut outer {
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(path.clone(), true)));
+    }
+    assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
 /// Changing clipping kind normalizes marks just as saving and reopening would.
@@ -1486,4 +1792,319 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+/// A 4 pt square at `x`.
+fn clip_square(id: u64, x: f64) -> Arc<Node> {
+    Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), Appearance::default_art()))
+}
+
+/// A blend of two squares with two steps.
+fn clip_blend(id: u64, x: f64) -> Arc<Node> {
+    let spec = BlendSpec { spacing: crate::BlendSpacing::Steps(2), ..Default::default() };
+    Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![clip_square(id + 1, x), clip_square(id + 2, x + 20.0)], spec: Box::new(spec) }))
+}
+
+fn clip_group(id: u64, children: Vec<Arc<Node>>) -> Arc<Node> {
+    Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: true }))
+}
+
+fn hidden_copy(n: &Node) -> Arc<Node> {
+    Arc::new(Node { visible: false, ..n.clone() })
+}
+
+/// The live art in a blend or repeat that clips takes from the object limit only where it adds to
+/// the region.
+#[test]
+fn a_live_clipping_path_evaluates_only_the_live_art_it_clips_by() {
+    use crate::live::{expand_deep, expanded_group, generation_refusals, with_generation_budget};
+
+    let skipped = [
+        ("a hidden member", hidden_copy(&clip_blend(10, 0.0))),
+        ("a member of a hidden group", hidden_copy(&Node::group(NodeId(13), vec![clip_blend(10, 0.0)]))),
+        ("art that a nested clip group clips", clip_group(13, vec![clip_square(14, 60.0), clip_blend(10, 0.0)])),
+    ];
+    let shown = clip_blend(20, 100.0);
+    let needed = expanded_group(&shown, None).count();
+    for (what, skipped) in skipped {
+        let source = Arc::new(Node::group(NodeId(2), vec![skipped, shown.clone()]));
+        let blend = NodeKind::Blend { children: vec![source.clone()], spec: Default::default() };
+        let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0));
+        for (kind, copies) in [(blend, 1), (repeat, 9)] {
+            let clip = Node::new(NodeId(1), kind);
+            let region = clip.clip_shapes(None);
+            assert!(!region.is_empty(), "{what}");
+            assert_eq!(region, expand_deep(&clip, None).clip_shapes(None), "{what}, {copies} copies");
+
+            // Room for the object's own copies and for the shown blend in each of them.
+            let room = expanded_group(&clip, None).count() + copies * needed;
+            let refusals = generation_refusals();
+            assert_eq!(with_generation_budget(room, || clip.clip_shapes(None)), region, "{what}, {copies} copies");
+            assert_eq!(generation_refusals(), refusals, "{what}, {copies} copies");
+
+            let short = with_generation_budget(room - 1, || clip.clip_shapes(None));
+            assert!(short.len() < region.len(), "{what}, {copies} copies");
+            assert_ne!(generation_refusals(), refusals, "a blend that adds to the region and does not fit is reported");
+        }
+    }
+}
+
+/// `depth` Smooth Color blends, each one the first key of the blend around it. `wrap` makes the key
+/// from the blend inside it.
+fn nested_smooth_blends(depth: u64, wrap: fn(Node) -> Node) -> Node {
+    let square = |id: u64, x: f64| {
+        let art = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), art))
+    };
+    let blend = |level: u64, first: Arc<Node>| {
+        let children = vec![first, square(10 * level + 1, 100.0 * level as f64)];
+        Node::new(NodeId(10 * level), NodeKind::Blend { children, spec: Box::default() })
+    };
+    (2..=depth).fold(blend(1, square(1, 0.0)), |inner, level| blend(level, Arc::new(wrap(inner))))
+}
+
+/// `node` as a separation plate has it: its blends keep their source keys, and its paths lose their
+/// strokes.
+fn on_a_plate(node: &Node) -> Node {
+    let mut plate = node.clone();
+    if let NodeKind::Blend { children, spec } = &mut plate.kind {
+        crate::blend::retain_plate_sources(children, spec);
+    }
+    if matches!(plate.kind, NodeKind::Path { .. }) {
+        plate.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    }
+    for child in plate.children_mut().into_iter().flatten() {
+        *child = Arc::new(on_a_plate(child));
+    }
+    plate
+}
+
+/// Nested blends on a plate hold the same source keys, so a transform reaches the art drawn and
+/// the source art once each, however deep the blends are, and leaves the source keys shared.
+#[test]
+fn nested_plate_source_keys_are_transformed_once() {
+    let transformed = |node: &mut Node| {
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        node.transform(Affine::translate((5.0, 5.0)), false);
+        NODES_TRANSFORMED.with(std::cell::Cell::get) - before
+    };
+    let group = |inner| Node::group(NodeId(1000), vec![Arc::new(inner)]);
+    type Wrap = fn(Node) -> Node;
+    let wraps: [(&str, Wrap); 2] = [("a blend", |inner| inner), ("a group", group)];
+    for (key, wrap) in wraps {
+        for depth in [1, 2, 6] {
+            let mut composite = nested_smooth_blends(depth, wrap);
+            let mut plate = on_a_plate(&composite);
+            let nodes = transformed(&mut composite);
+            // The source art is every node except the outermost blend.
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep");
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
+        }
+    }
+}
+
+/// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or
+/// of opacity masks, and clips to the same region.
+#[test]
+fn a_clipping_envelope_bends_only_the_live_art_it_clips_by() {
+    use crate::live::{expand_deep, expanded_group, with_placement_work};
+
+    let mut masked = (*clip_square(5, 0.0)).clone();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*clip_blend(10, 0.0)).clone(), true)));
+    let hidden_clip = hidden_copy(&Node::group(NodeId(13), vec![hidden_copy(&clip_blend(10, 0.0)), clip_square(5, 8.0)]));
+    // A visible template layer adds its members' shapes to the region.
+    let mut template = Node::layer(NodeId(15), "Template", LayerColor::Preset(0));
+    let NodeKind::Layer { children, template: marked, .. } = &mut template.kind else { panic!("expected a layer") };
+    (*children, *marked) = (vec![clip_group(16, vec![clip_blend(20, 0.0), clip_blend(10, 0.0)])], true);
+    let contents = [
+        ("a hidden member", vec![hidden_copy(&clip_blend(10, 0.0)), clip_square(5, 8.0)]),
+        ("art that a nested clip group clips", vec![clip_group(13, vec![clip_square(5, 8.0), clip_blend(10, 0.0)])]),
+        ("an opacity mask", vec![Arc::new(masked)]),
+        ("a hidden member of a hidden clipping path", vec![clip_group(14, vec![hidden_clip])]),
+        ("a nested clip group in a template layer", vec![Arc::new(template)]),
+    ];
+    for (what, content) in contents {
+        let clip = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content,
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let region = clip.clip_shapes(None);
+        assert!(!region.is_empty(), "{what}");
+        assert_eq!(region, expand_deep(&clip, None).clip_shapes(None), "{what}");
+
+        // The region pays once for each object, so evaluating all of the art spends `all` or more.
+        let all = expanded_group(&clip, None).count_with_masks();
+        let mut left = 100_000;
+        assert_eq!(with_placement_work(&mut left, || (clip.clip_shapes(None), 0)), Some((region, 0)), "{what}");
+        let used = 100_000 - left;
+        assert!(used < all, "{what}: {used} of {all}");
+    }
+}
+
+/// An opacity mask on a blend inside a clipping envelope adds no placement work or clipping geometry.
+#[test]
+fn a_clipping_envelope_spends_no_work_on_its_blends_own_mask() {
+    use crate::live::with_placement_work;
+
+    let blend = clip_blend(20, 100.0);
+    let mask = Node::group(NodeId(30), (0..256).map(|i| clip_square(31 + i, i as f64)).collect());
+    let masked = Arc::new((*blend).clone().with_mask(Some(Box::new(OpacityMask::new(mask, true)))));
+    let evaluate = |blend| {
+        let clip = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content: vec![blend],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut left = 100_000;
+        let (region, _) = with_placement_work(&mut left, || (clip.clip_shapes(None), 0)).unwrap();
+        (region, 100_000 - left)
+    };
+    let (region, spent) = evaluate(blend);
+    assert!(!region.is_empty());
+    assert_eq!(evaluate(masked), (region, spent));
+}
+
+/// The placement budget pays once for each object a clipping blend makes.
+#[test]
+fn a_clipping_blend_spends_its_expanded_object_count() {
+    use crate::live::{expanded_group, with_placement_work};
+
+    let blend = clip_blend(20, 100.0);
+    let region = blend.clip_shapes(None);
+    assert!(!region.is_empty());
+    let mut left = expanded_group(&blend, None).count_with_masks();
+    assert_eq!(with_placement_work(&mut left, || (blend.clip_shapes(None), 0)), Some((region, 0)));
+    assert_eq!(left, 0);
+}
+
+/// A hidden clipping path supplies its region, also when it is live or in a live object.
+#[test]
+fn a_hidden_live_clipping_path_keeps_its_region() {
+    let shown = clip_blend(20, 100.0);
+    let region = shown.clip_shapes(None);
+    assert_eq!(region.len(), 4, "two keys and two steps");
+    assert_eq!(hidden_copy(&shown).clip_shapes(None), region);
+
+    let nested = clip_group(3, vec![hidden_copy(&shown), clip_square(4, 0.0)]);
+    let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![nested], spec: Default::default() });
+    assert_eq!(clip.clip_shapes(None), region);
+}
+
+/// A distorted image in a blend that clips gives the shape its corners make, without the pieces
+/// its pixels are cut into.
+#[test]
+fn a_distorted_image_in_a_live_clipping_path_clips_by_its_corners() {
+    use crate::live::{expanded_group, with_generation_budget};
+
+    let pixels =
+        ImageObject { key: "k".into(), width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut image = Node::new(NodeId(2), NodeKind::Image(Box::new(pixels)));
+    image.set_image_corners([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    assert!(image.is_distorted_image());
+    let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(image.clone())], spec: Default::default() });
+    let room = expanded_group(&clip, None).count();
+    assert_eq!(with_generation_budget(room, || clip.clip_shapes(None)), image.clip_shapes(None));
+}
+
+/// The blends of a transformed plate count their steps from the composite's keys under the same
+/// transforms, at every depth, and the art drawn is the plate's own.
+#[test]
+fn transformed_plates_keep_the_composites_step_counts() {
+    fn blends(node: &Node) -> Vec<(&Vec<Arc<Node>>, &BlendSpec)> {
+        let mut found = Vec::new();
+        node.walk(&mut |n| {
+            if let NodeKind::Blend { children, spec } = &n.kind {
+                found.push((children, &**spec));
+            }
+        });
+        found
+    }
+    let mut composite = nested_smooth_blends(4, |inner| inner);
+    let mut plate = on_a_plate(&composite);
+    let transforms = [
+        (Affine::translate((30.0, -20.0)), false),
+        (Affine::scale(2.5), true),
+        (Affine::rotate(0.4), false),
+        (Affine::scale_non_uniform(-0.5, 3.0), false),
+    ];
+    for (a, strokes) in transforms {
+        composite.transform(a, strokes);
+        plate.transform(a, strokes);
+        assert_eq!(plate, on_a_plate(&composite), "transforming the plate gives the plate of the transformed art");
+        let (shown, separated) = (blends(&composite), blends(&plate));
+        assert_eq!((shown.len(), separated.len()), (4, 4));
+        for ((keys, spec), (plate_keys, plate_spec)) in shown.into_iter().zip(separated) {
+            assert_eq!(&plate_spec.plate_source_keys, keys);
+            assert_eq!(crate::blend::blend_steps(plate_keys, plate_spec), crate::blend::blend_steps(keys, spec));
+        }
+    }
+}
+
+/// A copy of a node is equal to it until any one field changes, and copies that share their
+/// children are compared without reading the children.
+#[test]
+fn nodes_are_equal_until_a_field_changes_and_shared_children_are_not_read() {
+    let child = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
+    let group = Node::group(NodeId(1), vec![child]);
+    let compared = || NODES_COMPARED.with(std::cell::Cell::get);
+    let before = compared();
+    assert_eq!(group, group.clone());
+    assert_eq!(compared(), before + 1, "the group, not its shared child");
+    let mut unshared = group.clone();
+    if let Some(children) = unshared.children_mut() {
+        children[0] = Arc::new(Node::clone(&children[0]));
+    }
+    let before = compared();
+    assert_eq!(group, unshared);
+    assert_eq!(compared(), before + 2, "the group and its child");
+
+    type Change = fn(&mut Node);
+    let changes: [(&str, Change); 14] = [
+        ("id", |n| n.id = NodeId(9)),
+        ("name", |n| n.name = Some("n".into())),
+        ("visible", |n| n.visible = !n.visible),
+        ("locked", |n| n.locked = !n.locked),
+        ("opacity", |n| n.opacity = 0.5),
+        ("blend", |n| n.blend = BlendMode::Multiply),
+        ("isolate", |n| n.isolate = !n.isolate),
+        ("knockout", |n| n.knockout = Knockout::On),
+        ("knockout_shape", |n| n.knockout_shape = !n.knockout_shape),
+        ("appearance", |n| n.appearance = Appearance::default_art().into()),
+        ("kind", |n| n.children_mut().unwrap().clear()),
+        ("a child", |n| Arc::make_mut(&mut n.children_mut().unwrap()[0]).opacity = 0.5),
+        ("bbox_angle", |n| n.bbox_angle = 30.0),
+        ("extras", |n| n.extras_mut().pixel_aligned = true),
+    ];
+    for (field, change) in changes {
+        let mut changed = group.clone();
+        change(&mut changed);
+        assert_ne!(group, changed, "{field}");
+    }
+}
+
+#[test]
+fn automatic_layer_names_read_the_previous_wire_key() {
+    let mut layer = Node::layer(NodeId(1), "Layer 1", crate::LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
+    let mut wire = serde_json::to_value(layer).unwrap();
+    let previous = wire.as_object_mut().unwrap().remove("auto_layer_name").unwrap();
+    wire.as_object_mut().unwrap().insert("eps_page_layer".into(), previous);
+    let read: Node = serde_json::from_value(wire).unwrap();
+    assert_eq!(read.extras().auto_layer_name, Some(1));
+    let saved = serde_json::to_value(read).unwrap();
+    assert_eq!(saved["auto_layer_name"], 1);
+    assert!(saved.get("eps_page_layer").is_none());
 }

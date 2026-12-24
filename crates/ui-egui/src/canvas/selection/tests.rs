@@ -7,6 +7,8 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod turned;
+
 fn id_of(made: &serde_json::Value) -> NodeId {
     NodeId(made["id"].as_u64().unwrap())
 }
@@ -33,6 +35,112 @@ fn scene() -> (VectorcraftApp, NodeId) {
     (app, curve)
 }
 
+/// All visible ordinary instances in Outline, and the ones on a layer with Preview off in Preview.
+#[test]
+fn outline_registration_points_follow_each_layers_preview() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let first = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    let first_layer = app.session.active().unwrap().doc.parent_of(first).unwrap();
+    app.run("layer.new", json!({"name": "Other"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let second = id_of(&app.run("symbol.place", json!({"name": "Corner", "x": 220, "y": 120})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let mut doc = (*app.session.active().unwrap().doc).clone();
+    assert_ne!(doc.parent_of(second), Some(first_layer));
+    let points = |doc: &Document, outline| outline_registrations(doc, outline).into_iter().map(|mark| mark.at).collect::<Vec<_>>();
+    let corner = Point::new(100.0, 50.0);
+    let both = points(&doc, true);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&corner));
+    assert!(both.contains(&Point::new(220.0, 120.0)));
+    assert!(points(&doc, false).is_empty());
+    let NodeKind::Layer { preview, .. } = &mut doc.node_mut(first_layer).unwrap().kind else { panic!("layer fixture") };
+    *preview = false;
+    assert_eq!(points(&doc, false), [corner]);
+    doc.node_mut(first_layer).unwrap().visible = false;
+    assert!(points(&doc, false).is_empty());
+    assert_eq!(points(&doc, true), [Point::new(220.0, 120.0)]);
+}
+
+#[test]
+fn selected_symbols_keep_their_registration_mark_in_preview() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let marks = dots(&app, app.session.active().unwrap());
+    assert_eq!(marks.registrations, [(Point::new(100.0, 50.0), Color32::BLACK)]);
+    app.run("select.none", json!({})).unwrap();
+    assert!(dots(&app, app.session.active().unwrap()).registrations.is_empty());
+}
+
+#[test]
+fn outlined_and_selected_registration_marks_follow_the_instances_projection() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let projection = craft_geom::Homography::from_array([1.0, 0.0, 40.0, 0.0, 1.0, 20.0, 0.002, 0.0, 1.0]).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let node = Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+        projection: Some(projection.to_array()),
+        ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)
+    }));
+    let flat = Point::new(100.0, 50.0);
+    let projected = projection.apply(flat).unwrap();
+    assert_ne!(flat, projected);
+    let st = app.session.active().unwrap();
+    assert_eq!(outline_registrations(&st.doc, true).iter().map(|mark| mark.at).collect::<Vec<_>>(), [projected]);
+    assert_eq!(dots(&app, st).registrations, [(projected, Color32::BLACK)]);
+}
+
+#[test]
+fn registration_marks_disappear_in_presentation_and_return_afterwards() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.run("view.outline", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let registration_arms = |app: &mut VectorcraftApp, arm: f32| {
+        canvas_frame(app, &ctx, vec![]);
+        let out = canvas_frame(app, &ctx, vec![]);
+        let center = app.canvas_view().unwrap().to_screen(Point::new(100.0, 50.0));
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        [vec2(arm, 0.0), vec2(0.0, arm)].into_iter().filter(|&delta| {
+            shapes.iter().any(|shape| {
+                matches!(shape, Shape::LineSegment { points, stroke } if *points == [center - delta, center + delta] && *stroke == Stroke::new(1.0, Color32::BLACK))
+            })
+        }).count()
+    };
+    assert_eq!(registration_arms(&mut app, 2.0), 2, "an unselected Outline symbol has both registration arms");
+    app.run("view.presentation", json!({})).unwrap();
+    assert_eq!(registration_arms(&mut app, 2.0), 0, "Presentation hides the unselected mark");
+    app.run("view.presentation", json!({})).unwrap();
+    assert_eq!(registration_arms(&mut app, 2.0), 2, "the same unselected mark returns");
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    assert_eq!(registration_arms(&mut app, 4.0), 2, "a selected symbol has a larger mark");
+    app.run("view.presentation", json!({})).unwrap();
+    assert_eq!(registration_arms(&mut app, 4.0), 0, "Presentation hides the selected mark too");
+    app.run("view.presentation", json!({})).unwrap();
+    assert_eq!(registration_arms(&mut app, 4.0), 2, "the selected mark returns");
+}
+
+#[test]
+fn registration_marks_are_upright_and_use_screen_point_sizes() {
+    let center = egui::pos2(60.0, 20.0);
+    for arm in [2.0, 4.0] {
+        let [horizontal, vertical] = registration_shapes(center, arm, Color32::BLACK);
+        for (shape, delta) in [(horizontal, vec2(arm, 0.0)), (vertical, vec2(0.0, arm))] {
+            let Shape::LineSegment { points, stroke } = shape else { panic!("registration arm") };
+            assert_eq!(points, [center - delta, center + delta]);
+            assert_eq!(stroke, Stroke::new(1.0, Color32::BLACK));
+        }
+    }
+}
+
 /// The outlines as (colour, path boxes, key box, revision), for comparing before and after a change.
 type Seen = Vec<(Color32, Vec<craft_geom::Rect>, Option<craft_geom::Rect>, u64)>;
 
@@ -57,6 +165,26 @@ fn shown_paths(anchors: &Anchors) -> Vec<&EditPath> {
 
 fn all_selected(selection: &PathSelection) -> usize {
     selection.anchors.len() + selection.others.iter().map(|(_, knots)| knots.len()).sum::<usize>()
+}
+
+/// A selected top object envelope shows the anchors of its outline, and none while its contents are edited.
+#[test]
+fn a_top_object_envelope_shows_its_outlines_anchors() {
+    let mut app = blank();
+    let art = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap());
+    let top = id_of(&app.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&app.run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    app.select_tool("directSelection");
+    let shown = |app: &VectorcraftApp| -> Vec<Point> {
+        let marks = marks(app);
+        let paths = shown_paths(&marks);
+        paths.iter().flat_map(|p| p.subpaths.iter().flat_map(|sp| sp.knots.iter().map(|k| k.anchor))).collect()
+    };
+    assert_eq!(shown(&app), [(100.0, 100.0), (150.0, 80.0), (200.0, 100.0), (200.0, 150.0), (100.0, 150.0)].map(Point::from));
+    app.run("object.envelope.editContents", json!({"editing": true})).unwrap();
+    app.run("select.set", json!({"ids": [e.0]})).unwrap();
+    assert_eq!(shown(&app), vec![]);
 }
 
 /// Every change of the document, the selection, the tool or the preferences gives the outlines and anchors of the
@@ -767,6 +895,100 @@ fn hover_outlines_the_object_under_the_pointer_unless_something_hides_it() {
     assert!(hovered(&app, true), "and it shows once the view rests");
     app.select_tool("pen");
     assert!(!hovered(&app, true), "a tool that is not a selection tool");
+}
+
+/// The hover outline under a resting pointer, whose hit the session keeps, follows everything that hit depends on: the
+/// document, isolation, the zoom, Outline view, the selection preferences, and whether guides show and are locked. Each
+/// step changes one of them and puts it back.
+#[test]
+fn the_hover_outline_under_a_resting_pointer_follows_what_its_hit_depends_on() {
+    let mut app = blank();
+    let filled_id = filled(&mut app, 100.0, 100.0, 80.0, 80.0, "#ff0000");
+    let unfilled = filled(&mut app, 220.0, 100.0, 60.0, 60.0, "#ff0000");
+    app.run("paint.setFill", json!({"ids": [unfilled.0], "none": true})).unwrap();
+    let grouped = [filled(&mut app, 310.0, 20.0, 30.0, 30.0, "#00ff00"), filled(&mut app, 350.0, 20.0, 30.0, 30.0, "#00ff00")];
+    app.run("select.set", json!({"ids": grouped.map(|id| id.0)})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("text.create", json!({"x": 40, "y": 260, "text": "MMM", "size": 40})).unwrap();
+    app.run("path.create", json!({"d": "M30 20 L30 200"})).unwrap();
+    app.run("view.guides.make", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("selection");
+    let (fill, inside, lettering, guide) = (Point::new(120.0, 130.0), Point::new(240.0, 120.0), Point::new(60.0, 245.0), Point::new(30.0, 110.0));
+
+    // The changes that left the outline as it was before them, and the ones that did not give it back.
+    let mut stale = Vec::new();
+    let mut step = |app: &mut VectorcraftApp, name: &str, at: Point, first: bool, change: &dyn Fn(&mut VectorcraftApp, bool) -> f64| {
+        for (changed, shows) in [(false, first), (true, !first), (false, first)] {
+            let zoom = change(app, changed);
+            let outlined = hover(app, app.session.active().unwrap(), "selection", at, zoom, true).is_some();
+            if outlined != shows {
+                stale.push(format!("{name} {}", if changed { "changed" } else { "as it was" }));
+            }
+        }
+    };
+    step(&mut app, "Hide", fill, true, &|app, on| {
+        let (command, params) = if on { ("object.hide", json!({"ids": [filled_id.0]})) } else { ("object.showAll", json!({})) };
+        app.run(command, params).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        1.0
+    });
+    step(&mut app, "Lock", fill, true, &|app, on| {
+        let (command, params) = if on { ("object.lock", json!({"ids": [filled_id.0]})) } else { ("object.unlockAll", json!({})) };
+        app.run(command, params).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        1.0
+    });
+    step(&mut app, "isolation", fill, true, &|app, on| {
+        app.session.active_mut().unwrap().isolation = on.then_some(group);
+        1.0
+    });
+    step(&mut app, "zoom", Point::new(94.0, 130.0), false, &|_, on| if on { 0.25 } else { 4.0 });
+    step(&mut app, "Outline", fill, true, &|app, on| {
+        app.view_mut().unwrap().outline = on;
+        1.0
+    });
+    step(&mut app, "Object Selection by Path Only", fill, true, &|app, on| {
+        app.session.prefs.object_selection_by_path_only = on;
+        1.0
+    });
+    step(&mut app, "Type Object Selection by Path Only", lettering, true, &|app, on| {
+        app.session.prefs.type_selection_by_path_only = on;
+        1.0
+    });
+    step(&mut app, "Select Inside Unfilled Shapes", inside, false, &|app, on| {
+        app.session.prefs.select_inside_unfilled_shapes = on;
+        1.0
+    });
+    step(&mut app, "Hide Guides", guide, true, &|app, on| {
+        app.ui.view.guides = !on;
+        1.0
+    });
+    step(&mut app, "Lock Guides", guide, true, &|app, on| {
+        app.run("view.guides.lock", json!({"locked": on})).unwrap();
+        1.0
+    });
+    assert!(stale.is_empty(), "the outline does not follow {stale:?}");
+}
+
+/// Stroke trimming changes where strokes are hit, so a resting pointer's hit is found again when it changes, and only
+/// then.
+#[test]
+fn a_resting_hover_hit_tests_again_when_stroke_trimming_changes() {
+    use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let app = hover_scene();
+    let tests = || {
+        let before = app.session.selection_hit_tests();
+        hovered(&app, true);
+        app.session.selection_hit_tests() - before
+    };
+    let on = trims_inner_lobes();
+    let counts = crate::testing::without_placed_reads(|| {
+        with_trim_inner_lobes(!on, tests);
+        [on, !on].map(|trim| with_trim_inner_lobes(trim, || [tests(), tests()]))
+    });
+    assert_eq!(counts, [[1, 0], [1, 0]]);
 }
 
 fn held(shift: bool, alt: bool, cmd: bool, space: bool) -> Mods {
@@ -2011,7 +2233,7 @@ fn points_of(outlines: &[Outlined], anchors: &Anchors, dots: &Dots) -> Vec<Point
     for knot in anchors.paths.iter().chain(&anchors.plain).flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots) {
         out.extend([knot.anchor, knot.in_ctrl, knot.out_ctrl]);
     }
-    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.key_anchor).map(|(at, _)| *at));
+    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.registrations).chain(&dots.key_anchor).map(|(at, _)| *at));
     out
 }
 
@@ -2065,6 +2287,121 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
+}
+
+/// A blend whose spine turns a quarter turn on the way to its last key, aligned to the path: the
+/// blend and that key, a bar (220, 240)–(280, 260) drawn turned as (240, 220)–(260, 280).
+fn turned_bar(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
+    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 20})).unwrap());
+    (turning_blend(app, bar), bar)
+}
+
+/// The blend of [`turned_bar`] with the last key `key`, centered on (250, 250).
+fn turning_blend(app: &mut VectorcraftApp, key: NodeId) -> NodeId {
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
+    app.run("object.arrange.sendToBack", json!({"ids": [first.0]})).unwrap();
+    let blend = id_of(&app.run("object.blend.make", json!({"ids": [first.0, key.0], "steps": 1, "orientation": "path"})).unwrap());
+    app.run("object.blend.spine.addAnchor", json!({"id": blend.0, "x": 150, "y": 150})).unwrap();
+    app.run("object.blend.spine.moveAnchor", json!({"id": blend.0, "anchor": 1, "x": 250, "y": 50})).unwrap();
+    blend
+}
+
+/// Whether the box `at` is `want`, within the rounding of a turn and of screen points.
+fn is_box(at: craft_geom::Rect, want: craft_geom::Rect) -> bool {
+    [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1].iter().all(|off| off.abs() < 1e-3)
+}
+
+/// The box of the anchors that show.
+fn anchors_box(anchors: &Anchors) -> craft_geom::Rect {
+    let points = shown_paths(anchors).into_iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).map(|k| k.anchor);
+    points.map(|p| craft_geom::Rect::from_points(p, p)).reduce(|a, b| a.union(b)).expect("anchors show")
+}
+
+/// The outline, the anchors, the key outline, the key anchor and the hover outline of a key that
+/// its blend turns stand where the canvas draws the key, and the whole blend's outline goes round
+/// the keys as drawn.
+#[test]
+fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
+    let (mut app, _) = canvas_app();
+    let (blend, bar) = turned_bar(&mut app);
+    let drawn = craft_geom::Rect::new(240.0, 220.0, 260.0, 280.0);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        let shown = seen(&app);
+        assert!(shown.iter().flat_map(|o| &o.1).any(|r| is_box(*r, drawn)), "{tool}: {shown:?}");
+        // The spine shows with the key, so its anchors are left out by the key's id.
+        let mut of_bar = marks(&app);
+        of_bar.paths.retain(|p| p.key == bar.0);
+        assert!(is_box(anchors_box(&of_bar), drawn), "{tool}: {:?}", anchors_box(&of_bar));
+    }
+    let st = app.session.active_mut().unwrap();
+    st.selection.key = Some(bar);
+    st.selection.key_anchor = Some((bar, (0, 1)));
+    assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
+    let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
+    assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
+
+    app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+    let whole = craft_geom::Rect::new(40.0, 40.0, 260.0, 280.0);
+    assert!(seen(&app).iter().flat_map(|o| &o.1).any(|r| is_box(*r, whole)), "{:?}", seen(&app));
+}
+
+/// Moving an object inside a key that its blend turns moves it another way on the canvas and can
+/// turn the key, so the marks are built again instead of moved by the same distance.
+#[test]
+fn the_marks_of_an_object_moved_inside_a_turned_blend_key_follow_the_turn() {
+    let (mut app, _) = canvas_app();
+    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 8})).unwrap());
+    let other = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 252, "width": 60, "height": 8})).unwrap());
+    let key = id_of(&app.run("object.group", json!({"ids": [bar.0, other.0]})).unwrap());
+    turning_blend(&mut app, key);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(kept_marks_are_current(&app), "before the move");
+    app.run("object.move", json!({"dx": -60, "dy": 0})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(kept_marks_are_current(&app), "after the move");
+}
+
+/// In a zoomed and rotated view, the pointer takes the drawn edge of a key its blend turns and
+/// drags it along: the edge lands under the pointer, the marks go with it, and one undo takes the
+/// drag back.
+#[test]
+fn a_turned_blend_keys_edge_follows_the_pointer_in_a_rotated_view() {
+    use egui::{Event, Modifiers};
+    let (mut app, _) = canvas_app();
+    let (_, bar) = turned_bar(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    (app.ui.view.smart_guides, app.ui.view.snap_to_point) = (false, false);
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    let view = app.view_mut().unwrap();
+    (view.center, view.zoom) = (Point::new(250.0, 250.0), 1.75);
+    canvas_frame(&mut app, &ctx, vec![]);
+    let space = app.canvas_view().unwrap();
+    let (from, to) = (space.to_screen(Point::new(250.0, 280.0)), space.to_screen(Point::new(250.0, 310.0)));
+    assert!((to - from).x.abs() > 10.0, "the view is turned");
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let before = app.session.active().unwrap().doc.node(bar).unwrap().clone();
+    let steps = app.session.active().unwrap().history.undo.len();
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(from)]);
+    canvas_frame(&mut app, &ctx, vec![button(from, true)]);
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(from + (to - from) * 0.5)]);
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+    canvas_frame(&mut app, &ctx, vec![button(to, false)]);
+    canvas_frame(&mut app, &ctx, vec![]);
+    let drawn = drawn_object(&app.session.active().unwrap().doc, bar).unwrap().geometric_bounds().unwrap();
+    assert!(is_box(drawn, craft_geom::Rect::new(240.0, 220.0, 260.0, 310.0)), "{drawn:?}");
+    assert!(kept_marks_are_current(&app), "the marks go with the edge");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(*app.session.active().unwrap().doc.node(bar).unwrap(), before, "one undo step");
 }
 
 /// The mesh of the anchor marks the canvas keeps.

@@ -234,6 +234,42 @@ fn tools_open_their_options() {
     }
 }
 
+/// While Home covers the document, options that act on its art, print tiling or view refuse with a reason.
+#[test]
+fn tool_options_refuse_while_home_covers_the_document() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    for tool in ["rotate", "selection", "hand", "zoom", "rotateView", "printTiling"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool}");
+    }
+    assert!(!app.any_dialog_open(), "no dialog opened under the Home screen");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    // With nothing selected, the Home screen is still the reason given, not the empty selection.
+    app.session.execute("select.none", &json!({})).unwrap();
+    for tool in ["rotate", "selection", "typeOnPath"] {
+        assert_eq!(open_options(&mut app, tool), Err("the Home screen covers the document".into()), "{tool} with nothing selected");
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.ui.home = None;
+    assert_eq!(open_options(&mut app, "selection").unwrap()["dialog"], "move");
+    assert!(app.any_dialog_open(), "on the document, Move opens");
+
+    let mut graph = windowed(app_with(300, 200));
+    graph.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
+    graph.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut graph, "pieGraph"), Err("the Home screen covers the document".into()));
+    assert!(!graph.any_dialog_open());
+
+    let mut text = windowed(app_with(600, 400));
+    let path = text.run("path.create", json!({"d": "M100 200 L500 200"})).unwrap()["id"].clone();
+    let placed = text.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [300, 210]})).unwrap();
+    text.run("select.set", json!({"ids": [placed["id"]]})).unwrap();
+    text.run("app.home", json!({})).unwrap();
+    assert_eq!(open_options(&mut text, "typeOnPath"), Err("the Home screen covers the document".into()));
+    assert!(!text.any_dialog_open());
+}
+
 #[test]
 fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
     let mut app = app_with(600, 400);
@@ -313,6 +349,31 @@ fn double_clicking_the_rotate_view_button_resets_the_rotation() {
     click(&mut app, &ctx, 2.15, at, 2000.0);
     assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
     assert_eq!(state(&app), before);
+}
+
+/// Under Home, a double click on Rotate View reports why its options refuse; a double click on a tool without options
+/// leaves the status line as it was.
+#[test]
+fn double_clicking_rotate_view_under_home_reports_the_refusal() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    let rotation = app.view().unwrap().rotation;
+    click(&mut app, &ctx, 1.0, at, 2000.0);
+    assert_ne!(app.ui.status, super::UNDER_HOME, "a single click only selects the tool");
+    click(&mut app, &ctx, 1.15, at, 2000.0);
+    assert_eq!(app.ui.status, super::UNDER_HOME);
+    assert_eq!(app.view().unwrap().rotation, rotation);
+
+    let at = tool_rect(&settled(&mut app, &ctx, 3.0, 2000.0), "rectangle").center();
+    app.ui.status = "unchanged".into();
+    click(&mut app, &ctx, 4.0, at, 2000.0);
+    click(&mut app, &ctx, 4.15, at, 2000.0);
+    assert_eq!(app.ui.status, "unchanged", "a tool without options stays silent");
 }
 
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
@@ -461,6 +522,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let one = settled(&mut app, &ctx, 0.0, height);
         app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
         let two = settled(&mut app, &ctx, 10.0, height);
+        let names = crate::panels::proxy_names(&ctx);
         let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
         // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
         let slack = 3.0;
@@ -472,12 +534,13 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
             );
         }
         let pair = named_rect(&two, "Fill and Stroke");
-        let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
+        let [default, swap] = [&names[3], &names[2]].map(|label| named_rect(&two, label));
         assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
         assert!((default.left() - pair.left()).abs() < 0.5, "{case}: {default:?} aligns with the left edge of {pair:?}");
         assert!((swap.right() - pair.right()).abs() < 0.5, "{case}: {swap:?} aligns with the right edge of {pair:?}");
         let well = |nodes: &[Node], label: &str| {
-            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
+            let name = &names[usize::from(label == "Stroke")];
+            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(name.as_str()));
             node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
         };
         for label in ["Fill", "Stroke"] {
@@ -509,7 +572,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         );
         // Default and Swap stop at their own size while the wells grow on.
         assert!((default.size() - swap.size()).length() < 0.5, "{case}: {default:?} and {swap:?} are the same size");
-        for (label, wide) in [("Default Fill and Stroke", default), ("Swap Fill and Stroke", swap)] {
+        for (label, wide) in [(&names[3], default), (&names[2], swap)] {
             let narrow = named_rect(&one, label);
             assert!(shown(&narrow) && shown(&wide), "{case}: {label} is shown in both layouts");
             assert!(
@@ -534,7 +597,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let room = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))), ..Default::default() };
         let mut out = crate::testing::part_frame(&mut app, &ctx, room, crate::panels::proxy);
         let roomy: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
-        let own = named_rect(&roomy, "Default Fill and Stroke").size();
+        let own = named_rect(&roomy, &names[3]).size();
         assert!(
             (default.size() - own).length() < 0.5 && (swap.size() - own).length() < 0.5,
             "{case}: Default and Swap are at their own size {own:?} in two columns: {default:?}, {swap:?}"
@@ -1446,11 +1509,18 @@ fn dragging_the_docked_tools_panels_scroll_bar_reaches_its_last_control() {
 
 /// In a window too short for the Tools panel, the controls under the tools scroll with them: the tool buttons fill
 /// the rail down to its bottom edge, Fill and Stroke starts out of view under them, and scrolling to the end brings
-/// Fill and Stroke into view under the last tool.
+/// Fill and Stroke into view under the last tool, at the regular and the largest Tool Icon Size.
 #[test]
 fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
+    scroll_a_short_tools_rail("regular");
+    scroll_a_short_tools_rail("extraLarge");
+}
+
+/// [`the_tools_panel_controls_scroll_with_the_tools_in_a_short_window`] at the Tool Icon Size `size`.
+fn scroll_a_short_tools_rail(size: &str) {
     let mut app = app_with(200, 200);
     let ctx = reader();
+    app.run("prefs.set", json!({ "key": "toolIconSize", "value": size })).unwrap();
     app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
     let height = 560.0;
     let nodes = settled(&mut app, &ctx, 0.0, height);
@@ -1481,6 +1551,107 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     let last = cells(&app, &nodes).into_iter().filter(shown).max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
     assert!(shown(&proxy) && proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
+}
+
+/// What Tool Icon Size changes in a settled frame of the Tools panel, and what it leaves alone.
+struct SizedRail {
+    /// A tool's button and its glyph.
+    button: egui::Rect,
+    glyph: egui::Rect,
+    /// Every tool button together.
+    tools: egui::Rect,
+    /// The controls under the tools: the Fill and Stroke pair, the first color chip, a drawing mode, the screen mode and
+    /// Edit Toolbar.
+    footer: [egui::Rect; 5],
+    /// Change Screen Mode's glyph.
+    footer_glyph: egui::Rect,
+    /// A button of the panels' icon column.
+    panel_icon: egui::Rect,
+}
+
+/// The controls of [`SizedRail::footer`], by name.
+const SIZED_FOOTER: [&str; 5] = ["Fill and Stroke", "Color (, or Shift+,)", "Draw Normal (Shift+D)", "Change Screen Mode (F)", "Edit Toolbar"];
+
+/// `app`'s Tools panel at the Tool Icon Size `size`, set while the app runs, in a window tall enough for all of it.
+fn sized_rail(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, size: &str) -> SizedRail {
+    app.run("prefs.set", json!({ "key": "toolIconSize", "value": size })).unwrap();
+    let height = 2000.0;
+    let nodes = settled(app, ctx, t0, height);
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(app, ctx, egui::RawInput { time: Some(t0 + 0.2), screen_rect, ..Default::default() });
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let button = tool_rect(&nodes, "selection");
+    let swatches = tl!("Swatches").to_string();
+    let panel_icon = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str())).and_then(bounds);
+    SizedRail {
+        button,
+        glyph: glyph_square(&shapes, button),
+        footer_glyph: glyph_square(&shapes, named_rect(&nodes, "Change Screen Mode (F)")),
+        tools: cells(app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools"),
+        footer: SIZED_FOOTER.map(|label| named_rect(&nodes, label)),
+        panel_icon: panel_icon.expect("the icon column draws Swatches"),
+    }
+}
+
+/// User Interface › Tool Icon Size enlarges the Tools panel's buttons and glyphs together, and the controls under them,
+/// from one size to the next while the app runs: in one and two columns, with Compact Tools off and on and at UI scales
+/// 1 and 2. The glyph stays centered in its button, the controls stay inside the width of the tools and apart, the
+/// panels' icon column keeps its size, and going back to Regular restores the first layout.
+#[test]
+fn tool_icon_size_enlarges_the_tools_and_the_controls_under_them() {
+    for (scale, double, compact) in [(1.0, false, false), (1.0, true, true), (2.0, true, false), (2.0, false, true)] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = scale;
+        app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        let [regular, large, largest, back] =
+            [(0.0, "regular"), (10.0, "large"), (20.0, "extraLarge"), (30.0, "regular")].map(|(t0, size)| sized_rail(&mut app, &ctx, t0, size));
+        let case = format!("scale {scale}, double {double}, compact {compact}");
+        for (small, big) in [(&regular, &large), (&large, &largest)] {
+            assert!(big.button.width() > small.button.width(), "{case}: the button grows: {:?} to {:?}", small.button, big.button);
+            assert!(big.glyph.width() > small.glyph.width(), "{case}: the glyph grows: {:?} to {:?}", small.glyph, big.glyph);
+            let (before, after) = (small.footer_glyph, big.footer_glyph);
+            assert!(after.width() > before.width(), "{case}: the glyphs under the tools grow: {before:?} to {after:?}");
+            assert!(big.tools.width() > small.tools.width(), "{case}: the panel widens: {:?} to {:?}", small.tools, big.tools);
+            for ((label, before), after) in SIZED_FOOTER.iter().zip(small.footer).zip(big.footer) {
+                assert!(after.width() > before.width(), "{case}: {label} grows: {before:?} to {after:?}");
+                let inside = after.left() >= big.tools.left() - 0.5 && after.right() <= big.tools.right() + 0.5;
+                assert!(shown(&after) && inside, "{case}: {label} {after:?} is inside the width of {:?}", big.tools);
+            }
+            for pair in big.footer.windows(2) {
+                assert!(pair[0].bottom() <= pair[1].top() + 0.5, "{case}: {:?} is above {:?}", pair[0], pair[1]);
+            }
+            assert!((big.glyph.center() - big.button.center()).length() < 0.01, "{case}: {:?} is centered in {:?}", big.glyph, big.button);
+            assert!((big.panel_icon.size() - small.panel_icon.size()).length() < 0.01, "{case}: the panels' icons keep their size");
+        }
+        for (percent, sized) in [(125.0, &large), (150.0, &largest)] {
+            let expected = regular.button.width() * percent / 100.0;
+            assert!((sized.button.width() - expected).abs() <= 1.0, "{case}: {:?} is {percent}% of {:?}", sized.button, regular.button);
+        }
+        assert_eq!((back.button, back.glyph, back.tools), (regular.button, regular.glyph, regular.tools), "{case}: Regular is restored");
+        assert_eq!((back.footer, back.footer_glyph), (regular.footer, regular.footer_glyph), "{case}: the controls are restored");
+        assert_eq!(app.ui.toolbar_compact, compact, "{case}: Compact Tools keeps its own setting");
+    }
+}
+
+/// Compact Tools packs the tools tighter at every Tool Icon Size: its buttons are smaller than the regular ones of the
+/// same size and larger than the compact ones of the size below.
+#[test]
+fn compact_tools_stay_the_tighter_layout_at_every_tool_icon_size() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t0 = 0.0;
+    let mut below = 0.0;
+    for size in ["regular", "large", "extraLarge"] {
+        let [compact, comfortable] = [true, false].map(|on| {
+            app.run("window.toolbarCompact", json!({ "on": on })).unwrap();
+            t0 += 10.0;
+            sized_rail(&mut app, &ctx, t0, size).button.width()
+        });
+        assert!(below < compact && compact < comfortable, "{size}: {below}, then {compact} compact and {comfortable} comfortable");
+        below = compact;
+    }
 }
 
 /// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
@@ -1654,7 +1825,7 @@ fn rail_scope_sets_the_ribbon_glyph_and_the_footer_puts_back_the_standard_place(
     let seen_in = Rc::clone(&seen);
     let mut fixture = Fixture::new(move |ui| {
         let lg = Env::of(ui).tokens.tokens().size.icon.lg;
-        let found = with_rail_glyph(ui, |ui| {
+        let found = with_rail_glyph(ui, RailDensity::Regular, |ui| {
             let place = Env::of(ui).get::<ControlPlace>();
             let small = Env::of(ui).get::<RibbonLook>().small;
             let rail = IconButton::new(IconId::new("more")).label("Rail").show(ui).response.rect;
@@ -1994,6 +2165,59 @@ fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
     0.1
 }
 
+/// The Tools rail and Color panel show live shortcut hints, including after the rail has begun replaying.
+#[test]
+fn proxy_tips_follow_changed_and_removed_shortcuts() {
+    let mut app = app_with(200, 200);
+    app.run("window.panel", json!({"panel": "color"})).unwrap();
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({"double": true})).unwrap();
+    settled(&mut app, &ctx, 0.0, 1400.0);
+    let key = |id: &str| {
+        craft::ui::runtime::commands::chord(&ctx, &crate::keymap::command_of(id)).expect("the command has a key").display(crate::keymap::platform())
+    };
+    let names = |nodes: Vec<Node>| nodes.into_iter().filter_map(|n| n.label().map(str::to_owned)).collect::<Vec<_>>();
+    let initial_nodes = settled(&mut app, &ctx, 1.0, 1400.0);
+    let initial = names(initial_nodes.clone());
+    let focus = key("paint.toggleActive");
+    for well in ["Fill", "Stroke"] {
+        let label = format!("{well} ({focus}), double-click for the Color Picker");
+        assert!(initial.iter().filter(|n| **n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let old = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    let default = format!("Default Fill and Stroke ({})", key("paint.default"));
+    for label in [&old, &default] {
+        assert!(initial.iter().filter(|n| *n == label).count() >= 2, "both panels name {label:?}: {initial:?}");
+    }
+    let labels = [
+        format!("Fill ({focus}), double-click for the Color Picker"),
+        format!("Stroke ({focus}), double-click for the Color Picker"),
+        old.clone(),
+        default,
+    ];
+    let mut time = 4.0;
+    for label in labels {
+        for node in initial_nodes.iter().filter(|n| n.label() == Some(label.as_str())) {
+            let rect = bounds(node).expect("the named control has bounds");
+            let texts = review_8758_hovered_texts(&mut app, &ctx, time, rect.center());
+            assert!(texts.contains(&label), "hovering the control paints {label:?}: {texts:?}");
+            time += 3.0;
+        }
+    }
+    let before = control_runs();
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let changed = names(settled(&mut app, &ctx, time, 1400.0));
+    let new = format!("Swap Fill and Stroke ({})", key("paint.swap"));
+    assert_ne!(new, old);
+    assert!(changed.iter().filter(|n| **n == new).count() >= 2, "both panels name {new:?}: {changed:?}");
+    assert!(!changed.contains(&old), "neither panel retains the old key");
+    assert!(control_runs().0 > before.0, "the memoized rail redraws its changed hint");
+    app.run("shortcuts.set", json!({"id": "paint.swap", "shortcut": ""})).unwrap();
+    let removed = names(settled(&mut app, &ctx, time + 1.0, 1400.0));
+    assert!(removed.iter().filter(|n| *n == "Swap Fill and Stroke").count() >= 2, "an unbound command keeps its label: {removed:?}");
+    assert!(!removed.contains(&new), "neither panel retains the removed key");
+}
+
 /// Frames that change nothing the controls under the tools show replay them, the frames of a pointer move over the
 /// canvas included, and the replayed controls still show and still take clicks.
 #[test]
@@ -2014,6 +2238,60 @@ fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
     }
     click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
+}
+
+/// With no document open the paint controls under the tools are dimmed: the Fill and Stroke proxy with its Swap and
+/// Default buttons, the Color, Gradient and None chips and the drawing modes. Change Screen Mode stays on, and a new
+/// document turns the others on.
+#[test]
+fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, TALL);
+    let names = crate::panels::proxy_names(&ctx);
+    let paint = [
+        names[0].as_str(),
+        names[2].as_str(),
+        names[3].as_str(),
+        "Color (, or Shift+,)",
+        "Gradient (. or Shift+.)",
+        "None (/)",
+        "Draw Normal (Shift+D)",
+        "Draw Behind (Shift+D)",
+    ];
+    let disabled =
+        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
+    assert!(on.is_empty(), "no document: {on:?} are not dimmed");
+    assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let nodes = settled(&mut app, &ctx, 1.0, TALL);
+    for label in paint {
+        assert!(!disabled(&nodes, label), "a document: {label} takes clicks");
+    }
+    // Home over the document leaves the paint controls on, since an edit made with one shows the document. The drawing
+    // modes change no artwork, so they stay off under Home, as their menu commands are.
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 2.0, TALL);
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"];
+    let off: Vec<&str> = paint.into_iter().filter(|label| !modes.contains(label) && disabled(&nodes, label)).collect();
+    assert!(off.is_empty(), "Home over a document: {off:?} are dimmed");
+    for label in modes {
+        assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
+    }
+}
+
+/// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
+/// document; a tool without options shows nothing.
+#[test]
+fn a_double_click_shows_why_a_tools_options_do_not_open() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.run("tool.options", json!({ "tool": "pen" })).is_err(), "the Pen tool has no options");
+    double_click_options(&mut app, "pen");
+    assert_eq!(app.ui.status, "", "a tool without options shows nothing");
+    double_click_options(&mut app, "artboard");
+    assert_eq!(app.ui.status, "no document");
 }
 
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.

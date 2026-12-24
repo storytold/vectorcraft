@@ -62,6 +62,13 @@ pub struct OtFeatures {
 /// position in a set.
 pub const MAX_FEATURE_VALUE: u16 = u16::MAX;
 
+/// Preserve glyph boundaries using the retained embedded font's standard ligatures.
+pub const FILE_LIGATURE: &str = "file-liga";
+/// Keep a separate glyph when shaping with the retained embedded font.
+pub const FILE_NO_LIGATURE: &str = "file-no-liga";
+/// Use the retained embedded font's second ligature lookup for an adjacent glyph.
+pub const FILE_DISCRETIONARY_LIGATURE: &str = "file-dlig";
+
 /// The most entries of a style's feature list read: every segment of its text reads the list again.
 pub const MAX_STYLE_FEATURES: usize = 256;
 
@@ -293,19 +300,50 @@ impl OtFeatures {
         self
     }
 
-    /// The harfrust features for text in style `st`.
-    pub(crate) fn resolve(&self, st: &CharStyle) -> Vec<Feature> {
+    /// The OpenType controls and explicit standard-ligature state for a resolved font.
+    pub fn for_style(st: &CharStyle, retained: bool) -> (Self, bool) {
+        Self::default().style_features(st, retained)
+    }
+
+    /// Whether the retained font can change the style's ligature settings.
+    pub fn has_file_ligature_override(st: &CharStyle) -> bool {
+        let (standard, discretionary) = Self::file_ligature_settings(st.features.get(..MAX_STYLE_FEATURES).unwrap_or(&st.features));
+        standard.is_some() || discretionary.is_some()
+    }
+
+    fn file_ligature_settings(listed: &[String]) -> (Option<bool>, Option<bool>) {
+        let Some(tag) =
+            listed.iter().rev().map(String::as_str).find(|t| matches!(*t, FILE_LIGATURE | FILE_NO_LIGATURE | FILE_DISCRETIONARY_LIGATURE))
+        else {
+            return (None, None);
+        };
+        let standard = !listed.iter().any(|s| matches!(Self::tag_name(s), "liga" | "clig"));
+        let discretionary = !listed.iter().any(|s| Self::tag_name(s) == "dlig");
+        (standard.then_some(tag == FILE_LIGATURE), discretionary.then_some(tag == FILE_DISCRETIONARY_LIGATURE))
+    }
+
+    fn style_features(&self, st: &CharStyle, retained: bool) -> (Self, bool) {
         // The character's own OpenType settings override the layout-wide ones.
         // (A style lists a few features; one with thousands, in a document, is read for the first.)
         let listed = st.features.get(..MAX_STYLE_FEATURES).unwrap_or(&st.features);
-        let own = self.with_tags(listed.iter().map(String::as_str));
+        let mut own = self.with_tags(listed.iter().map(String::as_str));
+        let (standard, discretionary) = if retained { Self::file_ligature_settings(listed) } else { (None, None) };
+        own.ligatures = standard.unwrap_or(own.ligatures);
+        own.discretionary_ligatures = discretionary.unwrap_or(own.discretionary_ligatures);
+        let explicit = explicit_ligatures(listed) || standard == Some(true);
+        (own, explicit)
+    }
+
+    /// The harfrust features for text in style `st`.
+    pub(crate) fn resolve(&self, st: &CharStyle) -> Vec<Feature> {
+        let (own, explicit) = self.style_features(st, st.file_font_id.is_some());
         let s = &own;
         let mut v = Vec::with_capacity(8);
         // A monospaced width form turns the font's pair kerning off as well.
         if st.kerning.is_some() || st.glyph_form.is_width() {
             v.push(f(b"kern", false));
         }
-        let liga = s.ligatures && (!ligatures_suppressed_by(st.tracking) || explicit_ligatures(listed));
+        let liga = s.ligatures && (!ligatures_suppressed_by(st.tracking) || explicit);
         if !liga {
             v.push(f(b"liga", false));
             v.push(f(b"clig", false));
@@ -419,6 +457,25 @@ pub fn explicit_ligatures<S: AsRef<str>>(features: &[S]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_ligature_tags_apply_only_to_a_retained_face() {
+        let features = OtFeatures::default();
+        let style = CharStyle { features: vec![FILE_DISCRETIONARY_LIGATURE.into()], ..Default::default() };
+        let settings = |style: &CharStyle| {
+            features
+                .resolve(style)
+                .into_iter()
+                .filter(|f| f.tag == Tag::new(b"liga") || f.tag == Tag::new(b"dlig"))
+                .map(|f| (f.tag.to_string(), f.value))
+                .collect::<Vec<_>>()
+        };
+        assert!(settings(&style).is_empty(), "an installed face uses standard ligature defaults");
+        let mut retained = CharStyle { file_font_id: Some(1), ..style };
+        assert_eq!(settings(&retained), [("liga".to_owned(), 0), ("dlig".to_owned(), 1)]);
+        retained.features.push("-dlig".into());
+        assert_eq!(settings(&retained), [("liga".to_owned(), 0)], "an explicit edit overrides the imported discretionary ligature");
+    }
 
     /// #1607: stylistic sets, alternates, titling, figure styles and superscript/subscript are
     /// known, round-trip through the stored tags and reach the shaper.

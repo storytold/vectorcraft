@@ -26,24 +26,27 @@ pub(crate) mod rank {
     pub const SELECT_SIMILAR: u8 = 1;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
+    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
+    pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar and Snapping and before every other member, so Opacity, the Style chip,
-    /// Recolor Artwork and the X/Y/W/H fields show while type is selected.
-    pub const TYPE: u8 = 3;
+    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
+    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
+    pub const TYPE: u8 = 6;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
-    pub const DETAIL: u8 = 4;
+    pub const DETAIL: u8 = 7;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 5;
+    pub const OPACITY: u8 = 8;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 6;
+    pub const FIELDS: u8 = 9;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 7;
+    pub const GROUP: u8 = 10;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 8;
+    pub const SIZE: u8 = 11;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 9;
+    pub const EDIT_MODE: u8 = 12;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -118,7 +121,8 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         Row::new().show(ui, |ui, _| {
             Text::new(label).show(ui);
             for &(icon, tip, id, to) in buttons {
-                if IconButton::new(IconId::new(icon)).label(tip).show(ui).clicked() {
+                let enabled = id != "path.join" || crate::menus::enabled(app, id);
+                if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
                     run = Some((id, to.map_or_else(|| json!({}), |to| json!({ "to": to }))));
                 }
             }
@@ -190,8 +194,10 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
-#[derive(Clone, Copy, MemoProps)]
+#[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
+    allow_snapping: bool,
+    snap_to_size_reference: bool,
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
     /// View › Snap to Point.
@@ -204,10 +210,16 @@ pub(super) struct SnapChecks {
     snap_to_glyph: bool,
     /// The Alignment Guides preference.
     alignment_guides: bool,
+    /// The Snap Moved Objects by Nearest Point preference.
+    snap_moved_nearest: bool,
     /// The Snap to Tangent preference.
     snap_tangent: bool,
+    /// The Snap Moved Objects Tangent to Paths preference.
+    snap_moved_tangent: bool,
     /// The Snap to Perpendicular preference.
     snap_perpendicular: bool,
+    /// The Snap to Slices preference.
+    snap_to_slices: bool,
 }
 
 impl SnapChecks {
@@ -215,14 +227,19 @@ impl SnapChecks {
     pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
+            allow_snapping: prefs.allow_snapping,
+            snap_to_size_reference: prefs.snap_to_size_reference,
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
             snap_to_pixel: view.snap_to_pixel,
             snap_to_glyph: view.snap_to_glyph,
             alignment_guides: prefs.alignment_guides,
+            snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
+            snap_moved_tangent: prefs.snap_moved_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
+            snap_to_slices: prefs.snap_to_slices,
         }
     }
 }
@@ -233,6 +250,7 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
     let preference =
         |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
     let sections = [
+        vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
         vec![
             toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
             toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
@@ -243,8 +261,16 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
         ],
         vec![
             preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
+            preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
+            preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
+        ],
+        vec![
+            preference(tl!("Snap to Size Reference"), "snapToSizeReference", checks.snap_to_size_reference),
+            CommandRow { label: tl!("Mark Size Reference"), check: None, id: "select.markSizeReference", params: json!({}) },
+            CommandRow { label: tl!("Clear Size Reference"), check: None, id: "select.clearSizeReference", params: json!({}) },
         ],
     ];
     let mut ran = None;
@@ -639,7 +665,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (character, paragraph) = (group_on(app, "character"), group_on(app, "paragraph"));
     let typed = (character || paragraph) && crate::panels::character::text_style(app).is_some();
-    if typed && character {
+    // With a Type tool and no type selected, the Character group shows the settings new type gets.
+    let type_tool = crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id());
+    let new_type = character && !typed && type_tool && crate::panels::character::sets_new_type(app);
+    if (typed && character) || new_type {
         ranked(ui, rank::TYPE, |ui| {
             crate::panels::character::control_bar(app, ui);
         });
@@ -660,9 +689,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
+    let type_groups = typed || new_type || vertical;
     if group_on(app, "alignDistribute") {
         // After the type groups, the Align buttons take their rank and, coming last, leave first.
-        let rank = if typed || vertical { rank::TYPE } else { rank::GROUP };
+        let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
     if transform {
@@ -674,10 +704,12 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             reference.reference = true;
             position.position = true;
             size.size = true;
+            // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
+            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
             let groups = [
-                ("transform-reference", rank::FIELDS, reference),
-                ("transform-position", rank::GROUP, position),
-                ("transform-size", rank::SIZE, size),
+                ("transform-reference", reference_rank, reference),
+                ("transform-position", position_rank, position),
+                ("transform-size", size_rank, size),
             ];
             for (id, rank, group) in groups {
                 Row::new().id_salt(id).fit_rank(rank).show(ui, |ui, _| {
@@ -702,6 +734,68 @@ fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     if preferences {
         app.run("edit.preferences", json!({})).ok();
     }
+}
+
+/// The Control slot's current inputs for ordinary path and document controls. Delegated
+/// image, text, add-on and special editing controls can own state outside these inputs.
+pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    use crate::dock::inputs;
+
+    let placement = control_bar_placement(&app.ui);
+    let groups = &app.ui.control_bar_hidden_groups;
+    let Some(st) = app.session.active() else {
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
+    };
+    let session = &app.session;
+    let tool = session.tool_id();
+    if !matches!(tool, "selection" | "directSelection" | "circle" | "selectByPath")
+        || session.tool_editing()
+        || session.tool_waiting()
+        || !app.placing.pending.is_empty()
+        || st.doc.pattern_edit.is_some()
+        || st.doc.mask_edit.is_some()
+        || st.doc.symbol_edit.is_some()
+        || st.isolation.is_some()
+    {
+        return None;
+    }
+    match st.selection.objects.as_slice() {
+        [] => {}
+        [id] if st.doc.node(*id).is_some_and(|node| matches!(node.kind, NodeKind::Path { .. }) && !crate::panels::image_trace::is_trace(node)) => {}
+        _ => return None,
+    }
+    // Keep the slot's scope while an ordinary field is editing. A fresh version on each
+    // active pass lets it continue processing the gesture and its preview in that scope.
+    let editing = session.in_interaction()
+        || session.tool_busy()
+        || st.undo_group.is_some()
+        || !app.edit_scopes.is_empty()
+        || !app.edit_previews.is_empty()
+        || app.ui.paint_popover.is_some()
+        || crate::panels::transform::memo_pending(app, ctx);
+    let live = editing.then(|| ctx.cumulative_pass_nr());
+    // This group owns a pass-scoped style popover and reads a private thumbnail preview
+    // choice. Keep it live along with its Global Edit Options close handling.
+    if !st.selection.objects.is_empty() && group_on(app, "graphicStyle") {
+        return None;
+    }
+    Some(inputs::generation(
+        ctx,
+        "control-slot",
+        (
+            (st.uid, st.revision, st.reverts),
+            (placement, groups.clone(), ctx.input(|input| input.modifiers)),
+            (tool, inputs::tool_options(app, ctx), session.select_similar),
+            inputs::editing(app, ctx),
+            inputs::alignment(app),
+            inputs::transform(app),
+            SnapChecks::of(app),
+            inputs::selection(app, ctx),
+            (inputs::stroke_profiles(app, ctx), session.fill_active),
+            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
+        ),
+    ))
 }
 
 /// The Control bar (Window → Control), context-sensitive: the shell's options slot shows it docked to the top

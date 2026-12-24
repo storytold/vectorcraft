@@ -8,8 +8,9 @@ use super::envelope::{
     env_edit_contents, env_expand, env_info, env_make_mesh, env_make_top, env_make_warp, env_options, env_release, env_reset_mesh, env_reset_warp,
     env_set_mesh_point,
 };
-use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color};
+use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color, mesh_slide_point};
 use super::{CommandSpec, always, cmd, has_doc, has_multi, has_selection};
+use crate::cmd::oncanvas::{keeping_turn, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -19,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make…",
             ["Object", "Blend"],
             Some("Cmd+Alt+B"),
-            "{ids?, steps?: n | distance?: pt | smooth?: bool, orientation?: page|path (default: the Blend Options set with nothing selected, else smooth colour and page), starts?: [anchor index | null, …] (per object of `ids`, else of the selection in paint order: the anchor the blend starts from, counted through the object's subpaths, a compound path's members and a group's paths in order, and an error past the last one or at an interior open anchor; a closed subpath starts there, and an open path's last anchor runs it the other way. A start anchor makes rectangles blend anchor by anchor.), spacing?: smooth|steps|distance (with value), value?: n, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct (0..100), colorShift?: pct (-100..100; 0: even), createSpine?: auto|always|never (default: the mode object.blend.createSpine sets; never: a blend without a spine, which takes no easing)} blend the selected objects (paint order) into a live blend; a blend among them takes the others in as more key objects (keeping its options, name, transparency and whether it has a spine) instead of nesting; run as a command it makes the blend at once, while the menu item and its shortcut open Blend Options first (a live preview; OK makes the blend and keeps its spacing and orientation for new blends) → {id}",
+            "{ids?, steps?: n | distance?: pt | smooth?: bool, orientation?: page|path (default: the Blend Options set with nothing selected, else smooth colour and page), starts?: [anchor index | null, …] (per object of `ids`, else of the selection in paint order: the anchor the blend starts from, counted through the object's subpaths, a compound path's members and a group's paths in order, and an error past the last one or at an interior open anchor; a closed subpath starts there, and an open path's last anchor runs it the other way. A start anchor makes rectangles blend anchor by anchor.), spacing?: smooth|steps|distance (with value), value?: n, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct (0..100), colorShift?: pct (-100..100; 0: even), createSpine?: auto|always|never (default: the mode object.blend.createSpine sets; never: a blend without a spine, which takes no easing), rings?: bool (Fill to Stroke as Rings, as in object.blend.options; default: a blend among them keeps its own value, else the value set with nothing selected, else false), strokeEdges?: bool (Blend Stroke Edges, as in object.blend.options; default as for rings)} blend the selected objects (paint order) into a live blend; a blend among them takes the others in as more key objects (keeping its options, name, transparency and whether it has a spine) instead of nesting; run as a command it makes the blend at once, while the menu item and its shortcut open Blend Options first (a live preview; OK makes the blend and keeps its spacing and orientation for new blends) → {id}",
             has_doc,
             blend_make
         ),
@@ -37,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Blend Options…",
             ["Object", "Blend"],
             None,
-            "{id?: id, spacing?: smooth|steps|distance, value?: n, steps?: n, distance?: pt, orientation?: page|path, smooth?: bool, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct, colorShift?: pct, starts?: [anchor index | null, …], defaults?: bool} set the options of the selected blends (or of the blend `id` alone; a hidden or locked one is an error); starts (needs `id`) gives, per key object of that blend in order, the anchor the blend starts from on it, counted as object.blend.make counts them, and null keeps that key's own (open paths require endpoints; more entries than keys, an interior open anchor, or an index past a key's last anchor is an error); easingType chooses the distribution, ramp sets its strength (0..100; 0 = even), colorShift (-100..100; 0 = even) shifts colours independently of shape/position easing (each blend keeps its own value for every option omitted; out of range is an error and changes nothing; no undo step when nothing changes); with no blend selected and no `id`, or with `defaults: true` whatever is selected (an `id` with it is an error), the options new blends start with (spacing and orientation only; a tool setting, not an undo step) → {defaults?: true}",
+            "{id?: id, spacing?: smooth|steps|distance, value?: n, steps?: n, distance?: pt, orientation?: page|path, smooth?: bool, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct, colorShift?: pct, rings?: bool, strokeEdges?: bool, starts?: [anchor index | null, …], defaults?: bool} set the options of the selected blends (or of the blend `id` alone; a hidden or locked one is an error); starts (needs `id`) gives, per key object of that blend in order, the anchor the blend starts from on it, counted as object.blend.make counts them, and null keeps that key's own (open paths require endpoints; more entries than keys, an interior open anchor, or an index past a key's last anchor is an error); easingType chooses the distribution, ramp sets its strength (0..100; 0 = even), colorShift (-100..100; 0 = even) shifts colours independently of shape/position easing, rings (Fill to Stroke as Rings, off by default) makes the steps between a closed key with only a fill and a closed key with only a stroke (solid or gradient paints other than contour gradients, no effects, no brush, dashes or width profile, and a stroke gradient placed like a fill's) draw no fill and an inside stroke whose weight goes from filling the step to the part of the stroke key's stroke inside its path, its color going from the fill's to the stroke's (not a boolean is an error), strokeEdges (Blend Stroke Edges, off by default) makes the steps between two closed paths or compound paths whose strokes have different alignments reach inside and outside the path by amounts that each go evenly from one key's to the other's, drawn as one or two strokes, instead of switching the alignment halfway (no effects on either key; both strokes painted, with no brush, no width profiles that give a step more than about 1,000 points, and no contour gradient or gradient along or across the path; not a boolean is an error) (each blend keeps its own value for every option omitted; out of range is an error and changes nothing; no undo step when nothing changes); with no blend selected and no `id`, or with `defaults: true` whatever is selected (an `id` with it is an error), the options new blends start with (spacing, orientation, rings and strokeEdges only; a tool setting, not an undo step) → {defaults?: true}",
             always,
             blend_options
         ),
@@ -73,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Spine",
             ["Object", "Blend"],
             None,
-            "{} use the selected path as the spine of the selected blend (the path is consumed); a blend made without a spine gets this one",
+            "{} use the selected path as the spine of the selected blend (the path is consumed); a blend made without a spine gets this one; a path whose first subpath has no length, such as one of a single anchor, is an error and stays in the document",
             can_replace_spine,
             blend_replace_spine
         ),
@@ -91,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Blend Info",
             [],
             None,
-            "{} the options of the first selected blend, else those new blends start with → {target: blend|defaults, id?, spacing: smooth|steps|distance, steps, distance, orientation: page|path, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct, colorShift?: pct, keys?: [ids], starts?: [anchor|null], hasSpine?: false for a blend made without a spine (no `spine` then), spine?: {anchors: [{x, y, in: [x, y], out: [x, y]}], closed, keyAnchors: [anchor each key sits on] | null (keys spread evenly: a spine from Replace Spine), explicit: false for the straight lines between the key centres}}",
+            "{} the options of the first selected blend, else those new blends start with → {target: blend|defaults, id?, spacing: smooth|steps|distance, steps, distance, orientation: page|path, easingType?: easeIn|easeOut|easeInOut|easeOutIn, ramp?: pct, colorShift?: pct, rings: bool, strokeEdges: bool, keys?: [ids], starts?: [anchor|null], hasSpine?: false for a blend made without a spine (no `spine` then), spine?: {anchors: [{x, y, in: [x, y], out: [x, y]}], closed, keyAnchors: [anchor each key sits on] | null (keys spread evenly: a spine from Replace Spine), explicit: false for the straight lines between the key centres}}",
             always,
             blend_info
         ),
@@ -100,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Spine Point",
             [],
             None,
-            "{id? (default: the selected blend), anchor: index, x, y, with?: [index…], handle?: in|out, independent?: bool, symmetric?: bool, link?: bool} move a point of the blend's spine (its handles along), and the points `with` names by as much, or with `handle` place that handle's end at (x, y) (a smooth point keeps the other handle in line unless `independent`; `symmetric` mirrors the opposite handle about the anchor without changing its kind, except at an open end of the spine; `link` makes the point smooth with the other handle in line at its own length, a retracted one pulled out to the moved handle's length where a segment leaves the point on its side; `symmetric` and `link` need `handle`, `symmetric` cannot go with `independent`, and `link` cannot go with `independent` or `symmetric`; all default false). A key object sitting on a moved point moves with it. The first edit turns the straight spine into a path",
+            "{id? (default: the selected blend), anchor: index, x, y, with?: [index…], handle?: in|out, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool} move a point of the blend's spine (its handles along), and the points `with` names by as much, or with `handle` place that handle's end at (x, y) (a smooth point keeps the other handle in line unless `independent`; `symmetric` mirrors the opposite handle about the anchor without changing its kind, except at an open end of the spine; `link` makes the point smooth with the other handle in line at its own length, a retracted one pulled out to the moved handle's length where a segment leaves the point on its side; `proportional` keeps the handle on its line, at the point nearest (x, y), and scales the other along its own by the same factor, as in path.setHandle (when a spine from Replace Spine first gets a point for a key inside the segment at a handle, that handle becomes shorter to keep the curve, and the factor, taken from the handle as displayed, applies to its new length); `symmetric`, `link` and `proportional` need `handle`, and no two of `independent`, `symmetric`, `link` and `proportional` can be true; all default false). A key object sitting on a moved point moves with it. The first edit turns the straight spine into a path",
             has_doc,
             spine_move_anchor
         ),
@@ -209,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Envelope Distort"],
             None,
-            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask) → {ids}",
+            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask, and its effects on a group around the content with the envelope's id) → {ids}",
             has_envelope,
             env_release
         ),
@@ -227,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, opacity, blend mode, isolation, knockout and opacity mask → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
@@ -245,7 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Envelope Mesh Point",
             [],
             None,
-            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a mesh or warp envelope (its handles follow), or with `handle` place that handle end at (x, y); a warp's points are those of its grid (4×4 patches, or 8×8 or 16×16 where 4×4 draws more than 0.1% of its diagonal away from the warp), and its first edit makes it a mesh envelope on that grid in the same undo step (a warp no such grid follows is refused: Reset with Mesh first); object.mesh.movePoint, movePoints, addLine and deletePoint edit mesh and warp envelopes too",
+            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up, independent?: bool (default false)} move a point of a mesh or warp envelope (its handles follow), or with `handle` place that handle end at (x, y); on a top object envelope, an anchor of its outline (see object.mesh.movePoint); a warp's points are those of its grid (4×4 patches, or 8×8 or 16×16 where 4×4 draws more than 0.1% of its diagonal away from the warp), and its first edit makes it a mesh envelope on that grid in the same undo step (a warp no such grid follows is refused: Reset with Mesh first); object.mesh.movePoint, movePoints, addLine and deletePoint edit mesh and warp envelopes too; refused while the envelope's contents are edited",
             has_doc,
             env_set_mesh_point
         ),
@@ -273,16 +274,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Mesh Point",
             [],
             None,
-            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y)",
+            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up, independent?: bool (default false), drawn?: bool (false; true: as in path.moveAnchor)} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y). On a top object envelope, `index` numbers the anchors of its outline from 0, through its subpaths in order, and `handle` is 0 (to the next anchor) or 1 (to the one before), except on the straight closing segment of an open outline; a smooth anchor's other handle stays in line if present, unless `independent`, which makes the anchor a corner (a mesh's handles always are independent). The content follows the new outline, its corners stay on the anchors they were on if they lie on anchors and the same subpath stays the outline's largest one, and otherwise are found from the outline again, the envelope stays a top object envelope, and for a top object envelope a call that moves nothing records no undo step; refused while the envelope's contents are edited, and a top object envelope also while it is hidden or locked",
             has_doc,
-            mesh_move_point
+            |s, p| on_canvas(s, p, "object.mesh.movePoint", mesh_move_point)
+        ),
+        cmd!(
+            "object.mesh.slidePoint",
+            "Slide Mesh Point",
+            [],
+            None,
+            "{id, index, x, y, line: row|column, tolerance?: pt (0.1; 0.001..1), drawn?: bool (false; true: as in path.moveAnchor)} slide one interior point of a gradient mesh along its existing mesh line towards (x,y), refitting the adjacent curves without adding grid points; the line stays within tolerance in both directions, otherwise the edit is refused atomically; endpoints and envelopes are refused",
+            has_doc,
+            |s, p| on_canvas(s, p, "object.mesh.slidePoint", mesh_slide_point)
         ),
         cmd!(
             "object.mesh.movePoints",
             "Move Mesh Points",
             [],
             None,
-            "{id, points: [index…] | items: [{id, index | points}…], dx, dy} move points of gradient meshes or mesh or warp envelopes by (dx, dy), their handles with them (warps become mesh envelopes, see object.envelope.setMeshPoint; one undo step; an index out of range changes nothing, and so does a call that moves no point, with no undo step)",
+            "{id, points: [index…] | items: [{id, index | points}…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} move points of gradient meshes or mesh or warp envelopes by (dx, dy), their handles with them, and anchors of top object envelopes' outlines as object.mesh.movePoint moves one (warps become mesh envelopes, see object.envelope.setMeshPoint; one undo step; an index out of range changes nothing, and so does a call that moves no point, with no undo step); refused while an envelope's contents are edited",
             has_doc,
             mesh_move_points
         ),
@@ -291,18 +301,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Mesh Line",
             [],
             None,
-            "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?, tint?: % (as object.mesh.setPointColor), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color` or `swatch`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` or `swatch` changes a gradient mesh's point (an envelope's points have no color) → {index}",
+            "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?, tint?: % (as object.mesh.setPointColor), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color` or `swatch`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` or `swatch` changes a gradient mesh's point (an envelope's points have no color); refused while the envelope's contents are edited → {index}",
             has_doc,
-            mesh_add_line
+            |s, p| keeping_turn(s, p, "object.mesh.addLine", mesh_add_line)
         ),
         cmd!(
             "object.mesh.deletePoint",
             "Delete Mesh Point",
             [],
             None,
-            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint)",
+            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or an anchor of a top object envelope's outline (numbered as in object.mesh.movePoint), joining its neighbors; at least 3 anchors must be left in the outline's largest subpath, and another subpath left with one anchor is removed too; refused while the envelope's contents are edited",
             has_doc,
-            mesh_delete_point
+            |s, p| keeping_turn(s, p, "object.mesh.deletePoint", mesh_delete_point)
         ),
         cmd!(
             "object.mesh.expand",

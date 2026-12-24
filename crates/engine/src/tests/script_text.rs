@@ -675,24 +675,51 @@ fn members_not_built_yet_throw_after_the_stale_check() {
 fn text_fonts_list_and_assign_fonts_by_name() {
     // The last font in the menu that draws "abc", so Missing Glyph Protection keeps no character.
     let db = vectorcraft_text::FontDb::global();
+    // The document has no composite fonts; the database can hold those of other tests.
+    let _fonts = db.lend_document_composite_fonts(&[]);
     let listed: Vec<(String, String)> = db.menu_family_list().iter().flat_map(|f| db.styles(f).into_iter().map(move |st| (f.clone(), st))).collect();
     let covers = |(f, st): &&(String, String)| db.face(f, st).is_some_and(|face| "abc".chars().all(|c| face.covers(c)));
-    let Some((pos, (family, style))) = listed.iter().enumerate().rev().find(|(_, fs)| covers(fs)) else {
-        return; // No installed font draws "abc".
-    };
+    let (position, (family, style)) = listed.iter().enumerate().rev().find(|(_, face)| covers(face)).expect("the bundled fonts draw \"abc\"");
+    // Inserting a newly registered family can shift indices, but it cannot reverse the
+    // relative order of two distinct existing physical families.
+    let earlier = listed[..position].iter().find(|face| face.0 != *family && covers(face));
     let (mut s, id) = doc_with("abc");
+    // The script snapshots the catalog at the start of its run. Other tests can add fonts
+    // between the Rust catalog lookup above and that snapshot, changing numeric indices.
+    let name = json!(format!("{family} {style}"));
+    let earlier_name = json!(earlier.map(|(family, style)| format!("{family} {style}")));
     let out = log(
         &mut s,
         &format!(
             "var f = app.textFonts, m = '';\
              try {{ f.getByName('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
              m = ''; try {{ f.index('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
-             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f[{pos}];\
+             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f.getByName({name});\
              vc.log([k.family, k.style]); r.textFont = k; vc.log(r.textFont.family === k.family && r.textFont.style === k.style);\
-             vc.log(f.getByName(k.family + ' ' + k.style).family === k.family); vc.log(f[f.length] === undefined);"
+             vc.log(f.index({name}).family === k.family && f.index({name}).style === k.style);\
+             var earlier = {earlier_name}, preceding = earlier === null ? null : f.getByName(earlier);\
+             var pos = -1, prior = -1; for (var i = f.length - 1; i >= 0; i--) {{ var candidate = f[i];\
+               if (candidate.family === k.family && candidate.style === k.style) pos = i;\
+               if (preceding && candidate.family === preceding.family && candidate.style === preceding.style) prior = i;\
+               if (pos >= 0 && (!preceding || prior >= 0)) break; }}\
+             vc.log(pos >= 0 && f.index(pos).family === k.family && f.index(pos).style === k.style);\
+             vc.log(!preceding || (prior >= 0 && prior < pos)); vc.log(f[f.length] === undefined);"
         ),
     );
-    assert_eq!(out, vec![json!("Not found"), json!("Not found"), json!(true), json!([family, style]), json!(true), json!(true), json!(true)]);
+    assert_eq!(
+        out,
+        vec![
+            json!("Not found"),
+            json!("Not found"),
+            json!(true),
+            json!([family, style]),
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(true)
+        ]
+    );
     let set = match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
         _ => panic!("not text"),
@@ -863,9 +890,8 @@ fn text_added_after_half_a_character_goes_after_it() {
 
 #[test]
 fn text_fonts_find_a_bundled_face_by_its_postscript_name() {
-    let Some(face) = vectorcraft_text::FontDb::global().loaded_faces().into_iter().find(|f| f.family == "Source Sans 3") else {
-        return; // Built without the bundled fonts.
-    };
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
     let ps = face.postscript_name();
     let (mut s, _) = doc_with("abc");
     let out = log(&mut s, &format!("var f = app.textFonts.getByName('{ps}'); vc.log([f.family, f.style, f.name]);"));

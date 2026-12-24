@@ -52,9 +52,33 @@ fn switching_documents_dismisses_text_styles_row_menus() {
     }
 }
 
+/// A style just made is scrolled into view where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_a_made_style() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..60 {
+        app.run("charStyle.new", json!({"name": format!("Style {i}")})).unwrap();
+    }
+    let mut panel = Panel::measured(app, |app, ui| show(app, ui, Kind::Char));
+    panel.exact_window(egui::vec2(280.0, 300.0));
+    let in_view = |panel: &Panel, name: &str| panel.shows(name) && panel.in_view(name);
+    // One of the two ends of the list is outside the view, whichever the panel starts at.
+    let made = if in_view(&panel, "Style 59") { "Style 0" } else { "Style 59" };
+    assert!(!in_view(&panel, made), "{made} starts outside the list's view");
+    highlight_made(&mut panel.app(), Kind::Char, vec![made.to_string()]);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(in_view(&panel, made), "the list scrolls to {made}");
+}
+
 // PLAN: assumed type-w19 items reachable through `super::*`: `run_action(app, kind, action)`,
 // `StylesPanel { highlight: Vec<String>, .. }` and `StylesPanels { char, para, made }` at
-// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> Vec<String>`, `TextStyleAction`, and a
+// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> &[String]`, `TextStyleAction`, and a
 // style id that is the style's row in `styles` (Normal is 0).
 
 /// Runs `action` as the panel's button or menu does.
@@ -85,7 +109,7 @@ fn undo_len(app: &VectorcraftApp) -> usize {
 fn highlighted_now(app: &mut VectorcraftApp, ctx: &egui::Context, kind: Kind) -> Vec<String> {
     draw(app, ctx, kind);
     let all = styles(app, kind);
-    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>())
+    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>()).to_vec()
 }
 
 /// Highlights `names` in `kind`'s panel through a `show` pass, as a row click does.
@@ -132,8 +156,26 @@ fn confirm_new(app: &mut VectorcraftApp, name: &str) {
 
 /// Whether the type the panel acts on overrides the style `name`.
 fn overridden(app: &mut VectorcraftApp, kind: Kind, name: &str) -> bool {
-    let attrs = styles(app, kind).into_iter().find(|s| s.0 == name).expect("the style is listed").1;
-    has_overrides(app, kind, &attrs)
+    let rows = styles(app, kind);
+    let attrs = &rows.iter().find(|s| s.0 == name).expect("the style is listed").1;
+    has_overrides(app, kind, attrs)
+}
+
+#[test]
+fn an_empty_style_definition_has_no_overrides_of_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"kerning": 40, "composer": "singleLine"})).unwrap();
+    let empty = Map::new();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(!has_overrides(&app, kind, &empty), "an undefined attribute is not an override");
+    }
+    app.run("select.none", json!({})).unwrap();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(has_overrides(&app, kind, &empty), "the no-selection result stays distinct");
+    }
 }
 
 #[test]
@@ -150,6 +192,23 @@ fn auto_leading_style_marks_only_real_overrides() {
     }
     app.run("charStyle.apply", json!({"name": "Automatic", "clearOverrides": true})).unwrap();
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
+}
+
+/// An imported style gives the PostScript name of its font, or null for none.
+#[test]
+fn a_style_with_a_font_selector_marks_only_real_overrides() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (name, selector) in [("Installed", Value::Null), ("Named", json!("Test-Custom"))] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"font_family": "Test", "font_postscript": selector}})).unwrap();
+    }
+    for (name, other) in [("Installed", "Named"), ("Named", "Installed")] {
+        app.run("charStyle.apply", json!({"name": name, "clearOverrides": true})).unwrap();
+        assert!(!overridden(&mut app, Kind::Char, name), "{name} text matches its style");
+        assert!(overridden(&mut app, Kind::Char, other), "{name} text has another selector than {other}");
+    }
 }
 
 /// Styles made from new type hold its Auto alignment and its attributes at their defaults;
@@ -230,13 +289,13 @@ fn a_panel_action_runs_its_style_command() {
         highlight(&mut app, &ctx, kind, &["A", "C"]);
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DuplicateHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["A", "B", "C", "D", "A copy", "C copy"], "{what} Styles: A and C are duplicated");
         assert_eq!(undo_len(&app), undo + 1, "{what} Styles: one undo step");
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A copy", "C copy"]);
         highlight(&mut app, &ctx, kind, &["A", "C", "A copy"]);
         act(&mut app, kind, TextStyleAction::DeleteHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["B", "D", "C copy"], "{what} Styles: the highlighted styles are deleted");
         assert_eq!(undo_len(&app), undo + 2);
         assert!(highlighted_now(&mut app, &ctx, kind).is_empty());
@@ -570,7 +629,7 @@ fn select_all_unused_highlights_the_unused_styles_for_delete() {
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A", "C", "D"], "{} Styles", kind.what());
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DeleteHighlighted);
-        let left: Vec<String> = styles(&mut app, kind).into_iter().map(|s| s.0).collect();
+        let left: Vec<String> = styles(&mut app, kind).iter().map(|s| s.0.clone()).collect();
         assert_eq!(left[1..], ["B"], "{} Styles: the unused styles are deleted", kind.what());
         assert_eq!(undo_len(&app), undo + 1, "one undo step");
         assert!(highlighted_now(&mut app, &ctx, kind).is_empty());
@@ -592,7 +651,7 @@ fn panel_menu_duplicate_copies_every_highlighted_style() {
         let before = styles(&mut app, kind);
         let undo = undo_len(&app);
         act(&mut app, kind, TextStyleAction::DuplicateHighlighted);
-        let names: Vec<String> = styles(&mut app, kind).into_iter().skip(1).map(|s| s.0).collect();
+        let names: Vec<String> = styles(&mut app, kind).iter().skip(1).map(|s| s.0.clone()).collect();
         assert_eq!(names, ["A", "B", "C", "D", "A copy", "C copy", "D copy"], "{what} Styles: A, C and D are duplicated");
         assert_eq!(undo_len(&app), undo + 1, "{what} Styles: one undo step");
         assert_eq!(highlighted_now(&mut app, &ctx, kind), ["A copy", "C copy", "D copy"], "{what} Styles: the copies are highlighted");
@@ -611,11 +670,13 @@ fn the_styles_are_listed_once_per_document_version() {
         let ctx = ui_context();
         let listed = || LISTED.with(|n| n.get());
         draw(&mut app, &ctx, kind);
+        let rows = styles(&mut app, kind);
         let first = listed();
         for _ in 0..4 {
             draw(&mut app, &ctx, kind);
         }
         assert_eq!(listed(), first, "{what} Styles: unchanged passes list nothing again");
+        assert!(Rc::ptr_eq(&rows, &styles(&mut app, kind)), "{what} Styles: unchanged passes keep the parsed rows");
         app.run(&format!("{}.new", kind.prefix()), json!({"name": "E", "attrs": {}})).unwrap();
         draw(&mut app, &ctx, kind);
         assert_eq!(listed(), first + 1, "{what} Styles: an edit lists the styles again");
@@ -697,7 +758,7 @@ fn panel_menus_load_the_styles_of_a_picked_document() {
     let path = dir.join("Styles.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save(&src.doc().unwrap().doc, false)).unwrap();
     let picked = path.to_string_lossy().to_string();
-    let names = |app: &mut VectorcraftApp, kind| styles(app, kind).into_iter().skip(1).map(|s| s.0).collect::<Vec<_>>();
+    let names = |app: &mut VectorcraftApp, kind| styles(app, kind).iter().skip(1).map(|s| s.0.clone()).collect::<Vec<_>>();
     for kind in [Kind::Char, Kind::Para] {
         let (mut app, _) = several_app();
         let ctx = ui_context();

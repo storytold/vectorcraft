@@ -881,7 +881,7 @@ fn an_unnamed_edit_field_is_called_by_the_static_text_before_it() {
     );
     assert!(until_window(&mut app));
     let w = app.session.script_window().unwrap();
-    let name = |i: usize| script_window::screen_reader_name(&w.nodes[i], script_window::prompt_of(&w, i));
+    let name = |i: usize| script_window::screen_reader_name(&w.nodes[i], &script_window::prompt_of(&w, i));
     assert_eq!(name(3), "Width:", "the static text before it in its group");
     assert_eq!(name(4), "height", "the name the script gave it");
     assert_eq!(name(5), "Text", "the control before it is no static text, and the script gave it no name");
@@ -1329,4 +1329,172 @@ fn an_accepted_dialog_over_it_holds_back_its_answers() {
         }
     }
     assert!(wrong.is_empty(), "not as expected while a dialog over it closes: {wrong:#?}");
+}
+
+#[test]
+fn a_button_its_on_draw_paints_without_its_own_look_is_still_read_and_clicked() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Paint'); b.size = [80, 24]; \
+         b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0.5, 0])); \
+           g.drawString('Paint', g.newPen(g.PenType.SOLID_COLOR, [1, 1, 1]), 4, 4); }; \
+         b.onClick = function () { w.close(7); }; vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let found = nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Paint"));
+    let b = found.and_then(egui::accesskit::Node::bounds).expect("screen readers read the painted button as a button");
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(&mut app, vec![egui::Event::PointerMoved(at)]);
+    step(&mut app, vec![button(true)]);
+    step(&mut app, vec![button(false)]);
+    assert!(!until_window(&mut app), "the click reached the button's handler, which closed the dialog");
+    assert_eq!(log(&app), json!([7]));
+}
+
+#[test]
+fn a_painted_button_without_text_is_read_by_its_name() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, '', {name: 'Swatch'}); b.size = [24, 24]; \
+         b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [1, 0, 0])); }; \
+         vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let nodes = access_nodes(&mut app);
+    assert!(
+        nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Swatch")),
+        "screen readers read the painted button by the name the script gave it"
+    );
+}
+
+#[test]
+fn a_button_its_on_draw_paints_without_its_own_look_is_clicked_by_the_space_bar_and_enter() {
+    for k in [egui::Key::Space, egui::Key::Enter] {
+        let mut app = app();
+        start(
+            &mut app,
+            "var w = new Window('dialog'); var b = w.add('button', undefined, 'Paint'); b.size = [80, 24]; w.add('button', undefined, 'OK'); \
+             b.onDraw = function () { var g = this.graphics; g.rectPath(0, 0); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0.5, 0])); }; \
+             b.onClick = function () { w.close(7); }; vc.log(w.show());",
+        );
+        assert!(until_window(&mut app));
+        step(&mut app, Vec::new());
+        focus_painted(&mut app);
+        step(&mut app, vec![key(k)]);
+        assert!(!until_window(&mut app), "{k:?} clicked the button, whose handler closed the dialog");
+        assert_eq!(log(&app), json!([7]), "{k:?} clicked the focused button, not the default one");
+    }
+}
+
+/// Moves the keyboard focus with Tab to the button named "Paint".
+fn focus_painted(app: &mut VectorcraftApp) {
+    let focused = |app: &VectorcraftApp| {
+        let ctx = app.ui_ctx.clone().unwrap();
+        ctx.enable_accesskit();
+        let dialogs = app.dialogs().unwrap();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .is_some_and(|u| u.nodes.iter().any(|(id, n)| *id == u.focus && n.role() == egui::accesskit::Role::Button && n.label() == Some("Paint")))
+    };
+    for _ in 0..4 {
+        if focused(app) {
+            break;
+        }
+        step(app, vec![key(egui::Key::Tab)]);
+    }
+    assert!(focused(app), "Tab reaches the painted button");
+}
+
+/// The fill colors of the meshes and rectangles, and the texts, one pass of the dialog host paints.
+fn painted(app: &VectorcraftApp) -> (Vec<egui::Color32>, Vec<String>) {
+    fn walk(shape: &egui::Shape, out: &mut (Vec<egui::Color32>, Vec<String>)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Mesh(mesh) => out.0.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Rect(rect) => out.0.push(rect.fill),
+            egui::Shape::Text(text) => out.1.push(text.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialogs = app.dialogs().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
+    out.textures_delta.clear();
+    let mut found = (Vec::new(), Vec::new());
+    out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+    found
+}
+
+fn painted_fills(app: &VectorcraftApp) -> Vec<egui::Color32> {
+    painted(app).0
+}
+
+#[test]
+fn a_button_s_solid_background_fills_its_face() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Tinted'); var g = b.graphics; \
+         g.backgroundColor = g.newBrush(g.BrushType.SOLID_COLOR, [1, 0, 1]); w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let fills = painted_fills(&app);
+    let magenta = egui::Color32::from_rgb(255, 0, 255);
+    assert!(fills.contains(&magenta), "the face is painted in the brush's color: {fills:?}");
+}
+
+#[test]
+fn a_static_text_its_on_draw_paints_without_its_own_look_shows_only_the_drawing_and_is_still_read() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var t = w.add('statictext', undefined, 'Caption'); t.size = [80, 24]; \
+         t.onDraw = function () { var g = this.graphics; g.drawString('Drawn', g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0]), 0, 0); }; \
+         w.add('edittext', undefined, 'x'); \
+         var s = w.add('statictext', undefined, 'Unseen'); s.onDraw = function () { var g = this.graphics; g.rectPath(0, 0, 4, 4); \
+         g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 0])); }; w.add('edittext', undefined, 'y'); w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let texts = painted(&app).1;
+    assert!(texts.iter().any(|t| t.contains("Drawn")), "the drawing is painted: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Caption")), "the static text's own look is not painted: {texts:?}");
+    let nodes = access_nodes(&mut app);
+    let read = |n: &egui::accesskit::Node| n.label() == Some("Drawn") || n.value() == Some("Drawn");
+    let found: Vec<String> = nodes.iter().map(|(_, n)| format!("{:?} {:?} {:?}", n.role(), n.label(), n.value())).collect();
+    assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && read(n)), "screen readers read the text it shows: {found:?}");
+    let w = app.session.script_window().unwrap();
+    let prompt = script_window::prompt_of(&w, 2);
+    assert_eq!(script_window::screen_reader_name(&w.nodes[2], &prompt), "Drawn", "the field after it is named by the text it shows");
+    let prompt = script_window::prompt_of(&w, 4);
+    assert_eq!(script_window::screen_reader_name(&w.nodes[4], &prompt), "Text", "a static text that draws no string names nothing");
+}
+
+#[test]
+fn the_dialog_paints_its_own_background_and_on_draw_drawing() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('statictext', undefined, 'Hi'); var g = w.graphics; \
+         g.backgroundColor = g.newBrush(g.BrushType.SOLID_COLOR, [0, 1, 0]); \
+         w.onDraw = function () { var d = this.graphics; d.rectPath(0, 0, 20, 20); d.fillPath(d.newBrush(d.BrushType.SOLID_COLOR, [1, 0, 1])); }; \
+         w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let fills = painted_fills(&app);
+    assert!(fills.contains(&egui::Color32::from_rgb(0, 255, 0)), "the dialog's background brush is painted");
+    assert!(fills.contains(&egui::Color32::from_rgb(255, 0, 255)), "the dialog's onDraw drawing is painted");
 }

@@ -11,6 +11,7 @@ use craft::ui::canvas::{
     Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
     ToolPass, ToolPointer, pan,
 };
+use craft::ui::primitives::PaintSlot;
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
@@ -201,11 +202,13 @@ impl<'a> SessionTool<'a> {
     }
 
     /// Removes the first barrier for the delivered event, wherever it waits: the host delivers a pass's pointer events
-    /// before its keys. When that barrier led the queue, feeds keys up to the next barrier.
+    /// before its keys. When that barrier led the queue, feeds keys up to the next barrier. The event cancels the pastes
+    /// still being read.
     fn value_delivered(&mut self, barrier: super::value_box::ValueKey) {
         let typed = {
             let mut app = self.app();
-            let Some(at) = app.canvas.value_keys.iter().position(|key| key == &barrier) else { return };
+            super::value_box::cancel_pastes(&mut app);
+            let Some(at) = app.canvas.value_keys.iter().position(|key| key.matches_barrier(&barrier)) else { return };
             app.canvas.value_keys.remove(at);
             if at != 0 {
                 return;
@@ -217,9 +220,15 @@ impl<'a> SessionTool<'a> {
     }
 
     /// Keeps `ev`, a drag or the release, for [`Self::send_samples`] when the tool takes every position the pointer
-    /// passed; otherwise hands the kept samples and then `ev` to the session.
+    /// passed, and a drag while the selection tool moves or copies the selection
+    /// ([`vectorcraft_engine::Session::tool_moves_selection`]): the tool still gets every move, and the session
+    /// applies only the last move's preview of the pass. Otherwise hands the kept samples and then `ev` to the session.
     fn send_sample(&self, ev: PointerEvent) {
-        if self.app().session.tool_wants_samples() {
+        let keep = {
+            let app = self.app();
+            app.session.tool_wants_samples() || ev.kind == PointerKind::Drag && app.session.tool_moves_selection()
+        };
+        if keep {
             self.samples.borrow_mut().push(ev);
         } else {
             self.send_samples();
@@ -346,6 +355,14 @@ pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
     app.session.tool_busy() && !app.session.tool_wants_text()
 }
 
+/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
+/// Background work that changes the document or activates another waits for its end, and so does the progress window,
+/// which would block the input that ends it.
+pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+}
+
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
 fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
     let shift = chord.mods.shift;
@@ -416,6 +433,8 @@ impl CanvasTool for SessionTool<'_> {
         }
         // A tool option being typed in the Properties panel applies to the stroke this press begins.
         crate::panels::properties::commit_tool_draft(&mut app);
+        // A length being typed in the Path Length panel goes to the paths it was typed for.
+        crate::panels::path_length::commit_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -460,6 +479,13 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
         let covered = self.covered(pointer);
+        if !self.samples.borrow().is_empty()
+            && (covered || !cx.rect.contains(pointer.pos))
+            && super::drops::carried(&self.app(), cx, pointer, covered).is_some()
+        {
+            // A carry records the source's revision: the moves kept in this pass are applied first.
+            self.send_samples();
+        }
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
@@ -504,6 +530,15 @@ impl CanvasTool for SessionTool<'_> {
         // The release goes to the session after the samples of its pass, which preview the stroke once before it.
         self.send_sample(up);
         self.send_samples();
+        // The Puppet tool drops its stale idle turn ring when a drag ends at a different point.
+        // Ask for a new hover only if the release is available to this canvas.
+        if pointer.button == craft::behavior::PointerButton::Primary && !given_up && !covered && cx.rect.contains(pointer.pos) {
+            let mut app = self.app();
+            if app.session.tool_id() == "puppetWarp" && app.session.tool_wants_rehover() {
+                app.canvas.tool_hover = ToolHover::Pending;
+                self.ctx.request_repaint();
+            }
+        }
         // The value box's keys after the release reach it now, before this pass's Enter or Escape.
         if pointer.button == craft::behavior::PointerButton::Primary {
             self.value_delivered(super::value_box::ValueKey::Pointer { pressed: false });
@@ -537,7 +572,7 @@ impl CanvasTool for SessionTool<'_> {
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
-        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels, tool_mods(pointer.mods, cx.held(Key::Space)));
         drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
@@ -667,6 +702,10 @@ impl CanvasTool for SessionTool<'_> {
                 let mut app = self.app();
                 if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) {
                     crate::dialogs::rearrange_artboards::cancel_placement(&mut app);
+                    return true;
+                }
+                // And ends Compare Fonts.
+                if super::font_comparison::cancel(&mut app) {
                     return true;
                 }
                 drop(app);
@@ -938,14 +977,28 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
     // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
-    // (`menus::model::last_press`).
-    let presses: Vec<egui::Pos2> =
-        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
-    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
-        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    // (`menus::model::last_press`). While the tool edits text, a press on the canvas can move the caret, so the menus check what it changed.
+    let input_pass = crate::menus::model::input_pass(ui.ctx());
+    let presses = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed, .. } => Some((*pos, *button, *pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let on_canvas = |at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    if !presses.is_empty() && presses.iter().all(|&(at, _, _)| on_canvas(at)) {
+        app.canvas.pressed_at = Some(input_pass);
+    }
+    let canvas_presses =
+        presses.iter().filter(|&&(at, _, pressed)| pressed && on_canvas(at)).fold(0_u8, |mask, &(_, button, _)| mask | (1_u8 << (button as usize)));
+    if canvas_presses != 0 {
+        app.canvas.pointer_presses_at = Some((input_pass, canvas_presses));
     }
     if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
-        app.canvas.keys_at = Some(ui.input(|i| i.time));
+        app.canvas.keys_at = Some(input_pass);
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
@@ -1027,7 +1080,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let mut view = response.view.or(pass.view).or_else(|| pass.space.map(|s| s.view));
     let mut scrolled = false;
     if let (Some(v), Some(step)) = (view.as_mut(), response.scroll)
-        && Autoscroll::scroll_in(v, step, super::document_bounds(app.content_bounds())).is_some()
+        && Autoscroll::scroll_in(v, step, super::infinite_bounds(app.canvas_of(None)).unwrap_or_else(|| super::document_bounds(app.content_bounds())))
+            .is_some()
     {
         ui.ctx().request_repaint();
         // The body takes the reply's view as the one the canvas showed.
@@ -1061,7 +1115,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels, super::held_mods(ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }
@@ -1174,13 +1228,24 @@ fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
     })
 }
 
+/// The session's overlays the canvas shows: none while the revolve gizmo shows. View → Hide Gradient Annotator hides the
+/// Gradient tool's annotator and keeps the perspective grid with its widget, whose presses the session takes with any
+/// tool.
+pub(super) fn session_overlays(app: &mut VectorcraftApp, view_info: ViewInfo) -> Vec<vectorcraft_tools::Overlay> {
+    if crate::dialogs::three_d::gizmo_shown(app) {
+        vec![]
+    } else if app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator {
+        app.session.overlays(view_info)
+    } else {
+        app.session.grid_overlays(view_info)
+    }
+}
+
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
 /// loaded place cursor's file over them.
-pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo) {
+pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo, text_inversion: PaintSlot) {
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
-    // View → Hide Gradient Annotator hides the Gradient tool's annotator.
-    let list =
-        if !revolve && (app.session.tool_id() != "gradient" || app.ui.view.gradient_annotator) { app.session.overlays(view_info) } else { vec![] };
+    let list = session_overlays(app, view_info);
     if app.session.tool_overlays_pending() {
         ui.ctx().request_repaint();
     }
@@ -1200,7 +1265,7 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
         }
     }
     super::value_box::announce(app, ui.ctx(), &craft::ui::runtime::env::Env::of(ui).units(), &list);
-    super::overlays::show(app, ui, space, &list, &extra);
+    super::overlays::show(app, ui, space, &list, &extra, text_inversion);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
     // pointer and no view tool is held. A press that began on the canvas keeps `hover_doc` while it is dragged off it,
     // so the pointer must also be over the canvas.

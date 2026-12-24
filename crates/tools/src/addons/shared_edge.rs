@@ -74,11 +74,14 @@ fn paths_under(cx: &ToolContext, at: Point, radius: f64) -> Vec<(usize, NodeId)>
         }
         let d = path.nearest(at).map_or(f64::INFINITY, |(.., q, _)| q.distance(at));
         if d <= radius && editable(n.id) {
-            out.push((d, order, n.id));
+            // Insert after equal distances so paint-order ties remain stable.
+            let at = out.partition_point(|x| x.0.total_cmp(&d).is_le());
+            if at < MAX_PATHS {
+                out.truncate(MAX_PATHS - 1);
+                out.insert(at, (d, order, n.id));
+            }
         }
     });
-    out.sort_by(|x, y| x.0.total_cmp(&y.0));
-    out.truncate(MAX_PATHS);
     out.into_iter().map(|(_, order, id)| (order, id)).collect()
 }
 
@@ -264,6 +267,25 @@ mod tests {
             [] => None,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn nearest_paths_are_limited_with_stable_distance_ties() {
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let mut ids = Vec::new();
+        for (i, offset) in [6.0, 2.0, 4.0, 2.0, 1.0, 2.0, 0.0, 3.0, 5.0, 2.0, 2.0].into_iter().enumerate() {
+            let id = d.alloc_id();
+            let path = craft_geom::shapes::line(Point::new(0.0, 100.0 + offset), Point::new(200.0, 100.0 + offset));
+            d.insert(Some(layer), i, Node::path(id, path, Appearance::default_art())).unwrap();
+            ids.push(id);
+        }
+        let (sel, p) = (Selection::default(), paint());
+        let found = paths_under(&cx(&d, &sel, &p), Point::new(100.0, 100.0), 10.0);
+        let chosen: Vec<_> = found.iter().map(|&(_, id)| id).collect();
+        assert_eq!(chosen, [ids[6], ids[4], ids[1], ids[3], ids[5], ids[9]]);
+        assert_eq!(found.len(), MAX_PATHS);
+        assert!(found[2..].windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]

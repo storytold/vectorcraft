@@ -18,6 +18,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::smart_pen;
 
 use super::super::draw2::usize_opt;
+use super::super::oncanvas::{keeping_turn, on_canvas};
 use super::super::path::{compound_or_self, join, path_mut};
 use super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numbers, has_doc, has_selection, number_or, switch_or, text_param};
 use crate::{EngineError, Result, Session};
@@ -32,18 +33,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Pen",
             [],
             None,
-            "{id, subpath?: index (default: the last open subpath), x, y, in?: [x, y], out?: [x, y], segment?: \"straight\" (the segment into the new anchor is a line: the previous anchor's handle on it goes, and the new anchor's incoming one)|\"curved\" (the previous anchor gets a handle on it if it has none: in line with its other handle, or with a straight segment before it)} add an anchor at the end of an open subpath of path id (default: the handles as given, the previous anchor as it is), as one undo step; the new anchor is selected → {anchor}",
+            "{id, subpath?: index (default: the last open subpath), x, y, in?: [x, y], out?: [x, y], segment?: \"straight\" (the segment into the new anchor is a line: the previous anchor's handle on it goes, and the new anchor's incoming one)|\"curved\" (the previous anchor gets a handle on it if it has none: in line with its other handle, or with a straight segment before it), drawn?: bool (false; true: as in path.moveAnchor)} add an anchor at the end of an open subpath of path id (default: the handles as given, the previous anchor as it is), as one undo step; the new anchor is selected → {anchor}",
             has_doc,
-            append
+            |s, p| on_canvas(s, p, "addon.pen.append", append)
         ),
         cmd!(
             "addon.pen.close",
             "Close Path",
             [],
             None,
-            "{id, subpath?: index (default: the last open subpath), segment?: \"straight\"|\"curved\" (default: the closing segment takes the handles its ends have)} close an open subpath of two anchors or more, as one undo step",
+            "{id, subpath?: index (default: the last open subpath), segment?: \"straight\"|\"curved\" (default: the closing segment takes the handles its ends have), drawn?: bool (false; true: the path's points stay where a blend that turns the path draws them)} close an open subpath of two anchors or more, as one undo step",
             has_doc,
-            close
+            |s, p| on_canvas(s, p, "addon.pen.close", close)
         ),
         cmd!(
             "addon.pen.segment",
@@ -61,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{id, subpath?: index (0), anchor: index, plain?: bool (false: the handles beside it are refitted so the outline keeps its shape, and an open end takes its segment with it; true: it goes and the handles beside it stay as they are)} remove one anchor, as one undo step; a subpath keeps two anchors (three when closed)",
             has_doc,
-            remove_point
+            |s, p| keeping_turn(s, p, "addon.pen.removePoint", remove_point)
         ),
         cmd!(
             "addon.pen.togglePoint",
@@ -77,9 +78,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Segment",
             [],
             None,
-            "{id, subpath?: index (0), segment: index, t?: 0..1 (where it was grabbed, 0.5; held to 0.05..0.95), dx, dy: pt, mode?: \"free\" (both handles move, the one nearer the grab more)|\"keepAngles\" (each handle keeps its direction)|\"symmetric\" (both handles at right angles to the chord, at one length) (\"free\")} bend a segment so the point grabbed moves by (dx, dy); missing handles grow out of their anchors and a smooth anchor stays smooth. One undo step",
+            "{id, subpath?: index (0), segment: index, t?: 0..1 (where it was grabbed, 0.5; held to 0.05..0.95), dx, dy: pt, mode?: \"free\" (both handles move, the one nearer the grab more)|\"keepAngles\" (each handle keeps its direction)|\"symmetric\" (both handles at right angles to the chord, at one length) (\"free\"), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point grabbed moves by (dx, dy); missing handles grow out of their anchors and a smooth anchor stays smooth. One undo step",
             has_doc,
-            reshape
+            |s, p| on_canvas(s, p, "addon.pen.reshape", reshape)
         ),
         cmd!(
             "addon.pen.nextSegment",

@@ -237,6 +237,66 @@ fn bucket_modifier_only_hover_updates_the_visible_cursor() {
     assert_eq!(shown(&mut app, egui::Modifiers::NONE), plain, "and letting go brings the bucket back");
 }
 
+#[test]
+fn puppet_turn_rehovers_only_after_a_canvas_release() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.select_tool("puppetWarp");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view_info = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 110.0, 150.0), view_info).unwrap();
+    }
+    let view = app.canvas_view().unwrap();
+    let pin = view.to_screen(Point::new(110.0, 150.0));
+    let start = pin + egui::vec2(15.0, 0.0);
+    let end = pin + egui::vec2(0.0, 15.0);
+    let alt = egui::Modifiers::ALT;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: alt };
+    let mut time = 1.0;
+    let mut pass = |app: &mut VectorcraftApp, events| {
+        time += 0.2;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
+    };
+    let ring = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. }))
+    };
+    pass(&mut app, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(start)]);
+    assert!(ring(&mut app), "the idle turn ring shows");
+    pass(&mut app, vec![button(start, true)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(end)]);
+    pass(&mut app, vec![button(end, false)]);
+    pass(&mut app, vec![]);
+    assert!(ring(&mut app), "release at a new valid point restores the idle ring without a pointer move");
+    pass(&mut app, vec![button(end, true)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(start)]);
+    pass(
+        &mut app,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::ModifiersChanged(alt),
+        ],
+    );
+    pass(&mut app, vec![]);
+    assert!(ring(&mut app), "Alt pressed again after release restores the idle ring in the same frame");
+    pass(&mut app, vec![button(start, true)]);
+    let outside = view.rect.max + egui::vec2(20.0, 20.0);
+    pass(&mut app, vec![egui::Event::PointerMoved(outside), button(outside, false)]);
+    pass(&mut app, vec![]);
+    assert!(!ring(&mut app), "release outside the canvas restores no hover");
+}
+
 /// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
 fn shows_tip(app: &mut VectorcraftApp) -> bool {
     let view = app.view_info();
@@ -426,6 +486,135 @@ fn a_pencil_pass_of_four_moves_previews_once() {
     });
     let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
     assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, 154.0)), "{ends:?}");
+}
+
+/// The paths and undo steps after a selection tool drag of two selected rectangles. When the release has its own
+/// pass, also records the revision change in the last move pass and the overlays before the release.
+#[derive(Debug, PartialEq)]
+struct MoveDrag {
+    last_pass: Option<u64>,
+    overlays: Vec<vectorcraft_tools::Overlay>,
+    paths: Vec<craft_geom::PathData>,
+    undo: Vec<String>,
+}
+
+/// Drags two selected rectangles with the selection tool (with Alt held, `copy`, so the drag copies them) along a
+/// zigzag of 16 moves after the move begins, `per_pass` moves to a pass. The release follows the last move in the
+/// same pass if `release_with_moves` is true, or in its own pass otherwise. The last move lines the grabbed rectangle
+/// up with a third, unselected one, which shows Smart Guides.
+fn move_drag(copy: bool, per_pass: usize, release_with_moves: bool) -> MoveDrag {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let a = app.run("shape.rectangle", serde_json::json!({"x": 50, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", serde_json::json!({"x": 110, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("shape.rectangle", serde_json::json!({"x": 250, "y": 150, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", serde_json::json!({"ids": [a, b]})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let modifiers = if copy { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+    let pass = |app: &mut VectorcraftApp, events: Vec<egui::Event>| frame(app, &ctx, events);
+    pass(&mut app, vec![]);
+    let view = app.canvas_view().unwrap();
+    let at = |x: f64, y: f64| view.to_screen(Point::new(x, y));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    pass(&mut app, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(at(70.0, 70.0)), button(at(70.0, 70.0), true)]);
+    // Past the drag threshold: the move begins.
+    pass(&mut app, vec![egui::Event::PointerMoved(at(80.0, 75.0))]);
+    pass(&mut app, vec![egui::Event::PointerMoved(at(90.0, 80.0))]);
+    assert!(app.session.tool_moves_selection(), "the drag moves the selection");
+    // The last move puts the grabbed rectangle's top-left on the third rectangle's.
+    let moves: Vec<_> = (1..=16)
+        .map(|i| {
+            let t = f64::from(i) / 16.0;
+            let wobble = if i % 2 == 0 { 12.0 } else { -12.0 };
+            let y = if i == 16 { 170.0 } else { 80.0 + 90.0 * t + wobble };
+            egui::Event::PointerMoved(at(90.0 + 180.0 * t, y))
+        })
+        .collect();
+    let release = button(at(270.0, 170.0), false);
+    let chunks = moves.chunks(per_pass);
+    let last_chunk = chunks.len() - 1;
+    let mut last_pass = None;
+    for (i, chunk) in chunks.enumerate() {
+        let mut events = chunk.to_vec();
+        if release_with_moves && i == last_chunk {
+            events.push(release.clone());
+        }
+        let before = app.session.active().unwrap().revision;
+        pass(&mut app, events);
+        if !release_with_moves && i == last_chunk {
+            last_pass = Some(app.session.active().unwrap().revision - before);
+        }
+    }
+    let overlays = if release_with_moves {
+        vec![]
+    } else {
+        let view_info = app.view_info();
+        let overlays = app.session.overlays(view_info);
+        pass(&mut app, vec![release]);
+        overlays
+    };
+    let mut paths = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if let Some(pd) = n.path_data() {
+            paths.push(pd.clone());
+        }
+    });
+    let undo = app.session.active().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
+    MoveDrag { last_pass, overlays, paths, undo }
+}
+
+/// A pass of 8 moves of a Move or Copy drag of several selected objects applies the preview once, as a pass of one
+/// move does, and the drag ends as it does when each move comes in a pass of its own: the same paths, the same guides
+/// and measurement label before the release, and the same undo step. Releasing in the last move pass preserves
+/// the paths and undo steps.
+#[test]
+fn a_move_pass_of_eight_moves_previews_once() {
+    for copy in [false, true] {
+        let separate = move_drag(copy, 1, false);
+        let grouped = move_drag(copy, 8, false);
+        assert!(separate.last_pass.unwrap() > 0, "copy {copy}: a pass of one move previews the move");
+        assert_eq!(grouped.last_pass, separate.last_pass, "copy {copy}: a pass of 8 moves previews once, as a pass of one move does");
+        let label = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Measure { .. });
+        assert!(separate.overlays.iter().any(label), "copy {copy}: the last move shows its measurement label: {:?}", separate.overlays);
+        assert!(separate.overlays.iter().any(|o| !label(o)), "copy {copy}: the last move shows Smart Guides: {:?}", separate.overlays);
+        assert_eq!(grouped.overlays, separate.overlays, "copy {copy}: the same guides and label before the release");
+        assert_eq!(grouped.paths, separate.paths, "copy {copy}: the release leaves the same paths");
+        assert_eq!(grouped.paths.len(), if copy { 5 } else { 3 }, "copy {copy}: the copy adds two rectangles");
+        assert_eq!(grouped.undo, separate.undo, "copy {copy}: the same undo steps");
+        assert_eq!(grouped.undo.last().map(String::as_str), Some(if copy { "Copy" } else { "Move" }));
+        let released_with_moves = move_drag(copy, 8, true);
+        assert_eq!(released_with_moves.paths, grouped.paths, "copy {copy}: releasing with the last moves leaves the same paths");
+        assert_eq!(released_with_moves.undo, grouped.undo, "copy {copy}: releasing with the last moves leaves the same undo steps");
+    }
+}
+
+/// The moves of a Pencil stroke that leaves the canvas still reach it together: no art is carried, so a pass of 4 moves
+/// off the canvas previews the stroke once, as a pass of one move does.
+#[test]
+fn a_pencil_pass_of_four_moves_off_the_canvas_previews_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("pencil");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let right = view.rect.max.x;
+    let y = view.rect.center().y;
+    let off = |i: u32| egui::Event::PointerMoved(egui::pos2(right + 8.0 + 6.0 * i as f32, y + 4.0 * (i % 3) as f32));
+    let start = egui::pos2(right - 60.0, y);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start + egui::vec2(30.0, 0.0))]);
+    let revision = |app: &VectorcraftApp| app.session.active().unwrap().revision;
+    let before = revision(&app);
+    frame(&mut app, &ctx, vec![off(0)]);
+    let one = revision(&app) - before;
+    assert!(one > 0, "a pass of one move off the canvas previews the stroke");
+    let before = revision(&app);
+    frame(&mut app, &ctx, (1..=4).map(off).collect());
+    assert_eq!(revision(&app) - before, one, "a pass of 4 moves off the canvas previews the stroke once");
+    assert!(craft::ui::runtime::drag::active::<crate::canvas::drops::CarriedArt>(&ctx).is_none(), "a stroke carries no art");
 }
 
 /// The release reaches the Pencil after the moves of its pass: a pass of 4 moves and the release previews the moves

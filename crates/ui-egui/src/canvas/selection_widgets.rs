@@ -121,9 +121,22 @@ fn doc_rgb(rgb: [u8; 3]) -> DataColor {
     DataColor::new(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
 }
 
+fn radial_index(part: repeat_radial::RadialPart) -> u64 {
+    use repeat_radial::RadialPart;
+    match part {
+        RadialPart::Instances => 0,
+        RadialPart::Radius => 1,
+        RadialPart::Splitter => 2,
+        RadialPart::Center => 3,
+    }
+}
+
 impl Layout {
     fn item(&mut self, widget: Widget, hit: HitShape, cursor: Cursor, priority: u8) {
-        let index = self.items.len() as u64;
+        self.indexed_item(widget, self.items.len() as u64, hit, cursor, priority);
+    }
+
+    fn indexed_item(&mut self, widget: Widget, index: u64, hit: HitShape, cursor: Cursor, priority: u8) {
         self.items.push(Item { widget, index, hit, cursor, priority });
     }
 
@@ -132,20 +145,23 @@ impl Layout {
         self.items.iter().any(|item| item.widget == widget)
     }
 
-    /// The widgets `show` allows, placed through `view`, with the parts the tool would let take a press.
-    pub(super) fn of(cx: &ToolContext, view: &CanvasView, show: Show) -> Self {
+    /// The widgets `show` allows, placed through `view`, with the parts the tool would let take a press. `radial_drag`
+    /// is the drag that holds a radial control. Until release, every available radial control is declared with its
+    /// stable key even where it would refuse a new press, and the center handle stays as the press found it when its
+    /// preference changes.
+    pub(super) fn of(
+        cx: &ToolContext,
+        view: &CanvasView,
+        show: Show,
+        repeater_drag: Option<&repeater::RepeaterDrag>,
+        radial_drag: Option<&repeat_radial::RadialDrag>,
+    ) -> Self {
         let mut l = Layout::default();
         let at = |p: Point| view.to_screen(p);
-        // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
-        let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
-        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
-        let centre_reach = (cx.point_tol() * cx.zoom) as f32;
-        let centres = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach));
-        let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
-
         if show.nine
             && let Some(e) = cx.doc.edited_nine_slice()
         {
+            let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
             for (_, a, b) in e.lines() {
                 let ends = [at(a), at(b)];
                 if ends.iter().all(|p| p.is_finite()) {
@@ -164,7 +180,12 @@ impl Layout {
             l.item(Widget::Shaper, HitShape::circle(c, shaperwidget::RADIUS_PX + 1.0), arrow, 0);
         }
         if show.selecting && cx.show_bbox {
-            l.repeat_widgets(cx, view, &boxes);
+            // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
+            let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
+            let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
+            let centre_reach = (cx.point_tol() * cx.zoom) as f32;
+            let centres: Vec<(Pos2, f32)> = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach)).collect();
+            l.repeat_widgets(cx, view, &boxes, &centres, repeater_drag, radial_drag);
             if show.trace && !cx.outline {
                 l.trace_divider(cx, view, boxes.iter().copied().chain(centres).collect());
             }
@@ -172,7 +193,15 @@ impl Layout {
         l
     }
 
-    fn repeat_widgets(&mut self, cx: &ToolContext, view: &CanvasView, boxes: &[(Pos2, f32)]) {
+    fn repeat_widgets(
+        &mut self,
+        cx: &ToolContext,
+        view: &CanvasView,
+        boxes: &[(Pos2, f32)],
+        centres: &[(Pos2, f32)],
+        repeater_drag: Option<&repeater::RepeaterDrag>,
+        radial_drag: Option<&repeat_radial::RadialDrag>,
+    ) {
         let at = |p: Point| view.to_screen(p);
         if let Some(axis) = mirror::MirrorAxis::of(cx.doc, cx.selection, cx.zoom) {
             let (ends, centre) = (axis.ends.map(at), at(axis.center));
@@ -181,16 +210,16 @@ impl Layout {
                 let line = HitShape::polyline_within(ends.to_vec(), false, mirror::REACH);
                 self.item(Widget::Mirror, HitShape::excluding(line, boxes.to_vec()), tool_cursor(vectorcraft_tools::Cursor::Move), 0);
                 for (end, doc_end) in ends.iter().zip(axis.ends) {
-                    if let Some(c) = mirror::cursor(cx, doc_end) {
+                    if let Some(c) = axis.cursor_at(cx, doc_end) {
                         self.item(Widget::Mirror, HitShape::circle(*end, mirror::END_REACH), tool_cursor(c), 1);
                     }
                 }
                 self.item(Widget::Mirror, HitShape::circle(centre, mirror::REACH), tool_cursor(vectorcraft_tools::Cursor::Move), 1);
             }
         }
-        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
+        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom) {
             let half = f64::from(repeat_grid::SLIDER_HALF) / cx.zoom;
-            for (part, p) in g.parts() {
+            for (part, p) in g.parts_iter() {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -200,13 +229,15 @@ impl Layout {
                     [at(p - along), at(p + along)]
                 });
                 self.grid.push(GridMark { at: c, bar });
-                if let Some(cursor) = repeat_grid::cursor(cx, p) {
+                if let Some(cursor) = g.cursor_at(cx, p) {
                     let disc = HitShape::circle(c, repeat_grid::REACH as f32);
                     self.item(Widget::Grid, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }
             }
         }
-        if let Some(h) = repeater::RepeaterHandles::of(cx.doc, cx.selection) {
+        if let Some(h) = repeater::RepeaterHandles::with_drag(cx.doc, cx.selection, repeater_drag) {
+            // A shown center point keeps its press as the tool's hit test does.
+            let taken: Vec<(Pos2, f32)> = boxes.iter().chain(centres).copied().collect();
             for (_, p) in h.parts() {
                 let c = at(p);
                 if !c.is_finite() {
@@ -216,16 +247,18 @@ impl Layout {
                 {
                     let cursor = vectorcraft_tools::Cursor::Move;
                     let disc = HitShape::circle(c, repeater::REACH as f32);
-                    self.item(Widget::Repeater, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
+                    self.item(Widget::Repeater, HitShape::excluding(disc, taken.clone()), tool_cursor(cursor), 1);
                 }
             }
         }
-        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
+        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom)
+            .map(|h| h.with_center(radial_drag.map_or(cx.radial_repeat_center, repeat_radial::RadialDrag::center_handle)))
+        {
             let centre = at(h.center);
             let r = (h.radius * cx.zoom) as f32;
             let circle = (centre.is_finite() && r.is_finite() && r > 0.5 && r < 20_000.0).then_some((centre, r));
             let mut mark = RadialMark { circle, handles: vec![] };
-            for (part, p) in h.parts() {
+            for (part, p) in h.parts_iter(radial_drag.is_some()) {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -233,10 +266,21 @@ impl Layout {
                 let across = (c - centre).normalized() * (repeat_radial::HANDLE_RADIUS + 4.0);
                 let bar = (part == repeat_radial::RadialPart::Splitter && across.is_finite()).then_some([c - across, c + across]);
                 mark.handles.push((c, bar));
-                if let Some(cursor) = repeat_radial::cursor(cx, p) {
-                    let disc = HitShape::circle(c, repeat_radial::REACH as f32);
-                    self.item(Widget::Radial, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
-                }
+                let disc = HitShape::circle(c, repeat_radial::REACH as f32);
+                let (hit, cursor) = if radial_drag.is_some() {
+                    // The held control can receive its release under the same key even if it now overlaps a box handle.
+                    (disc, repeat_radial::part_cursor(cx, &h, part))
+                } else if part == repeat_radial::RadialPart::Center {
+                    // The center handle takes a press anywhere in its reach except on a bounding-box handle or a shown
+                    // center point, as the tool's hit test does.
+                    let holes = boxes.iter().chain(centres).copied().collect();
+                    (HitShape::excluding(disc, holes), repeat_radial::part_cursor(cx, &h, part))
+                } else if let Some(cursor) = h.cursor_at(cx, p) {
+                    (HitShape::excluding(disc, boxes.to_vec()), cursor)
+                } else {
+                    continue;
+                };
+                self.indexed_item(Widget::Radial, radial_index(part), hit, tool_cursor(cursor), 1);
             }
             self.radial = Some(mark);
         }
@@ -306,7 +350,7 @@ impl Component for SelectionWidgets {
         WidgetStyle {
             metrics: Metrics::new(),
             halo: cx.color(tokens.color.overlay.halo),
-            accent: cx.color(tokens.color.accent.solid),
+            accent: cx.color(tokens.color.accent.indicator),
             handle: tokens.size.handle.md,
         }
     }
@@ -451,7 +495,7 @@ impl Drag {
             Drag::Mirror(d) => d.drag(cx, p, mods),
             Drag::Grid(d) => d.drag(p),
             Drag::Radial(d) => d.drag(p),
-            Drag::Repeater(d) => d.drag(p),
+            Drag::Repeater(d) => d.drag(p, mods),
             Drag::Trace(d) => d.drag(cx, p),
             Drag::Nine(d) => d.drag(cx, p),
         }
@@ -519,11 +563,13 @@ pub(super) fn plan(app: &mut VectorcraftApp, held: &mut Option<Held>, widget: Wi
             })
             .unwrap_or_default(),
         // Released away from where the press last held the pointer, the drag goes there first: the release keeps
-        // what a drag to that point shows.
+        // what a drag to that point shows. A Repeater's handle also takes the release's Shift where the pointer
+        // did not move; its drag gives no action when the options stay the same.
         Gesture::Release(p) => held
             .take()
             .map(|mut h| {
-                let mut out = if h.at == p { vec![] } else { h.drag.drag(cx, p, mods) };
+                let shown = h.at == p && !matches!(h.drag, Drag::Repeater(_));
+                let mut out = if shown { vec![] } else { h.drag.drag(cx, p, mods) };
                 out.extend(h.drag.finish());
                 out
             })
@@ -577,7 +623,15 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     .unwrap_or_else(|| super::shown_tool(app, ui.ctx()));
     let lent = tool != app.session.tool_id();
     let (visible, info) = (shown(app, tool), app.view_info());
-    let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &space.view, visible));
+    let repeater_drag = held.as_ref().and_then(|held| match &held.drag {
+        Drag::Repeater(drag) => Some(drag),
+        _ => None,
+    });
+    let radial_drag = held.as_ref().and_then(|held| match &held.drag {
+        Drag::Radial(drag) => Some(drag),
+        _ => None,
+    });
+    let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &space.view, visible, repeater_drag, radial_drag));
     end_hidden(app, &mut held, &layout);
     let out = SelectionWidgets::new(layout).show_at(ui, space.view.rect);
     for (widget, press) in out.presses {

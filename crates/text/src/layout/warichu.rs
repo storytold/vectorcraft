@@ -5,8 +5,9 @@ use crate::shape::Wari;
 
 /// What [`warichu`] reads from a glyph's character style ([`CharStyle::warichu`] and Warichu
 /// Settings): whether it is marked, its Lines, Line Gap (points) and Scale (percent), its
-/// Alignment, the size it is set at (already scaled by [`warichu_sizes`]) and whether its leading
-/// is Auto.
+/// Alignment, its Line Breaking Options (the fewest characters before and after a break between
+/// the block's lines), the size it is set at (already scaled by [`warichu_sizes`]) and whether its
+/// leading is Auto.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct WariStyle {
     pub marked: bool,
@@ -14,6 +15,8 @@ pub(super) struct WariStyle {
     pub gap: f64,
     pub scale: f64,
     pub align: WarichuAlign,
+    pub chars_before: u8,
+    pub chars_after: u8,
     pub size: f64,
     pub auto_leading: bool,
 }
@@ -26,6 +29,8 @@ impl WariStyle {
             gap: st.warichu_gap,
             scale: st.warichu_scale,
             align: st.warichu_align,
+            chars_before: st.warichu_chars_before,
+            chars_after: st.warichu_chars_after,
             size: st.size,
             auto_leading: st.leading.is_none(),
         }
@@ -39,8 +44,30 @@ impl WariStyle {
             && self.gap == other.gap
             && self.scale == other.scale
             && self.align == other.align
+            && self.chars_before == other.chars_before
+            && self.chars_after == other.chars_after
             && self.size == other.size
             && self.auto_leading == other.auto_leading
+    }
+    /// The Line Breaking Options as counts of characters, each kept to
+    /// [`vectorcraft_doc::text::WARICHU_BREAK_CHARS`]: (before a break, after a break).
+    fn break_chars(&self) -> (usize, usize) {
+        let range = vectorcraft_doc::text::WARICHU_BREAK_CHARS;
+        let keep = |v: u8| usize::from(v.clamp(*range.start(), *range.end()));
+        (keep(self.chars_before), keep(self.chars_after))
+    }
+}
+
+/// The fewest characters line `k` of a block of `lines` lines holds when each line before a break
+/// holds at least `before` characters and each line after one at least `after`: the first line
+/// needs `before`, the last `after` and every line between them both. A block of one line has no
+/// break and no minimum.
+fn line_minimum(k: usize, lines: usize, (before, after): (usize, usize)) -> usize {
+    match (k, lines) {
+        (_, 0 | 1) => 0,
+        (0, _) => before,
+        (k, n) if k + 1 == n => after,
+        _ => before.max(after),
     }
 }
 
@@ -102,14 +129,18 @@ impl WariStyle {
 ///
 /// The text is split between the lines where the line lengths come nearest an even share of the
 /// whole, at places where a line may break when there are enough of them (after a space or a CJK
-/// character), and between any two characters otherwise. A block has at most as many lines as
-/// characters. The lines are stacked one em of the warichu size apart plus the Line Gap, the stack
+/// character), and between any two characters otherwise. The Line Breaking Options set the fewest
+/// characters a line holds before a split and after one; a block too short for its Lines with
+/// them is set on fewer lines, and a block has at most as many lines as characters. The lines are
+/// stacked one em of the warichu size apart plus the Line Gap, the stack
 /// centered across the line on the center of the line's ideographic em box (in vertical type, the
 /// column's center line), the first line above (in vertical type, to the right). Each line is set
 /// along the block by its Alignment; Auto sets the lines as Justify with Last Line Aligned Left
 /// does. These are VectorCraft's own rules for the parts public documentation does not describe.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
-pub(super) fn warichu(g: &mut [SGlyph], (vertical, whole): (bool, bool), style: impl Fn(&SGlyph) -> WariStyle) {
+///
+/// `text` is the plain text the glyphs' bytes index; the Line Breaking Options count its characters.
+pub(super) fn warichu(g: &mut [SGlyph], text: &str, (vertical, whole): (bool, bool), style: impl Fn(&SGlyph) -> WariStyle) {
     let styles: Vec<WariStyle> = g.iter().map(&style).collect();
     let member =
         |i: usize| g.get(i).is_some_and(|gl| !matches!(gl.ch, '\u{2028}' | '\t') && gl.tcy.is_none()) && styles.get(i).is_some_and(|s| s.marked);
@@ -125,7 +156,7 @@ pub(super) fn warichu(g: &mut [SGlyph], (vertical, whole): (bool, bool), style: 
             end += 1;
         }
         if let Some(block) = g.get_mut(i..end) {
-            place_block(block, &first, (vertical, whole));
+            place_block(block, text, &first, (vertical, whole));
         }
         i = end;
     }
@@ -143,42 +174,101 @@ fn clusters(g: &[SGlyph]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// Where the block's text is split into `lines` lines: the cluster indices each later line starts
-/// at, nearest an even share of the whole length `total` (`ends` holds the length up to the end
-/// of each cluster), at places where a line may break when they give every line its share, and
-/// between any two characters otherwise.
-fn splits(g: &[SGlyph], clusters: &[std::ops::Range<usize>], ends: &[f64], lines: usize) -> Vec<usize> {
+/// Where the block's text is split into at most `lines` lines: the cluster indices each later line
+/// starts at, nearest an even share of the whole length (`ends` holds the length up to the end of
+/// each cluster), at places where a line may break when they can give every line its share, and
+/// between any two clusters otherwise. `chars` holds the number of characters before each cluster
+/// and after the last. Each line before a split holds at least `room.0` characters and each line
+/// after one at least `room.1` (the Line Breaking Options); when no split gives `lines` lines
+/// that, the block is set on the most lines one does.
+fn splits(g: &[SGlyph], clusters: &[std::ops::Range<usize>], (ends, chars): (&[f64], &[usize]), lines: usize, room: (usize, usize)) -> Vec<usize> {
     let count = clusters.len();
     let may_break = |c: usize| clusters.get(c - 1).and_then(|r| g.get(r.end - 1)).is_some_and(SGlyph::break_after);
     let preferred: Vec<usize> = (1..count).filter(|&c| may_break(c)).collect();
-    let out = nearest_splits(&preferred, ends, lines, count);
-    if out.len() + 1 >= lines { out } else { nearest_splits(&(1..count).collect::<Vec<_>>(), ends, lines, count) }
+    let every: Vec<usize> = (1..count).collect();
+    for n in (2..=lines.min(count)).rev() {
+        for candidates in [&preferred, &every] {
+            let split = Splits { candidates, chars, lines: n, room };
+            if split.rest_fits(0, 0) {
+                return split.nearest(ends);
+            }
+        }
+    }
+    Vec::new()
 }
 
-/// [`splits`] among the cluster indices `candidates` of a block of `count` clusters.
-fn nearest_splits(candidates: &[usize], ends: &[f64], lines: usize, count: usize) -> Vec<usize> {
-    let total = ends.last().copied().unwrap_or(0.0);
-    let mut out = Vec::with_capacity(lines.saturating_sub(1));
-    let mut previous = 0;
-    for k in 1..lines {
-        let target = total * k as f64 / lines as f64;
-        // Leave a cluster and a place to split for each line still to come.
-        let last = count.saturating_sub(lines - k);
-        let later = |c: usize| candidates.len() - candidates.partition_point(|&x| x <= c) >= lines - 1 - k;
-        let best = candidates.iter().copied().filter(|&c| c > previous && c <= last && later(c)).min_by(|&a, &b| {
-            (ends.get(a - 1).copied().unwrap_or(0.0) - target).abs().total_cmp(&(ends.get(b - 1).copied().unwrap_or(0.0) - target).abs())
-        });
-        let Some(c) = best else { break };
-        out.push(c);
-        previous = c;
+/// The places a block of clusters may be split into `lines` lines: the cluster indices
+/// `candidates` (in order), with `chars` the number of characters before each cluster and the
+/// Line Breaking Options `room`.
+struct Splits<'a> {
+    candidates: &'a [usize],
+    chars: &'a [usize],
+    lines: usize,
+    room: (usize, usize),
+}
+
+impl Splits<'_> {
+    /// The characters before cluster `c`.
+    fn at(&self, c: usize) -> usize {
+        self.chars.get(c).copied().unwrap_or(0)
     }
-    out
+
+    /// The characters from cluster `a` up to cluster `b`.
+    fn between(&self, a: usize, b: usize) -> usize {
+        self.at(b).saturating_sub(self.at(a))
+    }
+
+    /// The earliest candidate after cluster `start` that leaves at least `need` characters from
+    /// `start` to it. The candidates are in order and `chars` only grows, so a binary search finds it.
+    fn earliest(&self, start: usize, need: usize) -> Option<usize> {
+        let enough = self.at(start) + need;
+        let i = self.candidates.partition_point(|&c| c <= start || self.at(c) < enough);
+        self.candidates.get(i).copied()
+    }
+
+    /// Can line `k`, starting at cluster `start`, and the lines after it be set with each line's
+    /// fewest characters ([`line_minimum`])? Each split is put at the earliest candidate that gives
+    /// its line enough, which leaves the most room for the lines after it.
+    fn rest_fits(&self, start: usize, k: usize) -> bool {
+        let end = self.chars.len().saturating_sub(1);
+        let mut start = start;
+        for line in k..self.lines.saturating_sub(1) {
+            let need = line_minimum(line, self.lines, self.room);
+            let Some(c) = self.earliest(start, need) else { return false };
+            start = c;
+        }
+        self.between(start, end) >= line_minimum(self.lines.saturating_sub(1), self.lines, self.room)
+    }
+
+    /// The splits nearest an even share of the length `ends` holds, each one leaving the lines
+    /// after it room to be set ([`Self::rest_fits`]), which [`splits`] checked for the first.
+    fn nearest(&self, ends: &[f64]) -> Vec<usize> {
+        let total = ends.last().copied().unwrap_or(0.0);
+        let length = |c: usize| c.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or(0.0);
+        let mut out = Vec::with_capacity(self.lines.saturating_sub(1));
+        let mut previous = 0;
+        for k in 1..self.lines {
+            let target = total * k as f64 / self.lines as f64;
+            let need = line_minimum(k - 1, self.lines, self.room);
+            let best = self
+                .candidates
+                .iter()
+                .copied()
+                .filter(|&c| c > previous && self.between(previous, c) >= need && self.rest_fits(c, k))
+                .min_by(|&a, &b| (length(a) - target).abs().total_cmp(&(length(b) - target).abs()));
+            let Some(c) = best else { break };
+            out.push(c);
+            previous = c;
+        }
+        out
+    }
 }
 
 /// Set one warichu block `g` in the settings `s` of its first glyph, in `vertical` type or not.
 /// With `whole` (System Layout on or Fractional Widths off) the block's length is a whole number
 /// of points, at least one, as each character's advance is ([`super::whole_character_widths`]).
-fn place_block(g: &mut [SGlyph], s: &WariStyle, (vertical, whole): (bool, bool)) {
+/// `text` is the plain text the glyphs' bytes index.
+fn place_block(g: &mut [SGlyph], text: &str, s: &WariStyle, (vertical, whole): (bool, bool)) {
     let Some(first) = g.first() else { return };
     let start = first.byte;
     let ic = first.face.ideographic_centre();
@@ -197,11 +287,19 @@ fn place_block(g: &mut [SGlyph], s: &WariStyle, (vertical, whole): (bool, bool))
             Some(*sum)
         })
         .collect();
-    let lines = usize::from(s.lines.clamp(*vectorcraft_doc::text::WARICHU_LINES.start(), *vectorcraft_doc::text::WARICHU_LINES.end()))
-        .min(clusters.len())
-        .max(1);
+    // The characters before each cluster and after the last: a ligature's cluster holds every
+    // character it draws, any other cluster one at least.
+    let in_cluster =
+        |r: &std::ops::Range<usize>| g.get(r.start).and_then(|gl| text.get(gl.byte..gl.byte + gl.len)).map_or(1, |s| s.chars().count().max(1));
+    let chars: Vec<usize> = std::iter::once(0)
+        .chain(clusters.iter().scan(0, |sum, r| {
+            *sum += in_cluster(r);
+            Some(*sum)
+        }))
+        .collect();
+    let lines = usize::from(s.lines.clamp(*vectorcraft_doc::text::WARICHU_LINES.start(), *vectorcraft_doc::text::WARICHU_LINES.end()));
     let mut starts = vec![0];
-    starts.extend(splits(g, &clusters, &ends, lines));
+    starts.extend(splits(g, &clusters, (&ends, &chars), lines, s.break_chars()));
     starts.push(clusters.len());
     let rows: Vec<std::ops::Range<usize>> = starts.windows(2).filter_map(|w| Some(*w.first()?..*w.get(1)?)).filter(|r| !r.is_empty()).collect();
     // Every character keeps its advance in the block, a space too, so each has its place for the

@@ -539,7 +539,16 @@ fn text_as_default_opens_a_pdf_without_an_editors_copy() {
     assert_eq!(opened(json!({"path": path})), (1, Text), "without it");
     assert_eq!(opened(json!({"path": path, "textAs": "text", "textAsDefault": "outlines"})), (1, Text), "textAs given");
     assert_eq!(opened(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (1, Text), "a .ai file");
+    assert_eq!(opened(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAsDefault": "outlines", "textAsDefaultForAi": true})), (0, Outlines));
+    assert_eq!(
+        opened(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAs": "text", "textAsDefault": "outlines", "textAsDefaultForAi": true})),
+        (1, Text)
+    );
     let copy = page_with_editors_copy();
+    assert_eq!(
+        opened(json!({"name": "copy.ai", "dataBase64": b64(&copy), "page": 1, "textAsDefault": "outlines", "textAsDefaultForAi": true})).1,
+        Outlines
+    );
     assert_eq!(opened(json!({"name": "copy.pdf", "dataBase64": b64(&copy), "page": 1, "textAsDefault": "outlines"})).1, Text, "an editor's copy");
     // One page of a PDF that carries its VectorCraft document is read from its PDF content, and
     // keeps its text as type.
@@ -592,6 +601,8 @@ fn text_as_default_applies_to_embedded_pdfs_without_an_editors_copy() {
         assert_eq!(placed(json!({"name": name, "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (0, false), "{name}");
     }
     assert_eq!(placed(json!({"name": "text.pdf", "dataBase64": b64(&plain)})), (1, false), "without it");
+    assert_eq!(placed(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAsDefault": "outlines", "textAsDefaultForAi": true})), (0, false));
+    assert_eq!(placed(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (1, false));
     assert_eq!(
         placed(json!({"name": "text.pdf", "dataBase64": b64(&plain), "textAs": "text", "textAsDefault": "outlines"})),
         (1, false),

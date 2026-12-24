@@ -1,3 +1,5 @@
+use crate::history::Holds;
+
 use super::{
     Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, Value, bad,
     check_numbers, check_switches, collect_points, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids, number_or, ok, outermost,
@@ -62,7 +64,9 @@ pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> R
     f(&mut g);
     store_grid(Arc::make_mut(&mut st.doc), &g);
     if let Some(it) = &mut st.interaction {
+        let before = Arc::as_ptr(&it.doc);
         store_grid(Arc::make_mut(&mut it.doc), &g);
+        st.history.rebind_bookmarks(before, &it.doc);
         it.revision = st.revision + 1;
     }
     st.revision += 1;
@@ -339,12 +343,13 @@ fn unmoved(s: &Session, ids: &[NodeId], still: impl Fn(&PerspectiveGrid, Plane, 
 }
 
 /// Remember `again` (`perspective.transform` params) for Object › Transform › Transform Again, once
-/// the drag that made it is committed.
-fn record_again(s: &mut Session, again: Value) -> Result<()> {
+/// the drag that made it is committed. `edited`: the move changed the document, so the history
+/// state it made repeats it ([`crate::history::TransformAgain::record`]).
+fn record_again(s: &mut Session, again: Value, edited: bool) -> Result<()> {
     let st = s.doc_mut()?;
     match &mut st.interaction {
         Some(it) => it.perspective_again = Some(again),
-        None => st.last_perspective = Some(again),
+        None => crate::history::TransformAgain::record(st, edited, None, Some(again)),
     }
     Ok(())
 }
@@ -466,7 +471,7 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
             false => g.plane_delta(pl, depth, from, to).map(|dv| json!({"matrix": matrix_json(Affine::translate(snapped(pl, dv))), "copy": copy})),
         };
         if let Some(a) = again {
-            record_again(s, a)?;
+            record_again(s, a, first_still.is_none())?;
         }
     }
     Ok(ids_json(&targets))
@@ -492,12 +497,13 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     // An identity without a copy moves no object that is in perspective already: then the document
     // and its undo history stay as they are, and Transform Again repeats the identity.
     let identity = !copy && m == Affine::IDENTITY && dz == 0.0;
-    let targets = if identity && unmoved(s, &ids, |g, pl, depth| g.transform_map(pl, depth, m, dz).is_some())?.is_some() {
+    let still = identity && unmoved(s, &ids, |g, pl, depth| g.transform_map(pl, depth, m, dz).is_some())?.is_some();
+    let targets = if still {
         ids
     } else {
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
-    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}))?;
+    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}), !still)?;
     Ok(ids_json(&targets))
 }
 
@@ -660,10 +666,10 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     let r = draw_on_plane(s, req);
     let st = s.doc_mut()?;
     if r.is_ok() {
-        st.history.release(&mark);
+        st.history.release(&mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
         return r;
     }
-    st.history.put_back(mark);
+    st.history.put_back(mark, Holds::new(&before.doc, before.interaction.as_ref(), before.undo_group.as_ref()));
     // A drawing refused before it changed anything (a bad shape param) leaves the revision as it was.
     if st.revision == before.revision {
         return r;
@@ -843,16 +849,27 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     };
     st.change_unsaved(clear);
     st.history.rewrites += 1;
+    let mut replaced = vec![];
     for e in st.history.undo.iter_mut().chain(st.history.redo.iter_mut()) {
         let saved = Arc::ptr_eq(&e.doc, &st.saved_doc);
+        let before = Arc::as_ptr(&e.doc);
         clear(&mut e.doc);
         e.doc.drop_lookup_cache();
         if saved {
             st.saved_doc = e.doc.clone();
         }
+        if !std::ptr::eq(before, Arc::as_ptr(&e.doc)) {
+            replaced.push((before, e.doc.clone()));
+        }
+    }
+    // A bookmark on one of those states stays on it.
+    for (before, doc) in &replaced {
+        st.history.rebind_bookmarks(*before, doc);
     }
     if let Some(it) = &mut st.interaction {
+        let before = Arc::as_ptr(&it.doc);
         clear(&mut it.doc);
+        st.history.rebind_bookmarks(before, &it.doc);
         it.revision = st.revision + 1;
     }
     st.revision += 1;

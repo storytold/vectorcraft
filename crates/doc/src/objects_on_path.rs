@@ -341,8 +341,12 @@ impl Measured {
     }
     /// [`stops`] on this path.
     pub fn stops(&self, n: usize, spacing: Option<f64>, start: f64) -> Vec<(Point, f64)> {
+        self.iter_stops(n, spacing, start).collect()
+    }
+    /// The attachment positions in member order, without allocating a collection of positions.
+    pub fn iter_stops(&self, n: usize, spacing: Option<f64>, start: f64) -> impl Iterator<Item = (Point, f64)> + '_ {
         let (start, gap) = layout(self.len, self.closed, n, spacing, start);
-        (0..n).map(|i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i))).collect()
+        (0..n).map(move |i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i)))
     }
     /// [`stop`] on this path: `None` for an `i` of `n` or more.
     pub fn stop(&self, n: usize, spacing: Option<f64>, start: f64, i: usize) -> Option<(Point, f64)> {

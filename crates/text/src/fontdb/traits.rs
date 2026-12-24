@@ -107,7 +107,7 @@ pub struct FontTraits {
 
 /// The numbers a font menu's Show Similar Fonts compares faces by ([`FontLikeness::distance`]),
 /// read from the face's OS/2, `head` and `post` tables only, so that the system font scan reads
-/// the same numbers without loading the font ([`super::scan::file_face_names`]). Each is 0 (the
+/// the same numbers without loading the font ([`super::scan::cataloged_face_names`]). Each is 0 (the
 /// italic angle `None`) when the face does not say (no such table, or an OS/2 table too old to
 /// hold the value).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -219,7 +219,7 @@ impl FontLikeness {
 /// Whether a face may set Thai by its OS/2 table: it has none, or the table's Unicode ranges have
 /// Thai (bit 24) or its code pages have Thai (bit 16, code page 874). Only such a face has its
 /// character map checked for Thai ([`FontTraits::thai`]); the system font scan reads a face's
-/// `cmap` table only then ([`super::scan::file_face_names`]).
+/// `cmap` table only then ([`super::scan::cataloged_face_names`]).
 pub(super) fn may_set_thai(font: &skrifa::FontRef<'_>) -> bool {
     use skrifa::raw::TableProvider;
     match font.os2() {

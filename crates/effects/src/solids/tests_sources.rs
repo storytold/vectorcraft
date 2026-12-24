@@ -454,6 +454,32 @@ fn a_symbol_holding_more_objects_than_the_work_limit_is_refused_before_its_art_i
     assert!(work <= 2, "refused before the symbol's art is placed and listed: {work}");
 }
 
+/// Every 3D effect builds from an instance of a symbol whose art's root is hidden, as from one
+/// whose root is visible, and leaves out the hidden objects inside the art.
+#[test]
+fn an_instance_of_a_symbol_whose_root_is_hidden_builds_its_art() {
+    let with_root = |visible: bool| {
+        let mut d = document();
+        let mut inside = rect(0, 200.0, 0.0, 300.0, 100.0, 0.0);
+        inside.visible = false;
+        let mut root = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 100.0, 100.0, 0.0)), Arc::new(inside)]);
+        root.visible = visible;
+        d.symbols.push(Symbol { dynamic: false, name: "Root".into(), art: Arc::new(root) });
+        d
+    };
+    let (hidden, visible) = (with_root(false), with_root(true));
+    for id in TYPES {
+        let n = with(instance(30, "Root", Affine::IDENTITY), id, json!({}));
+        assert_eq!(validate_three_d_in(Some(&hidden), &n, id, &json!({})), Ok(()), "{id}");
+        let built = art(&hidden, &n, id).unwrap_or_else(|| panic!("{id} builds a solid"));
+        let want = art(&visible, &n, id).unwrap_or_else(|| panic!("{id} builds a solid from a visible root"));
+        assert!(close(bounds(&built), bounds(&want), 1e-9), "{id}");
+    }
+    let n = with(instance(30, "Root", Affine::IDENTITY), ROTATE, front());
+    let shown = bounds(&art(&hidden, &n, ROTATE).unwrap());
+    assert!(shown.width() < 150.0, "the hidden square is left out: {shown:?}");
+}
+
 /// A gradient fill: a path filled with one is drawn in clip groups where it crosses 9-slice guides.
 fn gradient() -> Paint {
     use vectorcraft_doc::color::{Gradient, GradientPaint};

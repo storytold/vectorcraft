@@ -14,9 +14,11 @@
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
 //! images, opacity masks and raster effects are rendered into one image per group,
 //! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
-//! regions it overlaps). The raster/vector balance rasterizes whole groups that split into more
-//! regions than it allows (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3)
-//! a CMYK document's images are opaque CMYK: its colours keep their inks there too.
+//! regions it overlaps). A region and the image go a little way under the opaque regions painted
+//! after them, so that no light line shows along the edge they share ([`underlap`]).
+//! The raster/vector balance rasterizes whole groups that split into more regions than it allows
+//! (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3) a CMYK document's images
+//! are opaque CMYK: its colours keep their inks there too.
 //!
 //! Edit → Transparency Flattener Presets: the built-in presets plus the user's, saved with the
 //! preferences ([`crate::Prefs::flattener_presets`]); a `preset` named anywhere options are taken
@@ -41,7 +43,7 @@ use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, outline_strokes, separate, shape_node};
+use super::pathops::{leaves, node_path, separate, shape_node, stroke_brush, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
@@ -51,14 +53,20 @@ mod compose;
 mod options;
 mod presets;
 mod report;
+mod underlap;
 
-pub(crate) use analysis::{carry, outlined_text, see_through_images};
-#[cfg(test)]
-pub(crate) use apply::flatten_expanded;
-pub(crate) use apply::{
-    expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
-    placed_art_shows_transparency,
+pub(crate) use analysis::{
+    Clips, LiveClipWork, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type,
 };
+#[cfg(feature = "craft-objects")]
+pub(crate) use analysis::{instance_group, outlined_text};
+pub(crate) use apply::{
+    OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
+    flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,
+    symbol_art_shows_transparency,
+};
+#[cfg(test)]
+pub(crate) use apply::{flatten_document, flatten_expanded};
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 #[cfg(test)]
@@ -75,3 +83,7 @@ pub use report::{FlattenReport, Highlight, Overprints, report};
 
 /// The export warning given when flattening writes a gradient or mesh as an image.
 pub(crate) const GRADIENTS_RASTERIZED: &str = "gradients or meshes that meet transparency are written as images: see the flattener preset";
+
+/// The export warning given when the outline of a flattened opaque image can cover gaps in its art.
+pub(crate) const GAPS_COVERED: &str =
+    "transparent art is too complex to outline exactly: its opaque image can cover gaps in the art, which simpler paths or clipping paths avoid";

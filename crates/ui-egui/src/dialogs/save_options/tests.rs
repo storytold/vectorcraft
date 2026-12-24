@@ -323,6 +323,20 @@ fn save_as_template_writes_ait_when_it_is_picked() {
     assert!(bytes.starts_with(b"%PDF"));
 }
 
+/// The native Preview checkbox starts on and its choice reaches the file.
+#[test]
+fn the_native_preview_checkbox_decides_the_embedded_preview() {
+    let (mut app, written) = web();
+    for (i, on) in [false, true].into_iter().enumerate() {
+        save_as(&mut app, "file.saveCopy");
+        assert_eq!(flag(&dialog(&mut app), "preview"), Some(true), "a copy starts from the document's own choice");
+        set(&mut app, "preview", json!(on));
+        assert!(ok(&mut app), "saved: {}", app.ui.status);
+        let bytes = written.borrow()[i].1.clone();
+        assert_eq!(vectorcraft_format::preview(&bytes).is_some(), on, "preview {on}");
+    }
+}
+
 /// A name typed in the Save as Template panel with a Save As format's extension has it
 /// replaced with the template's, as Save As replaces the extension of a format it doesn't write.
 #[test]
@@ -1230,8 +1244,8 @@ fn a_native_save_options_draft_cannot_redirect_its_path_to_another_drawing() {
     assert!(app.session.documents()[1].path.is_none());
 }
 
-/// #4931: a native file's Version is a menu of the versions VectorCraft writes, the current one
-/// first and chosen, each named by the releases that read it. An older version without
+/// #4931: a native file's Version is a menu of the versions VectorCraft writes, newest first, each
+/// named by the releases that read it; a standard canvas starts at version 5. An older version without
 /// compression saves plain, whatever Use Compression held.
 #[test]
 fn native_version_is_a_menu_of_the_versions_vectorcraft_writes() {
@@ -1240,7 +1254,7 @@ fn native_version_is_a_menu_of_the_versions_vectorcraft_writes() {
     assert_eq!(listed, writable, "every version VectorCraft writes, newest first");
     let (mut app, written, _) = desktop("art.vectorcraft");
     assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
-    assert_eq!(native_version_of(&dialog(&mut app)), vectorcraft_format::VERSION);
+    assert_eq!(native_version_of(&dialog(&mut app)), vectorcraft_format::LIVE_STAR_SINCE);
     // Use Compression takes input only while the version can be compressed: set it first.
     set(&mut app, "compress", json!(true));
     set(&mut app, "version", json!("2"));

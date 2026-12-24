@@ -9,7 +9,9 @@
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
-//! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! colours; RGB colours and placed images are separated into the working CMYK space first. An effect
+//! that chooses its pixels by the art's tone (a transparent Bitmap, most Sketch filters) reads the
+//! composed screen colours, and its finished pixels are separated.
 //! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
 //! so identical inks from a placed image keep their profile color, including under transparency.
 //!
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
+use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::{Color, Freeform, Gradient};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob};
@@ -158,7 +161,8 @@ impl Ink {
         matches!(self, Self::Darkened(..))
     }
 
-    fn darkness(self) -> Option<f32> {
+    /// How much this ink darkens the source colors, if it does.
+    pub(crate) fn darkness(self) -> Option<f32> {
         match self {
             Self::Darkened(_, bits, _) => Some(f32::from_bits(bits)),
             _ => None,
@@ -195,10 +199,7 @@ impl Ink {
         match *c {
             Color::Cmyk { c, m, y, k } => Color::cmyk(c, m, y, (k + amount).min(1.0)),
             Color::Gray { k } => Color::gray((k + amount).min(1.0)),
-            _ => {
-                let [r, g, b] = c.to_rgb();
-                Color::rgb((r - amount).max(0.0), (g - amount).max(0.0), (b - amount).max(0.0))
-            }
+            _ => Color::from_display_rgb(c.to_rgb().map(|v| (v - amount).max(0.0))),
         }
     }
 
@@ -339,6 +340,47 @@ fn q(v: f32) -> u8 {
 /// Black ink alone at 100%: what Appearance of Black calls pure CMYK black.
 fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
     c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0
+}
+
+impl crate::Frame<'_> {
+    /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
+    /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
+    /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
+    /// stop's. `None` when it samples `g` as it is.
+    pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
+        let mixed = self.spot_mixes(g);
+        self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed)
+    }
+
+    /// `g` with the stops that show two spot inks printed over each other
+    /// ([`Gradient::with_spot_mixes`]), overlapped in CMYK on an ink plane. `None` when nothing is
+    /// added, and for black coverage, which only its stops give. Separations Preview draws the
+    /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
+    /// tint runs straight, and plates that are hidden take no part.
+    pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
+        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+            return None;
+        }
+        let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);
+        let separations = self.opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?)));
+        match separations {
+            None => g.with_spot_mixes(spot_ink, if self.ink.is_plane() { SpotMix::Inks(&inks) } else { SpotMix::Color }),
+            Some((_, [_])) => None,
+            Some((proof, visible)) => {
+                let mut g = g.clone();
+                for plates in g.stops.iter_mut().filter_map(|s| s.plates.as_mut()) {
+                    for (amount, name) in plates.iter_mut().zip(cms::PROCESS_PLATES) {
+                        if !visible.iter().any(|v| v == name) {
+                            *amount = 0.0;
+                        }
+                    }
+                }
+                let shown = |name: &str| spot_ink(name).map(|c| if visible.iter().any(|v| v == name) { c } else { Color::WHITE });
+                let cms = cms::active();
+                g.with_spot_mixes(shown, SpotMix::Proof(&|plates| cms.proof_cmyk_to_srgb(plates, proof)))
+            }
+        }
+    }
 }
 
 impl Renderer {
@@ -536,6 +578,11 @@ pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
 pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+    compose_as(cmy, k, rich, opts, threads)
+}
+
+/// Compose the ink planes straight into the requested frame pixel storage.
+pub(crate) fn compose_as<P: crate::renderer::FramePixels>(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (P, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
     let lut = match crate::proof::preserving(opts) {
@@ -551,13 +598,13 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
     let bg = opts
         .background
         .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
-    let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
-    let pixels = out.len() / 4;
+    let pixels = cmy.len().min(k.len()) / 4;
+    let mut out = P::blank(pixels);
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
     let rich_black = needs_black_coverage(opts);
     let size = pixels.div_ceil(bands).max(1) * 4;
-    let used = write_bands(&mut out, size, |at, part| {
+    let used = write_bands(out.bytes_mut(), size, |at, part| {
         let end = at + part.len();
         let coverage = if rich_black { rich.get(at / 4..).unwrap_or_default() } else { &[] };
         compose_band(part, &cmy[at..end], &k[at..end], &lut, bg, coverage);
@@ -1006,6 +1053,21 @@ pub fn display_inks(inks: [f32; 4]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shadow darkened from an RGB or Lab color shows that much less of each display channel,
+    /// also under a working RGB space other than sRGB.
+    #[test]
+    fn a_darkened_color_shows_as_worked_out_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+            for c in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let want = c.to_rgb().map(|v| (v - 0.2).max(0.0));
+                let got = Ink::darkened_color(&c, 0.2, false).to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?}: {got:?}, not {want:?}");
+            }
+        });
+    }
 
     #[test]
     fn parallel_cmyk_conversion_matches_serial_with_and_without_alpha() {

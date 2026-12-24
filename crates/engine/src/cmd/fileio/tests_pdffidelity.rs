@@ -294,9 +294,22 @@ fn type_in_a_font_the_pdf_carries_keeps_its_look_until_edited() {
     let id = id.unwrap();
     let preflight = |s: &mut Session| s.execute("document.preflight", &json!({})).unwrap()["findings"].clone();
     assert!(!preflight(&mut s).to_string().contains(&family), "carried font is not substituted");
+    // SVG viewers can't find the carried font by its name: outlines and a warning, on export and on
+    // the clipboard.
+    let svg = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "outlineText": false})).unwrap();
+    let outlined = svg(&mut s);
+    let file = outlined["text"].as_str().unwrap();
+    assert!(!file.contains("<text") && !file.contains(&family), "{file}");
+    assert_eq!(outlined["warnings"].to_string().matches("only the document carries").count(), 1, "{outlined}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].as_str().unwrap().to_string();
+    assert!(copied.contains("<path") && !copied.contains("<text"), "{copied}");
     s.execute("text.setText", &json!({"id": id, "text": "Hamburg Zoo!"})).unwrap();
     assert_eq!(glyphs(&s).1, 0, "edited: no glyph from the file's font");
     assert!(warned(&mut s), "edited: substituted");
+    let live = svg(&mut s);
+    assert!(live["text"].as_str().unwrap().contains("<text") && !live["warnings"].to_string().contains("only the document carries"), "{live}");
     let findings = preflight(&mut s);
     assert!(
         findings.as_array().unwrap().iter().any(|f| f["code"] == "missingFont"

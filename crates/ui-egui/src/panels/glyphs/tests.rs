@@ -354,6 +354,9 @@ fn alternates_are_found_once_per_revision() {
         app.canvas.glyphs_found.as_ref().map(|(k, _)| *k).expect("the alternates were found")
     };
     let first = key(&mut app);
+    let first_found = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.clone()).expect("the selected character has alternates");
+    let read = alternates_found(&mut app, first.2, first.3, first.4).expect("the cached alternates are available");
+    assert!(std::sync::Arc::ptr_eq(&first_found, &read), "readers share the cached alternates without copying them");
     assert_eq!(marked_cell(&mut app), listed(&mut app, "Alternates for Selection").first().copied(), "the default glyph is drawn");
     let face = FontDb::global().face(alternates_family(true), "Regular").expect("the test face");
     let node = NodeId(id.as_u64().unwrap());
@@ -363,6 +366,8 @@ fn alternates_are_found_once_per_revision() {
     assert_eq!(key(&mut app), first, "the same revision keeps what was found");
     app.session.active_mut().unwrap().revision += 1;
     assert_ne!(key(&mut app), first, "the next revision finds the chosen glyph");
+    let after = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.as_ref()).expect("the refreshed alternates");
+    assert!(!std::sync::Arc::ptr_eq(&first_found, after), "the next revision replaces the cached allocation");
 }
 
 /// A font whose `aalt` does not list the default glyph (here no `aalt` at all) still lists it, first, so a chosen alternate can
@@ -1251,6 +1256,29 @@ fn glyph_cell_name(face: &vectorcraft_text::FontFace, gid: u32) -> String {
     format!("{name}, glyph {gid}")
 }
 
+/// The grid scrolls to the selected character where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_the_selected_character() {
+    let (mut app, _) = editing("A\u{FF}");
+    select(&mut app, 1, 1);
+    let mut panel = crate::tests::panel_harness::Panel::measured(app, super::show);
+    panel.exact_window(egui::vec2(300.0, 340.0));
+    panel.frame();
+    let far = "\u{FF}, U+00FF";
+    assert!(!panel.shows(far) || !panel.in_view(far), "the character's cell starts outside the grid's view");
+    select(&mut panel.app(), 3, 3);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.shows(far) && panel.in_view(far), "the grid scrolls to the character's cell");
+    let cell = panel.rect(far).center();
+    panel.scroll_at(cell, 2000.0);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(!panel.shows(far) || !panel.in_view(far), "scrolling away is kept while the character stays selected");
+}
+
 /// A right-click on an encoded cell offers Insert Glyph, and choosing it inserts that character in one undo step.
 #[test]
 fn right_clicking_a_glyph_cell_offers_insert_glyph() {
@@ -1362,6 +1390,8 @@ fn the_font_list_offers_the_font_menus_families() {
     assert_eq!(glyph_families(&menu, &composites, "inter"), names(&["Inter", "Source Sans 3"]));
     assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
     assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
+    assert!(matches!(glyph_families(&menu, &[], "inter"), Cow::Borrowed(families) if families == menu.as_slice()));
+    assert_eq!(glyph_families(&menu, &[], ".Hidden UI"), names(&["Zeta Mixed", "Inter", "Source Sans 3", ".Hidden UI"]));
 }
 
 /// Font warnings survive presentation-form normalization, but successful available-font insertions stay quiet.
@@ -1425,7 +1455,7 @@ fn type_tool_glyph_insertion_failure_preserves_the_error() {
     }
 }
 
-/// A glyph follows pending text in the same undo step with live and deferred drawing.
+/// A glyph follows the text just typed in the same undo step, with Real-time Drawing on and off.
 #[test]
 fn glyph_insertion_after_typing_preserves_text_and_undo() {
     for real_time in [false, true] {
@@ -1444,9 +1474,9 @@ fn glyph_insertion_after_typing_preserves_text_and_undo() {
     }
 }
 
-/// A glyph replaces pending marked text even when drawing is deferred.
+/// A glyph replaces marked text, with Real-time Drawing off too.
 #[test]
-fn glyph_insertion_replaces_deferred_preedit() {
+fn glyph_insertion_replaces_preedit() {
     let (mut app, id) = editing("BB");
     app.session.prefs.real_time_drawing = false;
     select(&mut app, 1, 1);

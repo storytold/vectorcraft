@@ -95,6 +95,63 @@ fn transparency_is_flattened_for_postscript() {
     assert_eq!(dsc(&ps, "Pages"), ["1"]);
 }
 
+/// A rectangle with an opacity mask made of a smaller gray rectangle, on the first artboard.
+fn masked_rectangle(s: &mut Session) -> Vec<u64> {
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    vec![art]
+}
+
+#[test]
+fn an_opacity_mask_in_a_symbol_instance_is_flattened_for_postscript() {
+    let opaque = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("opaque: EPS"));
+    let flattened = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("flattened"));
+    // The masked art on its own is flattened.
+    let mut s = session(1);
+    masked_rectangle(&mut s);
+    let (_, v) = print_ps(&mut s, json!({}));
+    assert!(flattened(&v) && !opaque(&v), "{v}");
+    // The same art as a symbol instance is flattened too, and nothing reaches the writer opaque.
+    let mut s = session(1);
+    let ids = masked_rectangle(&mut s);
+    s.execute("select.set", &json!({ "ids": ids })).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let (_, v) = print_ps(&mut s, json!({}));
+    assert!(flattened(&v), "the instance's mask is flattened: {v}");
+    assert!(!opaque(&v), "the instance's mask is not written opaque: {v}");
+}
+
+/// A dynamic symbol of one rectangle at `opacity`, placed as an instance that changes the
+/// rectangle's opacity to `changed`.
+fn instance_changing_opacity(opacity: f64, changed: f32) -> Session {
+    let mut s = session(1);
+    s.execute("transparency.set", &json!({ "opacity": opacity })).unwrap();
+    let ids = s.doc().unwrap().selection.objects.iter().map(|i| i.0).collect::<Vec<_>>();
+    let v = s.execute("symbol.new", &json!({"name": "Box", "ids": ids, "type": "dynamic", "keepArt": false})).unwrap();
+    let inst = vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").unwrap().art;
+    let path = if vectorcraft_doc::symbol_overrides::part(art, &[0]).is_some() { vec![0] } else { vec![] };
+    let st = s.active_mut().unwrap();
+    let n = std::sync::Arc::make_mut(&mut st.doc).node_mut(inst).unwrap();
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(changed), ..Default::default() }];
+    s
+}
+
+#[test]
+fn an_instance_is_flattened_by_the_opacity_it_draws_its_art_at() {
+    let warned = |v: &Value, text: &str| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+    // Opaque art that the instance draws at 50% is flattened.
+    let (_, v) = print_ps(&mut instance_changing_opacity(100.0, 0.5), json!({}));
+    assert!(warned(&v, "flattened") && !warned(&v, "opaque: EPS"), "the instance's opacity is flattened: {v}");
+    // Art at 50% that the instance draws opaque has nothing to flatten.
+    let (_, v) = print_ps(&mut instance_changing_opacity(50.0, 1.0), json!({}));
+    assert!(!warned(&v, "flattened") && !warned(&v, "opaque: EPS"), "the instance draws its art opaque: {v}");
+}
+
 #[test]
 fn type_in_a_missing_family_is_named_when_its_artboard_prints() {
     let mut s = session(2);

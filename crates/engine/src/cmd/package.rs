@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::EngineError;
 
-use super::fileio::{create_dir, document_path, shown_link, shown_path, write_file};
+use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, shown_link, shown_path, write_file};
 use super::links::LinkBase;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Package",
         [],
         None,
-        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied",
+        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied",
         has_doc,
         package
     )]
@@ -67,6 +67,7 @@ fn packaged_name(path: Option<&Path>, family: &str, style: &str, data: &[u8]) ->
 }
 
 /// The options of a package.
+#[derive(Clone)]
 struct Options {
     copy_links: bool,
     links_folder: bool,
@@ -269,7 +270,8 @@ struct Collector<'a> {
     visiting: BTreeMap<String, String>,
     taken: HashSet<String>,
     link_names: HashSet<String>,
-    font_files: HashSet<String>,
+    font_names: HashSet<String>,
+    font_entries: BTreeMap<String, Vec<usize>>,
     fonts: usize,
     missing: Vec<String>,
     skipped: Vec<Value>,
@@ -291,7 +293,8 @@ impl<'a> Collector<'a> {
             visiting: BTreeMap::new(),
             taken,
             link_names: HashSet::new(),
-            font_files: HashSet::new(),
+            font_names: HashSet::new(),
+            font_entries: BTreeMap::new(),
             fonts: 0,
             missing: Vec::new(),
             skipped: Vec::new(),
@@ -316,6 +319,35 @@ impl<'a> Collector<'a> {
             );
             self.warn(lines, message);
         }
+    }
+
+    /// Copy the file of `face` into the package's Fonts folder, once → its path in the package, or why
+    /// it isn't copied ([`super::fontfiles::may_copy`]).
+    fn copy_font(&mut self, face: Option<&vectorcraft_text::FontFace>) -> std::result::Result<&str, &'static str> {
+        let f = face.ok_or("not available on this computer")?;
+        if !super::fontfiles::may_copy(f) {
+            return Err("the document font file is outside the allowed read scope");
+        }
+        if !f.embeddable() {
+            return Err("its licence doesn't allow embedding");
+        }
+
+        let data = f.file_data();
+        // The hash narrows the search. Matching bytes share one copy.
+        let copies = self.font_entries.entry(hash_bytes(data)).or_default();
+        let index = match copies.iter().copied().find(|&i| self.entries[i].1.as_slice() == data) {
+            Some(i) => i,
+            None => {
+                let file = packaged_name(f.path(), &f.family, &f.style, data);
+                let file = free_name(&file, &mut self.font_names);
+                let i = self.entries.len();
+                self.entries.push((format!("Fonts/{file}"), data.to_vec()));
+                copies.push(i);
+                self.fonts += 1;
+                i
+            }
+        };
+        Ok(&self.entries[index].0)
     }
 
     /// Collects the files `doc` links. `by_name`: `doc` is a placed `.ai` or EPS file's editing
@@ -485,7 +517,7 @@ impl<'a> Collector<'a> {
         if self.opts.copy_fonts {
             let db = vectorcraft_text::FontDb::global();
             heading(&mut lines, "FONTS");
-            let mut used_fonts = super::fonts::used_fonts(doc);
+            let mut used_fonts = super::documentfonts::used_fonts(doc);
             used_fonts.append(&mut placed_fonts);
             for used in used_fonts {
                 let font = super::fonts::font_label(&used);
@@ -500,23 +532,13 @@ impl<'a> Collector<'a> {
                     Some((f, vectorcraft_text::FontMatch::Style)) => format!(" (shown in {} {})", f.family, f.style),
                     _ => String::new(),
                 };
-                let reason = match resolved {
-                    Some((f, _)) if f.embeddable() => {
-                        let data = f.file_data();
-                        let file = packaged_name(f.path(), &f.family, &f.style, data);
-                        // A collection, or a style shown in another face's file, is copied once.
-                        if self.font_files.insert(file.to_lowercase()) {
-                            self.entries.push((format!("Fonts/{file}"), data.to_vec()));
-                            self.fonts += 1;
-                        }
-                        lines.push(format!("{font}{shown} → Fonts/{file}"));
-                        continue;
+                match self.copy_font(resolved.as_ref().map(|(f, _)| f.as_ref())) {
+                    Ok(path) => lines.push(format!("{font}{shown} → {path}")),
+                    Err(reason) => {
+                        lines.push(format!("{font}{shown}: {reason}, not copied"));
+                        self.skipped.push(json!({ "font": font, "reason": reason }));
                     }
-                    Some(_) => "its licence doesn't allow embedding",
-                    None => "not available on this computer",
-                };
-                lines.push(format!("{font}{shown}: {reason}, not copied"));
-                self.skipped.push(json!({ "font": font, "reason": reason }));
+                }
             }
             lines.push(String::new());
         }
@@ -561,19 +583,29 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
 /// names, the report's Document Info text and the document as it is now
 /// ([`Session::prepare_package`]). [`Package::write`] collects and writes it without the session,
 /// on any thread.
+#[derive(Clone)]
 pub struct Package {
     o: Options,
     doc_path: String,
     /// The file the document's links' stored relative paths are taken from.
     links_from: String,
+    /// The document's file when `doc` was taken: links are looked for by name beside it.
+    links_beside: String,
+    /// The file the document was read from, when reading it left things out: never written over.
+    lossy_source: Option<String>,
     stem: String,
     name: String,
     root: Option<PathBuf>,
+    /// The document's name in `info`.
+    title: String,
     info: Option<String>,
     doc: std::sync::Arc<Document>,
+    document_fonts: Option<std::sync::Arc<super::documentfonts::DocumentFonts>>,
     /// The read roots in force where the package was prepared: [`Package::write`] collects under
     /// them.
     scope: crate::file_access::ScopeHandle,
+    /// [`Package::asking`]'s check.
+    replace_check: Option<ReplaceCheck>,
 }
 
 impl Session {
@@ -617,31 +649,109 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let root = folder.map(|f| Path::new(f).join(&name));
     let info = if o.report { Some(super::docinfo::report(s, false)?) } else { None };
     // The package's document leaves out an Export for Screens folder outside the read roots.
-    let doc = s.doc()?.doc.clone();
+    let st = s.doc()?;
+    let doc = st.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
-    let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
+    let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
+    let lossy_source = super::fileio::lossy_source(st, &Value::Null).map(|(source, _)| source);
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope })
+    // The documents placed in it are read as the package is written, and their type may be drawn in
+    // any open document's fonts.
+    let mut places = false;
+    super::links::with_brush_art(&doc).visit_placed(|_, _| places = true);
+    let document_fonts = if o.copy_fonts && places { super::documentfonts::snapshot_every_font(st) } else { st.document_fonts() };
+    let (title, links_beside) = (st.title(), doc_path.clone());
+    Ok(Package {
+        o,
+        doc_path,
+        links_from,
+        links_beside,
+        lossy_source,
+        stem,
+        name,
+        root,
+        title,
+        info,
+        doc,
+        document_fonts,
+        scope,
+        replace_check: None,
+    })
 }
 
 impl Package {
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    pub fn document_fonts(&self) -> Option<std::sync::Arc<super::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
+    /// The package with the artwork and its document fonts, the places its links are looked for in and the
+    /// report's Document Info text of the one prepared `earlier`. Its names and folders stay, as a save that
+    /// ended in between left them, and the text names the document as it is named now.
+    pub fn holding(self, earlier: Self) -> Self {
+        let renamed = |text: String| {
+            ["Document Info: ", "\nName: "].iter().fold(text, |text, label| {
+                let (was, now) = (format!("{label}{}\n", earlier.title), format!("{label}{}\n", self.title));
+                text.replacen(&was, &now, 1)
+            })
+        };
+        let Self { info, doc, document_fonts, links_from, links_beside, lossy_source, .. } = earlier;
+        let lossy_source = self.lossy_source.or(lossy_source);
+        Self { info: info.map(renamed), doc, document_fonts, links_from, links_beside, lossy_source, ..self }
+    }
+
+    /// The package, whose [`Package::write`] writes nothing into a folder and replies
+    /// `{replaces: [path…]}` when `check` holds for files it would write there.
+    pub fn asking(self, check: Option<ReplaceCheck>) -> Self {
+        Self { replace_check: check, ..self }
+    }
+
     /// Collect the linked files and fonts and write the package's files with `write` into
     /// `folder/name`, making its folders first, or into the zip without a folder → the reply of
     /// `file.package`, with the read roots in force where it was prepared, on any thread.
     pub fn write(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-        self.scope.clone().run(|| collect_and_write(self, write))
+        self.write_with_destinations(write).map(|(reply, _)| reply)
+    }
+
+    /// Write with metadata for checking source-file protection again after a confirmation.
+    /// A caller staging the bytes can retain this metadata without retaining a second payload copy.
+    pub fn write_with_destinations(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<(Value, Option<PackageDestinations>)> {
+        self.scope.clone().run(|| {
+            let mut destinations = None;
+            let reply = collect_and_write(self, write, &mut destinations)?;
+            Ok((reply, destinations))
+        })
     }
 }
 
 /// [`Package::write`].
-fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _ } = package;
+fn collect_and_write(
+    package: Package,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+    destinations: &mut Option<PackageDestinations>,
+) -> Result<Value> {
+    let Package {
+        o,
+        doc_path,
+        links_from,
+        links_beside,
+        lossy_source,
+        stem,
+        name,
+        root,
+        title: _,
+        info,
+        doc: original,
+        scope: _,
+        replace_check,
+        document_fonts: _document_fonts,
+    } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
-    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };
+    let base = LinkBase { doc: Some(&links_beside), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
-    let found = (links_from != doc_path).then(|| {
+    let found = (links_from != doc_path || links_beside != doc_path).then(|| {
         super::links::with_found_paths(&mut doc, base);
         doc.clone()
     });
@@ -680,14 +790,25 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
     let mut out = json!({ "files": files, "links": links, "fonts": fonts, "missingLinks": missing, "skippedFonts": skipped, "warnings": warnings });
     match root {
         Some(root) => {
-            // Never replace the open document or a file it links to: the folder may be the document's own.
-            let sources: Vec<&str> = std::iter::once(doc_path.as_str()).chain(copied_sources.iter().map(String::as_str)).collect();
-            check_no_overwrite(&root, &entries, &sources)?;
+            // Never replace the open document, the file it was read from when reading it left things
+            // out, or a file it links to: the folder may be the document's own.
+            let sources: Vec<String> = std::iter::once(doc_path).chain(lossy_source).chain(copied_sources).collect();
+            let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
+            let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources };
+            guard.check_remaining(0)?;
+            let check = guard.checking();
+            *destinations = Some(guard);
+            let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
+            if !replaced.is_empty() {
+                return Ok(replaces_reply(&replaced));
+            }
             for (rel, bytes) in &entries {
                 let path = root.join(rel);
                 if let Some(dir) = path.parent() {
                     create_dir(&dir.to_string_lossy())?;
                 }
+                // Again right before the write: the path may lead to one of those files by now.
+                check(&path)?;
                 write(&path.to_string_lossy(), bytes)?;
             }
             out["folder"] = json!(root.to_string_lossy());
@@ -703,19 +824,31 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
     Ok(out)
 }
 
-/// An error when writing any of `entries` (paths relative to `root`) would replace one of the
-/// `sources` (compared by their real paths, so aliases and `..` don't hide a collision).
-fn check_no_overwrite(root: &Path, entries: &[Entry], sources: &[&str]) -> Result<()> {
-    let real: Vec<PathBuf> = sources.iter().filter_map(|s| std::fs::canonicalize(s).ok()).collect();
-    for (rel, _) in entries {
-        let path = root.join(rel);
-        if let Ok(dest) = std::fs::canonicalize(&path)
-            && real.contains(&dest)
-        {
-            return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
+/// Source and destination names retained independently of collected file bytes.
+pub struct PackageDestinations {
+    paths: Vec<PathBuf>,
+    sources: Vec<String>,
+}
+
+impl PackageDestinations {
+    /// Refuse remaining destinations resolving to the original document, the file it was read from
+    /// when reading it left things out, or a collected source, as a hard link does too.
+    pub fn check_remaining(&self, completed: usize) -> Result<()> {
+        let check = self.checking();
+        self.paths.iter().skip(completed).try_for_each(|path| check(path))
+    }
+
+    /// The check of [`PackageDestinations::check_remaining`] for one destination, to run right
+    /// before each write. The files to keep are resolved once, here.
+    pub fn checking(&self) -> impl Fn(&Path) -> Result<()> + use<> {
+        let sources = super::fileio::KnownFiles::new(self.sources.iter().map(String::as_str));
+        move |path| {
+            if sources.contains(path) {
+                return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 // ---------- zip archives ----------

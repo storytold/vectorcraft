@@ -87,6 +87,7 @@ pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String
         style.font_family = family;
         style.font_style = face_style;
         style.font_version = None;
+        style.font_postscript = None;
         style.font_axes.clear();
     }
     style
@@ -198,6 +199,22 @@ pub fn style_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: imp
         f(&mut r.style);
     }
     normalize(runs);
+}
+
+/// [`style_range`], leaving the runs as they were when `f` changes no style of the range. Splitting
+/// a run that holds a glyph choice leaves two runs [`normalize`] doesn't join, which is no change
+/// to the text.
+pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: impl FnMut(&mut CharStyle)) {
+    let before = runs.clone();
+    let mut changed = false;
+    style_range(runs, start, end, |st| {
+        let old = st.clone();
+        f(st);
+        changed |= *st != old;
+    });
+    if !changed {
+        *runs = before;
+    }
 }
 
 /// Styled copy of `start..end` (for copy/cut with formatting).

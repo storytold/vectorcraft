@@ -1,20 +1,25 @@
+use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
+    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, grouped, mean_scale, paints, round3, same_stroke, stroke_layer, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
+    touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
+    Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop, is_rectangle,
+    luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use vectorcraft_text::{FileFontInfo, FileGlyph};
+use crate::import_text::in_reading_order;
+use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
+use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
@@ -67,6 +72,13 @@ impl<'p> Builder<'p> {
             root_groups: vec![],
             blend: BlendMode::Normal,
             page: Rect::ZERO,
+            page_boxes: vec![],
+            view: Rect::ZERO,
+            seen: Rect::ZERO,
+            clips: vec![],
+            clip_pair: Default::default(),
+            shared_pages: false,
+            fits_art: false,
             glyphs: None,
             type3_run: None,
             text: None,
@@ -91,6 +103,7 @@ impl<'p> Builder<'p> {
             fonts: HashMap::new(),
             font_names: HashMap::new(),
             families: None,
+            installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
             file_fonts: HashMap::new(),
@@ -102,6 +115,8 @@ impl<'p> Builder<'p> {
             mask: None,
             masked: vec![],
             masks: HashMap::new(),
+            mapped_images: Default::default(),
+            transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
             pattern_keys: HashMap::new(),
             function_paints: HashMap::new(),
@@ -139,6 +154,9 @@ impl<'p> Builder<'p> {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
         }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.clone()) {
+            n.extras_mut().mask = Some(Box::new(self.fresh_mask(*m)));
+        }
         n
     }
 
@@ -152,6 +170,19 @@ impl<'p> Builder<'p> {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    /// The next page draws on `artboard` and shows in its crop box `shown`; `ai_boxes`: its boxes
+    /// there when it is a page of a `.ai`. Gives the area the interpreter is to draw. The art of a
+    /// `.ai` past the artboard opens (#646), so its area is wider: the interpreter leaves out a clip
+    /// that covers all it draws, and one just larger than the artboard still cuts that art (#14127).
+    pub(super) fn place_page(&mut self, artboard: Rect, shown: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
+        self.page = artboard;
+        self.clips.clear();
+        self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
+        self.seen = self.view.union(shown);
+        self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
+        self.view
     }
 
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
@@ -268,21 +299,41 @@ impl<'p> Builder<'p> {
         self.marked.last().and_then(|(_, current)| *current)
     }
 
+    /// The open clip or form goes to the layer of `group`, the first optional content group in it
+    /// whose art is drawn: on a layer that is off, the art drawn in it would be hidden.
+    pub(super) fn claim_frame(&mut self, group: Option<usize>) {
+        let group = group.filter(|g| !self.scan.undrawn.contains(g));
+        if self.stack.len() > 1
+            && let Some(f) = self.stack.last_mut()
+        {
+            f.group = f.group.or(group);
+        }
+    }
+
+    /// The layer that art drawn in no optional content group goes to when the clip or form round it
+    /// ends: that of `group`, the frame's own, or the current one, so that it keeps its place among
+    /// the art there. Not a hidden one, which would hide it: then it stays outside the groups.
+    fn shown_group(&self, group: Option<usize>) -> Option<usize> {
+        group.or_else(|| self.current_group()).filter(|g| *g != UNSORTED && !self.scan.hidden.contains(g))
+    }
+
     /// Add `n` to the open frame; `group`: the optional content group it was drawn in, if it
     /// knows one (else the current one).
     fn emit(&mut self, n: Arc<Node>, group: Option<usize>) {
+        self.emit_in(n, group.or_else(|| self.current_group()));
+    }
+
+    /// Add `n`, drawn in `group` (`None`: outside every optional content group), to the open frame.
+    fn emit_in(&mut self, n: Arc<Node>, group: Option<usize>) {
         let root = self.stack.len() == 1;
-        let current = self.current_group();
         let Some(f) = self.stack.last_mut() else { return };
         f.children.push(n);
         // A frame's art goes where its first art was drawn (a clip can end in a later group).
         if root {
-            self.root_groups.push(group.or(current));
+            self.root_groups.push(group);
         } else {
-            f.child_groups.push(group.or(current));
-            if f.group.is_none() {
-                f.group = group.or(current);
-            }
+            f.child_groups.push(group);
+            f.group = f.group.or(group);
         }
     }
 
@@ -394,16 +445,37 @@ impl<'p> Builder<'p> {
         clip
     }
 
+    /// How many objects the open frame holds.
+    pub(super) fn frame_len(&self) -> usize {
+        self.stack.last().map_or(0, |f| f.children.len())
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
         }
         let Some(f) = self.stack.pop() else { return };
         let group = f.group;
+        // Where art that no group marks goes, on its own or as the frame.
+        let rest = self.shown_group(group);
         let node = match f.kind {
             FrameKind::Root => None,
             FrameKind::Skip => {
+                grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                None
+            }
+            FrameKind::Repeated(clip) => {
+                if f.children.is_empty() {
+                    let around = self.frame_len();
+                    self.clip_pair.ends_empty(&clip.0, clip.1, around);
+                }
                 grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
+                None
+            }
+            FrameKind::Covering(clip) => {
+                // As if its tags were in the frame round it, which the reopen check follows.
+                self.claim_frame(group);
+                self.pop_covering(&clip.0, clip.1, f.children, f.child_groups);
                 None
             }
             FrameKind::Clip(clip) => {
@@ -412,7 +484,7 @@ impl<'p> Builder<'p> {
                     None
                 } else if noop.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b))) {
                     // A rectangle around all of its art (a form's box) clips nothing.
-                    grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
+                    grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
                     None
                 } else if let Some(shape) = gradient_shape(&clip, &f.children) {
                     // One path, so tools such as the Shape Builder see the shape, not its box (#1304).
@@ -424,7 +496,7 @@ impl<'p> Builder<'p> {
                 }
             }
             FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
-                let children = f.children;
+                let mut children = f.children;
                 // A constant alpha mask is opacity (of a group that isn't isolated).
                 let (opacity, mask) = match mask.as_deref() {
                     Some(MaskSpec::Opacity(a)) => (opacity * a, None),
@@ -435,11 +507,14 @@ impl<'p> Builder<'p> {
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
+                if knockout {
+                    children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+                }
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 if children.is_empty() {
                     None
                 } else if plain {
-                    grouped(children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
+                    grouped(children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
                     None
                 } else if let [only] = children.as_slice()
                     && !only.is_container()
@@ -485,8 +560,103 @@ impl<'p> Builder<'p> {
             }
         };
         if let Some(n) = node {
-            self.emit(Arc::new(n), group);
+            self.emit_in(Arc::new(n), group.or(rest));
         }
+    }
+
+    /// The art `children` of a clip `path` of a `.ai` page that covers the artboard, each drawn in
+    /// its group of `groups`. Art the clip doesn't cut goes on as it is. Art it cuts goes into a
+    /// clip group, objects drawn one after another in one group together: such a clip can go round
+    /// several layers, and each keeps its art.
+    fn pop_covering(&mut self, path: &BezPath, rule: FillRule, mut children: Vec<Arc<Node>>, groups: Vec<Option<usize>>) {
+        // The elements of a knockout group knock each other out, so each stays one element.
+        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Repeated(_) | FrameKind::Skip));
+        let apart = frame.is_some_and(|f| matches!(f.kind, FrameKind::Group { knockout: true, .. }));
+        let on_page = self.nested == 0 && frame.is_some_and(|f| matches!(f.kind, FrameKind::Root));
+        if self.nested > 0 {
+            // A soft mask is read by its fills that cover the page, so those stay paths.
+            children.iter_mut().for_each(|n| trim_cover(n, path));
+        }
+        let mut cut: Vec<bool> = children.iter().map(|n| self.cuts(path, n)).collect();
+        // Lines of type next to each other can be one paragraph, and outlines stroked next to them
+        // their stroke, so they stay together.
+        let of_type = |n: &Arc<Node>| {
+            let items = &n.appearance.items;
+            matches!(n.kind, NodeKind::Text(_)) || (!items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_))))
+        };
+        let joins = |a: usize, b: usize| groups.get(a) == groups.get(b) && [a, b].iter().all(|i| children.get(*i).is_some_and(of_type));
+        for i in 1..cut.len() {
+            cut[i] |= cut[i - 1] && joins(i - 1, i);
+        }
+        for i in (1..cut.len()).rev() {
+            cut[i - 1] |= cut[i] && joins(i - 1, i);
+        }
+        let rest = self.shown_group(None);
+        let mut art = children.into_iter().zip(groups).zip(cut).peekable();
+        while let Some(((first, group), cut)) = art.next() {
+            if !cut {
+                self.emit_in(first, group.or(rest));
+                continue;
+            }
+            let mut run = vec![first];
+            while !apart && let Some(((n, _), _)) = art.next_if(|((_, g), cut)| *cut && *g == group) {
+                run.push(n);
+            }
+            let mut outline = path.clone();
+            if self.shared_pages && on_page {
+                // Another artboard's art ([`Self::shared_pages`]): in the clip group it would stay.
+                // A group the file draws stays whole.
+                run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
+                if run.is_empty() {
+                    continue;
+                }
+            }
+            // The artboards are laid out by the clip's box, or take it as their own: it stops
+            // where its art does. Type can be laid out wider than the glyphs the file draws.
+            if (self.shared_pages || self.fits_art)
+                && self.nested == 0
+                && is_rectangle(path)
+                && let Some(art) = run.iter().flat_map(|n| [self.reach(n), n.visual_bounds()]).flatten().reduce(|a, b| a.union(b))
+            {
+                // Round art wholly past the clip, an empty box on the clip's edge.
+                let (clip, at) = (path.bounding_box(), |v: f64, low: f64, high: f64| v.max(low).min(high));
+                let (x0, x1) = (at(art.x0, clip.x0, clip.x1), at(art.x1, clip.x0, clip.x1));
+                let (y0, y1) = (at(art.y0, clip.y0, clip.y1), at(art.y1, clip.y0, clip.y1));
+                outline = Rect::new(x0, y0, x1, y1).to_path(0.1);
+            }
+            // Nested clips make groups the file doesn't draw, so they count as objects too.
+            let Some(left) = self.objects_left.checked_sub(1) else {
+                self.warn(CLIPS_LEFT_OUT);
+                run.into_iter().for_each(|n| self.emit_in(n, group.or(rest)));
+                continue;
+            };
+            self.objects_left = left;
+            let clip = self.clip_node(&outline, rule);
+            let node = gradient_shape(&clip, &run).unwrap_or_else(|| {
+                let mut ch = vec![Arc::new(clip)];
+                ch.extend(run);
+                Node::new(self.id(), NodeKind::Group { children: ch, clip: true })
+            });
+            self.emit_in(Arc::new(node), group.or(rest));
+        }
+    }
+
+    /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
+    /// bounds only estimate, and by how far its strokes reach round them, also in a group.
+    fn reach(&self, n: &Node) -> Option<Rect> {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
+        }
+        let shown = n.visual_bounds();
+        let Some(ink) = self.lines.get(&n.id).and_then(|l| l.ink.iter().copied().reduce(|a, b| a.union(b))) else { return shown };
+        let (dx, dy) = shown.zip(n.geometric_bounds()).map_or((0.0, 0.0), |(v, g)| (g.x0 - v.x0, g.y0 - v.y0));
+        Some(ink.inflate(dx.max(0.0), dy.max(0.0)))
+    }
+
+    /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
+    /// shows nothing to cut.
+    fn cuts(&self, path: &BezPath, n: &Node) -> bool {
+        self.reach(n).is_some_and(|b| !craft_geom::hit::polygon_covers_rect(path, b, 0.01))
     }
 
     /// Finish the open run of glyphs kept as outlines, once the strokes held are matched
@@ -808,8 +978,7 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.stroke, h.overprint)
             {
-                // Upright glyphs aren't kept as outlines (nor are those filled only): a vertical
-                // line that came in as its outlines would lose the ones filled only.
+                // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
         }
@@ -819,60 +988,53 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        let (line_conflict, line_type3) = (line.file_conflict, line.has_type3);
+        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
+        // (a path in the span, or its next glyph on another line, ends it) shows them though the
+        // file doesn't draw them here (#13142).
+        let line_file_font = line.file_font;
+        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_type3 = line.has_type3;
+        let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
-        let checked = !glyphs.is_empty() && line.mapped() && !line.has_type3;
+        let checked = can_outline && line.mapped();
         let mut outlined = false;
-        if let Some((t, opacity, facts)) = line.finish() {
-            // A line with a glyph the file's font can't keep (another glyph for the same character)
-            // is kept as outlines too, so each glyph draws as the file does.
-            let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
+        // A line with a glyph the file's font can't keep (another glyph for the same character)
+        // is kept as outlines too, so each glyph draws as the file does. That holds for a line
+        // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
+        // outlines draw nothing, as the file does, where its type would draw the letter.
+        let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
+        let conflict = line_conflict && (can_outline || blank);
+        if let Some((mut t, opacity, mut facts)) = line.finish() {
+            let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
+            } else if checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink) {
+                // The characters may be the text's in another order: the one the glyphs are read in.
+                match as_drawn.and_then(|s| in_reading_order(&t, *s)).filter(|read| reshaped::draws_as(read, &facts.ink)) {
+                    Some(read) => {
+                        t = read;
+                        None
+                    }
+                    None => Some(RESHAPED_TEXT_NOTE),
+                }
             } else {
-                (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)).then_some(RESHAPED_TEXT_NOTE)
+                None
             };
             if let Some(note) = note {
                 outlined = true;
-                if self.mask.is_some() {
-                    self.flush_glyphs();
-                    self.flush_masked();
-                }
-                for g in glyphs {
-                    // Glyphs the file fills one by one composite where they overlap: only opaque
-                    // ones, drawn alike down to the stroke, and not under a soft mask (which
-                    // would be applied once to all of them), share a path.
-                    let same = g.opacity >= 0.999
-                        && self.mask.is_none()
-                        && self.glyphs.as_ref().is_some_and(|r| {
-                            r.paint == g.paint
-                                && r.opacity == g.opacity
-                                && r.overprint == g.overprint
-                                && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                                && (r.scale - g.scale).abs() < 1e-9
-                        });
-                    match &mut self.glyphs {
-                        Some(r) if same => r.path.extend(g.path.iter()),
-                        _ => {
-                            self.flush_glyphs();
-                            self.glyphs = Some(g);
-                        }
-                    }
-                    // Under a soft mask each glyph is masked on its own: the art queued for the
-                    // mask is drained at each glyph, or one group of them all takes it once.
-                    if self.mask.is_some() {
-                        self.flush_glyphs();
-                        self.flush_masked();
-                    }
-                }
-                self.warn(note);
+                self.outline_line(glyphs, note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
                 self.lines.insert(n.id, facts);
                 self.push_node(n);
             }
+        } else if can_outline && (line_conflict || line_file_font) {
+            // No text of its own: in a kept font, the rest of a span whose replacement went to an
+            // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
+            outlined = true;
+            self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
         }
         if outlined && !held.is_empty() {
             self.flush_glyphs();
@@ -882,6 +1044,42 @@ impl<'p> Builder<'p> {
             self.push_node(n);
         }
         outlined
+    }
+
+    /// Emit the line's kept glyph outlines as paths and add `note` to the warnings.
+    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
+        if self.mask.is_some() {
+            self.flush_glyphs();
+            self.flush_masked();
+        }
+        for g in glyphs {
+            // Glyphs the file fills one by one composite where they overlap: only opaque
+            // ones, drawn alike down to the stroke, and not under a soft mask (which
+            // would be applied once to all of them), share a path.
+            let same = g.opacity >= 0.999
+                && self.mask.is_none()
+                && self.glyphs.as_ref().is_some_and(|r| {
+                    r.paint == g.paint
+                        && r.opacity == g.opacity
+                        && r.overprint == g.overprint
+                        && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
+                        && (r.scale - g.scale).abs() < 1e-9
+                });
+            match &mut self.glyphs {
+                Some(r) if same => r.path.extend(g.path.iter()),
+                _ => {
+                    self.flush_glyphs();
+                    self.glyphs = Some(g);
+                }
+            }
+            // Under a soft mask each glyph is masked on its own: the art queued for the
+            // mask is drained at each glyph, or one group of them all takes it once.
+            if self.mask.is_some() {
+                self.flush_glyphs();
+                self.flush_masked();
+            }
+        }
+        self.warn(note);
     }
 
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
@@ -981,6 +1179,7 @@ impl<'p> Builder<'p> {
             mask: self.mask.take(),
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
+            clip_pair: std::mem::take(&mut self.clip_pair),
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
@@ -988,8 +1187,8 @@ impl<'p> Builder<'p> {
         let art = self.close_frames();
         self.nested -= 1;
         self.image_scope = outer_scope;
-        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
-            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run);
+        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
+            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
         Some(art)
     }
 
@@ -1004,14 +1203,28 @@ impl<'p> Builder<'p> {
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
         let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
+        let mut transfer = None;
         let spec = match art {
-            Some(art) => {
-                let [r, g, b, _] = m.background_color().to_rgba().components();
-                let backdrop = luminance(&Color::rgb(r, g, b));
+            Some(mut art) => {
+                let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
+                let gray = gray_backdrop(m);
+                // Its ink counts as painted, as in the check that adopts the profile alone.
+                self.colors.icc_cmyk |= gray.is_some() && crate::import_color::paints_icc_cmyk(&m.background_color());
+                if let Some(color) = gray.filter(|_| !hides_backdrop(&art, self.seen)) {
+                    // Blending in the mask's art doesn't reach its backdrop.
+                    if Node::children_blend(&art, &mut |n| n.blends_through()) {
+                        let mut g = Node::group(self.id(), art);
+                        g.isolate = true;
+                        art = vec![Arc::new(g)];
+                    }
+                    let fill = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(color)))], ..Default::default() };
+                    art.insert(0, Arc::new(Node::path(self.id(), PathData::from_bezpath(&self.seen.to_path(0.1)), fill)));
+                }
                 let inverted = m.transfer_function().is_some_and(|tf| {
-                    let mut ends = [0, 255];
-                    tf.apply_to(&mut ends);
-                    ends[0] > ends[1]
+                    let read = Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values));
+                    let inverts = read.inverts();
+                    transfer = Some(read);
+                    inverts
                 });
                 let id = self.id();
                 mask_spec(art, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
@@ -1021,9 +1234,52 @@ impl<'p> Builder<'p> {
                 MaskSpec::Opacity(1.0)
             }
         };
-        let spec = Arc::new(spec);
+        let spec = Arc::new(match transfer {
+            Some(t) => self.transferred(t, spec),
+            None => spec,
+        });
         self.masks.insert(key, spec.clone());
         spec
+    }
+
+    /// What a soft mask that acts as `spec` does with its transfer function `t`: changes the colors
+    /// of the mask's art and what is outside the art. `spec` inverts the mask for one that inverts.
+    fn transferred(&mut self, mut t: Transfer, spec: MaskSpec) -> MaskSpec {
+        if t.is_rough() {
+            self.warn(TRANSFER_NOTE);
+        }
+        if let Some(opacity) = t.constant() {
+            return MaskSpec::Opacity(opacity);
+        }
+        let mut m = match spec {
+            MaskSpec::Opacity(a) => return MaskSpec::Opacity(t.at(a)),
+            MaskSpec::Mask(m) => m,
+        };
+        if t.inverts() || t.is_identity() {
+            return MaskSpec::Mask(m);
+        }
+        if blends(&m.art) {
+            self.warn(TRANSFER_NOTE);
+            m.invert ^= t.at(0.0) > t.at(1.0);
+            return MaskSpec::Mask(m);
+        }
+        if std::mem::take(&mut m.invert) {
+            t = t.of_inverted();
+        }
+        if !t.apply(&mut m, &mut self.images, &mut self.mapped_images) {
+            self.warn(TRANSFER_NOTE);
+        }
+        let outside = t.at(if m.clip { 0.0 } else { 1.0 });
+        m.clip = outside < 0.5;
+        // Clip is black or white, within an 8-bit level: a gray outside the art is a rectangle.
+        if (0.005..=0.995).contains(&outside) {
+            let fill =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
+            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
+            m.art = Arc::new(Node::group(self.id(), children));
+        }
+        MaskSpec::Mask(m)
     }
 
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
@@ -1067,10 +1323,12 @@ impl<'p> Builder<'p> {
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
+        self.seen = seen;
         self.white_images = white;
         let art = art?;
         let sig = paints(&art);
@@ -1109,8 +1367,9 @@ impl<'p> Builder<'p> {
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
     }
 
-    /// Place a DeviceN image of one process plate and one spot ink as one native separated TIFF,
-    /// a plate per ink in source order. `false` when the image's space doesn't mix a spot ink with
+    /// Place a DeviceN image that mixes spot inks with other colorants as one native separated TIFF,
+    /// a plate per ink in source order ([`crate::import_color::Colors::mixed_raster_inks`] says
+    /// which images it keeps). `false` when the image's space doesn't mix a spot ink with
     /// other colorants, and, with a warning, when such an image can't be kept that way: the caller
     /// then draws its alternate appearance. A drawing context
     /// that can't keep it (overprint, blending, opacity, masks, groups) is decided apart from
@@ -1164,20 +1423,24 @@ impl<'p> Builder<'p> {
             }
             let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
             let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
-            let (mut plates, spot, color) = self
-                .colors
-                .mixed_raster_inks(&space, &names)
-                .ok_or("mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance")?;
+            let unsupported =
+                "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance";
+            let inks = self.colors.mixed_raster_inks(&space, &names).ok_or(unsupported)?;
             let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
-            let [first, second] = &mut plates;
-            first.data.reserve_exact(pixels);
-            second.data.reserve_exact(pixels);
-            for &[a, b] in img.samples.as_chunks::<2>().0 {
-                first.data.push(a);
-                second.data.push(b);
+            if !inks.shows(&img.samples) {
+                return Err(unsupported);
+            }
+            let crate::import_color::RasterInks { mut plates, spots, .. } = inks;
+            for plate in &mut plates {
+                plate.data.reserve_exact(pixels);
+            }
+            for px in img.samples.chunks_exact(names.len()) {
+                for (plate, &v) in plates.iter_mut().zip(px) {
+                    plate.data.push(v);
+                }
             }
             let unread = "mixed DeviceN images whose separated image could not be stored use their alternate appearance";
-            let separated = Separated::new(w, h, Vec::from(plates)).ok_or(unread)?;
+            let separated = Separated::new(w, h, plates).ok_or(unread)?;
             let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
             let alpha = match img.alpha {
                 Some(a) if a.data.iter().any(|&v| v != 255) => {
@@ -1185,9 +1448,9 @@ impl<'p> Builder<'p> {
                 }
                 _ => None,
             };
-            Ok((blob, alpha, spot, color, img.scale_factors))
+            Ok((blob, alpha, spots, img.scale_factors))
         })();
-        let (blob, alpha, spot, color, (sx, sy)) = match read {
+        let (blob, alpha, spots, (sx, sy)) = match read {
             Ok(image) => image,
             Err(why) => {
                 self.mixed_raster_declines.insert((key, plain));
@@ -1202,7 +1465,9 @@ impl<'p> Builder<'p> {
         }
         let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
         let mask = self.placed_alpha_mask(mkey, w, h, xf);
-        self.colors.mark_raster_ink(&names[spot], color);
+        for (source, name, color) in spots {
+            self.colors.mark_raster_ink(&source, &name, color);
+        }
         self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None, false);
         self.raster_scales.insert(key, (sx, sy));
         true
@@ -1279,12 +1544,23 @@ impl<'p> Builder<'p> {
     ) {
         let opaque = opaque && colorize.is_some();
         let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
+        let Some(mut n) = self.image_node(key, make, xf) else { return };
+        n.extras_mut().mask = mask.map(Box::new);
+        n.extras_mut().colorize = colorize.map(Box::new);
+        n.extras_mut().colorize_overprint = overprint;
+        n.extras_mut().colorize_opaque = opaque;
+        self.push_node(n);
+    }
+
+    /// The image of key `key` (its blob made by `make` the first time), placed by `xf`. `None`,
+    /// with a warning, when it can't be made.
+    fn image_node(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) -> Option<Node> {
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
         } else {
             let Some((blob, w, h)) = make() else {
                 self.warn("an image could not be decoded and was skipped");
-                return;
+                return None;
             };
             // Content keys: placing this page into another document merges its images safely.
             let k = blob.content_key();
@@ -1293,23 +1569,87 @@ impl<'p> Builder<'p> {
             (k, w, h)
         };
         let id = self.id();
-        let mut n = Node::new(
+        Some(Node::new(
             id,
             NodeKind::Image(Box::new(ImageObject { key: k, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None })),
-        );
-        n.extras_mut().mask = mask.map(Box::new);
-        n.extras_mut().colorize = colorize.map(Box::new);
-        n.extras_mut().colorize_overprint = overprint;
-        n.extras_mut().colorize_opaque = opaque;
-        self.push_node(n);
+        ))
+    }
+
+    /// An image mask painted with a pattern: `area`, the image's outline on the page, filled with
+    /// `paint`, a gradient, gradient meshes or a pattern swatch. Its opacity mask is the image mask
+    /// as one painted white comes in (`key`, `gray` and `xf` as for [`Self::add_image_masked`]), so
+    /// the two show the same pixels and share the image. `gray` is black where the mask paints:
+    /// one that paints all of its area needs no opacity mask, and one that paints nothing leaves
+    /// no object. In a nested reading it keeps the opacity mask: in a soft mask, [`fold_stop_opacity`] takes a
+    /// gradient without one to cover what it masks.
+    pub(super) fn fill_stencil(
+        &mut self,
+        key: u128,
+        (gray, w, h): (Vec<u8>, u32, u32),
+        paint: &craft::pdf::interpret::Paint<'_>,
+        area: &BezPath,
+        xf: Affine,
+    ) {
+        if gray.iter().all(|v| *v == u8::MAX) {
+            return;
+        }
+        let mask = if self.nested == 0 && gray.iter().all(|v| *v == 0) {
+            None
+        } else {
+            let Some(mut art) = self.image_node(key, || gray_png(gray, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), xf) else {
+                return;
+            };
+            art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
+            Some(OpacityMask::new(art, true))
+        };
+        let shading = match paint {
+            craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
+                Pattern::Shading(sp) => Some(sp),
+                Pattern::Tiling(_) => None,
+            },
+            craft::pdf::interpret::Paint::Color(_) => None,
+        };
+        // The walk doesn't count images: the inks are found by their color space.
+        let content = if let Some(sp) = shading
+            && let Some(meshes) = mesh_shading(sp, &mut self.colors, None)
+        {
+            // Without an opacity mask, a turned image's own outline bounds the mesh, not its box.
+            self.mesh_art(meshes, area, sp.opacity, mask.is_none() && !is_rectangle(area))
+        } else {
+            let (paint, opacity) = self.paint(paint, false, None);
+            let overprint = self.image_overprint(&paint);
+            let mut fill = FillLayer::new(paint);
+            (fill.opacity, fill.overprint) = (opacity, overprint);
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let filled = Node::path(self.id(), PathData::from_bezpath(area), look);
+            // A gradient that doesn't extend past its ends paints only between them.
+            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box())) {
+                Some(band) => {
+                    let clip = self.clip_node(&band, FillRule::EvenOdd);
+                    clipped(clip, filled, self.id())
+                }
+                None => filled,
+            })
+        };
+        if let Some(mut n) = content {
+            n.extras_mut().mask = mask.map(Box::new);
+            self.push_node(n);
+        }
     }
 
     /// Mesh shadings filling `region` (document space): gradient meshes, clipped to the region
     /// when they reach past it, or always (`clip`: a stroke's outline, which a mesh can lie
     /// within the box of without filling it).
     pub(super) fn draw_meshes(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) {
+        if let Some(art) = self.mesh_art(meshes, region, opacity, clip) {
+            self.push_node(art);
+        }
+    }
+
+    /// The object [`Self::draw_meshes`] adds; `None` without meshes.
+    fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
         let nodes: Vec<Arc<Node>> = meshes.into_iter().map(|m| Arc::new(Node::new(self.id(), NodeKind::Mesh(m)))).collect();
-        let Some(art) = bounds(&nodes) else { return };
+        let art = bounds(&nodes)?;
         let mut content = match <[Arc<Node>; 1]>::try_from(nodes) {
             Ok([one]) => Arc::unwrap_or_clone(one),
             Err(all) => Node::group(self.id(), all),
@@ -1319,7 +1659,7 @@ impl<'p> Builder<'p> {
             let clip = self.clip_node(region, FillRule::NonZero);
             content = clipped(clip, content, self.id());
         }
-        self.push_node(content);
+        Some(content)
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
@@ -1343,11 +1683,17 @@ impl<'p> Builder<'p> {
         let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.as_ref().and_then(|d| d.postscript_name.clone()));
         let (weight, italic) = data.as_ref().map_or((None, false), |d| (d.weight, d.is_italic));
         let ps = name.as_deref().map(|n| crate::import_scan::without_subset_tag(n).to_string());
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let embedded = self.fonts.get(&key).map_or_else(|| data.as_ref().is_none_or(|d| d.embedded), |f| f.embedded);
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !embedded || !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = if embedded {
+                    self.installed_families.get_or_insert_with(Families::installed)
+                } else {
+                    self.families.get_or_insert_with(Families::available)
+                };
                 let (family, style, found) = families.resolve(&name, weight, italic);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
@@ -1366,7 +1712,7 @@ impl<'p> Builder<'p> {
     /// Glyph `o` of the open line of type, placed by `m` and drawn with `drawn` (its paint, and its
     /// stroke when it is stroked), as the outline it is kept as if the line is
     /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
-    fn keep_glyph(
+    pub(super) fn keep_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
@@ -1389,16 +1735,17 @@ impl<'p> Builder<'p> {
             Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
             _ => n.to_string(),
         });
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = self.installed_families.get_or_insert_with(Families::installed);
                 let (family, style, found) = families.resolve(&name, None, false);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
                 }
-                let face = vectorcraft_text::FontDb::global().face(&family, &style);
+                let face = db.face(&family, &style).filter(|face| !db.is_document_face(face.id()));
                 FontInfo { family, style, face }
             }
             (None, None) => {
@@ -1566,7 +1913,7 @@ impl<'p> Builder<'p> {
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
-        let embedded = self.fonts.get(&key).is_none_or(|f| f.embedded);
+        let embedded = self.fonts.get(&key).map_or_else(|| o.font_data().is_none_or(|d| d.embedded), |f| f.embedded);
         if let Some(face) = &info.face
             && embedded
         {
@@ -1593,7 +1940,8 @@ impl<'p> Builder<'p> {
         // Kept per font once its face is decided (until then each glyph asks).
         let named = |f: &Option<Arc<vectorcraft_text::FontFace>>| {
             let f = f.as_ref()?;
-            let default = vectorcraft_text::FontDb::global().face(&f.family, &f.style)?;
+            let db = vectorcraft_text::FontDb::global();
+            let default = db.face(&f.family, &f.style).filter(|face| !embedded || !db.is_document_face(face.id()))?;
             (default.version != f.version).then(|| f.version.clone())
         };
         let version = match self.versions.get(&key) {
@@ -1624,7 +1972,7 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity);
+            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
@@ -1635,6 +1983,8 @@ impl<'p> Builder<'p> {
         let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
+        // A font kept with the document shapes them in logical order.
+        let logical = text.clone();
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
         let place = |line: &mut TextLine| match top {
             Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
@@ -1646,7 +1996,7 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = if top.is_none() { glyph_run(o, m, drawn.clone(), opacity, scale, overprint) } else { None };
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -1658,11 +2008,9 @@ impl<'p> Builder<'p> {
             && stroking
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
-            // Upright glyphs aren't kept as outlines (nor, below, are those filled only): a
-            // vertical line that came in as its outlines would lose the ones filled only.
-            if top.is_none() {
-                self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-            }
+            // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
+            // line with a glyph its kept font can't hold comes in as all its outlines.
+            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -1679,35 +2027,30 @@ impl<'p> Builder<'p> {
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
         if let Some(font) = self.file_font(key, o, &look) {
+            // A glyph set vertically has no horizontal width: its column's, twice its center.
+            let advance = match vx {
+                Some(vx) => 2.0 * vx,
+                None => width.map_or(500.0, f64::from),
+            };
+            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
                 line.file_font = true;
-            }
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                // A glyph set vertically has no horizontal width: its column's, twice its centre.
-                let advance = match vx {
-                    Some(vx) => 2.0 * vx,
-                    None => width.map_or(500.0, f64::from),
-                };
-                if self.file_glyphs.wants(font, ch) {
-                    self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                } else if self.file_glyphs.conflicts(font, ch, &outline, advance)
-                    && let Some(line) = &mut self.text
-                {
-                    line.file_conflict = true;
+                line.file_conflict |= !kept;
+                if kept && top.is_none() {
+                    line.remember_file_glyph_text(logical);
                 }
             }
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
-        if top.is_none() {
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-        }
+        let painted = drawn.is_some();
+        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
             line.ink.push(ink.bounding_box());
+            line.has_painted_ink |= painted;
         }
         true
     }
@@ -1716,16 +2059,18 @@ impl<'p> Builder<'p> {
     /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
     /// face has its PostScript name, and its family and style aren't available as named. Decided
     /// once per font.
-    fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
         // Not the interpreter's stand-in for a font the file doesn't carry.
         let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
-        let available =
-            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+        let font = (carried && !look.family.trim().is_empty() && {
+            let db = vectorcraft_text::FontDb::global();
+            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
+            !installed && !db.overrides_file_font(&look.family, &look.style)
+        })
+        .then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -1745,7 +2090,7 @@ impl<'p> Builder<'p> {
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
 /// ([`Builder::keep_glyph`]). Nothing for a glyph that shows nothing.
-fn glyph_run(
+pub(super) fn glyph_run(
     o: &craft::pdf::interpret::font::OutlineGlyph,
     m: Affine,
     drawn: Option<(Paint, Option<StrokeProps>)>,
@@ -1773,6 +2118,47 @@ fn visual_glyph_text(text: String) -> String {
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
     let chars: Vec<char> = text.chars().collect();
     order.iter().filter_map(|&i| chars.get(i)).collect()
+}
+
+/// Makes a rectangle `n` with solid fills alone that covers all of the clip `clip` the clip's own
+/// shape, which draws the same there.
+fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
+    let filled = n.appearance.items.iter().all(|i| matches!(i, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Solid { .. })));
+    let covers = n.path_data().map(|p| p.to_bezpath()).is_some_and(|p| is_rectangle(&p) && contains(p.bounding_box(), clip.bounding_box()));
+    if filled
+        && covers
+        && let Some(path) = Arc::make_mut(n).path_data_mut()
+    {
+        *path = PathData::from_bezpath(clip);
+    }
+}
+
+/// Moves the opacity that all the fills and strokes of `n`, or all the art in a clip group, share to
+/// the object. An element of a PDF knockout group knocks out all of the area it paints, whatever its
+/// constant alpha (ISO 32000-1, 11.6.4.4; the reader does not report `/AIS`). An object's opacity does
+/// not lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities
+/// stay where they are.
+fn lift_opacity(n: &mut Node) {
+    fn shared(mut opacities: impl Iterator<Item = f32>) -> Option<f32> {
+        let first = opacities.next().filter(|o| *o < 1.0)?;
+        opacities.all(|o| o == first).then_some(first)
+    }
+    if let NodeKind::Group { children, clip: true } = &mut n.kind {
+        let Some((_, art)) = children.split_first_mut() else { return };
+        art.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+        if let Some(opacity) = shared(art.iter().map(|c| c.opacity)) {
+            art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
+            n.opacity *= opacity;
+        }
+    } else if let Some(opacity) = shared(n.appearance.items.iter().map(AppearanceItem::opacity)) {
+        for item in &mut n.appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity = 1.0,
+                AppearanceItem::Stroke(st) => st.opacity = 1.0,
+            }
+        }
+        n.opacity *= opacity;
+    }
 }
 
 /// Whether a visible fill or stroke among `children` overprints, characters' and colorized

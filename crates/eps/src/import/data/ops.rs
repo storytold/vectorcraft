@@ -4,6 +4,7 @@ use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
     Rc, RefCell, Res, Shared, Space, find, matrix_of, process, ps_err,
 };
+use kurbo::Shape;
 
 /// Most bytes one filter or image reads.
 const MAX_DATA: usize = 1 << 28;
@@ -476,6 +477,8 @@ impl Interp<'_> {
             Stream::Pending { from: None, .. } => self.lex.data().len(),
             _ => return Ok(()),
         };
+        // It reads the program's file, so a function doesn't do it for a value either.
+        self.not_for_values()?;
         let r = self.decode_pending(f);
         // A decode that failed is over: the stream is empty from now on, and the work it did is
         // charged, so a program that catches the error can't have it run again and again.
@@ -1066,7 +1069,10 @@ impl Interp<'_> {
                 (planes, plane_bytes)
             }
         };
-        self.alloc(ow * oh * 4)?;
+        // An image mask comes in as a grayscale image of what it paints (black, the rest white).
+        let paint = s.stencil.map(|_| self.g.paint.clone());
+        let px_bytes = if paint.is_some() { 1 } else { 4 };
+        self.alloc(ow * oh * px_bytes)?;
         if step > 1 {
             self.out.warn(REDUCED);
         }
@@ -1091,8 +1097,7 @@ impl Interp<'_> {
         // The Decode array applies to a CMYK JPEG's samples as stored; gray and RGB JPEGs are read
         // with the default Decode array.
         let decode = if s.decode.len() >= 2 * n && jpeg.is_none_or(|c| c == 4) { s.decode.clone() } else { default_decode };
-        let paint = self.g.paint.color().map(|c| c.to_rgba8(1.0));
-        let mut rgba = Vec::with_capacity(ow * oh * 4);
+        let mut rgba = Vec::with_capacity(ow * oh * px_bytes);
         // CMYK samples keep their ink amounts, as the Decode array reads them.
         let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
             self.alloc(ow * oh * 4)?;
@@ -1113,8 +1118,7 @@ impl Interp<'_> {
                 }
                 if let Some(paint_ones) = s.stencil {
                     let on = (raw.first().copied().unwrap_or(0) == 1) == paint_ones;
-                    let [r, g, b, _] = paint.unwrap_or([0, 0, 0, 255]);
-                    rgba.extend([r, g, b, if on { 255 } else { 0 }]);
+                    rgba.push(if on { 0 } else { 255 });
                     continue;
                 }
                 let masked = s.mask_color.as_ref().is_some_and(|m| masked(m, &raw));
@@ -1146,7 +1150,7 @@ impl Interp<'_> {
         self.unalloc(plane_bytes);
         // The reduced samples cover the image's area: image space scaled to them.
         let matrix = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64) * s.matrix;
-        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, matrix }))
+        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, paint, matrix }))
     }
 
     /// One pixel's colour in `space` as display RGB.
@@ -1183,6 +1187,39 @@ impl Interp<'_> {
             let mask = self.alpha_mask(&alpha, img.w, img.h, xf);
             return self.add_image(blob, img.w, img.h, xf, mask);
         }
+        if let Some(paint) = img.paint {
+            // What it paints with a gradient or a pattern is its area, seen through the mask: all of
+            // it needs no opacity mask, none of it leaves no object. An empty pattern paints nothing.
+            let solid = matches!(paint, Paint::Solid { .. });
+            if paint.is_none() && self.g.mesh.is_none() {
+                return Ok(());
+            }
+            let area = xf * kurbo::Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h)).to_path(0.1);
+            if !solid && img.rgba.iter().all(|v| *v == 0) {
+                return self.fill_area(paint, area, None);
+            }
+            if !solid && img.rgba.iter().all(|v| *v == 255) {
+                return Ok(());
+            }
+            let Some(png) = gray_png(img.w, img.h, img.rgba) else {
+                self.out.warn("an image that couldn't be read was left out");
+                return Ok(());
+            };
+            // A mask painted in a solid color is colorized by it, as the `.ai` reader opens one and
+            // the PDF reader opens a stencil mask: Fill and Recolor Artwork reach the color and a
+            // spot color keeps its ink. The opacity mask of another paint is the same image in
+            // white, so both show the same pixels.
+            if !solid {
+                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf);
+                art.id = self.out.doc.alloc_id();
+                art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
+                return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
+            }
+            // Not counted toward the document's color mode, as the PDF reader doesn't count
+            // images: an image mask alone leaves it as the program's other art makes it.
+            let overprint = self.g.overprint;
+            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint);
+        }
         let Ok(rgba) =
             craft_image_codecs::Image::from_raw(img.w, img.h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.rgba)
         else {
@@ -1198,12 +1235,29 @@ impl Interp<'_> {
     /// Add image `blob` (`w` × `h` pixels, mapped into user space by `xf`) with `mask` as its
     /// opacity mask.
     fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>) -> Res {
+        let node = self.image_node(blob, w, h, xf).with_mask(mask.map(Box::new));
+        let clips = self.g.clips.clone();
+        self.out.push(node, &clips);
+        Ok(())
+    }
+
+    /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
+    /// `paint`, which overprints when `overprint` is on.
+    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool) -> Res {
+        let mut node = self.image_node(blob, w, h, xf);
+        node.extras_mut().colorize = Some(Box::new(paint));
+        node.extras_mut().colorize_overprint = overprint;
+        let clips = self.g.clips.clone();
+        self.out.push(node, &clips);
+        Ok(())
+    }
+
+    /// An image node of `blob`, which joins the document's images.
+    fn image_node(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine) -> Node {
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
-        let clips = self.g.clips.clone();
-        self.out.push(Node::new(NodeId(0), NodeKind::Image(Box::new(im))).with_mask(mask.map(Box::new)), &clips);
-        Ok(())
+        Node::new(NodeId(0), NodeKind::Image(Box::new(im)))
     }
 
     /// An image's alpha (`w` × `h` bytes) as a grayscale image over the image (`xf`): its opacity
@@ -1212,16 +1266,19 @@ impl Interp<'_> {
         if alpha.iter().all(|v| *v == 255) {
             return None;
         }
-        let raw =
-            craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, alpha.to_vec())
-                .ok()?;
-        let png = crate::import::png(&raw)?;
+        let png = gray_png(w, h, alpha.to_vec())?;
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
         Some(OpacityMask::new(Node::new(self.out.doc.alloc_id(), NodeKind::Image(Box::new(im))), true))
     }
+}
+
+/// `w` × `h` gray samples as a grayscale PNG, with the reader's fast compression.
+fn gray_png(w: u32, h: u32, gray: Vec<u8>) -> Option<Vec<u8>> {
+    let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, gray).ok()?;
+    crate::import::png(&raw)
 }
 
 /// The sample (or row) of `len` a reduced image reads as its `i`th at `step`: the middle one of

@@ -1,6 +1,7 @@
 //! The object dialogs' shared record, their per-frame pump and the menu routing for them.
 
 use super::path_ops::PathOp;
+use super::preview::LivePreview;
 use super::simplify_slider::StripKind;
 use super::{
     blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
@@ -18,6 +19,8 @@ pub(crate) struct ObjectDialogs {
     pub each: Option<transform_each::Open>,
     /// The open Step and Repeat dialog's preview record.
     pub step: Option<step_repeat::Open>,
+    /// The open Rearrange All Artboards dialog's live preview.
+    pub rearrange: LivePreview,
     /// The open Average, Average & Join, Offset Path and Simplify dialogs' preview records.
     pub path: Vec<path_ops::Open>,
     /// The open Split Into Grid dialog's record.
@@ -38,6 +41,10 @@ pub(crate) struct ObjectDialogs {
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
     pub dimension: Option<dimension::Pick>,
+    /// The pending color pick for Live Paint's Properties controls.
+    pub(super) live_paint_color: Option<option_form::ToolColorPick>,
+    /// The Artboard Properties section's pending Guide Label color pick.
+    pub artboard_guide_label: Option<super::artboard_guide_label::Pick>,
 }
 
 /// Pushes app data into the open dialogs that read it, so a caller reaching an open dialog sees it current.
@@ -56,6 +63,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     shapes::pump(app, ctx);
     flare_options::pump(app, ctx);
     dimension::pump(app, ctx);
+    super::artboard_guide_label::pump(app, ctx);
     option_form::pump(app, ctx);
     live_paint_gaps::pump(app, ctx);
     graph_type::pump(app, ctx);

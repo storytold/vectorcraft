@@ -1,7 +1,15 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use vectorcraft_doc::Document;
+use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
+
 use super::{
-    CommandSpec, DRAWS_SHAPE, DocState, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value,
-    cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
+    TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::interaction::MeshPickSnapshot;
+use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
 /// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
@@ -32,6 +40,67 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
     let counts = [s.objects.len(), s.anchors.len(), s.segments.len(), s.guides.len(), s.slices.len()];
     let ends = [s.objects.first(), s.objects.last(), s.guides.first(), s.guides.last(), s.slices.first(), s.slices.last()].map(|id| id.copied());
     (counts, ends, s.symbol_part.is_some())
+}
+
+/// Font settings and glyph assignments that changed nothing are not journaled.
+fn unchanged_font_settings(id: &str, r: &Value) -> bool {
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+        || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
+}
+
+/// Buffer a direct command along with any completed screen export it made.
+fn buffer_preview_command(
+    it: &mut Interaction,
+    id: &str,
+    params: Value,
+    result: &Value,
+    ran_defaults_only: bool,
+    basic: bool,
+    (selection_changed, defaults_changed): (bool, bool),
+) {
+    // A confirmation request (an export or package that would replace files) leaves the settings untouched.
+    // Replaying it could write files or remember settings if the original collision no longer exists.
+    if result.get("replaces").is_some() {
+        return;
+    }
+    if id == "document.exportForScreens" {
+        // Folder exports report file names or a ZIP byte count. In-memory exports return file objects or ZIP data.
+        if result.get("dataBase64").is_none() && (result["bytes"].is_number() || result["files"].get(0).is_some_and(Value::is_string)) {
+            it.screen_exports_written.insert(it.preview_commands.len());
+        }
+    }
+    // An unapplied tool preview is replaced by the direct edit.
+    if it.preview_queued {
+        it.preview = None;
+        it.preview_warn_on_snap = false;
+        it.preview_queued = false;
+    }
+    // Cancellation must preserve the baseline defaults even when the restored selection
+    // would otherwise replace them through appearance inheritance.
+    it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &params);
+    it.preview_selection_changed |= selection_changed;
+    it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
+    it.preview_commands.push((id.to_string(), params));
+}
+
+/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
+    if std::ptr::eq(before, after) {
+        return Vec::new();
+    }
+    let ids: BTreeSet<NodeId> = picked.iter().map(|(id, _)| *id).collect();
+    let paths = (ids.len() > 1).then(|| before.index_paths(ids.iter().copied()));
+    let old_node = |id| match &paths {
+        Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
+        None => before.node_uncached(id),
+    };
+    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    ids.into_iter()
+        .filter(|id| match (old_node(*id), after.node(*id)) {
+            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            _ => true,
+        })
+        .collect()
 }
 
 impl Session {
@@ -109,8 +178,13 @@ impl Session {
         self.execute_with(id, params, cmd::run_spec)
     }
 
-    /// Run a resolved preview with the same validation, guards and journal as its command.
-    pub(super) fn execute_with(&mut self, id: &str, params: &Value, run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>) -> Result<Value> {
+    /// Run a command with a supplied implementation under its usual validation, guards and journal.
+    pub(crate) fn execute_with(
+        &mut self,
+        id: &str,
+        params: &Value,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+    ) -> Result<Value> {
         self.execute_with_preview(id, params, run_spec, None)
     }
 
@@ -124,7 +198,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
@@ -138,9 +212,17 @@ impl Session {
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        let picks = [Some(&self.tool), self.lender.as_ref()]
+            .map(|tool| tool.and_then(|tool| tool.held_mesh_points()).filter(|points| !points.is_empty()).cloned());
+        let points_before = self.active().filter(|_| picks.iter().any(Option::is_some)).map(|st| (st.uid, st.doc.clone(), picks));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
-        self.poll_fonts();
+        let history_font_poll = self.poll_fonts_before_command(id, params);
+        // So are Repeaters evaluated before a plug-in was installed or removed.
+        self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
+        let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -151,6 +233,18 @@ impl Session {
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
         self.restoring_selection = was_restoring;
+        if r.is_err()
+            && let Some(poll) = history_font_poll
+        {
+            self.restore_font_selection_after_failed_history_poll(poll);
+        }
+        if let Some((uid, doc, picks)) = points_before {
+            for (slot, picked) in picks.into_iter().enumerate() {
+                if let Some(picked) = picked {
+                    self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
+                }
+            }
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -158,9 +252,83 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        match r {
+        let mut r = match r {
             Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
             r => r,
+        };
+        // A top-level command may have noticed a change to the available fonts before the
+        // window's next poll. Report the lost range to automation too, in replies to actual edits
+        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
+        // so even an object reply to a read must keep its exact schema.
+        if self.depth == 0
+            && let Some(uid) = self.active().map(|st| st.uid)
+            && self.font_reflow_selection_lost.contains(&uid)
+            && (cmd::changes_fonts(id)
+                || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
+            && let Ok(Value::Object(fields)) = &mut r
+        {
+            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
+            let reported = match fields.get_mut("warning") {
+                Some(Value::String(existing)) => {
+                    if !existing.contains(warning) {
+                        if !existing.is_empty() {
+                            existing.push_str("; ");
+                        }
+                        existing.push_str(warning);
+                    }
+                    true
+                }
+                None | Some(Value::Null) => {
+                    fields.insert("warning".into(), Value::String(warning.into()));
+                    true
+                }
+                _ => false,
+            };
+            if reported {
+                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
+                {
+                    details.push(Value::String(warning.into()));
+                }
+                self.font_reflow_selection_lost.remove(&uid);
+            }
+        }
+        r
+    }
+
+    /// After a command, a step of a batch included, unpick the held mesh points on each
+    /// object of document `uid` whose points have other numbers than in `doc`, the document from
+    /// before it: an edit, Undo or Redo can renumber them. A command that failed (`failed`: a batch
+    /// that rolled back) gives back `picked`, the points picked before it, where their layout still
+    /// matches. During an interaction, save the baseline with the first dropped picks for restoration.
+    fn keep_valid_mesh_picks(&mut self, uid: u64, doc: &Arc<Document>, picked: MeshPointSelection, failed: bool, slot: usize) {
+        let Some(st) = self.active().filter(|st| st.uid == uid) else { return };
+        let tool = if slot == 0 { Some(&self.tool) } else { self.lender.as_ref() };
+        let Some(tool) = tool else { return };
+        let (same_doc, now) = (Arc::ptr_eq(doc, &st.doc), tool.held_mesh_points().filter(|points| !points.is_empty()));
+        if same_doc && (!failed || now.is_some_and(|now| Arc::ptr_eq(now, &picked))) {
+            return;
+        }
+        let picked = if failed { picked } else { now.cloned().unwrap_or_default() };
+        let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
+        let picked = if !renumbered.is_empty() {
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                let saved = &mut it.mesh_picks_before_drop[slot];
+                if saved.as_ref().and_then(|saved| saved.cleared.as_ref()).is_some_and(|cleared| !Arc::ptr_eq(cleared, &picked)) {
+                    *saved = Some(MeshPickSnapshot { doc: doc.clone(), picks: picked.clone(), cleared: None });
+                } else {
+                    saved.get_or_insert_with(|| MeshPickSnapshot { doc: it.doc.clone(), picks: picked.clone(), cleared: None });
+                }
+            }
+            Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
+        } else if failed {
+            picked
+        } else {
+            return;
+        };
+        let tool = if slot == 0 { Some(&mut self.tool) } else { self.lender.as_mut() };
+        if let Some(tool) = tool {
+            tool.keep_mesh_points(picked);
         }
     }
 
@@ -188,19 +356,19 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
-        // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
+        let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
         let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
-            || id.starts_with("clipboard.import");
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }
@@ -218,17 +386,33 @@ impl Session {
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
+        // writes a file at `path`.
+        let writes_file = journaled_file_query(id, params);
+        let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
-        let execute = |s: &mut Session| s.execute_spec(spec, id, params, run_spec, preview);
-        let r = if self.depth == 0 {
-            self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
-        } else {
-            execute(self)
+        let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
+        // Restore the caller's suppression before an outside command resumes the preview.
+        let outer_suppression = self.suppress_step_subject;
+        let execute = |s: &mut Session| {
+            s.suppress_step_subject |= targeted;
+            let r = s.execute_spec(spec, id, params, run_spec, preview);
+            s.suppress_step_subject = outer_suppression;
+            r
         };
+        // A panic in a command that a plug-in calls passes through here to the guard around that
+        // call, after which the session runs on: both flags are put back before it carries on.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.depth == 0 {
+                self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
+            } else {
+                execute(self)
+            }
+        }));
+        self.suppress_step_subject = outer_suppression;
         self.reading = outer;
+        let r = r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
         }
@@ -236,6 +420,10 @@ impl Session {
             && let Some(gesture) = gesture
         {
             self.drop_gesture_after_history(gesture);
+        }
+        // An edit from outside a plug-in's tool ends the tool's gesture at once.
+        if self.depth == 0 && self.plugin_tool_gesture_outdated() {
+            self.drop_plugin_tool_gesture();
         }
         if self.depth == 0 {
             self.plugin_events_after_command();
@@ -248,9 +436,13 @@ impl Session {
         spec: &'static CommandSpec,
         id: &str,
         params: &Value,
-        run_spec: fn(&mut Self, &CommandSpec, &Value) -> Result<Value>,
+        run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
+        // Coordinates the command checks without the document are checked against the active
+        // document's limit (an infinite canvas reaches further); a command with no document open
+        // uses a standard canvas's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
@@ -273,9 +465,9 @@ impl Session {
             && params.get("ids").is_none_or(Value::is_null)
             && params.get("id").and_then(Value::as_str).is_some_and(|e| !e.starts_with('$'));
         if cmd::params::id_stands_for_ids(spec.params) && !effect_named && self.active().is_some() {
-            // `effect.refreshDeferred` looks its objects up itself: they can also be in the art of
-            // a symbol, pattern, brush or opacity mask.
-            if id == "effect.refreshDeferred" {
+            // `effect.refreshDeferred` and `links.unembed` look their objects up themselves: they
+            // can also be in the art of a symbol, pattern, brush or opacity mask.
+            if matches!(id, "effect.refreshDeferred" | "links.unembed") {
                 cmd::given_object_ids(params, id)?;
             } else {
                 cmd::given_nodes(self, params, id, TAKES_GUIDE_IDS.contains(&id))?;
@@ -294,7 +486,7 @@ impl Session {
         // Clear's menu needs a selection; an agent supplying explicit targets only needs a
         // document. The command validates those targets before making any edit. Cut and Copy given
         // the artboards the journal recorded need only a document too, whatever is selected and
-        // whichever tool is chosen.
+        // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
         // The guide commands take ruler guides by index; an object command given one's id is refused.
         if !TAKES_GUIDE_IDS.contains(&id)
@@ -316,8 +508,10 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && params.get("ids").is_some())
+        let enabled = if (id == "edit.clear"
+            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
+            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
             cmd::has_doc(self)
         } else if select_first.is_some() {
@@ -336,9 +530,12 @@ impl Session {
         // be recorded twice and replay differently).
         if self.depth == 0 {
             self.journal_note.clear();
+            self.batch_input_notes = None;
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            // A frontend can set the paints between commands.
+            self.settle_new_art_patterns(false);
             self.batch_stash = None;
             self.batch_step_prefix = None;
             self.batch_steps = None;
@@ -374,7 +571,7 @@ impl Session {
         };
         // The entries the command journals belong to the undo groups of the documents it edits, and to
         // the group of the document it starts in when it ends there too.
-        let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
@@ -384,6 +581,8 @@ impl Session {
         if self.depth != 0 {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
+            // It can read Repeaters whose boundary draws a plug-in effect too.
+            self.evaluate_plugin_art_after_step();
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
@@ -424,7 +623,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.trim_history();
                 }
             }
         }
@@ -438,17 +637,21 @@ impl Session {
             // composite fonts, also where no frame polls for it (the automation interface), and
             // before the active tool hears of the command below. The Type tool keeps its caret within
             // the text that flowed; Undo and Redo place it by the text as it ends.
-            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+            let relaid = self.poll_fonts_quietly().0;
+            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+            // command included.
+            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
                 self.notify_text_tool("text.relayoutAfterCommand");
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        let unchanged_settings = unchanged_font_settings(id, &r) || (id == cmd::newtype::ID && cmd::newtype::only_reads(params));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
             && !unchanged_settings
+            && !crate::command_sets::svg_source_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
@@ -461,25 +664,14 @@ impl Session {
             // survives preview cancellation and must not turn layout cache changes into an undo step.
             // Commands that leave typing active are already accepted independently of its
             // replaceable text preview. Journal them now without consuming that preview.
-            let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
+            let changes = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
-            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
-                // Commands run directly in a panel's preview change its shown document. Keep them
-                // with the preview for replay; replacing or canceling the preview discards them too.
-                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
-                if it.preview_queued {
-                    it.preview = None;
-                    it.preview_warn_on_snap = false;
-                    it.preview_queued = false;
-                }
-                // Cancellation must preserve the baseline defaults even when the restored selection
-                // would otherwise replace them through appearance inheritance.
-                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(id, &p);
-                it.preview_selection_changed |= selection_changed;
-                it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
-                it.preview_commands.push((id.to_string(), p));
+            let buffered = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|it| super::edit::journals_in_preview(it, id, typing));
+            if let Some(it) = buffered {
+                buffer_preview_command(it, id, p, &r, ran_defaults_only, basic, changes);
             } else {
+                self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p));
             }
@@ -502,9 +694,8 @@ impl Session {
     }
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
-    /// preview, or its step in a batch) unless its params give `key` (a null gives nothing, and a
-    /// noted `defaultsOnly` replaces the params' own): a value it resolved from the preferences or
-    /// the clock.
+    /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
+    /// noted `defaultsOnly`, `editing`, and `commands` replace the params' own values.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -531,11 +722,22 @@ impl Session {
         Ok((r?, noted))
     }
 
+    /// [`Session::preview`] run by a command: the preview notes what it took from the preferences or
+    /// the clock in its own params, as [`Session::execute_step`] runs a step.
+    pub(crate) fn preview_step(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
+        self.note_depth = self.depth + 1;
+        let r = self.preview(id, params);
+        (self.journal_note, self.note_depth) = outer;
+        r
+    }
+
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
-    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
+    /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
     /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -583,18 +785,48 @@ impl Session {
         std::mem::take(&mut self.shape_drawn)
     }
 
+    /// The files the engine's own save commands (on their own or as steps of a batch, an action or a
+    /// script) wrote since the last call as their documents' own, the last one for each document. A
+    /// frontend that watches its documents' files asks this. A save the frontend writes itself
+    /// ([`cmd::fileio::SaveJob`]) is not listed.
+    pub fn take_saved_files(&mut self) -> Vec<cmd::fileio::SavedFile> {
+        std::mem::take(&mut self.saved_files)
+    }
+
+    /// Keeps `saved` for [`Session::take_saved_files`], under the document's own path, when it is its
+    /// document's own file (also reached through `..` or a link). A copy written to another file
+    /// leaves what is kept as it is.
+    pub(crate) fn note_saved_file(&mut self, mut saved: cmd::fileio::SavedFile) {
+        let docs = &self.docs;
+        let own = docs.iter().find(|d| d.uid == saved.uid).and_then(|d| d.path.as_ref());
+        let Some(own) = own.filter(|own| **own == saved.path || cmd::fileio::same_file(own, &saved.path)) else { return };
+        saved.path.clone_from(own);
+        self.saved_files.retain(|f| f.uid != saved.uid && docs.iter().any(|d| d.uid == f.uid));
+        self.saved_files.push(saved);
+    }
+
     /// The journal from entry `start` on, as an action records it: without the params that only
-    /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
+    /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            .filter(|(id, p)| Self::action_records(id, p))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
                 (id, p)
             })
             .collect()
+    }
+
+    /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
+    /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
+    /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
+    /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+    pub fn action_records(id: &str, params: &Value) -> bool {
+        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
@@ -626,6 +858,7 @@ impl Session {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
                 g.steps.retain(|&(n, _)| n < last);
+                g.history_moves.retain(|m| m.entry < last);
             }
         }
         Some(params)
@@ -638,10 +871,17 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So do a noted `editing` (the text frame Select All selected) and `commands`
+            // (the steps a batch preview or shape trail ran, with their resolved params).
+            // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
+            // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
+                    if k == "keep" && note.contains_key(k) {
+                        continue;
+                    }
                     if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
                         for (gk, gv) in given {
                             if !gv.is_null() || !resolved.contains_key(gk) {
@@ -650,7 +890,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -668,36 +908,55 @@ impl Session {
         r
     }
 
-    /// A top-level command: a panic (a bug) becomes [`EngineError::Internal`] and every open
-    /// document goes back to how it was before the command (its art, selection, interaction and
-    /// undo history), and the same document stays active, instead of crashing the frontend.
+    /// A top-level command turns a panic into [`EngineError::Internal`]. It restores the art,
+    /// selection and interaction of each document that is still open. The guard restores undo
+    /// history outside script runs. During a script run, the run's own rollback restores it.
+    /// The guard also restores the active document, drawing mode and Draw Inside target if that
+    /// document is still open. If it stayed closed, the surviving active document can resume
+    /// Draw Inside. A `command.batch` rolls back before its panic gets here, so the documents its
+    /// steps closed are open again and the ones they opened are closed.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
         let snapshot: Vec<_> = self
             .docs
             .iter()
-            .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
+            .map(|d| {
+                let history = (!in_run).then(|| d.history.clone());
+                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+            })
             .collect();
         let active = self.active().map(|d| d.uid);
+        let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;
                 self.restoring_selection = false;
-                for (uid, doc, selection, interaction, history) in snapshot {
+                for st in &mut self.docs {
+                    if !snapshot.iter().any(|saved| saved.0 == st.uid) {
+                        st.draw_inside_left = None;
+                    }
+                }
+                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
                         st.rollbacks += 1;
                     }
                     st.doc = doc;
+                    st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
+                    // A batch can lock or hide guides and slices before a later step panics.
+                    crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
+                    st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
                         st.history = history;
@@ -708,6 +967,15 @@ impl Session {
                 }
                 if let Some(i) = active.and_then(|uid| self.docs.iter().position(|d| d.uid == uid)) {
                     self.active = Some(i);
+                }
+                (self.draw_mode, self.draw_inside, self.draw_mode_picks) = drawing;
+                if self.active().map(|d| d.uid) != active {
+                    // Drop the closed document's target, then check the fallback tab's parked target.
+                    if self.draw_mode == crate::DrawMode::Inside {
+                        self.draw_mode = crate::DrawMode::Normal;
+                        self.draw_inside = None;
+                    }
+                    self.resume_draw_inside();
                 }
                 Err(EngineError::Internal { cmd: id.to_string(), msg })
             }

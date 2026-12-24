@@ -15,8 +15,11 @@ pub(super) const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
 /// The layer name on root element `root` (`<svg id="Main">`, or its `data-name`), as exports of
 /// one-layer documents write it. An Inkscape root's id (`svg8`) is one Inkscape made up, not a name.
 pub(super) fn root_layer_name(root: XNode) -> Option<String> {
-    let id = root.attribute("id").filter(|_| root.attribute((INKSCAPE, "version")).is_none());
-    root.attribute("data-name").or(id).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+    root.attribute("data-name").or_else(|| root_layer_id(root)).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+pub(super) fn root_layer_id<'a>(root: XNode<'a, '_>) -> Option<&'a str> {
+    root.attribute("id").filter(|_| root.attribute((INKSCAPE, "version")).is_none())
 }
 
 /// The title the file gives root element `root`: the text of its first `<title>` child (the one

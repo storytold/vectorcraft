@@ -20,7 +20,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add as Single Graphic",
             [],
             None,
-            "{name?: string (default Graphic; made unique), ids?|id?} keep the selection's art as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
+            "{name?: string (default Graphic; made unique), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
             has_selection,
             add_graphic
         ),
@@ -55,7 +55,7 @@ fn add_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("name").is_some_and(|v| v.as_str().is_none_or(|n| n.trim().is_empty())) {
         return Err(bad(C, "`name` must be a name that is not empty"));
     }
-    let mut art = selection_art(s, p)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let mut art = selection_art(s, p, C)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, _) = normalize(art)?;
     let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Graphic"));

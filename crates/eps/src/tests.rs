@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
@@ -67,6 +67,174 @@ fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
     let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
     let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
     editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+#[test]
+fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    for (parent, name, bounds) in [
+        (None, "Nonprinting layer", Rect::new(10.0, 110.0, 90.0, 190.0)),
+        (Some(doc.layers[0].id), "Nonprinting sublayer", Rect::new(110.0, 110.0, 190.0, 190.0)),
+    ] {
+        let mut layer = Node::layer(doc.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the {name} fixture must be a layer") };
+        *printable = false;
+        let layer = doc.insert(parent, usize::MAX, layer).unwrap();
+        let art = path(&mut doc, shapes::rectangle(bounds), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+    }
+    let layer = |doc: &Document, name: &str| {
+        let mut found = None;
+        doc.walk(|node| {
+            if node.name.as_deref() == Some(name) {
+                found = Some((node.id, node.visible, node.children().map_or(0, Vec::len)));
+            }
+        });
+        found.unwrap()
+    };
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+
+    let visible = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&visible.bytes).is_none());
+    let page = import_with(&visible.bytes, false).unwrap();
+    let mut drawn_paths = 0;
+    page.document.walk(|node| drawn_paths += usize::from(matches!(node.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!(drawn_paths, 3);
+    let read = import_with(&visible.bytes, true).unwrap();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, shown, children) = layer(&read.document, name);
+        assert!(shown && children == 1, "{name}: {:?}", read.warnings);
+        assert!(matches!(read.document.node(id).unwrap().kind, NodeKind::Layer { printable: false, .. }));
+    }
+
+    let mut printed = doc.clone();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, _, _) = layer(&printed, name);
+        printed.node_mut(id).unwrap().visible = false;
+    }
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let printed = export(&printed, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let third_party = text(&printed).replacen(concat!("%%Creator: VectorCraft ", env!("CARGO_PKG_VERSION")), "%%Creator: Print-to-file fixture", 1);
+    let read = import_with(third_party.as_bytes(), true).unwrap();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, shown, children) = layer(&read.document, name);
+        assert!(shown && children == 1, "{name}: {:?}", read.warnings);
+        assert!(matches!(read.document.node(id).unwrap().kind, NodeKind::Layer { printable: false, .. }));
+    }
+}
+
+#[test]
+fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut template = Node::layer(doc.alloc_id(), "Synthetic template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, template: is_template, .. } = &mut template.kind else {
+        panic!("the template fixture must be a layer");
+    };
+    *printable = false;
+    *is_template = true;
+    let template = doc.insert(None, usize::MAX, template).unwrap();
+    let blue = path(&mut doc, shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    doc.insert(Some(template), usize::MAX, blue).unwrap();
+
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let page = import_with(&eps.bytes, false).unwrap();
+    let mut paths = 0;
+    page.document.walk(|node| paths += usize::from(matches!(node.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!(paths, 1, "only ordinary art is painted by the EPS page");
+
+    let read = import_with(&eps.bytes, true).unwrap();
+    let template = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Synthetic template")).unwrap();
+    assert!(matches!(template.kind, NodeKind::Layer { template: true, printable: false, .. }));
+    assert!(template.visible && template.children().is_some_and(|children| children.len() == 1), "{:?}", read.warnings);
+}
+
+#[test]
+fn editable_eps_keeps_the_print_and_dim_images_settings_of_template_layers() {
+    let settings = [(false, None), (true, None), (true, Some(30)), (false, Some(80))];
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    for (i, (print, dim)) in settings.into_iter().enumerate() {
+        let mut layer = Node::layer(doc.alloc_id(), &format!("Template {i}"), vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, printable, dim_images, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+        (*template, *printable, *dim_images) = (true, print, dim);
+        let layer = doc.insert(None, usize::MAX, layer).unwrap();
+        let blue = path(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, blue).unwrap();
+    }
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let read = import_with(&eps.bytes, true).unwrap();
+    for (i, (print, dim)) in settings.into_iter().enumerate() {
+        let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some(&*format!("Template {i}"))).unwrap();
+        let NodeKind::Layer { template, printable, dim_images, children, .. } = &layer.kind else { panic!("Template {i} must be a layer") };
+        assert_eq!((*template, *printable, *dim_images, children.len()), (true, print, dim, 1), "Template {i}: {:?}", read.warnings);
+    }
+}
+
+#[test]
+fn editable_eps_keeps_covered_text_on_a_non_printing_layer() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut layer = Node::layer(doc.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+    *printable = false;
+    // Below the layer of the rectangle that covers it.
+    let layer = doc.insert(None, 0, layer).unwrap();
+    let note = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 85.0), "Note", CharStyle::default()))));
+    let id = doc.insert(Some(layer), 0, note).unwrap();
+    let covered = doc.node(id).unwrap().visual_bounds().unwrap();
+    assert!(Rect::new(50.0, 60.0, 150.0, 100.0).contains_rect(covered), "the rectangle covers the text: {covered:?}");
+
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let read = import_with(&eps.bytes, true).unwrap();
+    let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Notes")).unwrap();
+    let [text] = layer.children().unwrap().as_slice() else { panic!("the text is gone: {:?}", read.warnings) };
+    let NodeKind::Text(text) = &text.kind else { panic!("the text is not editable: {:?}", read.warnings) };
+    assert_eq!(text.plain_text(), "Note");
+}
+
+/// Editing data written before its template layers had the template flag has them as dimmed layers
+/// that don't print, which the page doesn't draw. With the mark, such a layer is an ordinary one,
+/// which the page draws.
+#[test]
+fn editable_eps_without_the_template_mark_keeps_its_dimmed_non_printing_layer() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut dimmed = Node::layer(doc.alloc_id(), "Dimmed", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, dim_images, .. } = &mut dimmed.kind else { panic!("the fixture must be a layer") };
+    *printable = false;
+    *dim_images = Some(50);
+    let dimmed = doc.insert(None, usize::MAX, dimmed).unwrap();
+    let area = Rect::new(100.0, 0.0, 200.0, 200.0);
+    let blue = path(&mut doc, shapes::rectangle(area), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    doc.insert(Some(dimmed), usize::MAX, blue).unwrap();
+    let mut as_template = doc.clone();
+    let NodeKind::Layer { template, .. } = &mut as_template.node_mut(dimmed).unwrap().kind else { panic!("the fixture must be a layer") };
+    *template = true;
+
+    let mark = format!("%{}\r\n", crate::ai_editing::TEMPLATE_LAYERS_FLAGGED);
+    for (page, marked) in [(&as_template, false), (&doc, true)] {
+        let options = opts(&doc);
+        let (mut editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+        assert!(editing.0.contains(&mark));
+        if !marked {
+            editing.0 = editing.0.replacen(&mark, "", 1);
+        }
+        let eps = export(page, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+        let read = import_with(&eps.bytes, true).unwrap();
+        let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Dimmed")).unwrap();
+        assert!(matches!(layer.kind, NodeKind::Layer { template: false, printable: false, dim_images: Some(50), .. }), "marked: {marked}");
+        let [art] = layer.children().unwrap().as_slice() else { panic!("marked: {marked}: {:?}", read.warnings) };
+        assert!(matches!(art.kind, NodeKind::Path { .. }), "marked: {marked}: {:?}", read.warnings);
+        let bounds = art.visual_bounds().unwrap();
+        assert!((bounds.width() - area.width()).abs() < 0.01 && (bounds.height() - area.height()).abs() < 0.01, "marked: {marked}: {bounds:?}");
+    }
 }
 
 fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
@@ -578,20 +746,43 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = red_rect(d);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n]
         });
         let out = export(&d, &opts(&d), None, None).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+        let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+        assert_eq!(warned, visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {:?}", out.warnings);
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear, and
+/// so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let d = doc_with(|d| {
+            let square = shapes::rectangle(Rect::new(50.0, 60.0, 50.0 + side, 60.0 + side));
+            let mut n = path(d, square, Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}: {:?}", out.warnings);
     }
 }
 
@@ -790,14 +981,12 @@ fn spot_gradient_doc_of(gradient: Gradient) -> Document {
     d
 }
 
-/// The solid fill colors of the objects of `d`, down through groups.
-fn fill_colors(d: &Document) -> Vec<Color> {
-    fn walk(n: &Node, out: &mut Vec<Color>) {
+/// The fills of the objects of `d`, down through groups.
+fn fill_paints(d: &Document) -> Vec<Paint> {
+    fn walk(n: &Node, out: &mut Vec<Paint>) {
         for i in &n.appearance.items {
-            if let AppearanceItem::Fill(f) = i
-                && let Some(c) = f.paint.color()
-            {
-                out.push(c);
+            if let AppearanceItem::Fill(f) = i {
+                out.push(f.paint.clone());
             }
         }
         for c in n.children().into_iter().flatten() {
@@ -809,6 +998,31 @@ fn fill_colors(d: &Document) -> Vec<Color> {
         walk(l, &mut out);
     }
     out
+}
+
+/// The solid fill colors of the objects of `d`, down through groups.
+fn fill_colors(d: &Document) -> Vec<Color> {
+    fill_paints(d).iter().filter_map(Paint::color).collect()
+}
+
+/// The solid fill color `d` shows at `p`: that of the topmost object there, down through groups.
+fn color_at(d: &Document, p: Point) -> Option<Color> {
+    fn walk(n: &Node, p: Point, shown: &mut Option<Color>) {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && kurbo::Shape::contains(&path.to_bezpath(), p)
+        {
+            let mut fills = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { f.paint.color() } else { None });
+            *shown = fills.next_back().or(*shown);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, p, shown);
+        }
+    }
+    let mut shown = None;
+    for l in &d.layers {
+        walk(l, p, &mut shown);
+    }
+    shown
 }
 
 /// Whether one of `colors` is CMYK `want`, to within rounding.
@@ -837,6 +1051,37 @@ fn a_gradient_of_one_spot_ink_is_a_separation_shading() {
     assert!(!page.contains("shfill") && !page.contains(" k\n"), "{page}");
     assert!(page.contains("VCsp0 setcolorspace 1 setcolor\n") && page.contains("VCsp0 setcolorspace 0 setcolor\n"), "{page}");
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+#[test]
+fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    // #12933: 100% Harbor (cyan) to 100% Berry (magenta) in a PDF's DeviceN shading.
+    let shading = format!(
+        "<< /ShadingType 2 /Coords [0 0 100 0] /Extend [true true] /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >>",
+        first_extra(1)
+    );
+    let page = PdfPage { resources: format!("/Shading << /Sh0 {shading} >>"), ..PdfPage::new(100.0, 100.0, "/Sh0 sh") };
+    let tint = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+    let d = vectorcraft_pdf::import(&pdf_with(&[page], &[tint], None)).unwrap();
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Harbor) cvn (Berry) cvn ] /DeviceCMYK"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds [0.01 ]"), (1.0, "/Bounds [0.99 ]")] {
+        let gold = GradientStop { midpoint, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+        let d = spot_gradient_doc(vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains(bounds), "midpoint {midpoint}: {page}");
+        assert!(page.contains("/C0 [1 0] /C1 [0.5 0.25]") && page.contains("/C0 [0.5 0.25] /C1 [0 0.5]"), "midpoint {midpoint}: {page}");
+    }
 }
 
 #[test]
@@ -1027,6 +1272,225 @@ fn spot_inks_named_like_process_inks_are_not_device_n_colorants() {
         let ps = text(&out);
         assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{name}: {ps}");
         assert!(out.warnings.iter().any(|w| w.contains("can't share a DeviceN color space")), "{name}: {:?}", out.warnings);
+    }
+}
+
+const AZURE: Color = Color::Rgb { r: 0.2, g: 0.6, b: 0.9 };
+const ROSE: Color = Color::Rgb { r: 0.9, g: 0.3, b: 0.4 };
+
+fn spot_swatch(name: &str, color: Color) -> Swatch {
+    Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true }
+}
+
+/// A document with spot swatch `name` of `color`, a rectangle filled with `tint` of it, and one
+/// filled with the same color without a link to the swatch.
+fn spot_and_plain_doc(name: &str, color: Color, tint: f32) -> Document {
+    let mut d = doc_with(|d| {
+        let mut rect = |y: f64, fill: Paint| path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), fill, Paint::None, 0.0);
+        let plain = color.tinted(tint);
+        vec![rect(20.0, Paint::Solid { color: plain, swatch: Some(name.into()), tint }), rect(100.0, Paint::solid(plain))]
+    });
+    d.swatches.retain(|s| s.name != name);
+    d.swatches.push(spot_swatch(name, color));
+    d
+}
+
+/// Whether `color` is RGB `want`, to within rounding.
+fn is_rgb(color: Color, want: [f32; 3]) -> bool {
+    matches!(color, Color::Rgb { r, g, b } if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3))
+}
+
+#[test]
+fn a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_fill_in_an_rgb_document() {
+    for level in [Level::Two, Level::Three] {
+        for tint in [1.0, 0.4] {
+            let d = spot_and_plain_doc("Azure Ink", AZURE, tint);
+            let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            assert!(ps.contains("/VCsp0 [/Separation (Azure Ink) cvn /DeviceRGB {"), "{ps}");
+            assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Azure Ink)"), "still an ink of its own");
+            let colors = fill_colors(&import(&out.bytes).unwrap().document);
+            let [spot, plain] = colors[..] else { panic!("two fills: {colors:?}") };
+            let Color::Rgb { r, g, b } = plain else { panic!("the plain fill is RGB: {plain:?}") };
+            assert!(is_rgb(spot, [r, g, b]), "{level:?} at {tint}: {spot:?}, plain {plain:?}");
+        }
+    }
+    // Plain Lab fills are written in RGB here, so a Lab ink has their color too.
+    let d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    let colors = fill_colors(&import(&export(&d, &opts(&d), None, None).unwrap().bytes).unwrap().document);
+    let [spot, Color::Rgb { r, g, b }] = colors[..] else { panic!("two fills, the plain one RGB: {colors:?}") };
+    assert!(is_rgb(spot, [r, g, b]), "{colors:?}");
+}
+
+#[test]
+fn a_spot_ink_whose_plain_fill_is_not_rgb_keeps_its_cmyk_alternate() {
+    let cmyk = |d: &Document, o: EpsOptions, why: &str| {
+        let ps = text(&export(d, &o, None, None).unwrap());
+        assert!(ps.contains(") cvn /DeviceCMYK {dup ") && !ps.contains(") cvn /DeviceRGB"), "{why}: {ps}");
+    };
+    let azure = spot_and_plain_doc("Azure Ink", AZURE, 1.0);
+    cmyk(&azure, EpsOptions { cmyk: true, ..opts(&azure) }, "RGB colors written as CMYK");
+    let mut d = azure;
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    cmyk(&d, opts(&d), "a CMYK document");
+    let d = spot_and_plain_doc("Cyan", AZURE, 1.0);
+    cmyk(&d, opts(&d), "an ink that prints on a process plate");
+    let d = spot_and_plain_doc("Gold Ink", GOLD, 1.0);
+    cmyk(&d, opts(&d), "an ink defined in CMYK");
+    let mut d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    d.spot_use_lab = false;
+    cmyk(&d, opts(&d), "a Lab ink that uses its CMYK values");
+}
+
+#[test]
+fn a_device_n_space_has_an_rgb_alternate_only_when_every_ink_has_one() {
+    let doc = |stops: Vec<GradientStop>| {
+        let mut d = spot_gradient_doc(stops);
+        d.swatches.extend([spot_swatch("Azure Ink", AZURE), spot_swatch("Rose Ink", ROSE)]);
+        d
+    };
+    let azure = || spot_stop(0.0, "Azure Ink", AZURE, 1.0);
+    let d = doc(vec![azure(), spot_stop(1.0, "Rose Ink", ROSE, 1.0)]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Azure Ink) cvn (Rose Ink) cvn ] /DeviceRGB {2 array astore"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    // Read back as bands: each ink's own color at its end, and halfway the light that half of one
+    // ink and half of the other leave.
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let bands = import(&out.bytes).unwrap().document;
+    // The rectangle runs from 20 to 180 across.
+    for (x, want) in [(20.5, [0.2, 0.6, 0.9]), (100.0, [0.6 * 0.95, 0.8 * 0.65, 0.95 * 0.7]), (179.5, [0.9, 0.3, 0.4])] {
+        let color = color_at(&bands, Point::new(x, 70.0));
+        let near = matches!(color, Some(Color::Rgb { r, g, b }) if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2));
+        assert!(near, "at {x}: {color:?}, not {want:?}");
+    }
+
+    // With a process ink, or a spot ink defined in CMYK, the inks share a CMYK alternate.
+    for (last, colorants) in [
+        (GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.6, 0.0)), "/Yellow (Azure Ink) cvn "),
+        (spot_stop(1.0, "Gold Ink", GOLD, 1.0), "(Azure Ink) cvn (Gold Ink) cvn "),
+    ] {
+        let d = doc(vec![azure(), last]);
+        let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{colorants}] /DeviceCMYK {{2 array astore")), "{ps}");
+        checked_page(&ps);
+    }
+}
+
+/// The tint transform of two spot inks with an RGB alternate multiplies the light each leaves, so
+/// the colors between two stops are not the mix of the stops' colors. The reader keeps them.
+#[test]
+fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between_the_stops() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let read = |gradient: Gradient| {
+        let mut d = spot_gradient_doc_of(gradient);
+        d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/DeviceN [") && checked_page(&ps).contains("shfill"), "{ps}");
+        let mut gradients: Vec<Gradient> = fill_paints(&import(&out.bytes).unwrap().document)
+            .into_iter()
+            .filter_map(|p| if let Paint::Gradient(g) = p { Some(g.gradient) } else { None })
+            .collect();
+        assert_eq!(gradients.len(), 1, "{gradients:?}");
+        gradients.remove(0)
+    };
+    let near = |g: &Gradient, t: f32, want: [f32; 3]| {
+        let (color, _) = g.sample(t);
+        assert!(is_rgb(color, want), "{:?} at {t}: {color:?}, not {want:?}", g.kind);
+    };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        // Halfway, half of each ink leaves 0.5 × 0.5, 0.5 × 0.65 and 0.65 × 0.5 of the light.
+        let g = read(Gradient::new(kind, vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]));
+        near(&g, 0.0, [0.0, 0.0, 0.3]);
+        near(&g, 0.5, [0.25, 0.325, 0.325]);
+        near(&g, 1.0, [0.0, 0.3, 0.0]);
+    }
+    // A stretch in one ink stays two stops, the hard change after it stays hard, and a short
+    // stretch keeps its colors away from its middle too.
+    let stops = vec![
+        spot_stop(0.0, "Navy Ink", navy, 1.0),
+        spot_stop(0.5, "Navy Ink", navy, 0.5),
+        spot_stop(0.5, "Navy Ink", navy, 1.0),
+        spot_stop(0.5625, "Moss Ink", moss, 1.0),
+    ];
+    let g = read(Gradient::new(GradientKind::Linear, stops));
+    let offsets: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+    assert!(offsets.starts_with(&[0.0, 0.5, 0.5]) && offsets[3] > 0.5, "{offsets:?}");
+    assert!(is_rgb(g.stops[1].color, [0.5, 0.5, 0.65]) && is_rgb(g.stops[2].color, [0.0, 0.0, 0.3]), "{:?}", g.stops);
+    // A quarter of the way, 0.75 of Navy Ink and 0.25 of Moss Ink.
+    near(&g, 0.515625, [0.25 * 0.75, 0.25 * 0.825, 0.475 * 0.75]);
+    // With CMYK alternates the inks add up, so the colors are the mix of the stops' colors.
+    let g = read(Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]));
+    assert_eq!(g.stops.len(), 2, "{:?}", g.stops);
+}
+
+/// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
+/// space. All along it both show what the document shows in RGB, the inks printed over each other,
+/// and the even mix of the inks' amounts in CMYK.
+#[test]
+fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let channels = |c: Color| match c {
+        Color::Rgb { r, g, b } => vec![r, g, b],
+        Color::Cmyk { c, m, y, k } => vec![c, m, y, k],
+        _ => vec![],
+    };
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-2);
+    // Points of the rectangle near the start, halfway and near the end, and between them.
+    let across = |xs: [f64; 5]| xs.map(|x| Point::new(x, 70.0));
+    let around = [0.01, 0.25, 0.5, 0.75, 0.99].map(|t: f64| Point::new(100.0, 70.0) + 30.0 * Vec2::from_angle(t * std::f64::consts::TAU));
+    for (kind, points) in [
+        (GradientKind::Linear, across([21.0, 60.0, 100.0, 140.0, 179.0])),
+        (GradientKind::Radial, across([101.0, 120.0, 140.0, 160.0, 179.0])),
+        (GradientKind::Conic, around),
+    ] {
+        for level in [Level::Two, Level::Three] {
+            let bands = |stops: Vec<GradientStop>| {
+                let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
+                d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+                let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+                assert_eq!(text(&out).contains("/DeviceN ["), level == Level::Three, "{kind:?} at {level:?}");
+                (import(&out.bytes).unwrap().document, d)
+            };
+            let (read, d) = bands(vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]);
+            let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+            assert!(is_rgb(shown.sample(0.5).0, [0.25, 0.325, 0.325]), "the document's middle: {shown:?}");
+            let geom = g.resolve(Rect::new(20.0, 20.0, 180.0, 120.0));
+            let offsets = points.map(|p| geom.param_at(kind, p) as f32);
+            assert!(near(&offsets, &[0.01, 0.25, 0.5, 0.75, 0.99]), "{kind:?}: {offsets:?}");
+            let holds = |read: &Document, want: &dyn Fn(f32) -> Vec<f32>| {
+                for (p, t) in points.iter().zip(offsets) {
+                    let color = color_at(read, *p).map(channels).unwrap_or_default();
+                    assert!(near(&color, &want(t)), "{kind:?} at {level:?}, {t}: {color:?}, not {:?}", want(t));
+                }
+            };
+            holds(&read, &|t| channels(shown.sample(t).0));
+
+            let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());
+        }
+    }
+}
+
+#[test]
+fn an_image_colorized_with_a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_one() {
+    let image = |paint: Paint, level: Level| {
+        let mut d = colorized_doc(vec![0, 255, 128], Some(paint));
+        d.swatches.push(spot_swatch("Azure Ink", AZURE));
+        let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+        let [pixels] = <[Vec<u8>; 1]>::try_from(imported_images(&out.bytes)).unwrap();
+        pixels
+    };
+    for level in [Level::Two, Level::Three] {
+        let spot = image(Paint::Solid { color: AZURE, swatch: Some("Azure Ink".into()), tint: 1.0 }, level);
+        let plain = image(Paint::solid(AZURE), level);
+        assert_eq!(spot.len(), plain.len());
+        // A clear pixel's color shows nowhere.
+        for (s, p) in spot.chunks(4).zip(plain.chunks(4)).filter(|(s, p)| s[3] > 0 || p[3] > 0) {
+            assert!(s.iter().zip(p).all(|(a, b)| a.abs_diff(*b) <= 2), "{level:?}: {spot:?}, plain {plain:?}");
+        }
     }
 }
 
@@ -1504,6 +1968,131 @@ fn overprinting_colorized_doc(gray: Vec<u8>, color: Color, overprint: bool) -> D
     d
 }
 
+/// A Repeater whose copies have a distortion that the page cannot hold, as a writer that did not
+/// bake it meets it.
+pub(crate) fn distorted_repeater(d: &mut Document) -> Node {
+    let (art, boundary) = (red_rect(d), red_rect(d));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// Clip the copies of Repeater `n` to its boundary.
+pub(crate) fn clip_copies(n: &mut Node) {
+    let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+}
+
+/// A Grid Repeat of one cell that shows a black path and then `n`.
+pub(crate) fn after_a_path(d: &mut Document, n: Node) -> Node {
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(black), Arc::new(n)], 0.0, 0.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a Grid Repeat") };
+    (*rows, *cols) = (1, 1);
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A placed document, read as `key`, whose art is a black path in a group with a geometry effect and
+/// then `n`.
+pub(crate) fn placed_after_an_effect(d: &mut Document, key: &str, n: Node) -> Node {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(black)]);
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+    let art = Node::group(d.alloc_id(), vec![Arc::new(moved), Arc::new(n)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (Document::new(200.0, 200.0), art, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    d.images.insert(placed.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// The page reports a Repeater written without its distortion only when it holds art of one: not
+/// when that art, or the object that the Repeater is in, is taken back at the page limit.
+#[test]
+fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
+    for what in [
+        "alone",
+        "clipped",
+        "in a clipping group",
+        "after a path in a Grid Repeat",
+        "after a path in an envelope",
+        "after a group with an effect in a placed document",
+    ] {
+        let d = doc_with(|d| {
+            let mut n = distorted_repeater(d);
+            match what {
+                "clipped" => clip_copies(&mut n),
+                "in a clipping group" => {
+                    // The end of a clipping group can pass the limit after its art fit.
+                    let mut clip = red_rect(d);
+                    let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
+                    *clipping = true;
+                    clip.appearance = Appearance::default().into();
+                    n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+                }
+                "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                "after a path in an envelope" => {
+                    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                    let envelope = NodeKind::Envelope {
+                        content: vec![Arc::new(black), Arc::new(n)],
+                        kind: Box::new(warp),
+                        frame: Box::new(Affine::IDENTITY),
+                        options: Default::default(),
+                        fidelity: 0.0,
+                        editing: false,
+                    };
+                    n = Node::new(d.alloc_id(), envelope);
+                }
+                "after a group with an effect in a placed document" => n = placed_after_an_effect(d, "eps-repeater-page-limit", n),
+                _ => {}
+            }
+            vec![n]
+        });
+        let page = |max| crate::scene::Scene::new(&d, &opts(&d)).with_max_body(max).run();
+        let warned = |p: &crate::scene::Page| p.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let full = page(usize::MAX);
+        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "{what}: {}", full.body);
+        for max in 1..full.body.len() {
+            let page = page(max);
+            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "{what}, up to {max}: {:?}\n{}", page.warnings, page.body);
+        }
+    }
+}
+
+/// A Repeater whose copies pass what live art may generate is left out of the page, which then gives
+/// no warning about it, whatever else the object that holds it draws.
+#[test]
+fn a_distorted_repeater_past_the_generation_limit_is_not_reported() {
+    let d = doc_with(|d| {
+        let n = distorted_repeater(d);
+        vec![after_a_path(d, n)]
+    });
+    let mut seen = vec![];
+    for limit in 0..64 {
+        let page = vectorcraft_doc::live::with_generation_budget(limit, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        let warned = page.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let copies = page.body.contains("1 0 0 rg\n");
+        assert_eq!(warned, copies, "room for {limit}: {:?}\n{}", page.warnings, page.body);
+        seen.push((page.body.contains("0 0 0 rg\n"), copies));
+    }
+    assert!(seen.contains(&(true, false)) && seen.contains(&(true, true)), "the path alone, then with the copies: {seen:?}");
+}
+
 /// At the page limit the Level 2 passes of an overprinting colorized image are left out
 /// together: the image is never written with some of its inks.
 #[test]
@@ -1643,6 +2232,35 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     };
     assert!(page(true).contains("/ImageType 4"), "the plate's zero-ink cells are keyed out");
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
+}
+
+/// The image of a contour gradient between two spot inks shows them printed over each other, as the
+/// canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn a_contour_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let halfway = |spot| {
+        let stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)];
+        let mut d = spot_gradient_doc_of(Gradient::new(GradientKind::Contour, stops));
+        d.raster_effects_ppi = 144.0;
+        d.swatches.iter_mut().filter(|w| w.name == "Leaf Ink").for_each(|w| w.spot = spot);
+        let page = text(&export(&d, &EpsOptions { level: Level::Three, ..opts(&d) }, None, None).unwrap());
+        assert!(page.contains("/Width 320 /Height 200"), "two pixels a point: {page}");
+        let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+        // About halfway from the left edge to the contour's 12 points, in three channels.
+        let at = (100 * 320 + 12) * 3;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    };
+    // The pixel's center is 6.25 points from the edge.
+    let v = 6.25 / 12.0;
+    // What the inks leave of the paper: yellow is in both, the others in one.
+    let overprint = Color::cmyk(v, 0.2 * (1.0 - v), 1.0 - (1.0 - 0.8 * (1.0 - v)) * (1.0 - v), 0.1 * (1.0 - v)).to_rgba8(1.0);
+    let (gold, leaf) = (GOLD.to_rgb(), LEAF.to_rgb());
+    let mix = [0, 1, 2].map(|i| ((gold[i] + (leaf[i] - gold[i]) * v) * 255.0).round() as u8);
+    let (over, even) = (halfway(true), halfway(false));
+    let near = |got: [u8; 3], want: &[u8]| got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) <= 4);
+    assert!(!near(mix, &overprint), "the two mixes are apart: {mix:?}, {overprint:?}");
+    assert!(near(over, &overprint), "between spot inks: {over:?}, not {overprint:?}");
+    assert!(near(even, &mix), "to a process color: {even:?}, not {mix:?}");
 }
 
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
@@ -2600,6 +3218,33 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
     }
 }
 
+/// Type left of the artboard whose character stroke's miter spike reaches onto it is written,
+/// alone and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = vectorcraft_doc::CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert_eq!(page.contains("1 0 0 rg"), mitered, "{what}: {page}");
+    }
+}
+
 #[test]
 fn symbol_art_effects_are_written_where_they_draw() {
     // The symbol's square at (10, 40), which a Transform effect moves 100 pt right, is drawn from
@@ -2613,7 +3258,7 @@ fn symbol_art_effects_are_written_where_they_draw() {
     });
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
     let page = page_of(&d, &opts(&d));
-    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).filter_map(|l| l.split_whitespace().next()?.parse().ok()).collect();
+    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).map(|l| l.split_whitespace().next().unwrap().parse().unwrap()).collect();
     assert!(!starts.is_empty() && starts.iter().all(|x| (110.0..=120.0).contains(x)), "{starts:?}\n{page}");
 }
 
@@ -2678,6 +3323,46 @@ fn colr_glyphs_are_vector_art() {
     assert!(ps.contains("0 0 1 rg"), "the foreground layer in the fill: {ps}");
 }
 
+/// The layers of a COLR glyph and the grouped tiles of a character's pattern, both drawn in text
+/// space, are written the same on an artboard away from the document's origin as on one at it, for
+/// type that is moved, and for type that is turned and scaled too.
+#[test]
+fn art_in_text_space_is_the_same_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let colr = |v1: bool| CharStyle { font_family: colr_family(v1).into(), size: 24.0, ..CharStyle::default() };
+    let pattern = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+    let tiled = CharStyle { size: 24.0, fill: pattern, ..CharStyle::default() };
+    // The page's art without the type's own matrix, for an artboard with its corner at `corner`.
+    let page = |corner: Point, text: &str, style: &CharStyle, turned: Affine| {
+        let mut t = TextObject::point(corner + Vec2::new(150.0, 150.0), text, style.clone());
+        t.xf *= turned;
+        let place = format!("{} cm\n", crate::ps::matrix(t.xf));
+        let mut d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(group)]));
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        d.artboards[0].rect = Rect::from_origin_size(corner, (300.0, 300.0));
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        assert!(body.contains(&place), "the type is placed by {place}: {body}");
+        body.replace(&place, "")
+    };
+    let glyph = COLOUR_CHAR.to_string();
+    let cases = [("COLR v0", &*glyph, colr(false)), ("COLR v1", &*glyph, colr(true)), ("pattern", "AB", tiled)];
+    for (case, text, style) in &cases {
+        for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+            let near = page(Point::ZERO, text, style, turned);
+            assert!(near.contains("1 0 0 rg"), "{case} is drawn in red ({turned:?}): {near}");
+            assert_eq!(page(Point::new(700.0, 400.0), text, style, turned), near, "{case} ({turned:?})");
+        }
+    }
+}
+
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `m` per contour
 /// of the reading's glyphs.
 #[test]
@@ -2698,6 +3383,33 @@ fn ruby_is_written_with_its_type() {
         page_of(&d, &opts(&d)).lines().filter(|l| l.ends_with(" m")).count()
     };
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
+}
+
+/// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
+/// as outlines in a legacy `.ai` file.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun};
+    const CHARS: usize = 60;
+    let typed = |runs: usize| {
+        let st = CharStyle { size: 3.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 100.0), "n", st.clone());
+        t.runs = (0..runs).map(|_| TextRun::new("n".repeat(CHARS / runs), st.clone())).collect();
+        t.ruby = vec![RubySpan::new(0, 1, "x")];
+        doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))])
+    };
+    let reads = |d: &Document, write: &dyn Fn(&Document)| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        write(d);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    let eps = |d: &Document| drop(export(d, &opts(d), None, None).unwrap());
+    let legacy = |d: &Document| drop(export_legacy_ai(d, &LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() }).unwrap());
+    for (name, write) in [("EPS", &eps as &dyn Fn(&Document)), ("legacy .ai", &legacy)] {
+        let one = reads(&typed(1), write);
+        assert!(one >= 2 * (CHARS as u64 + 1), "{name}: every glyph and the ruby are read into the index and out of it: {one}");
+        assert_eq!(reads(&typed(CHARS), write), one, "{name}");
+    }
 }
 
 #[test]

@@ -13,8 +13,9 @@ use super::{
 mod documents;
 mod edit;
 mod execute;
+mod plugin_art;
 mod undo;
 
-pub(crate) use edit::finish_snap_candidate;
+pub(crate) use edit::{Edit, EditValidation, TextAffinity, committed_matrix_transform, finish_snap_candidate, settle};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

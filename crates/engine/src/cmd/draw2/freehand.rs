@@ -1,6 +1,6 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    stroke_paint, subpath_len, target_paths, within_input_bound,
+    smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
 };
 use super::{
     Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
@@ -527,9 +527,29 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
+    }
+}
+
+/// The strokes of a Paintbrush click's dot (`path.freehand` with `dot: true`). A butt cap, dashes,
+/// a width profile or a brush paint nothing on a zero-length segment, and arrowheads have no
+/// direction there: each stroke gets a round cap and a plain, solid line of its weight, without
+/// what the new-art look carries of these.
+fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
+    for item in items {
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = item {
+            if st.cap == vectorcraft_doc::LineCap::Butt {
+                st.cap = vectorcraft_doc::LineCap::Round;
+            }
+            st.dash = None;
+            st.profile = None;
+            st.start_arrow = None;
+            st.end_arrow = None;
+            st.brush = None;
+            st.clear_brush_options();
+        }
     }
 }
 
@@ -567,6 +587,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let extend = p.get("extend").filter(|v| !v.is_null());
     if extend.is_none() && p.get("connect").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "connect needs extend"));
+    }
+    // A Paintbrush click's dot (General › Paintbrush Click Draws a Dot): one point, drawn as a new
+    // open path of one zero-length segment, which the renderer paints as a dot under a round or
+    // square cap.
+    let dot = switch_or(p, "dot", false, C)?;
+    if dot {
+        let redraw = p.get("redraw").is_some_and(|v| !v.is_null());
+        if pts.len() != 1 || !brush || brush_name.is_some() || closed || preview || extend.is_some() || redraw {
+            return Err(bad(C, "dot needs one point and style \"brush\", without a named brush, closed, preview, extend or redraw"));
+        }
     }
     if let Some(ext) = extend {
         let id = object_param(ext, "id", C)?.ok_or_else(|| bad(C, "extend needs id"))?;
@@ -820,10 +850,11 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             return Ok(json!({ "id": id.0 }));
         }
     }
-    if pts.len() < 2 {
-        return Err(bad(C, "need at least two points"));
-    }
-    let sp = stroke_subpath(&pts, fit_tol, closed);
+    let sp = match pts.as_slice() {
+        [at] if dot => SubPath::new(vec![Anchor::corner(*at), Anchor::corner(*at)], false),
+        _ if pts.len() < 2 => return Err(bad(C, "need at least two points")),
+        _ => stroke_subpath(&pts, fit_tol, closed),
+    };
     let fill = if filled { s.paint.fill.clone() } else { Paint::None };
     // A pencil path with a fill keeps a stroke of None (#1679); only one that would show nothing
     // gets black. A brush is its stroke.
@@ -831,6 +862,9 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let mut look = s.new_art_look(fill, stroke, s.paint.stroke_width.max(0.1));
     if let Some(st) = look.appearance.stroke_mut() {
         pen.write(st);
+    }
+    if dot {
+        dot_strokes(&mut look.appearance.items);
     }
     if let Some(name) = brush_name {
         if !can_brush(&look.appearance) {
@@ -888,6 +922,9 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
 pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.blob";
     let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
     let size = ranged(p, "size", 10.0, SIZES, C)?;
     let angle = number_or(p, "angle", 0.0, C)?;
     if !(-180.0..=180.0).contains(&angle) {
@@ -923,7 +960,14 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         samples.clone()
     };
-    let pressure = size_profile(p, &mapped_samples, C)?;
+    let mut pressure = size_profile(p, &mapped_samples, C)?;
+    if p.get("sizeMode").and_then(Value::as_str) == Some("pressure")
+        && let Some(fidelity) = fidelity
+        && let Some((profile, _)) = &mut pressure
+        && let Some(smoothed) = smooth_blob_pressure(&samples, &mapped_samples, fidelity)
+    {
+        *profile = smoothed;
+    }
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
     // The widest the brush gets: the area merges look in.

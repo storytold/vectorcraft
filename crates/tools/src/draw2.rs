@@ -14,7 +14,7 @@ use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use crate::{Action, PenPose, Tool, ToolContext};
+use crate::{Action, PenPose, Tool, ToolContext, drawn};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
@@ -94,6 +94,21 @@ pub fn min_fidelity(id: &str) -> f64 {
 /// [`MIN_BRUSH_SIZE`].
 pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
+}
+
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
 }
 
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
@@ -479,11 +494,12 @@ pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(
 }
 
 /// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
-/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]). Each
+/// anchor is picked where the canvas draws it ([`crate::drawn`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
@@ -508,10 +524,11 @@ pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<
 }
 
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments. Each segment is
+/// picked where the canvas draws it.
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
         if let Some((si, seg, t, _, d)) = pd.nearest(p)
             && d <= tol
         {
@@ -636,6 +653,7 @@ mod tests {
         for degs in [[210.0, 270.0, 330.0], [180.0, 230.0, 340.0], [150.0, 270.0, 30.0], [100.0, 180.0, 280.0]] {
             let pts: Vec<(Point, bool)> = degs.iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
             let sp = curvature_spline(&pts, false);
+            assert_eq!(sp.segment_count(), 2, "{degs:?}");
             let e = off_circle(&sp, c, 100.0);
             assert!(e < 0.01, "{degs:?}: {:.3}% off the circle", e * 100.0);
         }
@@ -690,7 +708,9 @@ mod tests {
         // A U whose chords meet at about 45° still follows its circle.
         let c = pt(300.0, 300.0);
         let pts: Vec<(Point, bool)> = [225.0, 90.0, 315.0].iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
-        assert!(off_circle(&curvature_spline(&pts, false), c, 100.0) < 0.01);
+        let sp = curvature_spline(&pts, false);
+        assert_eq!(sp.segment_count(), 2);
+        assert!(off_circle(&sp, c, 100.0) < 0.01);
     }
 
     /// Two line segments `(a, b)` and `(c, d)` cross.

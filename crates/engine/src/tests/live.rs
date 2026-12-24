@@ -389,6 +389,47 @@ fn blend_expand_makes_group_with_unique_ids() {
     assert!(s.execute("object.blend.release", &json!({})).is_err(), "no longer a blend");
 }
 
+/// A filled circle blended into a stroked circle in front of it: every step, live and expanded,
+/// keeps the fill and draws the stroke at a quarter, half and three quarters of its weight.
+/// After Reverse Front to Back the stroke is on the back key, and no step draws it.
+#[test]
+fn blend_of_a_fill_into_a_stroke_keeps_both_paints_at_every_step() {
+    let mut s = session();
+    let circle = |s: &mut Session, x: f64| id_of(&s.execute("shape.ellipse", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap());
+    let (a, b) = (circle(&mut s, 0.0), circle(&mut s, 200.0));
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    s.edit("t", |d, _| {
+        d.node_mut(a).unwrap().appearance = vectorcraft_doc::Appearance::basic(red.clone(), Paint::None, 1.0).into();
+        d.node_mut(b).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, red.clone(), 4.0).into();
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    let st = steps_of(&s, g);
+    assert_eq!(st.len(), 5);
+    for (i, step) in st[1..4].iter().enumerate() {
+        let want = 4.0 * (i + 1) as f64 / 4.0;
+        assert_eq!((step.appearance.fill_paint(), step.appearance.stroke_paint()), (red.clone(), red.clone()), "step {i}");
+        assert!(close(step.appearance.stroke_width(), want), "step {i}: {}", step.appearance.stroke_width());
+    }
+    s.execute("object.blend.reverseFrontToBack", &json!({})).unwrap();
+    for (i, step) in steps_of(&s, g)[1..4].iter().enumerate() {
+        assert_eq!(step.appearance.fill_paint(), red, "step {i} after Reverse Front to Back");
+        assert!(step.appearance.stroke_paint().is_none(), "step {i} draws no stroke after Reverse Front to Back");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    sel(&mut s, &[g]);
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let expanded = node(&s, g);
+    let children = expanded.children().unwrap();
+    assert_eq!(children.len(), 5);
+    for (i, step) in children[1..4].iter().enumerate() {
+        assert_eq!((step.appearance.fill_paint(), step.appearance.stroke_paint()), (red.clone(), red.clone()), "expanded step {i}");
+        assert!(close(step.appearance.stroke_width(), (i + 1) as f64), "expanded step {i}: {}", step.appearance.stroke_width());
+    }
+}
+
 /// Expand Blend of keys `a` and `b` with 3 steps, as one undo step: the kind labels of the
 /// expanded group's objects, and each object's compound path member count (0 for others).
 fn expanded_kinds(s: &mut Session, a: NodeId, b: NodeId) -> Vec<(&'static str, usize)> {
@@ -706,6 +747,46 @@ fn blend_replace_spine_follows_path() {
     assert!(first.distance(Point::new(100.0, 300.0)) < 1.0, "{first:?}");
 }
 
+/// Replace Spine refuses a path with no length for a spine, one of a single anchor or one whose
+/// first subpath is, also with a longer path selected after it: the document, the selection and the
+/// history stay as they are.
+#[test]
+fn blend_replace_spine_refuses_a_path_with_no_length() {
+    for d in ["M100 300", "M100 300 L100 300", "M100 300 M200 300 L300 300"] {
+        let mut s = session();
+        let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+        let path = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        let line = id_of(&s.execute("path.create", &json!({"d": "M100 400 L300 400"})).unwrap());
+        sel(&mut s, &[g, path, line]);
+        let (doc, selection, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), undo_len(&s));
+        match s.execute("object.blend.replaceSpine", &json!({})) {
+            Err(EngineError::Disabled(_, why)) => assert_eq!(why, "Replace Spine: the selected path has no length", "{d}"),
+            other => panic!("{d}: {other:?}"),
+        }
+        let st = s.doc().unwrap();
+        assert!(st.doc == doc, "{d}: the document is unchanged, the path included");
+        assert!(st.selection == selection, "{d}: the selection is unchanged");
+        assert_eq!(undo_len(&s), undo, "{d}: no undo step");
+    }
+}
+
+/// Replace Spine takes a closed curve whose anchors all sit on one point: the curve between them
+/// has a length, and the steps follow it.
+#[test]
+fn blend_replace_spine_takes_a_loop_whose_anchors_share_a_point() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+    let ring = id_of(&s.execute("path.create", &json!({"d": "M100 300 C200 100 0 100 100 300 Z"})).unwrap());
+    sel(&mut s, &[g, ring]);
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(ring).is_none(), "the path is consumed");
+    let centers: Vec<Point> = steps_of(&s, g).iter().map(|n| n.geometric_bounds().unwrap().center()).collect();
+    let start = Point::new(100.0, 300.0);
+    let [first, .., last] = centers[..] else { panic!("{centers:?}") };
+    assert!(first.distance(start) < 1.0 && last.distance(start) < 1.0, "both keys are on the shared point: {centers:?}");
+    assert!(centers[centers.len() / 2].y < 200.0, "the middle step is at the far side of the loop: {centers:?}");
+}
+
 /// #6809: after Replace Spine, moving a key object moves the drawn key and its end of the spine,
 /// not only the key's selection outline.
 #[test]
@@ -799,16 +880,18 @@ fn blend_align_to_path_rotates_steps() {
     let a = rect(&mut s, 0.0, 0.0, 40.0, 4.0);
     let b = rect(&mut s, 100.0, 0.0, 40.0, 4.0);
     sel(&mut s, &[a, b]);
-    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 1, "orientation": "path"})).unwrap());
-    let spine = id_of(&s.execute("path.create", &json!({"d": "M300 100 L300 300"})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3, "orientation": "path"})).unwrap());
+    // Down 200 pt and then right 200 pt: the steps are 100 pt apart along it.
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M300 100 L300 300 L500 300"})).unwrap());
     sel(&mut s, &[g, spine]);
     s.execute("object.blend.replaceSpine", &json!({})).unwrap();
     let st = steps_of(&s, g);
-    let b1 = st[1].geometric_bounds().unwrap();
-    assert!(b1.height() > b1.width(), "vertical spine turns the bars upright: {b1:?}");
+    let (b1, b3) = (st[1].geometric_bounds().unwrap(), st[3].geometric_bounds().unwrap());
+    assert!(b1.width() > b1.height(), "a step on the first stretch keeps the bars' drawn orientation: {b1:?}");
+    assert!(b3.height() > b3.width(), "the spine's quarter turn turns the bars on the second stretch upright: {b3:?}");
     s.execute("object.blend.options", &json!({"orientation": "page"})).unwrap();
-    let b1 = steps_of(&s, g)[1].geometric_bounds().unwrap();
-    assert!(b1.width() > b1.height());
+    let b3 = steps_of(&s, g)[3].geometric_bounds().unwrap();
+    assert!(b3.width() > b3.height());
 }
 
 #[test]
@@ -946,6 +1029,7 @@ fn envelope_top_object_keeps_its_look_when_anchors_are_added() {
         all_anchors(&live::expand_live(&node(&s, e)))
     };
     let (plain, split) = (made(false), made(true));
+    assert!(!plain.is_empty(), "the envelope gives no anchors");
     assert_eq!(plain.len(), split.len());
     let off = plain.iter().zip(&split).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
     assert!(off < 1e-6, "the art moves by up to {off} pt");
@@ -4680,6 +4764,9 @@ fn mesh_create_uses_an_rgb_images_profile_when_separating_its_colors() {
 #[test]
 fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     use vectorcraft_color::cms;
+    if !super::in_own_process("tests::live::mesh_create_warns_when_the_cmyk_image_uses_a_different_profile") {
+        return;
+    }
     let mut s = session();
     s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
     let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
@@ -4698,6 +4785,20 @@ fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     let result = s.execute("object.mesh.create", &params).unwrap();
     assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("CMYK profile")), "{result:?}");
     assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0), "keep the source ink numbers");
+
+    // The document's press in a file with another creator signature: the inks look the same.
+    let mut same_press = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap().to_vec();
+    same_press[80] ^= 1;
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&ink, Some(&same_press)).unwrap();
+    let id = embed_image(&mut s, blob, 1, 1);
+    s.edit("Use Embedded Profile", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result.get("warning").is_none(), "{result:?}");
+    assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0));
 }
 
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.

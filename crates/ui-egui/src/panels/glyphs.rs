@@ -24,6 +24,7 @@
 //! has ([`vectorcraft_text::FontFace::glyph_categories`]): each shows the glyphs its features give,
 //! as Entire Font shows them.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ const RECENTLY_USED: &str = "Recently Used";
 pub(crate) type FoundKey = (u64, u64, NodeId, usize, u32);
 
 /// [`alternates_found`]'s cache slot in [`crate::caches::CanvasCache`].
-pub(crate) type Found = Option<(FoundKey, Option<ContextAlternates>)>;
+pub(crate) type Found = Option<(FoundKey, Option<Arc<ContextAlternates>>)>;
 
 /// What the faces that draw the selected text were read for: document uid and revision, the font
 /// database's generation, the Type tool's range and the selected stories.
@@ -99,15 +100,23 @@ fn current_category(app: &VectorcraftApp, cats: &[(String, String)]) -> String {
 /// character is set in the font.
 fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>) {
     let db = FontDb::global();
-    let current = super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style));
     // The panel browses the current text's font unless another font was picked here.
-    let (family, style) =
-        app.ui.glyphs_font.clone().or(current).unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
+    let (family, style) = app
+        .ui
+        .glyphs_font
+        .clone()
+        .or_else(|| super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style)))
+        .unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
     let face = selected_target(app)
         .filter(|t| t.style.font_family.eq_ignore_ascii_case(&family) && t.style.font_style.eq_ignore_ascii_case(&style))
         .and_then(|t| db.style_face(t.style))
         .or_else(|| db.face(&family, &style));
     (family, style, face)
+}
+
+/// The id of the face [`browsed_face`] finds, whose glyph categories the panel menu lists.
+pub(crate) fn browsed_face_id(app: &VectorcraftApp) -> Option<u32> {
+    browsed_face(app).2.map(|f| f.id())
 }
 
 /// Antialiased coverage mask (nonzero winding) of `path` in a `w`×`h` pixel grid.
@@ -489,12 +498,16 @@ impl GlyphSource for VcGlyphs {
 /// [`FontDb::menu_family_list`]) without the composite fonts (`composites`), which have no glyphs
 /// of their own, and with `current`, the family the panel shows, at the end when the menus leave
 /// it out (a hidden system family that a document uses).
-fn glyph_families(menu: &[String], composites: &[String], current: &str) -> Vec<String> {
-    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) -> Cow<'a, [String]> {
+    if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
+        return Cow::Borrowed(menu);
+    }
+    let composite_names: HashSet<&str> = composites.iter().map(String::as_str).collect();
+    let mut families: Vec<String> = menu.iter().filter(|f| !composite_names.contains(f.as_str())).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }
-    families
+    Cow::Owned(families)
 }
 
 /// Browse and insert glyphs from the chosen font, with font controls below the glyph grid.
@@ -502,15 +515,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let db = FontDb::global();
     let marked = marked_cell(app);
     // The grid scrolls to the marked cell only in the pass it moves to another cell, so it still
-    // scrolls freely meanwhile.
+    // scrolls freely meanwhile. A measuring run scrolls nothing and leaves the move to the run that shows the grid.
     let reveal = (marked != app.ui.glyphs_marked).then_some(marked).flatten();
-    app.ui.glyphs_marked = marked;
+    if !super::measuring(ui) {
+        app.ui.glyphs_marked = marked;
+    }
     let source = VcGlyphs::of(app);
     let (mut family, mut style) = {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
     };
-    let families = glyph_families(&db.menu_family_list(), &db.composite_font_names(), &family);
+    let menu = db.menu_family_list();
+    let families = glyph_families(&menu, &db.composite_font_names(), &family);
     let styles = db.styles(&family);
     let can_insert = can_insert(app);
     let mut panel =
@@ -903,7 +919,7 @@ struct FitTarget {
     family: String,
     available: bool,
     /// The alternates of the character in its word, from the face of its text.
-    found: Option<ContextAlternates>,
+    found: Option<Arc<ContextAlternates>>,
 }
 
 impl Fit {
@@ -1286,7 +1302,7 @@ fn unencoded_tip(face: &FontFace, gid: u32) -> String {
 /// The alternates of the character at `byte` of text `id` in its word, and the glyph it is drawn
 /// with ([`vectorcraft_text::alternates_in_context`]). Kept in the canvas cache until the
 /// document, the character or the face changes.
-fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<ContextAlternates> {
+fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<Arc<ContextAlternates>> {
     let state = app.session.active()?;
     let key: FoundKey = (state.uid, state.revision, id, byte, face_id);
     if let Some((cached, found)) = &app.canvas.glyphs_found
@@ -1294,10 +1310,14 @@ fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: 
     {
         return found.clone();
     }
-    let found = state.doc.node(id).and_then(|node| match &node.kind {
-        NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
-        _ => None,
-    });
+    let found = state
+        .doc
+        .node(id)
+        .and_then(|node| match &node.kind {
+            NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
+            _ => None,
+        })
+        .map(Arc::new);
     app.canvas.glyphs_found = Some((key, found.clone()));
     found
 }
@@ -1416,7 +1436,7 @@ fn selection_shared<T: PartialEq>(app: &VectorcraftApp, f: impl Fn(&CharStyle) -
             }
             acc.value()
         }
-        _ => super::character::shared(app, f),
+        _ => super::character::shared_in_type(app, f),
     }
 }
 
@@ -1484,22 +1504,32 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (id, label) in &cats {
         states.set(show_ref(id), CommandState::new().title(label.clone()).checked(current == *id));
     }
+    for (form, enabled, checked) in form_states(app) {
+        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
+    }
+}
+
+/// Whether each East Asian glyph form row is enabled and checked, in [`GlyphForm::ALL`]'s order; empty while Show East
+/// Asian Options is off and the rows are hidden.
+pub(crate) fn form_states(app: &VectorcraftApp) -> Vec<(GlyphForm, bool, bool)> {
     if !app.session.prefs.show_east_asian_options {
-        return;
+        return vec![];
     }
     let has = super::character::text_style(app).is_some();
     let faces = form_faces(app);
     let shared = selection_glyph_form(app);
-    for form in GlyphForm::ALL {
-        // A width form may be drawn with other widths for the same glyphs (`GPOS`) instead of
-        // other glyphs.
-        let enabled = match form.feature() {
-            Some(tag) => faces.iter().any(|f| f.has_substitution_feature(*tag) || (form.is_width() && f.has_positioning_feature(*tag))),
-            None => has,
-        };
-        let checked = form != GlyphForm::Default && shared == Some(form);
-        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
-    }
+    GlyphForm::ALL
+        .into_iter()
+        .map(|form| {
+            // A width form may be drawn with other widths for the same glyphs (`GPOS`) instead of
+            // other glyphs.
+            let enabled = match form.feature() {
+                Some(tag) => faces.iter().any(|f| f.has_substitution_feature(*tag) || (form.is_width() && f.has_positioning_feature(*tag))),
+                None => has,
+            };
+            (form, enabled, form != GlyphForm::Default && shared == Some(form))
+        })
+        .collect()
 }
 
 /// Run a Glyphs panel menu command: `ui.glyphs.useTextFont`, `ui.glyphs.show {category}` and
@@ -1510,9 +1540,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
         "ui.glyphs.useTextFont" => app.ui.glyphs_font = None,
         "ui.glyphs.show" => {
             let category = params.get("category").and_then(Value::as_str).ok_or("ui.glyphs.show needs a category")?;
-            let (_, _, face) = browsed_face(app);
             // A category the browsed font lacks is Entire Font.
-            let known = CATEGORIES.contains(&category) || categories(face.as_deref()).iter().any(|c| c.0 == category);
+            let known = CATEGORIES.contains(&category)
+                || browsed_face(app).2.is_some_and(|face| face.glyph_categories().iter().any(|c| c.kind.id() == category));
             app.ui.glyphs_panel.category = if known { category } else { ENTIRE_FONT }.to_string();
         }
         "ui.glyphs.glyphForm" => {

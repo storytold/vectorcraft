@@ -26,7 +26,11 @@
 //! compressed; v4 may keep large data (images, placed documents, the PDF, profiles of at least
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
-//! `data`. Every version loads, and [`save_with`] writes any of them for older apps (under the
+//! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
+//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
+//! standard one, so apps that read version 5 open it. Every
+//! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
 //!
@@ -59,15 +63,23 @@ use vectorcraft_doc::{Document, ImageBlob};
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
-pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_with};
+pub use atomic::{
+    OverwriteError, keep_permissions, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked,
+    write_atomic_with, write_new_checked, write_new_with,
+};
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
-    is_compressed, json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
+    PREVIEW_MAX, is_compressed, json_part, sniff,
 };
 use stream::Out;
+
+/// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
+/// for live hearts, arrows and gears, which this document model does not hold: such a file is
+/// refused with [`FormatError::TooNew`].
+pub const VERSION: u32 = INFINITE_CANVAS_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -145,6 +157,8 @@ pub enum FormatError {
     BadVersion(u32),
     #[error("version {0} files can't be compressed: only version {COMPRESSED_SINCE} and later open compressed files")]
     CompressedTooOld(u32),
+    #[error("an infinite canvas can't be saved as version {0}: only version {INFINITE_CANVAS_SINCE} and later open it")]
+    InfiniteCanvasTooOld(u32),
     #[error("the compressed file unpacks to more than VectorCraft reads ({} MB of document, {} MB per image)", MAX_JSON >> 20, MAX_BLOB >> 20)]
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
@@ -162,6 +176,11 @@ impl From<craft_vectorcraft_format::Error> for FormatError {
             e => FormatError::NotVectorcraft(e.to_string()),
         }
     }
+}
+
+/// An error for a file of a version after [`VERSION`].
+fn check_version(version: u32) -> Result<(), FormatError> {
+    if version > VERSION { Err(FormatError::TooNew(version)) } else { Ok(()) }
 }
 
 /// Is data of this MIME type compressed already (no use compressing it again)?
@@ -232,8 +251,9 @@ impl SaveOptions {
     }
 
     /// The defaults for saving `doc` to disk: pretty when small (see [`Self::pretty_fits`]).
+    /// The version is [`version_for`] the document.
     pub fn for_doc(doc: &Document) -> Self {
-        let o = Self::default();
+        let o = Self { version: version_for(doc), ..Self::default() };
         Self { pretty: o.pretty_fits(doc), ..o }
     }
 
@@ -282,9 +302,13 @@ struct Body {
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
-/// images taken out.
+/// images taken out. An infinite canvas is refused for a version older than
+/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
+    if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
+        return Err(FormatError::InfiniteCanvasTooOld(version));
+    }
     let mut d = doc.without_edit_modes().into_owned();
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
     // version reads them.
@@ -320,6 +344,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
         legacy::anchors_to_v1(&mut v);
@@ -350,12 +375,13 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
+/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
         if d.has_placed() {
-            *d = d.with_placed_art().into_owned();
+            *d = d.with_editable_placed_art().into_owned();
             d.placed_as_groups();
         } else {
             d.drop_placed_resources();
@@ -363,10 +389,17 @@ pub fn placed_as_groups(d: &mut Document) {
     });
 }
 
-/// Serialize a document (pretty = human-diffable) in the current version. Editing-mode working
+/// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working
 /// copies are left out ([`Document::without_edit_modes`]).
 pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
-    save_with(doc, &SaveOptions { pretty, ..SaveOptions::default() }).unwrap_or_default()
+    save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
+}
+
+/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
+/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
+/// holds everything such a document has and which apps that read version 5 open.
+pub fn version_for(doc: &Document) -> u32 {
+    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -543,12 +576,15 @@ pub struct FileInfo {
     /// The saved `pdfCompatible` preference, or the presence of a non-null `pdf` member in
     /// files without a boolean preference. The PDF payload is not read or validated.
     pub pdf_compatible: bool,
+    /// The envelope carries a preview image, before or after `document`. Its bytes are not decoded.
+    pub has_preview: bool,
 }
 
 impl FileInfo {
-    /// Written by an older version or under the former name: saving rewrites it in today's format.
+    /// Written by a version older than any [`version_for`] gives, or under the former name: saving
+    /// rewrites it in today's format.
     pub fn is_old(&self) -> bool {
-        self.legacy || self.version < VERSION
+        self.legacy || self.version < LIVE_STAR_SINCE
     }
 }
 
@@ -613,7 +649,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         }
         Err(e) => return Err(read_error(e)),
     };
-    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible };
+    check_version(f.version)?;
+    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
@@ -671,42 +708,61 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_ruler_guides();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
+    // The canvas is the document's own: an infinite canvas keeps art a standard one removes.
     let had_artboards = !doc.artboards.is_empty();
     let beyond = doc.drop_beyond_canvas();
     if had_artboards && doc.artboards.is_empty() {
         return Err(FormatError::NotVectorcraft(format!(
             "its artboards all lie beyond the canvas (more than {} pt from the origin)",
-            vectorcraft_doc::MAX_COORD
+            doc.coord_limit()
         )));
     }
     depth_notes.extend(beyond.note());
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
-    doc.keep_type_values_in_range();
+    // Plain layer art with no type, graph labels, named type styles or other stored
+    // artwork has nothing for the three recursive type validators to normalize. Detect that
+    // case during the required flag scan, and conservatively validate any mask or stored art.
+    let stored_art = !doc.symbols.is_empty()
+        || !doc.graph_designs.is_empty()
+        || !doc.patterns.is_empty()
+        || doc.pattern_edit.as_ref().is_some_and(|edit| edit.original.is_some());
+    let mut validate_type = !doc.char_styles.is_empty() || !doc.para_styles.is_empty() || stored_art;
+    // The tag repair recursively edits layer art, stored art and masks. With no tags,
+    // it only raises the next id to its existing value. Reuse this scan to skip that walk.
+    let mut validate_tags = stored_art;
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
     let mut connectors = false;
     doc.walk(|n| {
-        dimensions |= n.extras().dimension.is_some();
-        connectors |= n.extras().connector.is_some();
+        let extras = n.extras();
+        dimensions |= extras.dimension.is_some();
+        connectors |= extras.connector.is_some();
+        validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
+        validate_tags = validate_tags || extras.mask.is_some() || extras.attrs.as_deref().is_some_and(|attrs| !attrs.tags.is_empty());
     });
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents, paragraph
+    // spacing and tab stops, its ruby ranges, and the superscript, subscript and small caps
+    // proportions of the type, the graph labels and the character styles, each within its range
+    // (after the depth limit: the walk recurses).
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_values_in_range();
+    }
     doc.dimensions = dimensions;
     doc.connectors = connectors;
-    // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    doc.fix_ruby();
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
-    doc.tidy_tags();
+    if validate_tags {
+        #[cfg(test)]
+        tests::TAG_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.tidy_tags();
+    }
     // Untrusted: the raster effects resolution, within 1 to 2400 ppi (72 when it isn't finite).
     doc.raster_effects_ppi = Some(doc.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
-    // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
-    // labels and the character styles, within the ranges `document.setup` takes (after the depth
-    // limit: the walk recurses).
-    doc.keep_scripts_in_range();
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
@@ -816,6 +872,26 @@ fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
         }
     }
     serde_json::Deserializer::from_slice(json).deserialize_any(PdfMember)
+}
+
+/// Whether the file envelope carries the preview [`preview_checked`] reads: the last `preview`
+/// member, before or after the document, that is an image. Its members are checked as [`Image`]
+/// reads them, borrowed, so the preview's base64 is neither copied nor decoded.
+fn envelope_has_preview(json: &[u8]) -> bool {
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct ImageShape<'a> {
+        #[serde(borrow, rename = "mime")]
+        _mime: Cow<'a, str>,
+        #[serde(borrow, default, rename = "data")]
+        _data: Cow<'a, str>,
+        #[serde(default, rename = "blob")]
+        _blob: Option<[u64; 2]>,
+        #[serde(default, rename = "proxy")]
+        _proxy: bool,
+    }
+    let Ok(Some(preview)) = last_preview_member(json) else { return false };
+    serde_json::from_str::<ImageShape>(preview.get()).is_ok()
 }
 
 /// A `pdfCompatible` value: `Some` for a boolean, `None` for null or any other value, which is
@@ -1009,6 +1085,11 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
 /// Scan just the envelope and preview member. Like the document reader, accept either envelope
 /// layout and use the last preview, treating an incompatible preview value as absent.
 fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
+    Ok(last_preview_member(json)?.and_then(|value| serde_json::from_str(value.get()).ok()))
+}
+
+/// The JSON of the last `preview` member of the envelope [`checked_preview_member`] reads, unparsed.
+fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValue>, FormatError> {
     use serde::de::{Error as _, value::SeqAccessDeserializer};
     use serde_json::value::RawValue;
 
@@ -1071,7 +1152,8 @@ fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
     craft_vectorcraft_format::check(&format, version)?;
-    Ok(preview.and_then(|value| serde_json::from_str(value.get()).ok()))
+    check_version(version)?;
+    Ok(preview)
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1083,6 +1165,224 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static TAG_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn native_path_only_load_avoids_text_validation_walks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for i in 0..256 {
+            let id = doc.alloc_id();
+            let x = f64::from(i % 16) * 8.0;
+            let y = f64::from(i / 16) * 8.0;
+            doc.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(Rect::new(x, y, x + 4.0, y + 4.0)), Appearance::default_art()))
+                .unwrap();
+        }
+        doc.dimensions = true;
+        doc.connectors = true;
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(&doc)).unwrap();
+        assert_eq!(loaded.node_count(), doc.node_count());
+        assert!(!loaded.dimensions && !loaded.connectors);
+        assert_eq!(loaded.peek_next_id(), doc.peek_next_id());
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "plain path art needs no type normalization traversal");
+    }
+
+    #[test]
+    fn native_load_without_tags_avoids_tag_repair_walk() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        for with_type in [false, true] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut path = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+            path.edit_attrs(|a| a.note = "An attribute without tags".into());
+            let group = doc.alloc_id();
+            doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(path)])).unwrap();
+            if with_type {
+                let text_id = doc.alloc_id();
+                let text = TextObject::point(craft_geom::Point::new(50.0, 50.0), "Type", CharStyle::default());
+                doc.insert(Some(layer), 1, Node::new(text_id, NodeKind::Text(Box::new(text)))).unwrap();
+            }
+            doc.raise_next_id(1000);
+            TAG_VALIDATION_PASSES.with(|n| n.set(0));
+            let loaded = load(&save_file(&doc)).unwrap();
+            assert_eq!(loaded.node_count(), doc.node_count());
+            assert_eq!(loaded.node(id).unwrap().extras().attrs.as_ref().unwrap().note, "An attribute without tags");
+            assert_eq!(loaded.peek_next_id(), 1000);
+            assert_eq!(TAG_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "no tags, with type: {with_type}");
+        }
+    }
+
+    #[test]
+    fn native_load_repairs_tag_limits_and_ids_in_all_stored_art_locations() {
+        use vectorcraft_doc::{GraphDesign, MAX_TAG_TEXT, MAX_TAGS, ObjectTag, OpacityMask, PatternDef, PatternEdit, Symbol};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut object = Node::path(id, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+            object.edit_attrs(|attrs| {
+                attrs.note = "Still here".into();
+                attrs.tags = vec![
+                    ObjectTag { id: 700, name: "kept".into(), value: "keep".into() },
+                    ObjectTag { id: 700, name: "duplicate".into(), value: "second".into() },
+                    ObjectTag { id: 0, name: "missing".into(), value: "third".into() },
+                    ObjectTag { id: 701, name: "x".repeat(MAX_TAG_TEXT + 1), value: "oversized name".into() },
+                    ObjectTag { id: 702, name: "oversized value".into(), value: "y".repeat(MAX_TAG_TEXT + 1) },
+                ];
+                attrs.tags.extend((0..MAX_TAGS).map(|i| ObjectTag { id: 1000 + i as u64, name: format!("tag {i}"), value: "valid".into() }));
+            });
+            match location {
+                Location::Layer => {
+                    doc.insert(Some(layer), 0, object).unwrap();
+                }
+                Location::Mask => {
+                    let owner = doc.alloc_id();
+                    let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                    doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(object, true))))).unwrap();
+                }
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(object), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(object) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(object)])),
+                Location::PatternOriginal => {
+                    doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(object)])) });
+                }
+            }
+            TAG_VALIDATION_PASSES.with(|n| n.set(0));
+            let loaded = load(&save_file(&doc)).unwrap();
+            assert_eq!(TAG_VALIDATION_PASSES.with(std::cell::Cell::get), 1, "{location:?}");
+            let mut found = 0;
+            for root in loaded.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                    if let Some(attrs) = node.extras().attrs.as_ref().filter(|a| !a.tags.is_empty()) {
+                        found += 1;
+                        assert_eq!(attrs.note, "Still here", "{location:?}");
+                        let tags = &attrs.tags;
+                        assert_eq!(tags.len(), MAX_TAGS, "{location:?}");
+                        assert_eq!((tags[0].id, tags[0].name.as_str(), tags[0].value.as_str()), (700, "kept", "keep"), "{location:?}");
+                        assert_eq!((tags[1].id, tags[1].name.as_str()), (1061, "duplicate"), "{location:?}");
+                        assert_eq!((tags[2].id, tags[2].name.as_str()), (1062, "missing"), "{location:?}");
+                        for (i, tag) in tags[3..].iter().enumerate() {
+                            assert_eq!(tag.id, 1000 + i as u64, "{location:?}");
+                            assert_eq!(tag.name, format!("tag {i}"), "{location:?}");
+                            assert_eq!(tag.value, "valid", "{location:?}");
+                        }
+                    }
+                });
+            }
+            assert_eq!(found, 1, "{location:?}");
+            assert_eq!(loaded.peek_next_id(), 1063, "{location:?}");
+        }
+    }
+    fn load_with_type_checks(doc: &Document) -> Document {
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(doc)).unwrap();
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 1);
+        loaded
+    }
+
+    #[test]
+    fn native_load_still_normalizes_text_in_every_stored_art_location() {
+        use vectorcraft_doc::{CharStyle, GraphDesign, OpacityMask, PatternDef, PatternEdit, RubySpan, Symbol, TextObject};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let style = CharStyle { aki_left: 5000.0, small_caps: Some(500.0), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "abc", style);
+            text.ruby.push(RubySpan::new(2, 99, " ruby "));
+            let node = Node::new(id, NodeKind::Text(Box::new(text)));
+            match location {
+                Location::Layer => {
+                    doc.insert(Some(layer), 0, node).unwrap();
+                }
+                Location::Mask => {
+                    let owner = doc.alloc_id();
+                    let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                    doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(node, true))))).unwrap();
+                }
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(node), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(node) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(node)])),
+                Location::PatternOriginal => {
+                    doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(node)])) });
+                }
+            }
+            let loaded = load_with_type_checks(&doc);
+            let mut found = 0;
+            for root in loaded.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                    if let NodeKind::Text(text) = &node.kind {
+                        found += 1;
+                        assert_eq!(text.runs[0].style.aki_left, vectorcraft_doc::text::MAX_AKI, "{location:?}");
+                        assert_eq!(text.runs[0].style.small_caps, Some(200.0), "{location:?}");
+                        assert_eq!(text.ruby.len(), 1, "{location:?}");
+                        let ruby = &text.ruby[0];
+                        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (2, 3, "ruby"), "{location:?}");
+                    }
+                });
+            }
+            assert_eq!(found, 1, "{location:?}");
+        }
+    }
+
+    #[test]
+    fn native_load_still_normalizes_graph_labels_and_style_definitions_without_text_nodes() {
+        use vectorcraft_doc::{CharStyle, GraphSpec, TextStyleDef};
+
+        let mut graph_doc = Document::new(200.0, 200.0);
+        let layer = graph_doc.layers[0].id;
+        let path_id = graph_doc.alloc_id();
+        let path = Node::path(path_id, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+        let graph_id = graph_doc.alloc_id();
+        let mut graph = Node::group(graph_id, vec![Arc::new(path)]);
+        let mut spec = GraphSpec::default();
+        spec.label_styles.values = Some(CharStyle { small_caps: Some(500.0), ..Default::default() });
+        graph.extras_mut().graph = Some(Box::new(spec));
+        graph_doc.insert(Some(layer), 0, graph).unwrap();
+        let loaded = load_with_type_checks(&graph_doc);
+        let styles = &loaded.node(graph_id).unwrap().extras().graph.as_ref().unwrap().label_styles;
+        assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
+
+        let mut char_doc = Document::new(200.0, 200.0);
+        char_doc
+            .char_styles
+            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&char_doc);
+        assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
+
+        let mut para_doc = Document::new(200.0, 200.0);
+        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
+    }
 
     #[test]
     fn files_from_before_the_rename_still_open() {
@@ -1368,14 +1668,55 @@ mod tests {
     fn file_info_tells_old_files() {
         let d = Document::new(10.0, 10.0);
         let current = save(&d, false);
-        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: VERSION, legacy: false, pdf_compatible: false });
+        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: LIVE_STAR_SINCE, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(!load_info(&current).unwrap().1.is_old());
         let text = String::from_utf8(current).unwrap();
         let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
         assert!(load_info(legacy.as_bytes()).unwrap().1.is_old());
-        let v1 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":1", 1);
-        assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false });
+        // A version 6 file is current too.
+        let v6 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), &format!("\"version\":{VERSION}"), 1);
+        assert!(!load_info(v6.as_bytes()).unwrap().1.is_old());
+        let v4 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":4", 1);
+        assert!(load_info(v4.as_bytes()).unwrap().1.is_old());
+        let v1 = text.replacen(&format!("\"version\":{LIVE_STAR_SINCE}"), "\"version\":1", 1);
+        assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(load_info(v1.as_bytes()).unwrap().1.is_old());
+    }
+
+    #[test]
+    fn file_info_reports_a_preview_in_the_envelope() {
+        let d = Document::new(10.0, 10.0);
+        for compress in [false, true] {
+            let options = SaveOptions { compress, preview: Some(vec![7; 100]), ..SaveOptions::default() };
+            let bytes = save_with(&d, &options).unwrap();
+            assert!(load_info(&bytes).unwrap().1.has_preview);
+            let bytes = save_with(&d, &SaveOptions { preview: None, ..options }).unwrap();
+            assert!(!load_info(&bytes).unwrap().1.has_preview);
+        }
+        // A preview after the document, where a JSON round trip can move it, counts as well.
+        let bytes = save_with(&d, &SaveOptions { preview: Some(vec![7; 100]), ..SaveOptions::default() }).unwrap();
+        let mut envelope: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes.split(|&b| b == 0).next().unwrap()).unwrap();
+        let preview = envelope.remove("preview").unwrap();
+        envelope.insert("preview".into(), preview);
+        let moved = serde_json::to_vec(&envelope).unwrap();
+        let at = |key: &[u8]| moved.windows(key.len()).position(|w| w == key);
+        assert!(at(b"\"document\"") < at(b"\"preview\""));
+        assert!(load_info(&moved).unwrap().1.has_preview);
+        // A null preview, or one that isn't an image, is none, as `preview_checked` reads it.
+        let with = |preview: &str| format!(r#"{{"format":"vectorcraft","version":{VERSION},"document":{{}},"preview":{preview}}}"#);
+        for (preview, image) in [
+            ("null", false),
+            ("{}", false),
+            (r#"{"mime":1,"data":"Bw=="}"#, false),
+            (r#"{"mime":"image/png","data":null}"#, false),
+            (r#"{"mime":"image/png","blob":[0]}"#, false),
+            (r#"{"mime":"image/png","data":"Bw=="}"#, true),
+            (r#"{"mime":"image/png","blob":[0,1],"proxy":false,"other":2}"#, true),
+        ] {
+            let json = with(preview);
+            assert_eq!(envelope_has_preview(json.as_bytes()), image, "{preview}");
+            assert_eq!(checked_preview_member(json.as_bytes()).unwrap().is_some(), image, "{preview}");
+        }
     }
 
     /// A file is native when its top-level `format` member names VectorCraft, read as JSON reads
@@ -1655,6 +1996,25 @@ mod tests {
         assert_eq!(load(&bytes).unwrap().node_count(), n, "the real budget opens ordinary documents");
     }
 
+    #[test]
+    fn svg_source_ids_fit_alongside_a_full_node_budget() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let id = doc.alloc_id();
+        let mut path = Node::path(id, shapes::ellipse(Rect::new(0., 0., 10., 10.)), Appearance::default_art());
+        path.visible = false;
+        doc.insert(Some(layer), 0, path).unwrap();
+        doc.retain_svg_source_ids(vec![vectorcraft_doc::SvgSourceId { node: id, base: "shape".into(), id: "shape-2".into() }]);
+
+        let n = doc.node_count();
+        let bytes = save_with(&doc, &SaveOptions { compress: true, ..SaveOptions::default() }).unwrap();
+        let read = |limit| load_file_within(&bytes, limit, vectorcraft_doc::node::MAX_BUFFERED_VALUES);
+        let opened = read(n).unwrap().doc;
+        assert!(!opened.node(id).unwrap().visible);
+        assert_eq!(opened.svg_source_id(id, "shape"), Some("shape-2"));
+        assert!(read(n - 1).is_err(), "the object limit still applies");
+    }
+
     /// The saved ruler guides become objects when read, so each counts against the same budget.
     #[test]
     fn saved_ruler_guides_count_against_the_object_budget() {
@@ -1814,6 +2174,40 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
         v["version"] = 99.into();
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
+    }
+
+    /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
+    /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
+    #[test]
+    fn standard_files_are_version_5_and_version_6_files_read() {
+        let d = Document::new(10.0, 10.0);
+        let pretty = save_file(&d);
+        let compact = save(&d, false);
+        let compressed = save_with(&d, &SaveOptions { compress: true, ..SaveOptions::for_doc(&d) }).unwrap();
+        for bytes in [&pretty, &compact, &compressed] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 5);
+        }
+        assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
+        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+
+        let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
+        assert!(load(&array(5)).is_ok());
+        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        let infinite_array = array(6);
+        v["version"] = 6.into();
+        let infinite = serde_json::to_vec(&v).unwrap();
+        // A saved PDF preference that isn't a boolean is read in a second pass.
+        v["pdfCompatible"] = "yes".into();
+        let second_pass = serde_json::to_vec(&v).unwrap();
+        for bytes in [&infinite, &infinite_array, &second_pass] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 6);
+            assert!(preview_checked(bytes).is_ok());
+        }
+        v["version"] = 7.into();
+        let newer = serde_json::to_vec(&v).unwrap();
+        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
+        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
     }
 
     #[test]

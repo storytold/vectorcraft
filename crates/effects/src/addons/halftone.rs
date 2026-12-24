@@ -8,8 +8,8 @@
 //! sit at irregular positions and run together into blobs ([`Screening`]). Mono
 //! screens follow lightness in one colour (or, with `fromArt`, each dot takes the art's colour under
 //! it); CMYK screens follow the art's ink amounts (as CMYK output separates it), one screen per ink at
-//! the classic angles, multiplied over each other. The dots can be clipped to the art's outline as
-//! real geometry.
+//! the classic angles or each ink's own ([`INKS`]), multiplied over each other; an ink can be
+//! hidden. The dots can be clipped to the art's outline as real geometry.
 //!
 //! The renderer, the exporters ([`crate::bake_document`]) and Expand Appearance draw an object with
 //! the effect as [`halftone_art`]: the renderer samples the art, so it registers how ([`set_art`]).
@@ -30,6 +30,9 @@ use crate::util::{flag, num, text};
 
 mod scattered;
 mod seams;
+mod strokes;
+
+pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
 pub const HALFTONE: &str = "addon.color.halftone";
@@ -40,8 +43,8 @@ pub const MAX_CELLS: f64 = 100_000.0;
 pub const MAX_SAMPLE_PIXELS: f64 = 16.0e6;
 /// Sampling stays below the renderer's 32,768-pixel side limit, with room for rounding.
 const MAX_SAMPLE_SIDE: f64 = 32_766.0;
-/// AM omits cell tones below this; shared corners can still contribute ink.
-/// Hybrid snaps highlights before this cutoff.
+/// AM omits cell tones below this, though shared corners can still contribute ink, and closes the
+/// light holes smaller than this. Hybrid snaps both before this cutoff.
 const MIN_TONE: f64 = 0.01;
 /// Levels per channel the art's colours are rounded to with `fromArt` (one path per colour).
 const COLOR_LEVELS: f64 = 15.0;
@@ -62,7 +65,8 @@ pub const MAX_SEED: u64 = 999_999;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screening {
     /// Dots are sized by their tones; cell tones below [`MIN_TONE`] are omitted.
-    /// Shared corners can still contribute ink from the surrounding cells' tones.
+    /// Shared corners can still contribute ink from the surrounding cells' tones. Cell and corner
+    /// tones above 1 − [`MIN_TONE`] are full.
     Am,
     /// As [`Screening::Am`] between tones `min_dot` and 1 − `min_dot` (fractions of the cell).
     /// Lighter, a cell's dot is either `min_dot` or nothing; darker, a light hole on a cell
@@ -127,8 +131,8 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\"|\"scattered\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws), spread: percent 0..100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed: whole number 0..999999 (0; picks the positions of scattered dots)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
-        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "spread": SPREAD_DEFAULT, "seed": 0}),
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: each ink's screen turns from it by that ink's own angle), mode: \"mono\"|\"cmyk\" (mono), cyanAngle: deg clockwise from angle (−30; CMYK), magentaAngle: deg clockwise from angle (30; CMYK), yellowAngle: deg clockwise from angle (−45; CMYK), blackAngle: deg clockwise from angle (0; CMYK), cyanVisible: bool (true; CMYK: false leaves out the cyan dots), magentaVisible: bool (true; CMYK: false leaves out the magenta dots), yellowVisible: bool (true; CMYK: false leaves out the yellow dots), blackVisible: bool (true; CMYK: false leaves out the black dots; effect.apply and effect.setParams require at least one visible ink with CMYK screens, and a stored CMYK effect with all four hidden draws all four; effect.setParams on it with one or more parameters, or with params {} and a visible that changes that effect's visibility, stores the inks the edit leaves out as shown, and with params {} and the effect's own visible, also in a call that changes another targeted effect's visibility, or params left out, leaves the stored inks as they are), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline, and the paper around the art does not lighten the dots on its edge; clipped or not, an opaque solid white stroke in Normal mode is not halftoned but stays a stroke, below or above the dots as it is in the art, and am closes light holes smaller than 1% of a cell), screening: \"am\"|\"hybrid\"|\"scattered\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws), spread: percent 0..100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed: whole number 0..999999 (0; picks the positions of scattered dots)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "cyanAngle": -30.0, "magentaAngle": 30.0, "yellowAngle": -45.0, "blackAngle": 0.0, "cyanVisible": true, "magentaVisible": true, "yellowVisible": true, "blackVisible": true, "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "spread": SPREAD_DEFAULT, "seed": 0}),
         raster: false,
         lengths: Lengths::default(),
     }]
@@ -180,6 +184,33 @@ pub const STYLES: [(&str, &str, DotShape, f64); 16] = [
     ("gridChains", "Grid Chains", DotShape::Elliptical, 0.0),
     ("gridChainsAngle", "Grid Chains Angle", DotShape::Elliptical, 45.0),
 ];
+
+/// The CMYK inks in the order of their channels: the id their parameters start with
+/// (`cyanAngle`, `cyanVisible`, [`ink_keys`]), the label, and the default angle of the ink's
+/// screen from the halftone's angle.
+pub const INKS: [(&str, &str, f64); 4] =
+    [("cyan", "Cyan", -30.0), ("magenta", "Magenta", 30.0), ("yellow", "Yellow", -45.0), ("black", "Black", 0.0)];
+
+/// The parameter keys of ink `id` ([`INKS`]): its angle and whether it shows.
+pub fn ink_keys(id: &str) -> (String, String) {
+    (format!("{id}Angle"), format!("{id}Visible"))
+}
+
+/// One CMYK ink's own screen settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ink {
+    /// Degrees from the halftone's angle.
+    pub angle: f64,
+    /// Whether the ink's dots are drawn.
+    pub visible: bool,
+}
+
+impl Ink {
+    /// The inks' defaults, in the order of [`INKS`]: their default angles, all shown.
+    pub fn defaults() -> [Ink; 4] {
+        INKS.map(|(_, _, angle)| Ink { angle, visible: true })
+    }
+}
 
 /// The shape and angle of style `s`: `Some(None)` for `custom` (the shape and angle as given),
 /// `None` for an unknown style.
@@ -1022,13 +1053,181 @@ pub struct Samples {
     /// Mono: tones are 1 − lightness of RGBA pixels drawn on white; CMYK: ink amounts.
     mono: bool,
     invert: bool,
+    /// Which pixels hold the art without the paper around it ([`Self::within`]); empty when the
+    /// pixels are as drawn.
+    art: Vec<bool>,
 }
 
 impl Samples {
     /// Pixels `px` (`w`×`h`, 4 bytes each) over `region` at `scale` px/pt; `None` when there are
     /// fewer bytes than that.
     pub fn new(px: Vec<u8>, (w, h): (usize, usize), region: Rect, scale: f64, mono: bool, invert: bool) -> Option<Self> {
-        (px.len() >= w.checked_mul(h)?.checked_mul(4)?).then_some(Self { px, w, h, region, scale, mono, invert })
+        (px.len() >= w.checked_mul(h)?.checked_mul(4)?).then_some(Self { px, w, h, region, scale, mono, invert, art: vec![] })
+    }
+
+    /// The samples with the paper taken out of the pixels on the edge of the outline the dots are
+    /// clipped to, whose `coverage` of each pixel is a byte (255: the whole pixel). A pixel the
+    /// outline covers in part mixes the art with what is drawn around it, so it takes the value
+    /// that gives the pixel when mixed with its surroundings by that share. Where two of `paints`,
+    /// the bounds of the art's paints ([`paint_bounds`]), meet, a pixel that overlapping paint
+    /// explains takes the nearby interior value. Pixels just outside take the value of the art
+    /// beside them. `None` when `coverage` is not one byte for each pixel.
+    pub fn within(mut self, coverage: &[u8], paints: &[Rect]) -> Option<Self> {
+        let count = self.w * self.h;
+        if coverage.len() != count {
+            return None;
+        }
+        self.art = coverage.iter().map(|c| *c > 0).collect();
+        let shared = self.shared_pixels(paints);
+        let overlaps = |i: usize| shared.get(i).is_some_and(|s| *s);
+        let edge: Vec<(usize, [u8; 4])> =
+            (0..count).filter(|i| coverage[*i] < 255).filter_map(|i| self.art_value(coverage, i, overlaps(i)).map(|value| (i, value))).collect();
+        for (i, value) in edge {
+            self.px[i * 4..][..4].copy_from_slice(&value);
+            self.art[i] = true;
+        }
+        Some(self)
+    }
+
+    /// Which pixels two or more of `paints`, grown by the two pixels that [`Self::art_value`] reads
+    /// around one, reach; empty when no two are given.
+    fn shared_pixels(&self, paints: &[Rect]) -> Vec<bool> {
+        if paints.len() < 2 {
+            return vec![];
+        }
+        if paints.iter().filter(|r| !r.is_finite()).count() > 1 {
+            return vec![true; self.w * self.h];
+        }
+        let span = |from: f64, to: f64, start: f64, size: usize| {
+            let at = |v: f64| ((v - start) * self.scale).clamp(-2.0, size as f64 + 2.0);
+            let (first, last) = ((at(from).floor() - 2.0).max(0.0) as usize, (at(to).ceil() + 2.0).max(0.0) as usize);
+            (first.min(size), last.min(size))
+        };
+        let across = |r: &Rect| (span(r.x0, r.x1, self.region.x0, self.w), span(r.y0, r.y1, self.region.y0, self.h));
+        let spans: Vec<_> = paints.iter().map(across).collect();
+        // A few paints apart from each other need no grid.
+        let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+        let any_meet = || spans.iter().enumerate().any(|(i, a)| spans[..i].iter().any(|b| meet(a.0, b.0) && meet(a.1, b.1)));
+        if spans.len() <= 64 && !any_meet() {
+            return vec![];
+        }
+        // Each rectangle marks its corners, and the running sums over rows and columns give how
+        // many cover a pixel.
+        let across = self.w + 1;
+        let mut counts = vec![0_i64; across * (self.h + 1)];
+        for ((x0, x1), (y0, y1)) in spans {
+            for (x, y, n) in [(x0, y0, 1), (x1, y0, -1), (x0, y1, -1), (x1, y1, 1)] {
+                counts[y * across + x] += n;
+            }
+        }
+        let mut above = vec![0_i64; self.w];
+        let mut shared = Vec::with_capacity(self.w * self.h);
+        for row in counts.chunks_exact(across).take(self.h) {
+            let mut along = 0;
+            for (above, n) in above.iter_mut().zip(row) {
+                along += n;
+                *above += along;
+                shared.push(*above > 1);
+            }
+        }
+        shared
+    }
+
+    /// The pixels up to `reach` columns and rows from pixel `i`, itself included.
+    fn pixels_near(&self, i: usize, reach: usize) -> impl Iterator<Item = usize> + use<> {
+        let (w, x, y) = (self.w, i % self.w, i / self.w);
+        let (x0, x1) = (x.saturating_sub(reach), (x + reach).min(self.w - 1));
+        (y.saturating_sub(reach)..=(y + reach).min(self.h - 1)).flat_map(move |y| (x0..=x1).map(move |x| y * w + x))
+    }
+
+    /// The art's value at pixel `i` ([`Self::within`]). A pixel at least half covered is read by
+    /// itself. A pixel covered less, whose rounding would be magnified, or one beside the art is
+    /// read with the art's pixels around it, each by its share. `None` with no art beside it.
+    fn art_value(&self, coverage: &[u8], i: usize, may_overlap: bool) -> Option<[u8; 4]> {
+        if coverage[i] == 0 && !self.pixels_near(i, 1).any(|k| coverage[k] > 0) {
+            return None;
+        }
+        let read = |reach| {
+            let (mut sum, mut raw, mut surroundings) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+            let (mut shares, mut count, mut partial) = (0.0, 0.0, 0.0_f64);
+            for k in self.pixels_near(i, reach).filter(|&k| coverage[k] > 0) {
+                let share = f64::from(coverage[k]) / 255.0;
+                let around = if share < 1.0 {
+                    partial += 1.0;
+                    self.around_art(coverage, k)
+                } else {
+                    [0.0; 4]
+                };
+                for (c, v) in sum.iter_mut().enumerate() {
+                    let seen = f64::from(self.px[k * 4 + c]);
+                    *v += seen - (1.0 - share) * around[c];
+                    raw[c] += seen;
+                    surroundings[c] += around[c];
+                }
+                shares += share;
+                count += 1.0;
+            }
+            (sum.map(|v| v / shares), surroundings.map(|v| v / partial.max(1.0)), raw.map(|v| v / count), shares)
+        };
+        let reach = if coverage[i] >= 128 { 0 } else { 1 };
+        let (mut value, mut around, mut seen, mut shares) = read(reach);
+        if shares < 0.5 {
+            (value, around, seen, shares) = read(2);
+        }
+        // Allow for rounding to whole levels in the pixels and coverage.
+        let near = 1.0 + 1.0 / shares.min(1.0);
+        let whole = [1, 2].into_iter().find_map(|reach| {
+            self.pixels_near(i, reach).filter(|k| coverage[*k] == 255).fold(None, |range: Option<[(f64, f64); 4]>, k| {
+                let at: [f64; 4] = std::array::from_fn(|c| f64::from(self.px[k * 4 + c]));
+                Some(range.map_or(at.map(|v| (v, v)), |r| std::array::from_fn(|c| (r[c].0.min(at[c]), r[c].1.max(at[c])))))
+            })
+        });
+        Some(std::array::from_fn(|c| {
+            let v = value[c].clamp(0.0, 255.0);
+            let own = match whole {
+                Some(range) => v.clamp(range[c].0, range[c].1),
+                None if v < 127.5 => 0.0,
+                None => 255.0,
+            };
+            let overlap =
+                may_overlap && whole.is_some() && ((v < own && own < around[c] && seen[c] >= own) || (v > own && own > around[c] && seen[c] <= own));
+            (if overlap || (v - own).abs() <= near { own } else { v }).round() as u8
+        }))
+    }
+
+    /// What is drawn around the art beside pixel `i`: the mean of the nearest pixels the outline
+    /// does not reach, which hold the paper or what the art paints past its outline (a stroke, a
+    /// shadow). With none near, the paper: white, or no ink.
+    fn around_art(&self, coverage: &[u8], i: usize) -> [f64; 4] {
+        for reach in [1, 2] {
+            let (mut sum, mut n) = ([0.0; 4], 0.0);
+            for k in self.pixels_near(i, reach).filter(|k| coverage[*k] == 0) {
+                n += 1.0;
+                for (c, v) in sum.iter_mut().enumerate() {
+                    *v += f64::from(self.px[k * 4 + c]);
+                }
+            }
+            if n > 0.0 {
+                return sum.map(|v| v / n);
+            }
+        }
+        [if self.mono { 255.0 } else { 0.0 }; 4]
+    }
+
+    /// The samples of a cell (as [`Self::cell_points`]) that show the art: `inside`, those inside
+    /// its outline, or with none, those on pixels that hold it ([`Self::within`]). `None` when the
+    /// cell has neither.
+    fn art_mask(&self, c: Point, s: f64, rot: Affine, inside: u16) -> Option<u16> {
+        if inside != 0 {
+            return Some(inside);
+        }
+        let mask = Self::cell_points(c, s, rot).enumerate().filter(|(_, p)| self.is_art(*p)).fold(0, |mask, (k, _)| mask | 1 << k);
+        (mask != 0).then_some(mask)
+    }
+
+    /// Whether the pixel at document point `p` holds the art without the paper ([`Self::within`]).
+    fn is_art(&self, p: Point) -> bool {
+        !self.art.is_empty() && self.index(p).is_some_and(|i| self.art[i / 4])
     }
 
     /// The index of the pixel at document point `p`, `None` outside the samples.
@@ -1109,6 +1308,8 @@ pub struct Halftone {
     pub clip: bool,
     /// How tones turn into dots.
     pub screening: Screening,
+    /// CMYK: each ink's own angle and whether it shows, in the order of [`INKS`].
+    pub inks: [Ink; 4],
 }
 
 impl Halftone {
@@ -1141,12 +1342,33 @@ impl Halftone {
                 },
             )
             .unwrap_or(Screening::Am),
+            inks: Self::inks_of(p),
         }
+    }
+
+    /// The inks' settings `p` holds, each left out taking its default ([`Ink::defaults`]).
+    fn inks_of(p: &Value) -> [Ink; 4] {
+        let defaults = Ink::defaults();
+        std::array::from_fn(|k| {
+            let (angle, visible) = ink_keys(INKS[k].0);
+            Ink { angle: num(p, &angle, defaults[k].angle), visible: flag(p, &visible, true) }
+        })
     }
 
     /// The side of a cell in points.
     pub fn cell(&self) -> f64 {
         72.0 / self.frequency
+    }
+
+    /// A conservative bound on dot reach past the art, in points.
+    pub fn dot_reach(&self) -> f64 {
+        if self.clip { 0.0 } else { self.unclipped_dot_reach() }
+    }
+
+    /// A conservative bound on dot reach past the art without clipping, in points.
+    pub fn unclipped_dot_reach(&self) -> f64 {
+        // Rotated cells reach past their samples, and scattered dots can merge across cells.
+        2.0 * self.cell()
     }
 
     /// Whether [`Screening::Scattered`] can't place dots over `bounds`: its dots are placed in
@@ -1184,19 +1406,33 @@ impl Halftone {
         Some((region, scale))
     }
 
-    /// The screens, bottom to top.
+    /// The screens, bottom to top. CMYK leaves out the inks that are not shown, and turns each
+    /// ink's screen by its own angle from the halftone's. Stored settings with every ink hidden,
+    /// which the commands refuse, draw all four inks.
     fn screens(&self) -> Vec<Screen> {
         let angle = self.angle;
         if self.mono {
             return vec![Screen { paint: self.color, angle, channel: 0 }];
         }
+        let all = self.inks.iter().all(|ink| !ink.visible);
         // Bottom to top: yellow, magenta, cyan, black.
-        vec![
-            Screen { paint: Color::cmyk(0.0, 0.0, 1.0, 0.0), angle: angle - 45.0, channel: 2 },
-            Screen { paint: Color::cmyk(0.0, 1.0, 0.0, 0.0), angle: angle + 30.0, channel: 1 },
-            Screen { paint: Color::cmyk(1.0, 0.0, 0.0, 0.0), angle: angle - 30.0, channel: 0 },
-            Screen { paint: Color::cmyk(0.0, 0.0, 0.0, 1.0), angle, channel: 3 },
+        [
+            (2, Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+            (1, Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+            (0, Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+            (3, Color::cmyk(0.0, 0.0, 0.0, 1.0)),
         ]
+        .into_iter()
+        .filter(|&(channel, _)| all || self.inks[channel].visible)
+        .map(|(channel, paint)| {
+            let ink = self.inks[channel].angle;
+            // A huge angle would swallow a small one in the sum or add up past the largest number,
+            // so whole turns are dropped from both first.
+            const WHOLE: f64 = 1.0e6;
+            let turned = if angle.abs() <= WHOLE && ink.abs() <= WHOLE { angle + ink } else { angle.rem_euclid(360.0) + ink.rem_euclid(360.0) };
+            Screen { paint, angle: turned, channel }
+        })
+        .collect()
     }
 
     /// The dots of the art `samples` show over `bounds`, one path per ink (per colour with
@@ -1210,7 +1446,7 @@ impl Halftone {
         let mut layers = vec![];
         let mut count = 0;
         for sc in self.screens() {
-            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, self.screening, outline, self.mono && self.from_art);
+            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, self.screening, outline);
             count += dots.len();
             let merge = |dots| {
                 let path = merged(dots, outline);
@@ -1271,8 +1507,7 @@ impl Halftone {
 
 /// The color [`Samples::cell_color`] gives as `rgb`.
 fn art_color(rgb: [u8; 3]) -> Color {
-    let [r, g, b] = rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32);
-    Color::rgb(r, g, b)
+    Color::from_display_rgb(rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32))
 }
 
 /// Which sample points of a screen's cells lie inside an outline: the outline turned into screen
@@ -1367,21 +1602,16 @@ impl Inside {
     }
 }
 
-/// The dots of one screen over `bounds`, each with its cell's centre and the samples its color is
-/// read from ([`Samples::masked_points`]). Shapes with holes on the cell corners clipped to
-/// `outline` take their tones from the samples inside it: a cell on the art's edge does not average
-/// in the white around the art, and a corner's tone is the mean of the surrounding cells with a
-/// sample inside, so the edge does not cut lighter holes than the interior. A cell with no sample
-/// inside (art thinner than the samples' spacing) keeps the tone of all its samples, and so does a
-/// corner whose cells have none; their dots carry the samples their tones were read from. The other
-/// shapes take their tones from all of a cell's samples. With `inside_masks` and an `outline`, their
-/// dots carry the samples inside the outline, so a color read from them ([`Samples::cell_color`])
-/// leaves out the white around the art; a cell with no sample inside carries none, and its color is
-/// read from all its samples. Without `inside_masks` or an `outline`, they carry all their samples.
-/// With [`Screening::Hybrid`], the dots and corners are set by [`hybrid_tones`]; the
-/// [`DotShape::cell_kind`] shapes then read their corners' tones as the mean of the four cells
-/// around each, from all their samples.
-#[allow(clippy::too_many_arguments)]
+/// The dots of one screen over `bounds`, each with its cell's centre and the samples its tone and
+/// color are read from ([`Samples::masked_points`]). Clipped to `outline`, every shape takes its
+/// tones from the samples that show the art ([`Samples::art_mask`]): a cell on the art's edge does
+/// not average in the white around the art, and a corner's tone is the mean of the surrounding
+/// cells with such a sample, so the edge does not cut lighter holes than the interior. A cell with
+/// none keeps the tone of all its samples, and so does a corner whose cells have none. With
+/// [`Screening::Hybrid`], the dots and corners are set by [`hybrid_tones`]; the
+/// [`DotShape::cell_kind`] shapes then read their corners' tones as the mean of the cells around
+/// each. The other screenings close a hole of less than [`MIN_TONE`]: in the cell's own dot, and
+/// on a corner in every cell that shares it.
 fn screen_dots(
     samples: &Samples,
     bounds: Rect,
@@ -1390,7 +1620,6 @@ fn screen_dots(
     shape: DotShape,
     screening: Screening,
     outline: Option<&(BezPath, FillRule)>,
-    inside_masks: bool,
 ) -> Vec<(PathData, Point, u16)> {
     let rot = Affine::rotate(sc.angle.to_radians());
     let inv = rot.inverse();
@@ -1406,30 +1635,27 @@ fn screen_dots(
     let (j0, j1) = ((lo.y / cell).floor() as i64 - 1, (hi.y / cell).ceil() as i64 + 1);
     let near = bounds.inflate(cell, cell);
     let center = |i: i64, j: i64| rot * Point::new((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
-    let tone_at = |i: i64, j: i64| samples.cell_tone(center(i, j), cell, rot, sc.channel).clamp(0.0, 1.0);
-    // Shapes with holes on the cell corners take each corner's tone as the mean of the four cells
-    // around it, so the cells sharing a corner cut the same hole: the tones of the grid and a ring
-    // of cells around it, row by row, each with whether it was read inside the outline and from
-    // which samples. Clipped to the outline, a cell's tone is that of its samples inside it; a cell
-    // with none inside (art thinner than the samples' spacing) takes the tone of all its samples.
-    let inside = outline.filter(|_| shape.holes_on_corners() || inside_masks).map(|o| Inside::new(o, rot, cell, j0 - 1, j1 + 1));
+    let inside = outline.map(|o| Inside::new(o, rot, cell, j0 - 1, j1 + 1));
+    // A cell's tone, whether it was read from the art (always without an outline), and from which
+    // samples. Clipped to the outline, a cell's tone is that of its samples that show the art; a
+    // cell with none takes the tone of all its samples.
+    let tone = |i: i64, j: i64| {
+        let c = center(i, j);
+        let mask = inside.as_ref().and_then(|inside| samples.art_mask(c, cell, rot, inside.mask(i, j)));
+        match mask.and_then(|mask| Some((samples.cell_tone_of(c, cell, rot, sc.channel, mask)?, mask))) {
+            Some((t, mask)) => (t.clamp(0.0, 1.0), true, mask),
+            None => (samples.cell_tone(c, cell, rot, sc.channel).clamp(0.0, 1.0), inside.is_none(), ALL_SAMPLES),
+        }
+    };
     let hybrid = match screening {
         Screening::Hybrid { min_dot } if shape.takes_hybrid() => Some(min_dot),
         _ => None,
     };
+    // Shapes with holes on the cell corners take each corner's tone as the mean of the four cells
+    // around it, so the cells sharing a corner cut the same hole: the tones of the grid and a ring
+    // of cells around it, row by row.
     let ring = if shape.holes_on_corners() || (hybrid.is_some() && shape.cell_kind().is_some()) {
         let cols = (i1 - i0 + 3) as usize;
-        let tone = |i: i64, j: i64| match &inside {
-            Some(inside) if !shape.holes_on_corners() => (tone_at(i, j), true, inside.mask(i, j)),
-            None => (tone_at(i, j), true, ALL_SAMPLES),
-            Some(inside) => {
-                let mask = inside.mask(i, j);
-                match samples.cell_tone_of(center(i, j), cell, rot, sc.channel, mask) {
-                    Some(t) => (t.clamp(0.0, 1.0), true, mask),
-                    None => (tone_at(i, j), false, ALL_SAMPLES),
-                }
-            }
-        };
         let tones: Vec<(f64, bool, u16)> = (j0 - 1..=j1 + 1).flat_map(|j| (i0 - 1..=i1 + 1).map(move |i| (i, j))).map(|(i, j)| tone(i, j)).collect();
         Some((cols, tones))
     } else {
@@ -1461,8 +1687,8 @@ fn screen_dots(
                     (t, [corner(1, 1), corner(0, 1), corner(0, 0), corner(1, 0)], mask)
                 }
                 None => {
-                    let t = tone_at(i, j);
-                    (t, [t; 4], inside.as_ref().map_or(ALL_SAMPLES, |inside| inside.mask(i, j)))
+                    let (t, _, mask) = tone(i, j);
+                    (t, [t; 4], mask)
                 }
             };
             let place = Affine::translate(c.to_vec2()) * rot;
@@ -1474,7 +1700,12 @@ fn screen_dots(
                     }
                     HybridCell::Dot(t, corners) => (t, corners),
                 },
-                None => (t, corners),
+                None => {
+                    // A corner's tone is the same in the four cells around it, so all of them
+                    // close its hole and no seam opens between them.
+                    let closed = |t: f64| if t > 1.0 - MIN_TONE { 1.0 } else { t };
+                    (closed(t), corners.map(closed))
+                }
             };
             // Only the shapes with holes on the corners read the corners' tones.
             let corners = if shape.holes_on_corners() { corners } else { [t; 4] };
@@ -1569,15 +1800,18 @@ pub fn split(n: &Node) -> (Node, Node) {
     g.blend = std::mem::take(&mut object.blend);
     g.isolate = std::mem::take(&mut object.isolate);
     g.extras_mut().mask = object.extras_mut().mask.take();
+    g.extras_mut().design_mask_link = object.extras_mut().design_mask_link.take();
+    // The group of a graph's copy of a design is still that copy, so its mask follows the graph.
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.extras_mut().attrs = object.extras_mut().attrs.take();
     (object, g)
 }
 
-/// How far the dots of `n`'s halftone reach past the bounds of the object it samples: nothing when
-/// they are clipped to its outline, else up to two cells (a dot's centre lies within a cell of the
-/// bounds, and the dot within another).
+/// How far the dots of `n`'s halftone can reach past the art ([`Halftone::dot_reach`]).
 pub fn reach(n: &Node) -> f64 {
-    Halftone::of(n).filter(|h| !h.clip).map_or(0.0, |h| 2.0 * h.cell())
+    Halftone::of(n).map_or(0.0, |h| h.dot_reach())
 }
 
 /// Makes the art of an object with a visible Vector Halftone effect ([`halftone_art`]).
@@ -1712,6 +1946,32 @@ mod tests {
         let cmyk = Halftone { mono: false, ..h };
         let one = Samples::new([0u8, 255, 255, 0].repeat(400), (20, 20), Rect::new(0.0, 0.0, 20.0, 20.0), 1.0, false, false).unwrap();
         assert_eq!(cmyk.layers(&one, Rect::new(2.0, 2.0, 18.0, 18.0), None).0.len(), 2);
+    }
+
+    /// CMYK screens turn by each ink's angle from the screen angle, the classic ones by default, and
+    /// leave out the hidden inks; a mono screen reads neither.
+    #[test]
+    fn cmyk_screens_turn_by_each_inks_angle_and_leave_out_hidden_inks() {
+        let screens = |p: Value| Halftone::from_params(&p).screens().iter().map(|s| (s.channel, s.angle)).collect::<Vec<_>>();
+        assert_eq!(screens(json!({"mode": "cmyk", "angle": 45})), vec![(2, 0.0), (1, 75.0), (0, 15.0), (3, 45.0)]);
+        let own = json!({"mode": "cmyk", "angle": 10, "cyanAngle": 5, "blackAngle": -20, "magentaVisible": false});
+        assert_eq!(screens(own), vec![(2, -35.0), (0, 15.0), (3, -10.0)]);
+        let mono = json!({"mode": "mono", "angle": 10, "blackAngle": 30, "blackVisible": false});
+        assert_eq!(screens(mono), vec![(0, 10.0)]);
+        // Stored CMYK settings with every ink hidden draw all four inks rather than no dots.
+        let none = json!({"mode": "cmyk", "angle": 45, "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+        assert_eq!(screens(none), vec![(2, 0.0), (1, 75.0), (0, 15.0), (3, 45.0)]);
+        // Angles whose sum passes the largest number still turn the screen by a finite angle.
+        let huge =
+            json!({"mode": "cmyk", "angle": f64::MAX, "cyanAngle": f64::MAX, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+        let turned = screens(huge);
+        assert!(turned.len() == 1 && turned[0].1.is_finite(), "{turned:?}");
+        // A small ink angle beside a huge screen angle still turns the ink's screen.
+        let turns = 12_666_373_951_979_520.0;
+        assert_eq!(turns % 360.0, 0.0);
+        let beside = |cyan: f64| screens(json!({"mode": "cmyk", "angle": turns, "cyanAngle": cyan}))[2];
+        assert_eq!(beside(1.0), (0, 1.0));
+        assert_ne!(beside(1.0), beside(0.0));
     }
 
     /// Is `p` (in cells of side 1) inside the dot `shape` draws for tone `t`?
@@ -1922,7 +2182,7 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 24.0, 24.0);
         let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
         let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
-        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, Screening::Am, None, false);
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, Screening::Am, None);
         assert_eq!(dots.len(), 1);
         // The circle of radius 2 covers π / 4 of the 16-point cell, the cell's square all of it.
         let area = dots[0].0.to_bezpath().area().abs();
@@ -1947,7 +2207,7 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 24.0, 24.0);
         let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
         let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
-        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, Screening::Am, None, false);
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, Screening::Am, None);
         assert!(dots.len() >= 30, "{}", dots.len());
         for (dot, c, _) in &dots {
             assert!(!dot.is_empty(), "an empty dot at {c:?}");
@@ -2186,6 +2446,7 @@ mod tests {
         // round part, and no round part ends at a corner on a flat side.
         for t in [0.2, 0.41, 0.44, 0.47, 0.495] {
             let dot = DotShape::Euclidean.path(t, 2.0).to_bezpath();
+            assert!(dot.segments().count() >= 4, "at {t}: {dot:?}");
             let turn = sharpest_turn(&dot);
             assert!(turn < 0.5, "at {t}: a corner of {turn}°");
         }
@@ -2629,7 +2890,7 @@ mod tests {
             clip.extend(shapes::rectangle(hole).to_bezpath());
             let outline = (clip, FillRule::EvenOdd);
             let screen = &h.screens()[0];
-            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline), false);
+            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline));
             let before = merged(dots.into_iter().map(|d| d.0).collect(), Some(&outline)).to_bezpath();
             let (layers, _) = h.layers(&samples, b, Some(&outline));
             let after = layers[0].0.to_bezpath();
@@ -2663,7 +2924,7 @@ mod tests {
             clip.close_path();
             let outline = (clip, FillRule::NonZero);
             let screen = &h.screens()[0];
-            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline), false);
+            let dots = screen_dots(&samples, b, cell, screen, shape, Screening::Am, Some(&outline));
             let before = merged(dots.into_iter().map(|d| d.0).collect(), Some(&outline)).to_bezpath();
             let (layers, _) = h.layers(&samples, b, Some(&outline));
             let after = layers[0].0.to_bezpath();
@@ -2945,6 +3206,10 @@ mod tests {
         assert_eq!((object.opacity, g.opacity, g.id, g.name.as_deref()), (1.0, 0.5, n.id, Some("art")));
         assert_eq!(reach(&n), 4.0);
         assert_eq!(reach(&effect(json!({}))), 0.0);
+        // The group of a graph's copy of a design is marked as that copy; another object's is not.
+        assert!(!g.extras().graph_design_art);
+        n.extras_mut().graph_design_art = true;
+        assert!(split(&n).1.extras().graph_design_art);
     }
 
     /// A level screen of `shape` at 18 lpi (4 pt cells), not clipped, with hybrid screening at a
@@ -3128,6 +3393,44 @@ mod tests {
     }
 
     #[test]
+    fn halftone_from_art_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+        // Multiples of 17 lie exactly on the 15-step color quantization grid.
+        let rgb = [204u8, 68, 34];
+        let want = rgb.map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb8(rgb[0], rgb[1], rgb[2]).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                }
+                let h = Halftone { mono: true, from_art: true, screening: Screening::Am, ..spot_screen(DotShape::Circle, 0.0, true) };
+                let b = Rect::new(0.0, 0.0, 48.0, 48.0);
+                let (region, scale) = h.plan(b).unwrap();
+                let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+                let samples = Samples::new([rgb[0], rgb[1], rgb[2], 255].repeat(w * hh), (w, hh), region, scale, true, false).unwrap();
+                let outline = (shapes::rectangle(b).to_bezpath(), FillRule::NonZero);
+                let (layers, count) = h.layers(&samples, b, Some(&outline));
+                assert!(count > 0);
+                assert_eq!(layers.len(), 1);
+                let (path, color) = &layers[0];
+                assert!(!path.is_empty());
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                let fixed_color = h.color;
+                let (fixed, fixed_count) = Halftone { from_art: false, ..h }.layers(&samples, b, Some(&outline));
+                assert_eq!(fixed_count, count);
+                assert_eq!(fixed.len(), 1);
+                assert_eq!(fixed[0].1, fixed_color);
+                let area = dark_in(path, b);
+                assert!(area > 0.0 && (area - dark_in(&fixed[0].0, b)).abs() < 1e-6 * b.area());
+            });
+        }
+    }
+
+    #[test]
     fn hybrid_clipped_dots_from_the_art_take_its_color_at_the_edge() {
         // Dark red art on white, dark enough for hybrid holes: with Clip to Art the dots on its edge
         // take the art's red with no white mixed in, and the color leaves the dots as they are.
@@ -3158,6 +3461,161 @@ mod tests {
                 "{shape:?} at {angle}°: {dark}, {one_dark}, {both} of {}",
                 b.area()
             );
+        }
+    }
+
+    const SHAPES: [DotShape; 8] = [
+        DotShape::Circle,
+        DotShape::Ellipse,
+        DotShape::Square,
+        DotShape::Diamond,
+        DotShape::Line,
+        DotShape::Euclidean,
+        DotShape::Elliptical,
+        DotShape::Merging,
+    ];
+
+    /// The samples of gray art of `tone` in `outline` on white paper, with smooth edges as the
+    /// renderer draws them, and how much of each pixel the outline covers.
+    fn smooth_art(bounds: Rect, outline: &BezPath, h: &Halftone, tone: impl Fn(Point) -> f64) -> (Samples, Vec<u8>) {
+        const PARTS: usize = 4;
+        let (region, scale) = h.plan(bounds).unwrap();
+        let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+        let (mut px, mut coverage) = (vec![], vec![]);
+        for y in 0..hh {
+            for x in 0..w {
+                let (mut sum, mut inside) = (0.0, 0u32);
+                for k in 0..PARTS * PARTS {
+                    let part = |at: usize, k: usize| (at as f64 + (k as f64 + 0.5) / PARTS as f64) / scale;
+                    let p = Point::new(region.x0 + part(x, k % PARTS), region.y0 + part(y, k / PARTS));
+                    if fill_contains(outline, FillRule::NonZero, p) {
+                        inside += 1;
+                        sum += tone(p);
+                    }
+                }
+                let share = |v: f64| v / (PARTS * PARTS) as f64 * 255.0;
+                let v = (255.0 - share(sum)).round() as u8;
+                px.extend([v, v, v, 255]);
+                coverage.push(share(f64::from(inside)).round() as u8);
+            }
+        }
+        (Samples::new(px, (w, hh), region, scale, true, h.invert).unwrap(), coverage)
+    }
+
+    /// A rectangle 16 by 9 cells of `h`, turned 17° and set off the grid.
+    fn slanted(h: &Halftone) -> (Rect, BezPath) {
+        let cell = h.cell();
+        let turn = Affine::translate((3.3 * cell, 5.7 * cell)) * Affine::rotate(f64::to_radians(17.0));
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 16.0 * cell, 9.0 * cell)).transformed(turn);
+        (path.bounds().unwrap(), path.to_bezpath())
+    }
+
+    #[test]
+    fn paper_beside_the_art_does_not_lighten_its_edge_dots() {
+        for shape in SHAPES {
+            for angle in [0.0, 30.0, 45.0] {
+                let h = spot_screen(shape, angle, true);
+                let (b, path) = slanted(&h);
+                let outline = (path.clone(), FillRule::NonZero);
+                let (samples, coverage) = smooth_art(b, &path, &h, |_| 1.0);
+                let (layers, _) = h.layers(&samples.within(&coverage, &[]).unwrap(), b, Some(&outline));
+                let (dark, full) = (dark_within(&layers[0].0, &PathData::from_bezpath(&path)), path.area().abs());
+                assert!((dark - full).abs() < 1e-3 * full, "{shape:?} at {angle}°: {dark} of {full}");
+            }
+        }
+    }
+
+    #[test]
+    fn scattered_dots_leave_no_holes_at_the_edge_of_black_art() {
+        let h = Halftone { screening: Screening::Scattered { spread: 0.5, seed: 0 }, ..spot_screen(DotShape::Circle, 0.0, true) };
+        let (b, path) = slanted(&h);
+        let (samples, coverage) = smooth_art(b, &path, &h, |_| 1.0);
+        let (layers, _) = h.layers(&samples.within(&coverage, &[]).unwrap(), b, Some(&(path.clone(), FillRule::NonZero)));
+        let (dark, full) = (dark_within(&layers[0].0, &PathData::from_bezpath(&path)), path.area().abs());
+        assert!((dark - full).abs() < 1e-3 * full, "{dark} of {full}");
+    }
+
+    /// Transparency lightens the art itself, so the tone stays the same up to the edge.
+    #[test]
+    fn half_tone_art_keeps_its_tone_to_the_edge() {
+        let h = spot_screen(DotShape::Square, 30.0, true);
+        let (cell, (b, path)) = (h.cell(), slanted(&h));
+        let (samples, coverage) = smooth_art(b, &path, &h, |_| 0.5);
+        let samples = samples.within(&coverage, &[]).unwrap();
+        let dots = screen_dots(&samples, b, cell, &h.screens()[0], h.shape, h.screening, Some(&(path.clone(), FillRule::NonZero)));
+        let reaching = dots.iter().filter(|(_, c, _)| fill_contains(&path, FillRule::NonZero, *c));
+        let tones: Vec<f64> = reaching.map(|(dot, ..)| dot.to_bezpath().area().abs() / (cell * cell)).collect();
+        assert!(tones.len() > 100, "{}", tones.len());
+        assert!(tones.iter().all(|t| (t - 0.5).abs() < 0.02), "{tones:?}");
+    }
+
+    #[test]
+    fn overlapping_half_tone_fills_keep_their_edge_dot_tone() {
+        let coverage = [255, 128, 0];
+        let share = f64::from(coverage[1]) / 255.0;
+        let edge = (128.0 + (255.0 - 128.0) * (1.0 - share).powi(2)).round() as u8;
+        let px = vec![128, 128, 128, 255, edge, edge, edge, 255, 255, 255, 255, 255];
+        let bounds = Rect::new(0.0, 0.0, 1.0 + share, 1.0);
+        let samples = Samples::new(px, (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap().within(&coverage, &[bounds; 2]).unwrap();
+        let outline = (shapes::rectangle(bounds).to_bezpath(), FillRule::NonZero);
+        let h = spot_screen(DotShape::Square, 0.0, true);
+        let dots = screen_dots(&samples, bounds, 1.0, &h.screens()[0], h.shape, h.screening, Some(&outline));
+        let (dot, ..) = dots.iter().find(|(_, c, _)| *c == Point::new(1.5, 0.5)).unwrap();
+        let tone = dot.to_bezpath().area().abs();
+        assert!((tone - 0.5).abs() < 0.02, "{tone}");
+    }
+
+    #[test]
+    fn a_single_paint_keeps_its_dark_edge() {
+        let coverage = [255, 128, 0];
+        let px = vec![128, 128, 128, 255, 159, 159, 159, 255, 255, 255, 255, 255];
+        // Another paint away from it changes nothing.
+        for paints in [vec![], vec![Rect::new(0.0, 0.0, 1.5, 1.0), Rect::new(9.0, 0.0, 12.0, 1.0)]] {
+            let samples = Samples::new(px.clone(), (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap();
+            assert_eq!(&samples.within(&coverage, &paints).unwrap().px[4..8], &[64, 64, 64, 255]);
+        }
+    }
+
+    #[test]
+    fn a_gradient_has_no_edge_dot_lighter_than_its_own_step() {
+        let h = spot_screen(DotShape::Square, 45.0, true);
+        let (cell, (b, path)) = (h.cell(), slanted(&h));
+        let tone = |p: Point| ((b.x1 - p.x) / b.width()).clamp(0.0, 1.0);
+        let (samples, coverage) = smooth_art(b, &path, &h, tone);
+        let samples = samples.within(&coverage, &[]).unwrap();
+        let dots = screen_dots(&samples, b, cell, &h.screens()[0], h.shape, h.screening, Some(&(path.clone(), FillRule::NonZero)));
+        let step = cell / b.width();
+        let mut seen = 0;
+        for (dot, c, _) in dots.iter().filter(|(_, c, _)| fill_contains(&path, FillRule::NonZero, *c)) {
+            let drawn = dot.to_bezpath().area().abs() / (cell * cell);
+            assert!((drawn - tone(*c)).abs() < step + 0.02, "{drawn} for {} at {c:?}", tone(*c));
+            seen += 1;
+        }
+        assert!(seen > 100, "{seen}");
+    }
+
+    #[test]
+    fn coverage_of_another_size_is_refused() {
+        let (samples, _) = black_square(20.0, &spot_screen(DotShape::Circle, 0.0, true));
+        assert!(samples.within(&[255; 3], &[]).is_none());
+    }
+
+    /// Black one level off draws no pinholes, and a tone with holes of 1% or more keeps them.
+    #[test]
+    fn am_closes_holes_of_less_than_a_hundredth() {
+        let b = Rect::new(20.0, 20.0, 100.0, 100.0);
+        for shape in SHAPES {
+            for angle in [0.0, 30.0] {
+                let h = spot_screen(shape, angle, true);
+                let dark = |tone: f64| {
+                    let s = flat_art(b, tone, &h, |p| b.contains(p));
+                    let (layers, _) = h.layers(&s, b, Some(&(shapes::rectangle(b).to_bezpath(), FillRule::NonZero)));
+                    dark_in(&layers[0].0, b) / b.area()
+                };
+                let (closed, open) = (dark(1.0 - 1.0 / 255.0), dark(1.0 - 6.0 / 255.0));
+                assert!((closed - 1.0).abs() < 1e-3, "{shape:?} at {angle}°: {closed}");
+                assert!(open < 0.99, "{shape:?} at {angle}°: {open}");
+            }
         }
     }
 

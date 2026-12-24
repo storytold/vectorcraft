@@ -2,14 +2,20 @@ use std::collections::HashMap;
 
 use super::super::brush;
 use super::art::{four, sane, two};
-use super::ops::Dictionaries;
+use super::containers::{depth, drop_commented_copies};
+use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
-use super::{Arc, BrushArtColors, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
+use vectorcraft_effects::preview::{Measure, bounds_in_with};
+
+/// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
+/// of the tile's shorter side.
+const TILE_TOLERANCE: f64 = 1e-3;
 
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
@@ -80,7 +86,20 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
-                self.symbols_own_size = v.trim_ascii() == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                let creator = v.trim_ascii();
+                self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.crops_are_artboards = super::document::crops_are_artboards(creator);
+                // `Adobe Illustrator(R) 24.0` and the like.
+                const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
+                self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
+                self.pattern_raster_canvas = true;
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
+                self.template_layers_flagged = true;
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -190,11 +209,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
@@ -277,6 +298,12 @@ impl<'a> Reader<'a> {
                 *scale = n;
             }
         }
+    }
+
+    /// The scale [`Self::finish`] draws symbols' art at: a Large Canvas copy's, except in data
+    /// VectorCraft wrote.
+    pub(super) fn symbol_scale(&self) -> Option<f64> {
+        self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size)
     }
 
     /// `%AI3_Note:` (or `%%Note:`) sets the note of the paths that follow, an empty one clearing it,
@@ -398,6 +425,7 @@ impl<'a> Reader<'a> {
         sub.names = super::obj::Names::new(self.names.encoding);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
+        sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
         // The gradients and art styles defined so far and the names given, lent (and the gradients
         // it defines kept).
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -562,8 +590,10 @@ impl<'a> Reader<'a> {
         }
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
+        let tile = FLIP.transform_rect_bbox(tile);
+        let art = self.cut_to_tile(art, tile);
         let mut def = PatternDef::new(&self.global_names.define(Global::Pattern, &head.name), art);
-        def.tile = FLIP.transform_rect_bbox(tile);
+        def.tile = tile;
         if self.pattern_tiles.insert(head.name.clone(), def.tile).is_some() {
             self.doc.patterns.retain(|p| p.name != def.name);
         }
@@ -581,18 +611,63 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         for w in &sub.warnings {
             self.warn(w);
         }
+    }
+
+    /// The art `art` of a pattern's definition as its tile `tile` (in the same space) shows it: a
+    /// definition's box masks its art, where the tiles of a [`PatternDef`] draw what reaches past
+    /// them over their neighbors. Art whose paint, strokes and effects included, stays within the
+    /// tile is left as it is; other art goes in one group clipped to the tile. When that group
+    /// would exceed the depth or object limit, the art stays intact without the tile clip, with a
+    /// warning. Hidden art counts as if shown, and guides are left out of the measurement. The
+    /// document has no brushes yet, so a brushed stroke counts as reaching as far as brush art can.
+    fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
+        let measure = Measure { preview: true, glyphs: false };
+        let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
+        let room = tile.inflate(tolerance, tolerance);
+        let fits = {
+            let symbols = self.doc.symbol_boxes().with_brush_art();
+            art.iter()
+                .filter(|n| !n.is_guide())
+                .filter_map(|n| {
+                    let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
+                    shown.visible = true;
+                    show_members(&mut shown);
+                    Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
+                })
+                .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
+        };
+        if fits {
+            return art;
+        }
+        let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
+        if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
+            self.warn("a pattern's tile could not clip its art without nesting objects too deeply");
+            return art;
+        }
+        if self.nodes > MAX_NODES - 2 {
+            self.warn("a pattern's tile could not clip its art within the object limit");
+            return art;
+        }
+        let path = craft_geom::shapes::rectangle(tile);
+        let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        let clip = Arc::new(Node::new(self.doc.alloc_id(), clip));
+        let children = std::iter::once(clip).chain(art).collect();
+        self.nodes += 2;
+        vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true }))]
     }
 
     /// A symbol's definition (`section`: what follows `%AI14_BeginSymbol`), read by a reader of its
     /// own into a symbol of the document, its art in the symbol's space (y down), named as the file
     /// names it unless another symbol has that name. A definition inside another one or inside a
     /// pattern's isn't read, nor is one after the first layer (the symbols were checked there, see
-    /// [`Reader::check_symbols`]). One it can't read whole (an operator it doesn't know, type, unbalanced
-    /// groups, art it leaves out) isn't kept: its instances come in as the page draws them, within
-    /// its art's box when that can be measured.
+    /// [`Reader::check_symbols`]). Type in its art is kept as empty text slots, which the import
+    /// fills from the file's text document. One it can't read whole (an operator it doesn't know,
+    /// unbalanced groups, art it leaves out) isn't kept: its instances come in as the page draws
+    /// them, within its art's box when that can be measured.
     fn define_symbol(&mut self, section: &[u8]) {
         if self.symbol.is_some()
             || self.pattern.is_some()
@@ -643,10 +718,21 @@ impl<'a> Reader<'a> {
         let (registration, dynamic) = (head.registration, head.dynamic);
         let measured = read.is_ok() && !open && sub.unsupported.is_empty() && sub.unknown.is_empty() && sub.frames.len() == 1;
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
-        let mut kids = frame.children;
+        // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
+        let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
+        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
+        // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
+        // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
+        // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
+        // are left out too. The import also leaves out symbols whose type clips its group or is
+        // in an opacity mask, where it doesn't fill the slots.
         let whole = !head.left_out
+            && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
+            && sub.type_clips.is_empty()
+            && !kids.iter().any(|n| masks_with_text_slot(n, 0))
             && !sub.images_incomplete
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
@@ -674,18 +760,7 @@ impl<'a> Reader<'a> {
         let read_art = art;
         let mut art = self.doc.reid(&read_art);
         self.reid_masks(&mut art, 0);
-        // The objects of the art linked to graphic styles, by their ids in the document.
-        if !sub.style_links.is_empty() {
-            let mut ids = HashMap::new();
-            pair_ids(&read_art, &art, &mut ids, 0);
-            for (id, style) in &sub.style_links {
-                if let Some(new) = ids.get(id)
-                    && self.style_links.len() < MAX_NODES
-                {
-                    self.style_links.push((*new, style.clone()));
-                }
-            }
-        }
+        self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
@@ -699,10 +774,50 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
         for w in &sub.warnings {
             self.warn(w);
         }
+    }
+
+    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled
+    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
+    /// boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_scaled_type(&mut self) {
+        if !self.scales_symbol_type() {
+            return;
+        }
+        let boxes = self.doc.symbol_boxes();
+        let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter().filter(|s| holds_text_slot(&s.art, 0)))
+            .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
+            .collect();
+        drop(boxes);
+        self.doc.symbols.retain(|s| !left.contains_key(&s.name));
+        for named in left.keys() {
+            self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+        }
+        let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
+        self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
+    }
+
+    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
+    pub(super) fn scales_symbol_type(&self) -> bool {
+        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    }
+
+    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
+    /// document.
+    fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
+        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
+            return;
+        }
+        let mut ids = HashMap::new();
+        pair_ids(read_art, art, &mut ids, 0);
+        self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
+        self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
+        let room = MAX_NODES.saturating_sub(self.style_links.len());
+        self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
     }
 
     /// `base`, or the first free "`base` N" (N from 2) when a symbol read has that name, as
@@ -808,6 +923,7 @@ impl<'a> Reader<'a> {
         sub.names = obj::Names::new(self.names.encoding);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.
@@ -858,7 +974,8 @@ impl<'a> Reader<'a> {
         .map(brush::without_frame);
         let Some(node) = node else { return };
         self.brush_art.insert(name.clone(), node);
-        let mut colors = BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors };
+        let mut colors =
+            BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }
@@ -1102,6 +1219,24 @@ fn paints_pattern(n: &Node, depth: usize) -> bool {
         || n.children().into_iter().flatten().any(|c| paints_pattern(c, depth + 1))
 }
 
+/// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
+fn holds_text_slot(n: &Node, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    super::document::slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_text_slot(c, depth + 1))
+}
+
+/// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
+/// fills the slots of a symbol's art, not of its masks.
+fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    n.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, depth + 1) || masks_with_text_slot(&m.art, depth + 1))
+        || n.children().into_iter().flatten().any(|c| masks_with_text_slot(c, depth + 1))
+}
+
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
 fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
@@ -1231,6 +1366,45 @@ mod tests {
         assert_eq!(brush::kept_brushes(&repeated, &reader.brush_art, 2 * nodes), [true, false, true]);
         let (kept, left_out) = brush::finish_brushes_within(repeated, &reader.brush_art, None, 2 * nodes);
         assert_eq!((kept.len(), left_out), (2, 1));
+    }
+
+    /// A Pattern brush holds a copy of its art for each tile, the corner tile's twice, and all of them
+    /// count. One that doesn't fit is left out without using the budget.
+    #[test]
+    fn a_pattern_brush_counts_every_tiles_copy_against_the_budget() {
+        let mut reader = Reader::new(b"");
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        let nodes = reader.brush_art.get("A").map(brush::art_weight).unwrap_or_default();
+        assert!(nodes > 0);
+        let draft = |name: &str, slots: [bool; 5]| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Pattern {
+                tiles: slots.map(|named| named.then(|| "A".to_string())),
+                scale: 100.0,
+                colorization: vectorcraft_brush::Colorization::None,
+                all_read: true,
+            },
+        };
+        for (slots, copies) in [
+            ([true, false, false, false, false], 1),
+            ([true, true, true, false, false], 3),
+            ([true, false, false, true, false], 2),
+            ([true, false, false, false, true], 2),
+            ([true; 5], 5),
+        ] {
+            let drafts = [draft("Rail", slots)];
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes), [true], "{slots:?}");
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes - 1), [false], "{slots:?}");
+        }
+        let drafts = [draft("Rail", [true; 5]), draft("Plain", [true, false, false, false, false])];
+        assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, 4 * nodes), [false, true]);
+        // An Art brush after a Pattern brush takes its name and its share of the budget first.
+        let ribbon = |name: &str| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
+        };
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &reader.brush_art, 5 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &reader.brush_art, 6 * nodes), [false, true]);
     }
 
     #[test]

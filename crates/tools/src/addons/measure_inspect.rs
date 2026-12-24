@@ -15,6 +15,8 @@ use crate::guides::DrawSnap;
 use crate::xform::measure;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
+mod curve_normals;
+
 /// The tool's id.
 pub const ID: &str = "measureInspect";
 const CYAN: [u8; 3] = [0x00, 0xa8, 0xff];
@@ -28,6 +30,7 @@ pub struct MeasureInspectTool {
     before: Option<(Point, Point)>,
     /// The path under the pointer and what it reads there.
     hover: Option<(NodeId, Inspection)>,
+    hover_mods: Mods,
     /// Snapping for both ends of a measurement.
     snap: DrawSnap,
 }
@@ -92,7 +95,10 @@ impl Tool for MeasureInspectTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
-            PointerKind::Move => self.hover = Self::inspect_at(cx, ev.pos),
+            PointerKind::Move => {
+                self.hover_mods = ev.mods;
+                self.hover = Self::inspect_at(cx, ev.pos);
+            }
             PointerKind::Down => {
                 let p = self.snap.measure(cx, ev.pos, None);
                 self.before = self.line;
@@ -136,6 +142,9 @@ impl Tool for MeasureInspectTool {
                 cx.doc.node(*id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(i.subpath)).filter(|sp| i.segment < sp.segment_count())
             {
                 let c = sp.segment(i.segment);
+                if cx.measure_curve_normals {
+                    curve_normals::draw(&mut out, c, i.t, self.hover_mods, cx.measure_curve_normal_divisions);
+                }
                 let mut bp = craft_geom::BezPath::new();
                 bp.move_to(c.p0);
                 bp.curve_to(c.p1, c.p2, c.p3);
@@ -201,6 +210,48 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 150.0, 150.0));
         assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Segment"))));
         assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::MeasureInspect);
+    }
+
+    #[test]
+    fn hover_modifiers_show_finite_curve_normals_without_editing() {
+        use craft_geom::kurbo::ParamCurve;
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::Appearance;
+
+        let (mut doc, _) = doc_with_rect();
+        let path = shapes::ellipse(Rect::new(250.0, 250.0, 450.0, 450.0));
+        let at = path.subpaths[0].segment(0).eval(0.37);
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let off = cx(&doc, &selection, &paint);
+        let on = ToolContext { measure_curve_normals: true, measure_curve_normal_divisions: 4, ..cx(&doc, &selection, &paint) };
+        let mut tool = MeasureInspectTool::default();
+
+        let mut hover = |context: &ToolContext, point: Point, shift, alt| {
+            let move_event = PointerEvent::new(PointerKind::Move, point.x, point.y).with_mods(Mods { shift, alt, ..Mods::default() });
+            assert!(tool.pointer(context, &move_event).is_empty());
+            tool.overlays(context)
+                .into_iter()
+                .filter_map(|overlay| match overlay {
+                    Overlay::Line { a, b, color, .. } => Some((a, b, color)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(hover(&off, at, true, true).is_empty());
+        assert!(hover(&on, at, false, false).is_empty());
+        let cursor = hover(&on, at, false, true);
+        assert_eq!(cursor.len(), 1);
+        assert!(cursor[0].0.distance(at) < 0.1);
+        assert!(cursor[0].1.distance(Point::new(350.0, 350.0)) < 3.0, "the radius points toward the circle's center");
+        let sampled = hover(&on, at, true, false);
+        assert_eq!(sampled.len(), 5);
+        assert!(sampled.iter().all(|(_, _, color)| *color != cursor[0].2));
+        assert_eq!(hover(&on, at, true, true).len(), sampled.len() + cursor.len());
+        assert!(hover(&on, Point::new(150.0, 100.0), true, true).is_empty(), "straight segments have no finite radius");
+        assert!(hover(&on, Point::new(350.0, 350.0), true, true).is_empty(), "moving off the outline clears the normals");
     }
 
     #[test]

@@ -26,6 +26,9 @@ use crate::*;
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `tiles` also shows the red image of `pict` over its left half, a rectangle
+/// filled with a green pattern from x 20 to 30, and from x 30 to 40 an instance of a symbol whose
+/// art is another such rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
@@ -101,7 +104,21 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(im)))));
     }
-    if bytes.starts_with(b"pict") {
+    if bytes.starts_with(b"tiles") {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Green", vec![Arc::new(Node::path(NodeId(11), shapes::rectangle(tile), green))]);
+        def.tile = tile;
+        d.patterns.push(def);
+        let filled = |id: u64, x: f64| {
+            let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Green"), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)), look))
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Tiled".into(), art: filled(12, 30.0) });
+        children.push(filled(13, 20.0));
+        children.push(Arc::new(Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::IDENTITY })));
+    }
+    if bytes.starts_with(b"pict") || bytes.starts_with(b"tiles") {
         let raw = [255u8, 0, 0, 255].repeat(16);
         let red = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).ok()?;
         let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
@@ -249,9 +266,9 @@ fn shut_gate() -> Gate {
 
 /// Held by the tests that draw placed documents from bitmaps, which share the bitmaps, their
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
-/// [`settle`] waits for its own. Registry-mutating tests hold it too, so a profile reload cannot
-/// invalidate a bitmap between the frames that check its reuse.
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+/// [`settle`] waits for its own. Tests that load a color profile, which also makes the bitmaps
+/// again, run in a process of their own ([`super::in_own_process`]).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -477,20 +494,18 @@ fn outline_mode_draws_a_placed_document_as_its_box_crossed_unless_the_setup_show
     let r = outline(&d);
     assert!(inked(&r, 20, 15), "a placed document with a color adjustment is crossed");
     assert!(!inked(&r, 50, 20), "and none of its file's art is drawn");
-    // A Transform effect reshapes the crossed box: it is drawn moved 40 points down to
-    // (10, 50)–(90, 90), its bottom edge at y = 90 and crossed ((20, 55) is on its diagonal), with
-    // nothing where the box was and none of the file's art ((50, 60) is the top edge of the box the
-    // file places in itself, moved).
+    // Outline mode draws no effects, so a Transform effect that would move the box 40 points down
+    // to (10, 50)–(90, 90) leaves it where it is: crossed at (10, 10)–(90, 50), with nothing on
+    // the moved box's diagonal ((20, 55)) or bottom edge (y = 90).
     let mut d = doc_with("outline-cross-4", b"loop");
     assert!(inked(&outline(&d), 20, 15), "first drawn crossed");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let r = outline(&d);
-    assert!(inked(&r, 50, 89) || inked(&r, 50, 90), "the box is drawn moved");
-    assert!(inked(&r, 20, 55), "crossed");
-    assert!(!inked(&r, 50, 60), "without the file's art");
-    assert!(!inked(&r, 20, 15), "and nothing is drawn where the box was");
-    // The same when the box was first drawn crossed with a drop shadow.
+    assert!(inked(&r, 20, 15), "the box is drawn crossed where it is");
+    assert!(!inked(&r, 50, 20), "without the file's art");
+    assert!(!inked(&r, 20, 55) && !inked(&r, 50, 89) && !inked(&r, 50, 90), "and nothing is drawn where the effect moves it");
+    // The same with a drop shadow before the Transform effect.
     let mut d = doc_with("outline-cross-5", b"loop");
     let shadow = serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
@@ -502,20 +517,21 @@ fn outline_mode_draws_a_placed_document_as_its_box_crossed_unless_the_setup_show
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let r = outline(&d);
-    assert!(inked(&r, 50, 89) || inked(&r, 50, 90), "the box is drawn moved after a drop shadow");
-    assert!(inked(&r, 20, 55), "and crossed");
+    assert!(inked(&r, 20, 15), "the box is drawn crossed where it is after a drop shadow");
+    assert!(!inked(&r, 20, 55), "and not moved");
 }
 
 #[test]
-fn outline_mode_reshapes_the_crossed_box_of_a_placed_document_by_its_groups_effects() {
+fn outline_mode_leaves_a_placed_document_where_it_is_whatever_its_groups_effects() {
     let outline = |r: &mut Renderer, d: &Document| {
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
         r.render(d, 100, 100, Affine::IDENTITY, &opts)
     };
     let inked = |r: &Rendered, x: u32, y: u32| r.pixel(x, y)[0] < 200;
-    // The box (10, 10)–(90, 50) in a group whose Transform effect moves it 40 points down: crossed at
-    // (10, 50)–(90, 90), whose diagonal from the top left passes (20, 55). The file places itself in
-    // its middle: moved, the top edge of that box passes (50, 60).
+    // The box (10, 10)–(90, 50) in a group whose Transform effect would move it 40 points down, to
+    // (10, 50)–(90, 90), whose diagonal from the top left passes (20, 55). Outline mode draws no
+    // effects: the box is crossed where it is, its diagonal passing (20, 15). The file places
+    // itself in its middle: the top edge of that box passes (50, 20).
     let mut d = doc_with("outline-group-1", b"loop");
     let placed = d.remove(NodeId(50)).unwrap();
     let mut group = Node::group(NodeId(80), vec![placed]);
@@ -527,15 +543,16 @@ fn outline_mode_reshapes_the_crossed_box_of_a_placed_document_by_its_groups_effe
     d.with_placed_art();
     let mut r = Renderer::new();
     let crossed = outline(&mut r, &d);
-    assert!(inked(&crossed, 20, 55), "the moved box is crossed");
-    assert!(!inked(&crossed, 50, 60), "without the file's art");
-    assert!(!inked(&crossed, 20, 15), "and nothing is drawn where the box was");
-    // With Show Images in Outline Mode the same renderer draws the file's art moved, not the art it
-    // kept for the crossed box, and back again without it.
+    assert!(inked(&crossed, 20, 15), "the box is crossed where it is");
+    assert!(!inked(&crossed, 50, 20), "without the file's art");
+    assert!(!inked(&crossed, 20, 55), "and nothing is drawn where the effect moves it");
+    // With Show Images in Outline Mode the same renderer draws the file's art where it is, and
+    // the crossed box again without it.
     d.setup.outline_images = true;
     let shown = outline(&mut r, &d);
-    assert!(!inked(&shown, 20, 55), "with Show Images in Outline Mode the box is not crossed");
-    assert!(inked(&shown, 50, 60), "and the file's art is drawn moved");
+    assert!(!inked(&shown, 20, 15), "with Show Images in Outline Mode the box is not crossed");
+    assert!(inked(&shown, 50, 20), "and the file's art is drawn where it is");
+    assert!(!inked(&shown, 50, 60), "not moved");
     assert!(shown.pixels == outline(&mut Renderer::new(), &d).pixels, "as a new renderer draws it");
     d.setup.outline_images = false;
     assert!(outline(&mut r, &d).pixels == crossed.pixels, "crossed again as at first");
@@ -566,28 +583,28 @@ fn a_template_layer_in_outline_mode_draws_a_placed_documents_art_its_effects_res
 }
 
 #[test]
-fn outline_mode_draws_the_crossed_box_its_effects_move_into_view_after_a_preview_frame() {
-    // A file that can't be read, in the box (10, 10)–(90, 50), moved 40 points down by a Transform
-    // effect: crossed at (10, 50)–(90, 90). The view shows the document from y = 55 down, below
-    // where the box is without the effect; the moved box's diagonal from the top left passes
-    // (30, 60), the pixel (30, 5).
+fn outline_mode_draws_the_crossed_box_where_it_is_after_a_preview_frame() {
+    // A file that can't be read, in the box (10, 10)–(90, 50), which a Transform effect moves 40
+    // points down in Preview, to (10, 50)–(90, 90). Outline mode draws no effects: the box is
+    // crossed where it is. The view shows the document from y = 5 to y = 45, above the moved box;
+    // the box's diagonal from the top left passes (20, 15), the pixel (20, 10).
     let mut d = doc_with("outline-cull-1", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let outline = RenderOptions { outline: true, ..preview.clone() };
     let mut r = Renderer::new();
-    r.render(&d, 100, 100, view, &preview);
-    let crossed = r.render(&d, 100, 100, view, &outline);
-    assert!(crossed.pixel(30, 5)[0] < 200, "the moved box is drawn crossed after a frame in Preview");
-    assert!(crossed.pixels == Renderer::new().render(&d, 100, 100, view, &outline).pixels, "as a new renderer draws it");
+    r.render(&d, 100, 40, view, &preview);
+    let crossed = r.render(&d, 100, 40, view, &outline);
+    assert!(crossed.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is after a frame in Preview");
+    assert!(crossed.pixels == Renderer::new().render(&d, 100, 40, view, &outline).pixels, "as a new renderer draws it");
     // In Preview, a layer whose Preview is off draws in outline: the same.
     if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
         *preview = false;
     }
-    let r = Renderer::new().render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a layer whose Preview is off");
+    let r = Renderer::new().render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a layer whose Preview is off");
     // And in a sublayer whose Preview is off, in a layer whose Preview is on.
     if let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind {
         *preview = true;
@@ -601,16 +618,16 @@ fn outline_mode_draws_the_crossed_box_its_effects_move_into_view_after_a_preview
     let l = d.layers[0].id;
     d.insert(Some(l), 0, sub).unwrap();
     let mut r = Renderer::new();
-    r.render(&d, 100, 100, view, &outline);
-    let r = r.render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a sublayer whose Preview is off");
+    r.render(&d, 100, 40, view, &outline);
+    let r = r.render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a sublayer whose Preview is off");
 }
 
 #[test]
 fn a_group_is_measured_again_when_show_images_in_outline_mode_changes_for_a_sublayer_in_it() {
     // As above, in a sublayer whose Preview is off, held in a group. With Show Images in Outline
-    // Mode the file that can't be read draws nothing; turned off, the sublayer draws the moved box
-    // crossed, and the same renderer measures the group again.
+    // Mode the file that can't be read draws nothing; turned off, the sublayer draws the box
+    // crossed where it is, and the same renderer measures the group again.
     let mut d = doc_with("outline-cull-2", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
@@ -622,21 +639,21 @@ fn a_group_is_measured_again_when_show_images_in_outline_mode_changes_for_a_subl
     }
     let l = d.layers[0].id;
     d.insert(Some(l), 0, Node::group(NodeId(91), vec![Arc::new(sub)])).unwrap();
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut r = Renderer::new();
     d.setup.outline_images = true;
-    r.render(&d, 100, 100, view, &preview);
+    r.render(&d, 100, 40, view, &preview);
     d.setup.outline_images = false;
-    let crossed = r.render(&d, 100, 100, view, &preview);
-    assert!(crossed.pixel(30, 5)[0] < 200, "the moved box is drawn crossed");
-    assert!(crossed.pixels == Renderer::new().render(&d, 100, 100, view, &preview).pixels, "as a new renderer draws it");
+    let crossed = r.render(&d, 100, 40, view, &preview);
+    assert!(crossed.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is");
+    assert!(crossed.pixels == Renderer::new().render(&d, 100, 40, view, &preview).pixels, "as a new renderer draws it");
 }
 
 #[test]
 fn a_group_with_a_drop_shadow_measures_a_sublayer_in_it_in_the_sublayers_own_mode() {
     // As above, in a sublayer whose Preview is off, held in a group with a Drop Shadow effect: the
-    // sublayer draws the moved box crossed, and the group's cull bounds reach it.
+    // sublayer draws the box crossed where it is, and the group's cull bounds reach it.
     let mut d = doc_with("outline-cull-3", b"bad");
     let params = serde_json::json!({"moveV": 40});
     d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
@@ -651,25 +668,30 @@ fn a_group_with_a_drop_shadow_measures_a_sublayer_in_it_in_the_sublayers_own_mod
     g.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, g).unwrap();
-    let view = Affine::translate((0.0, -55.0));
+    let view = Affine::translate((0.0, -5.0));
     let preview = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let r = Renderer::new().render(&d, 100, 100, view, &preview);
-    assert!(r.pixel(30, 5)[0] < 200, "the moved box is drawn crossed in a group with a drop shadow");
+    let r = Renderer::new().render(&d, 100, 40, view, &preview);
+    assert!(r.pixel(20, 10)[0] < 200, "the box is drawn crossed where it is in a group with a drop shadow");
 }
 
 #[test]
-fn an_edit_in_outline_mode_redraws_where_the_effects_move_the_crossed_box() {
-    // A file that can't be read, in the box (10, 10)–(90, 50): a Transform effect added to it moves
-    // the crossed box 40 points down, to (10, 50)–(90, 90).
-    let old = doc_with("outline-changed-1", b"bad");
-    let mut new = old.clone();
+fn an_edit_in_outline_mode_redraws_the_box_where_it_is_not_where_its_effects_move_it() {
+    // A file that can't be read, in the box (10, 10)–(90, 50). With a Transform effect that moves it
+    // 40 points down in Preview, to (10, 50)–(90, 90), moving the object 20 points right redraws,
+    // in Outline mode, the box before and after the move, both where Outline mode draws them.
+    let mut old = doc_with("outline-changed-1", b"bad");
     let params = serde_json::json!({"moveV": 40});
-    new.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    old.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut new = old.clone();
+    new.node_mut(NodeId(50)).unwrap().transform(Affine::translate((20.0, 0.0)), false);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
     let mut r = Renderer::new();
     r.render(&old, 100, 100, Affine::IDENTITY, &opts);
     match r.changed(&old, &new, &opts) {
-        crate::changed::Changed::Area(a) => assert!(a.y1 >= 89.0, "the area reaches the moved box: {a:?}"),
+        crate::changed::Changed::Area(a) => {
+            assert!(a.x0 <= 10.0 && a.y0 <= 10.0 && a.x1 >= 110.0 && a.y1 >= 50.0, "the area holds the box before and after the move: {a:?}");
+            assert!(a.y1 < 89.0, "and not where the effect moves it: {a:?}");
+        }
         other => panic!("an area, not {other:?}"),
     }
 }
@@ -807,6 +829,210 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     let after = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
     assert!(after != before, "the file's art shows");
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
+fn envelope(content: Arc<Node>, options: vectorcraft_doc::live::EnvelopeOptions) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![content],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options,
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(NodeId(60), envelope)
+}
+
+/// The options of an envelope with Distort Pattern Fills.
+fn bent_tiles() -> vectorcraft_doc::live::EnvelopeOptions {
+    vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() }
+}
+
+/// A rectangle over the box of the placed document of [`doc_with`], filled with one tile of the new
+/// pattern `name`, which holds `art`.
+fn tiled(d: &mut Document, name: &str, art: Arc<Node>) -> Arc<Node> {
+    let area = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![art]);
+    def.tile = area;
+    d.patterns.push(def);
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((10.0, 10.0)) };
+    Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
+}
+
+/// Pattern tiles that hold a placed document need its resources only where an envelope with Distort
+/// Pattern Fills makes them part of its art: not in a fill beside the envelope, and in a fill of the
+/// tiles it bends only when another such envelope bends those.
+#[test]
+fn only_the_tiles_an_envelope_bends_need_the_resources_of_placed_files() {
+    let _serial = serial();
+    let mut d = doc_with("bent-tiles", b"bent tiles");
+    d.with_placed_art();
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = tiled(&mut d, "Placed", placed);
+    let nested = tiled(&mut d, "Nested", shape.clone());
+    let plain = Arc::new(Node::path(NodeId(62), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), Appearance::default_art()));
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&envelope(shape.clone(), bent_tiles())), "the tiles the envelope bends");
+    for linked in [true, false] {
+        let mut masked = (*plain).clone();
+        let mut mask = vectorcraft_doc::OpacityMask::new((*shape).clone(), true);
+        mask.linked = linked;
+        masked.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(shows(&envelope(Arc::new(masked), bent_tiles())), linked, "a fill of a mask the envelope bends when it is linked");
+    }
+    let beside = Node::group(NodeId(63), vec![Arc::new(envelope(plain, bent_tiles())), shape]);
+    assert!(!shows(&beside), "a fill beside the envelope");
+    let once = envelope(nested, bent_tiles());
+    assert!(!shows(&once), "a fill of the tiles the envelope bends");
+    assert!(shows(&envelope(Arc::new(once), bent_tiles())), "a fill of the tiles, bent by the envelope around it");
+}
+
+/// Envelopes in a symbol and around its instance bend more tiles in one another than one symbol's
+/// art can nest envelopes.
+#[test]
+fn envelopes_in_and_around_a_symbol_bend_tiles_past_the_depth_of_its_art() {
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+    let _serial = serial();
+    let mut d = doc_with("bent-chain", b"bent chain");
+    d.with_placed_art();
+    // A chain of patterns, each painted with the one before it, whose first tile holds the file.
+    let patterns = MAX_DEPTH + 1;
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = (0..patterns).fold(placed, |art, i| tiled(&mut d, &format!("Tile {i}"), art));
+    let bent = |art: Arc<Node>, times: usize| (0..times).fold(art, |art, _| Arc::new(envelope(art, bent_tiles())));
+    let inner = MAX_DEPTH / 2;
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Bent".into(), art: bent(shape, inner), dynamic: false });
+    let instance = Arc::new(Node::new(NodeId(64), NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY }));
+    let art = bent(instance.clone(), patterns - inner);
+    let drawn = DrawnHeights::of(&d).deepest(&art, 2);
+    assert!((2 * patterns..=MAX_DRAWN_DEPTH).contains(&drawn), "a document can hold the art, which draws {drawn} objects deep");
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&art), "one envelope for each pattern");
+    assert!(!shows(&bent(instance.clone(), patterns - inner - 1)), "one envelope too few");
+    // The instance alone is walked last, then first.
+    for members in [[instance.clone(), art.clone()], [art, instance]] {
+        assert!(shows(&Node::group(NodeId(65), members.to_vec())), "the instance with fewer envelopes around it does not hide the other");
+    }
+}
+
+/// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
+/// effect on the placed document or on a group around it, a raster effect or an envelope makes of
+/// it, or an envelope with Distort Pattern Fills of a pattern whose tile holds it, the same in each
+/// frame.
+#[test]
+fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
+    let _serial = serial();
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let moved = || effect("distort.transform", serde_json::json!({"moveV": 4}));
+    let around = |d: &mut Document, wrap: &dyn Fn(Arc<Node>) -> Node| {
+        let placed = d.remove(NodeId(50)).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, wrap(placed)).unwrap();
+    };
+    let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
+    type Make<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Make); 5] = [
+        ("own-effect", &|d| own(d, moved())),
+        ("group-effect", &|d| {
+            around(d, &|placed| {
+                let mut group = Node::group(NodeId(60), vec![placed]);
+                group.appearance.effects.push(moved());
+                group
+            })
+        }),
+        ("raster-effect", &|d| own(d, effect("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100})))),
+        ("envelope", &|d| around(d, &|placed| envelope(placed, Default::default()))),
+        ("envelope-pattern", &|d| {
+            let placed = d.remove(NodeId(50)).unwrap();
+            let shape = tiled(d, "Placed", placed);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, envelope(shape, bent_tiles())).unwrap();
+        }),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (name, make) in cases {
+        let mut d = doc_with(&format!("made-art-{name}"), format!("tiles {name}").as_bytes());
+        make(&mut d);
+        // Exporting the document as PDF, SVG or EPS reads the file.
+        d.with_placed_art();
+        let mut r = Renderer::new();
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // Away from the edges of the 20-point tiles, which start at (10, 10), and from those of the
+        // triangles that the envelope cuts the image into.
+        for (x, shown, [red, green]) in [(32, "image", [true, false]), (60, "pattern fill", [false, true]), (80, "symbol", [false, true])] {
+            let [r, g, b, _] = drawn.pixel(x, 20);
+            assert!((r > 200, g > 200) == (red, green) && r.min(g) < 60 && b < 60, "{name}: the {shown}: {:?}", [r, g, b]);
+        }
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: the next frame");
+        assert!(Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: a new renderer");
+    }
+}
+
+/// Halftone dots made of a live object that holds a placed document and a white stroke take the
+/// colors of the file's image, pattern fill and symbol, though taking the stroke out replaces the
+/// placed document with its file's art.
+#[test]
+fn halftone_dots_of_a_live_object_with_a_white_stroke_show_a_placed_files_resources() {
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let mut d = doc_with("halftone-tiles", b"tiles halftone");
+    d.with_placed_art();
+    let placed = d.remove(NodeId(50)).unwrap();
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    let read = crate::addons::halftone::read(&d, vec![repeat], &ht, region, scale, false).unwrap();
+    assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+    let (layers, _) = read.layers(&ht, bounds);
+    let across = |red: bool| {
+        let shown = layers.iter().filter(|(_, color)| {
+            let [r, g, b] = color.to_rgb();
+            (r > 0.8, g > 0.8) == (red, !red) && r.min(g) < 0.2 && b < 0.2
+        });
+        shown.filter_map(|(path, _)| path.bounds()).reduce(|a, b| a.union(b))
+    };
+    assert!(across(true).is_some_and(|b| b.x0 < 20.0 && b.x1 > 40.0), "the image: {:?}", across(true));
+    assert!(across(false).is_some_and(|b| b.x0 < 60.0 && b.x1 > 80.0), "the pattern fill and the symbol: {:?}", across(false));
+}
+
+/// In Separations Preview, the pattern fills of a placed file, those in its symbols included, show
+/// the same plates in the art that a geometry effect makes of it as in the placed document alone.
+#[test]
+fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect() {
+    let _serial = serial();
+    let original = doc_with("tiles-effect-proof", b"tiles effect proof");
+    original.with_placed_art();
+    let mut d = original.clone();
+    let params = serde_json::json!({"moveV": 4});
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut r = Renderer::new();
+    let mut reference = Renderer::new();
+    let mut previous: Option<[[u8; 4]; 2]> = None;
+    for plate in ["Cyan", "Magenta"] {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let expected = reference.render(&original, 100, 100, Affine::IDENTITY, &opts);
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let pixels = [60, 80].map(|x| drawn.pixel(x, 22));
+        for (pixel, x, shown) in [(pixels[0], 60, "pattern fill"), (pixels[1], 80, "pattern fill of a symbol")] {
+            assert_eq!(pixel, expected.pixel(x, 18), "{shown} on the {plate} plate");
+        }
+        if let Some(previous) = previous {
+            assert_ne!(pixels[0], previous[0], "the pattern follows the selected plate");
+            assert_ne!(pixels[1], previous[1], "the pattern in the symbol follows the selected plate");
+        }
+        previous = Some(pixels);
+    }
 }
 
 #[test]
@@ -1804,13 +2030,20 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let Changed::Area(area) = placed_area(&d, &made) else { panic!("an area") };
     let after = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
     let [x0, y0, x1, y1] = view_pixels(area, Affine::IDENTITY, 100, 100).expect("on screen");
-    let part = r.render(&d, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))), &opts);
+    let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0)));
+    let part = r.render(&d, x1 - x0, y1 - y0, from_corner, &opts);
+    // The part has its own origin, from which coordinates round differently on an edge: it is
+    // exactly the whole drawn from that corner, and `after` to within one level there.
+    let cornered = Renderer::new().render(&d, 100 - x0, 100 - y0, from_corner, &opts);
     let mut patched = before.pixels.clone();
     for y in 0..y1 - y0 {
         let (from, to, n) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * 100 + x0) * 4) as usize, ((x1 - x0) * 4) as usize);
-        patched[to..to + n].copy_from_slice(&part.pixels[from..from + n]);
+        let (drawn, expected) = (&part.pixels[from..from + n], (y * (100 - x0) * 4) as usize);
+        assert!(drawn == &cornered.pixels[expected..expected + n], "drawn again in {area:?}, row {y} differs from the whole from its corner");
+        super::changed::assert_drawn_alike(drawn, &after, &after, [x0, y0 + y], &format!("drawn again in {area:?}"));
+        patched[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
     }
-    assert!(patched == after.pixels, "drawn again in {area:?}, it differs from drawing it all");
+    assert!(patched == after.pixels, "around {area:?}, nothing changed");
     assert!(before.pixels != after.pixels, "the bitmaps show");
     // Other files change nothing; art of a brush or a symbol showing the file changes everything.
     assert_eq!(placed_area(&d, &files(&["area-z"])), Changed::Nothing);
@@ -2004,6 +2237,9 @@ fn placed_bitmaps_keep_requested_color_settings() {
 /// A reload invalidates a placed bitmap without changing its settings; a failed load preserves reuse.
 #[test]
 fn placed_bitmaps_follow_profile_generation() {
+    if !super::in_own_process("tests::placed_document::placed_bitmaps_follow_profile_generation") {
+        return;
+    }
     use vectorcraft_color::cms;
     let _serial = serial();
     let key = "placed-profile-generation";

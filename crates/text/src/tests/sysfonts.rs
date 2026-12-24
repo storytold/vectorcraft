@@ -130,11 +130,21 @@ fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
 /// Whether the first `ask` that the thread `id` made of the font gate waited, once the thread has
 /// made it; `None` when `finished` says the thread ended without making it.
 fn first_decision(id: std::thread::ThreadId, ask: GateAsk, finished: impl Fn() -> bool) -> Option<bool> {
-    loop {
+    let mut waits = None;
+    wait_until("the thread to ask the font gate", || {
         let done = finished();
-        let waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
-        if waits.is_some() || done {
-            return waits;
+        waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
+        waits.is_some() || done
+    });
+    waits
+}
+
+/// Waits until `done` gives true, and fails when it is still false after two minutes.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed().as_secs() >= 120 {
+            panic!("waited two minutes for {what}");
         }
         std::thread::yield_now();
     }
@@ -196,9 +206,7 @@ fn a_first_scan_does_not_wait_for_steady_fonts() {
     std::thread::scope(|scope| {
         let scanning = scope.spawn(|| scanned.load_system_fonts());
         let id = scanning.thread().id();
-        while !scanning.is_finished() && !crate::test_fonts::font_changers().contains(&id) {
-            std::thread::yield_now();
-        }
+        wait_until("the scan to end or to wait for the guard", || scanning.is_finished() || crate::test_fonts::font_changers().contains(&id));
         let finished = scanning.is_finished();
         drop(steady);
         assert!(finished, "the first scan waited for the guard");
@@ -226,9 +234,7 @@ fn a_font_added_while_faces_are_published_is_added() {
     });
     let id = adding.thread().id();
     let changes = || crate::test_fonts::font_changers().iter().filter(|t| **t == id).count();
-    while !adding.is_finished() && changes() < 2 {
-        std::thread::yield_now();
-    }
+    wait_until("the adds to end or to wait for each other", || adding.is_finished() || changes() >= 2);
     assert!(adding.is_finished(), "the hook's add waited for the change around it");
     assert!(adding.join().unwrap() > 0);
     let families = db.families();
@@ -263,7 +269,7 @@ fn rename(mut data: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
 }
 
 /// The fonts in `faces` as one collection (TTC) file.
-fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"ttcf".to_vec();
     out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
     out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
@@ -1182,35 +1188,48 @@ fn wanted_fonts_match_as_resolve_finds_them() {
     };
     let (four_regular, four_bold) = (four("Regular", "標準"), four("Bold", "太字"));
     let five = named(&[(3, EN, 1, "Parity Five"), (3, EN, 2, "Bold"), (3, EN, 6, "ParityFive-Bold"), (3, EN, 17, "Bold"), (3, JA, 17, "太字")]);
-    // (family, style, Parity Four Regular installed, candidate file, provides it)
-    let cases: Vec<(&str, &str, bool, &[u8], bool)> = vec![
-        ("Parity One", "Regular", false, &one, true),
-        ("parity one", "REGULAR", false, &one, true),
-        ("Parity One", "Bold", false, &one, false),
-        ("Parity One", "Regular", false, &four_bold, false),
-        ("パリティ二", "Regular", false, &two, true),
-        ("パリティ二", "Bold", false, &two, false),
-        ("Parity Three W3", "Regular", false, &three_ps, true),
-        ("Parity Three W3", "Bold", false, &three_ps, false),
-        ("PThree-W3", "Bold", false, &three_ps, true),
+    // A family whose regular face is named Book (as DejaVu Sans names it), and its condensed face.
+    use crate::tests::regular_style::face;
+    let six_book = face(&[(1, "Parity Six"), (2, "Book"), (4, "Parity Six"), (6, "ParitySix")], 400, 5);
+    let six_condensed = face(
+        &[(1, "Parity Six Condensed"), (2, "Book"), (4, "Parity Six Condensed"), (6, "ParitySix-Condensed"), (16, "Parity Six"), (17, "Condensed")],
+        400,
+        3,
+    );
+    let four_installed = Some(four_regular.as_slice());
+    // (family, style, the face installed, candidate file, provides it)
+    type Case<'a> = (&'a str, &'a str, Option<&'a [u8]>, &'a [u8], bool);
+    let cases: Vec<Case> = vec![
+        ("Parity One", "Regular", None, &one, true),
+        ("parity one", "REGULAR", None, &one, true),
+        ("Parity One", "Bold", None, &one, false),
+        ("Parity One", "Regular", None, &four_bold, false),
+        ("パリティ二", "Regular", None, &two, true),
+        ("パリティ二", "Bold", None, &two, false),
+        ("Parity Three W3", "Regular", None, &three_ps, true),
+        ("Parity Three W3", "Bold", None, &three_ps, false),
+        ("PThree-W3", "Bold", None, &three_ps, true),
         // The legacy family reads as the PostScript name, which names the W3 face.
-        ("Parity Three W3", "Bold", false, &three, true),
-        ("パリティ三", "W3", false, &three, true),
-        ("パリティ三", "Bold", false, &three, false),
-        ("Findme", "Bold", false, &findme, false),
-        ("Find-me", "Regular", false, &findme, true),
+        ("Parity Three W3", "Bold", None, &three, true),
+        ("パリティ三", "W3", None, &three, true),
+        ("パリティ三", "Bold", None, &three, false),
+        ("Findme", "Bold", None, &findme, false),
+        ("Find-me", "Regular", None, &findme, true),
         // A family's name goes before a PostScript name that reads the same.
-        ("Find-me", "Bold", false, &findme, false),
-        ("PsdiffSans-Regular", "Bold", false, &psdiff, true),
-        ("Varitest Sans", "SemiBold", false, &variable, true),
-        ("Varitest Sans", "Normal", false, &variable, true),
-        ("VaritestSans-Bold", "Regular", false, &variable, true),
-        ("Varitest Sans", "Black", false, &variable, false),
-        ("Parity Five", "太字", false, &five, true),
-        ("Parity Four", "Bold", true, &four_bold, true),
-        ("パリティ四", "Bold", true, &four_bold, true),
-        ("Parity Four", "太字", true, &four_bold, false),
-        ("Parity Four", "Bold", true, &one, false),
+        ("Find-me", "Bold", None, &findme, false),
+        ("PsdiffSans-Regular", "Bold", None, &psdiff, true),
+        ("Varitest Sans", "SemiBold", None, &variable, true),
+        ("Varitest Sans", "Normal", None, &variable, true),
+        ("VaritestSans-Bold", "Regular", None, &variable, true),
+        ("Varitest Sans", "Black", None, &variable, false),
+        ("Parity Five", "太字", None, &five, true),
+        ("Parity Four", "Bold", four_installed, &four_bold, true),
+        ("パリティ四", "Bold", four_installed, &four_bold, true),
+        ("Parity Four", "太字", four_installed, &four_bold, false),
+        ("Parity Four", "Bold", four_installed, &one, false),
+        ("Parity Six", "Regular", None, &six_book, true),
+        ("Parity Six", "", None, &six_book, true),
+        ("Parity Six", "Regular", Some(six_condensed.as_slice()), &six_book, true),
     ];
     for (i, (family, style, installed, candidate, provides)) in cases.into_iter().enumerate() {
         let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-wanted-{i}", std::process::id()));
@@ -1218,12 +1237,12 @@ fn wanted_fonts_match_as_resolve_finds_them() {
         let (base, new) = (dir.join("base"), dir.join("new"));
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&new).unwrap();
-        if installed {
-            std::fs::write(base.join("ParityFour-Regular.ttf"), &four_regular).unwrap();
+        if let Some(installed) = installed {
+            std::fs::write(base.join("Installed.ttf"), installed).unwrap();
         }
         let db = FontDb::with_font_dirs(vec![base, new.clone()]);
         let (face, m) = db.resolve(family, style).unwrap();
-        assert_eq!(m, if installed { FontMatch::Style } else { FontMatch::Missing }, "case {i}: {family} {style}");
+        assert_eq!(m, if installed.is_some() { FontMatch::Style } else { FontMatch::Missing }, "case {i}: {family} {style}");
         let wanted = WantedFont { family: family.into(), style: style.into(), installed: (m == FontMatch::Style).then(|| face.family.clone()) };
         let file = new.join("Candidate.ttf");
         std::fs::write(&file, candidate).unwrap();
@@ -1238,6 +1257,7 @@ fn wanted_fonts_match_as_resolve_finds_them() {
 
 /// A search reads only so much of a file: of a collection whose header gives 300 faces it reads
 /// the first 64, and a cap on the bytes read ends it early.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_search_reads_at_most_its_share_of_a_font_file() {
     use crate::fontdb::file_face_names_within;
@@ -1274,8 +1294,10 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
     // The header, 64 offsets and three faces.
     assert_eq!(file_face_names_within(&file, 64, 12 + 4 * 64 + 3 * per_face).len(), 3);
     let wanted = WantedFonts::new(&[WantedFont { family: FAMILY.into(), style: "Regular".into(), installed: None }]);
-    assert_eq!(wanted.provided_by(&file), [0]);
-    assert!(wanted.provided_by(&dir.join("No Such.ttf")).is_empty());
+    // The 64 faces a search reads of it.
+    let bytes = 12 + 4 * 64 + 64 * per_face;
+    assert_eq!(wanted.look_at(&file), LookedAt { fonts: vec![0], readable: true, too_long: false, bytes });
+    assert_eq!(wanted.look_at(&dir.join("No Such.ttf")), LookedAt::default());
 }
 
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
@@ -1295,12 +1317,12 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
     assert_eq!(file_face_names_within(&suitcase, 64, len).len(), 1);
     assert!(file_face_names_within(&suitcase, 64, len - 1).is_empty());
     let wanted = WantedFonts::new(&[WantedFont { family: FAMILY.into(), style: "Regular".into(), installed: None }]);
-    assert_eq!(wanted.provided_by(&suitcase), [0]);
+    assert_eq!(wanted.look_at(&suitcase), LookedAt { fonts: vec![0], readable: true, too_long: false, bytes: len });
     // Past the 8 MB a search reads of one file.
     let mut big = fork;
-    big.resize((8 << 20) + 1, 0);
+    big.resize(WantedFonts::SEARCH_READ as usize + 1, 0);
     std::fs::write(suitcase.join("..namedfork/rsrc"), big).unwrap();
-    assert!(wanted.provided_by(&suitcase).is_empty());
+    assert_eq!(wanted.look_at(&suitcase), LookedAt { too_long: true, ..LookedAt::default() });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

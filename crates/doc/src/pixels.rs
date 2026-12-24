@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, extra_samples_tiff_inks};
+use crate::cmyk::{Inks, extra_samples_tiff_inks, tiff_icc_profile};
 
 /// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
 /// for other colors.
@@ -47,6 +48,20 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
 
+/// What [`ImageBlob::sample_object_srgb`] finds in the sampled area of an image object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageObjectSample {
+    /// The straight RGBA average of the pixels there that are not fully transparent.
+    Color([u8; 4]),
+    /// Every pixel there is transparent, or the point is outside the image.
+    Empty,
+    /// The image can't be decoded.
+    Unavailable,
+}
+
+/// Raw samples with the embedded ICC and decoded pixel model.
+pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
+
 /// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
 pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
 
@@ -70,11 +85,13 @@ fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
 /// still or animated WebP's canvas, BMP's header ([`craft_image_codecs::probe_allocation_size`],
 /// with no size limit), and a GIF's logical screen and the other formats' headers
 /// ([`craft_image_codecs::probe_size`]). Not turned by an EXIF orientation. `None` when no header
-/// gives a size.
+/// gives a size, and for an AVIF file, whose pixels [`crate::decode`] refuses.
 pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::Gif) {
+    match craft_image_codecs::detect(bytes) {
         // A GIF frame may be larger than the logical screen the image crate gave as its size.
-        return craft_image_codecs::probe_size(bytes).ok();
+        Some(craft_image_codecs::Format::Gif) => return craft_image_codecs::probe_size(bytes).ok(),
+        Some(craft_image_codecs::Format::Avif) => return None,
+        _ => {}
     }
     craft_image_codecs::probe_allocation_size(bytes)
         .ok()
@@ -105,15 +122,32 @@ impl ImageBlob {
         Self::new("image/png", png)
     }
 
+    /// A PNG blob of `png` bytes that declares the resolution this image's file declares
+    /// ([`crate::ppi::resolution`]), for a copy with as many pixels: Replace sizes new art by the
+    /// resolution of the image it replaces. `png` as it is when this image's file declares none.
+    pub fn png_at_own_resolution(&self, png: Vec<u8>) -> Self {
+        Self::png(match crate::ppi::resolution(&self.bytes) {
+            Some(ppi) => crate::ppi::with_png_resolution(&png, ppi),
+            None => png,
+        })
+    }
+
+    /// Whether the header gives a decoded size past [`MAX_RASTER_ALLOC`], without reading the pixels.
+    pub fn exceeds_decode_limit(&self) -> bool {
+        craft_image_codecs::detect(&self.bytes)
+            .is_some_and(|format| crate::decode::exceeds_decode_limit(&self.bytes, format, MAX_RASTER_ALLOC).is_ok_and(|over| over))
+    }
+
     /// A key derived from the bytes (FNV-1a), the same for identical images.
     pub fn content_key(&self) -> String {
         crate::links::hash_bytes(&self.bytes)
     }
 
     /// The image with `f` applied to each pixel's (straight) RGB, alpha kept and fully transparent
-    /// pixels left alone, re-encoded as PNG. `f` runs once per distinct colour. The colors are read
-    /// in sRGB, converted from the gray or RGB profile the file embeds ([`srgb_rgba_within`]), since
-    /// the new image carries no profile. `None` when the image can't be decoded or no pixel changed.
+    /// pixels left alone, re-encoded as PNG at the resolution the file declares. `f` runs once per
+    /// distinct colour. The colors are read in sRGB, converted from the gray or RGB profile the file
+    /// embeds ([`srgb_rgba_within`]), since the new image carries no profile. `None` when the image
+    /// can't be decoded or no pixel changed.
     pub fn map_rgb(&self, mut f: impl FnMut([u8; 3]) -> [u8; 3]) -> Option<ImageBlob> {
         let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
@@ -131,28 +165,32 @@ impl ImageBlob {
         }
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-        Some(Self::png(png))
+        Some(self.png_at_own_resolution(png))
     }
 
     /// The image with `f` applied to each pixel's color, as Edit › Edit Colors maps colors. A CMYK
     /// image whose inks [`Self::cmyk`] reads gives `f` each pixel's inks as a CMYK color; any other
     /// image gives its straight RGB, and its fully transparent pixels are left alone. The new
-    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f`
-    /// gives a CMYK color for every pixel and the image is opaque, carrying the CMYK ICC profile
-    /// of a CMYK source ([`Self::cmyk_icc_profile`]); otherwise it is a PNG of each result's RGB
-    /// with the alpha kept. If `use_embedded_profile` is set, the map sees the source's CMYK
-    /// profile as active when it converts inks to another color model. `None` when the image can't
-    /// be decoded, or when nothing changed: a
-    /// CMYK image whose inks all stay, or an RGB image that stays RGB with the same pixels.
+    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f` gives a CMYK color for every
+    /// pixel and the image is opaque, carrying the CMYK ICC profile of a CMYK source, one of
+    /// 32-bit samples included; otherwise it is a PNG of each result's RGB with the alpha kept.
+    /// Either one declares the resolution the file declares. If `use_embedded_profile` is set, the
+    /// map sees the source's CMYK profile ([`Self::cmyk_icc_profile`]) as active when it converts
+    /// inks to another color model. `None` when the image can't be decoded, or when nothing
+    /// changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the same
+    /// pixels.
     pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
         let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
             Some((inks, alpha)) => (Some(inks), Some(alpha)),
             None => (self.cmyk(), None),
         };
         if let Some(inks) = inks {
-            let profile = self.cmyk_icc_profile();
-            let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
-            let recolor = || Self::map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
+            let shown = self.cmyk_icc_profile();
+            let own = shown.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            // A TIFF of 32-bit samples isn't drawn through its profile, so `cmyk_icc_profile` reads
+            // none and the map doesn't see it, but the new image still carries it.
+            let profile = shown.or_else(|| tiff_icc_profile(&self.bytes));
+            let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
             return match own {
                 Some(own) => cms::with_active(Arc::new(own), recolor),
                 None => recolor(),
@@ -178,7 +216,7 @@ impl ImageBlob {
             // A pixel `f` gave back is still RGB, which keeps the image RGB.
             let colors = img.pixels().map(|px| map(px).unwrap_or(Color::rgb8(px.0[0], px.0[1], px.0[2])));
             if let Some(inks) = all_ink_bytes(colors).and_then(|data| Inks::new(width, height, data)) {
-                return Self::cmyk_tiff(&inks);
+                return Self::cmyk_tiff_at(&inks, crate::ppi::resolution(&self.bytes));
             }
         }
         let mut changed = false;
@@ -195,11 +233,12 @@ impl ImageBlob {
         }
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-        Some(Self::png(png))
+        Some(self.png_at_own_resolution(png))
     }
 
-    /// Recolor straight inks, retaining alpha in the PNG if the original cannot stay CMYK.
-    fn map_inks(inks: &Inks, alpha: Option<&[u8]>, icc: Option<&[u8]>, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+    /// Recolor `inks`, the straight inks of this image, retaining alpha in the PNG if the original
+    /// cannot stay CMYK. The new image declares the resolution this image's file declares.
+    fn map_inks(&self, inks: &Inks, alpha: Option<&[u8]>, icc: Option<&[u8]>, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
         let mut memo = HashMap::new();
         let mut map = |px: [u8; 4]| {
             mapped(&mut memo, px, || {
@@ -214,7 +253,7 @@ impl ImageBlob {
                 return None;
             }
             let out = Inks::new(inks.width, inks.height, data)?;
-            return Self::cmyk_tiff_with_icc(&out, icc);
+            return Self::cmyk_tiff_with_icc_at(&out, icc, crate::ppi::resolution(&self.bytes));
         }
         let channels = if opaque { 3 } else { 4 };
         let mut rgb = Vec::with_capacity(pixels.len() * channels);
@@ -240,7 +279,7 @@ impl ImageBlob {
         } else {
             image::RgbaImage::from_raw(inks.width, inks.height, rgb)?.write_to(&mut file, image::ImageFormat::Png).ok()?;
         }
-        Some(Self::png(png))
+        Some(self.png_at_own_resolution(png))
     }
 
     /// For each of `picks`, at most its budget of the image's pixels (at least one), spread evenly
@@ -250,7 +289,14 @@ impl ImageBlob {
     /// units) are given, and the function is called once for each pixel sampled. The image is
     /// decoded once for all the picks. `None` when it can't be decoded within [`MAX_RASTER_ALLOC`].
     pub fn sample_pixels(&self, picks: &[PixelPick<'_>]) -> Option<Vec<Vec<[u8; 4]>>> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        self.sample_pixels_with_profile(picks).map(|(pixels, _, _)| pixels)
+    }
+
+    /// Sample raw RGBA8 pixels and return their source profile and model from the same decode.
+    pub fn sample_pixels_with_profile(&self, picks: &[PixelPick<'_>]) -> Option<ProfiledSamples<Vec<Vec<[u8; 4]>>>> {
+        let (image, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+        let model = if image.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
+        let img = image.into_rgba8();
         let (w, h) = img.dimensions();
         let (fw, fh) = (f64::from(w), f64::from(h));
         let span = |a: f64, b: f64, n: f64| {
@@ -283,13 +329,13 @@ impl ImageBlob {
             }
             out
         };
-        Some(picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect())
+        Some((picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect(), profile, model))
     }
 
     /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB, and
-    /// the PNG has an alpha channel only when some pixel isn't opaque. `f` runs once per distinct
-    /// color. `None` when the image can't be decoded, or when its file stores grayscale already
-    /// and no visible pixel changed.
+    /// the PNG has an alpha channel only when some pixel isn't opaque. It declares the resolution
+    /// the file declares. `f` runs once per distinct color. `None` when the image can't be decoded,
+    /// or when its file stores grayscale already and no visible pixel changed.
     pub fn map_gray(&self, mut f: impl FnMut([u8; 3]) -> u8) -> Option<ImageBlob> {
         let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
         let (width, height) = img.dimensions();
@@ -315,7 +361,7 @@ impl ImageBlob {
         } else {
             image::GrayAlphaImage::from_raw(width, height, gray_alpha)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
         }
-        Some(Self::png(png))
+        Some(self.png_at_own_resolution(png))
     }
 }
 
@@ -326,6 +372,13 @@ pub struct GraySource {
     pub one_bit: bool,
     /// The file has an alpha channel.
     pub alpha: bool,
+}
+
+/// Whether coverage `cover` (one value a pixel, as [`ImageBlob::coverage`] gives) only covers or
+/// doesn't, as a 1-bit image mask's does: a black-and-white colorized image, whose pixels are
+/// kept hard rather than smoothed when drawn or exported.
+pub fn bilevel_coverage(cover: impl IntoIterator<Item = u8>) -> bool {
+    cover.into_iter().all(|v| v == 0 || v == 255)
 }
 
 impl ImageBlob {
@@ -431,9 +484,11 @@ impl ImageBlob {
     }
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
-    /// embedded ICC profile before averaging.
-    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
-        sample_object_pixels(&*self.decoded(true)?, x, y, object, size)
+    /// embedded ICC profile before averaging. Tells a transparent area from an image that can't
+    /// be decoded.
+    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> ImageObjectSample {
+        let Some(img) = self.decoded(true) else { return ImageObjectSample::Unavailable };
+        sample_object_pixels(&img, x, y, object, size).map_or(ImageObjectSample::Empty, ImageObjectSample::Color)
     }
 
     /// The colours of a `rows` × `cols` mesh laid over the image: `(rows + 1) * (cols + 1)` straight
@@ -448,6 +503,27 @@ impl ImageBlob {
         }
         let img = self.decoded(false)?;
         rgb_grid(&img, rows, cols)
+    }
+
+    /// As [`Self::grid_samples`], retaining its RGBA8 rounding and the source profile.
+    pub fn grid_samples_rgb8_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledSamples<Vec<[u8; 4]>>> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        Some((rgb_grid(&img, rows, cols)?, profile.as_deref().cloned(), model))
+    }
+
+    /// RGBA8 grid samples in working RGB when the source profile matches, otherwise in the
+    /// colors the image displays. Convert each bounded run before averaging its pixels.
+    pub fn grid_samples_rgb8_for_working(&self, rows: u32, cols: u32) -> Option<(Vec<[u8; 4]>, bool)> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        let source = crate::source_icc::SampleProfile::resolve(profile.as_deref().map(Vec::as_slice), model == ProfileKind::Rgb);
+        let grid = if source.needs_conversion() { rgb_grid_profiled(&img, rows, cols, &source)? } else { rgb_grid(&img, rows, cols)? };
+        Some((grid, source.uses_working_rgb()))
     }
 
     /// As [`Self::grid_samples`], with the embedded ICC profile from the same decode, when present.
@@ -471,6 +547,12 @@ impl ImageBlob {
         self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
     }
 
+    /// Whether every pixel of the image is fully opaque at the depth its file holds, where
+    /// [`Self::has_transparency`] rounds alpha to 8 bits. `false` when the image can't be decoded.
+    pub fn is_opaque(&self) -> bool {
+        matches!(crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC), Ok(Some((img, _))) if crate::resample::opaque(&img))
+    }
+
     /// The alpha of each pixel, row by row from the top: the width, the height and one byte a
     /// pixel. `None` when the image can't be decoded. The last image decoded is kept, as for
     /// [`Self::sample`].
@@ -481,7 +563,11 @@ impl ImageBlob {
 
     /// The decoded pixels (the last image decoded is kept for the next sample).
     fn decoded(&self, srgb: bool) -> Option<Arc<image::RgbaImage>> {
-        type CachedPixels = ((String, bool), Arc<image::RgbaImage>);
+        self.decoded_with_profile(srgb).map(|(img, _, _)| img)
+    }
+
+    fn decoded_with_profile(&self, srgb: bool) -> Option<CachedImage> {
+        type CachedPixels = ((String, bool), CachedImage);
         thread_local! {
             static LAST: std::cell::RefCell<Option<CachedPixels>> = const { std::cell::RefCell::new(None) };
         }
@@ -489,14 +575,20 @@ impl ImageBlob {
         LAST.with_borrow_mut(|last| match last {
             Some((k, img)) if *k == key => Some(img.clone()),
             _ => {
-                let read = if srgb { srgb_rgba_within } else { rgba_within };
-                let img = Arc::new(read(&self.bytes, MAX_RASTER_ALLOC)?);
+                let (img, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+                let model = if img.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
+                let img = if srgb { crate::source_icc::in_srgb(img, profile.as_deref()) } else { img };
+                // Only raw samples need the ICC in the cache. Keep its existing validation bound.
+                let profile = profile.filter(|bytes| !srgb && bytes.len() <= crate::cmyk::MAX_ICC).map(Arc::new);
+                let img = (Arc::new(img.into_rgba8()), profile, model);
                 *last = Some((key, img.clone()));
                 Some(img)
             }
         })
     }
 }
+
+type CachedImage = (Arc<image::RgbaImage>, Option<Arc<Vec<u8>>>, ProfileKind);
 
 fn sample_object_pixels(img: &image::RgbaImage, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
     let scale = |n: u32, of: u32| f64::from(n) / f64::from(of.max(1));
@@ -554,6 +646,33 @@ fn rgb_grid(img: &image::RgbaImage, rows: u32, cols: u32) -> Option<Vec<[u8; 4]>
     )
 }
 
+fn rgb_grid_profiled(img: &image::RgbaImage, rows: u32, cols: u32, source: &crate::source_icc::SampleProfile) -> Option<Vec<[u8; 4]>> {
+    // The image is shared with the decoded-image cache. Convert runs within each cell as they
+    // are sampled, instead of copying the whole image to recolor it.
+    const RUN: u32 = 4096;
+    let mut pixels = Vec::with_capacity(RUN as usize);
+    let mut scratch = crate::source_icc::Scratch::default();
+    let (mut start, mut row) = (0, u32::MAX);
+    grid_average_with_bounds(
+        img.width(),
+        img.height(),
+        rows,
+        cols,
+        |x, y, end| {
+            if row != y || x < start || x - start >= pixels.len() as u32 {
+                start = x;
+                row = y;
+                pixels.clear();
+                pixels.extend((x..end.min(x.saturating_add(RUN))).map(|column| img.get_pixel(column, y).0));
+                source.convert_rgba(&mut pixels, &mut scratch);
+            }
+            let [r, g, b, a] = pixels[(x - start) as usize];
+            ([r, g, b].map(u16::from), u16::from(a))
+        },
+        |[r, g, b], a| [r, g, b, a].map(|v| v.round() as u8),
+    )
+}
+
 /// The averages behind [`ImageBlob::grid_samples`] over a `w` × `h` image whose pixel (x, y) is
 /// `pixel(x, y)`: its `K` channels and its alpha. One `(channels, alpha)` per crossing of a
 /// `rows` × `cols` grid, row-major from the top. The channels are the alpha-weighted average of
@@ -566,6 +685,19 @@ pub(crate) fn grid_average<const K: usize, T>(
     rows: u32,
     cols: u32,
     pixel: impl Fn(u32, u32) -> ([u16; K], u16),
+    convert: impl Fn([f64; K], f64) -> T,
+) -> Option<Vec<T>> {
+    grid_average_with_bounds(w, h, rows, cols, |x, y, _| pixel(x, y), convert)
+}
+
+/// As [`grid_average`], also giving the sample reader the exclusive end of the current cell's
+/// row for bounded bulk pixel conversion.
+fn grid_average_with_bounds<const K: usize, T>(
+    w: u32,
+    h: u32,
+    rows: u32,
+    cols: u32,
+    mut pixel: impl FnMut(u32, u32, u32) -> ([u16; K], u16),
     convert: impl Fn([f64; K], f64) -> T,
 ) -> Option<Vec<T>> {
     let (w, h) = (w as usize, h as usize);
@@ -589,7 +721,7 @@ pub(crate) fn grid_average<const K: usize, T>(
             let (mut sum, mut plain, mut alpha, mut n) = ([0u64; K], [0u64; K], 0u64, 0u64);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let (channels, pa) = pixel(x as u32, y as u32);
+                    let (channels, pa) = pixel(x as u32, y as u32, x1 as u32);
                     let a = pa as u64;
                     for (k, v) in channels.into_iter().enumerate() {
                         sum[k] += v as u64 * a;
@@ -648,6 +780,21 @@ mod tests {
 
     fn pixels(b: &ImageBlob) -> Vec<[u8; 4]> {
         image::load_from_memory(&b.bytes).unwrap().to_rgba8().pixels().map(|p| p.0).collect()
+    }
+
+    /// A 16-bit alpha just below the largest rounds to 255, and is still not opaque.
+    #[test]
+    fn an_image_is_opaque_only_at_the_depth_of_its_file() {
+        let deep = |alpha: u16| {
+            let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([9_u16, 9, 9, alpha]));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba16(img).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            ImageBlob::png(png)
+        };
+        assert!(deep(u16::MAX).is_opaque() && blob(&[[1, 2, 3, 255]], 1, 1).is_opaque());
+        assert!(!deep(65_500).is_opaque() && !deep(65_500).has_transparency());
+        assert!(!blob(&[[1, 2, 3, 254]], 1, 1).is_opaque());
+        assert!(!ImageBlob::png(b"not an image".to_vec()).is_opaque());
     }
 
     /// Sampling reads the pixels of a box of the image, spread to about the budget, and only those
@@ -783,6 +930,16 @@ mod tests {
     }
 
     #[test]
+    fn an_srgb_sample_tells_transparent_pixels_from_an_unreadable_image() {
+        let b = blob(&[[255, 0, 0, 255], [9, 9, 9, 0]], 2, 1);
+        assert_eq!(b.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Color([255, 0, 0, 255]));
+        assert_eq!(b.sample_object_srgb(3.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "a transparent pixel");
+        assert_eq!(b.sample_object_srgb(-1.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "outside the image");
+        let unreadable = ImageBlob::png(b"not an image".to_vec());
+        assert_eq!(unreadable.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Unavailable);
+    }
+
+    #[test]
     fn maps_each_colour_once_and_keeps_alpha() {
         let b = blob(&[[255, 0, 0, 255], [255, 0, 0, 128], [0, 0, 255, 255], [10, 20, 30, 0]], 2, 2);
         let mut calls = 0;
@@ -841,6 +998,35 @@ mod tests {
         assert!(!rgb.is_cmyk(), "RGB results make an RGB image");
         assert_eq!(pixels(&rgb)[0], Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0), "the inks as shown in RGB, opaque");
         assert!(b.map_colors(false, |c| c).is_none(), "the same inks change nothing");
+    }
+
+    /// A recolored copy declares the resolution of its source on each axis, as a PNG and as a CMYK
+    /// TIFF, which keeps its CMYK profile too; a source that declares none gives a copy that
+    /// declares none.
+    #[test]
+    fn recolored_copies_declare_the_resolution_of_their_source() {
+        let ppi = Some((300.0, 150.0));
+        let declared = |b: Option<ImageBlob>| crate::ppi::resolution(&b.expect("a pixel changed").bytes);
+        let at = |b: ImageBlob| ImageBlob::png(crate::ppi::with_png_resolution(&b.bytes, (300.0, 150.0)));
+        let plain = blob(&[[255, 0, 0, 255], [0, 0, 0, 255]], 2, 1);
+        let opaque = at(plain.clone());
+        let clear = at(blob(&[[255, 0, 0, 255], [0, 0, 0, 0]], 2, 1));
+        let invert = |c: Color| c.invert_keep_model();
+        assert_eq!(declared(opaque.map_rgb(|c| c.map(|v| 255 - v))), ppi, "map_rgb");
+        assert_eq!(declared(opaque.map_gray(|[r, _, _]| r)), ppi, "map_gray, opaque");
+        assert_eq!(declared(clear.map_gray(|[r, _, _]| r)), ppi, "map_gray, with alpha");
+        assert_eq!(declared(opaque.map_colors(false, invert)), ppi, "RGB to RGB");
+        assert_eq!(declared(opaque.map_colors(false, cyan_of)), ppi, "RGB to CMYK");
+        assert_eq!(declared(plain.map_colors(false, invert)), None, "a PNG of a source that declares none");
+        assert_eq!(declared(plain.map_colors(false, cyan_of)), None, "a TIFF of a source that declares none");
+
+        let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 51, 0, 102]).unwrap();
+        let cmyk = ImageBlob::cmyk_tiff_with_icc_at(&inks, Some(&profile), ppi).unwrap();
+        let inverted = cmyk.map_colors(false, invert).unwrap();
+        assert_eq!(inverted.cmyk_icc_profile().as_deref(), Some(profile.as_ref()), "the profile stays beside the resolution");
+        assert_eq!(declared(Some(inverted)), ppi, "CMYK to CMYK");
+        assert_eq!(declared(cmyk.map_colors(false, |c| c.in_model(cms::Model::Rgb))), ppi, "CMYK to RGB");
     }
 
     #[test]

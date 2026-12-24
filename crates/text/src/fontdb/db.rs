@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, Os, Source};
+use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
@@ -36,6 +36,9 @@ impl FontDb {
     /// A database holding the bundled fonts, whose system font scan reads `font_dirs` (folders,
     /// read with their subfolders, and font files) and nothing else.
     pub fn with_font_dirs(font_dirs: Vec<PathBuf>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Self { type1_dirs: Some(font_dirs.clone()), ..Self::new(font_dirs_catalog(font_dirs)) };
+        #[cfg(target_arch = "wasm32")]
         Self::new(font_dirs_catalog(font_dirs))
     }
 
@@ -43,7 +46,11 @@ impl FontDb {
     /// for tests that hold a scan until they let it go on.
     #[cfg(test)]
     pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
-        Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(font_dirs.clone()),
+            ..Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
+        }
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -56,12 +63,16 @@ impl FontDb {
     /// names, as [`FontDb::global`]'s does, with the lister complete or not; for tests.
     #[cfg(test)]
     pub(crate) fn for_platform_lister_test(env: FontEnv, lister: craft::font_catalog::Lister, complete: bool) -> Self {
-        Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+        #[cfg(not(target_arch = "wasm32"))]
+        let dirs = craft::font_catalog::font_dirs(&env);
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(dirs),
+            ..Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+        }
     }
 
     fn new(catalog: Catalog) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        catalog.set_confined_dirs(confined_font_dirs());
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
@@ -69,8 +80,10 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
+            documents: RwLock::new(Vec::new()),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
+            file_axes: Mutex::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             version_scanned: RwLock::new(std::collections::HashSet::new()),
             family_cache: Mutex::new(None),
@@ -84,6 +97,10 @@ impl FontDb {
             custom_classes: Mutex::new(HashMap::new()),
             host: Default::default(),
             host_families_given: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_cache: Mutex::new(None),
         }
     }
 
@@ -190,6 +207,7 @@ impl FontDb {
     pub(super) fn changed(&self) {
         *self.family_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.canonical_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.file_axes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -215,7 +233,8 @@ impl FontDb {
         self.id
     }
 
-    /// Family names available (loaded plus installed system fonts), sorted and deduplicated.
+    /// Family names available (loaded, installed on the system or used from a document's own file),
+    /// sorted and deduplicated.
     pub fn families(&self) -> Vec<String> {
         self.family_list().to_vec()
     }
@@ -232,6 +251,7 @@ impl FontDb {
         }
         let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).collect();
         v.extend(installed.iter().cloned());
+        v.extend(self.document_faces().iter().map(|f| f.family.clone()));
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let list: Arc<[String]> = v.into();
@@ -246,9 +266,15 @@ impl FontDb {
     /// the system keeps for documents only and fonts the user turned off). A loaded family the
     /// catalog does not hold, such as a font added from bytes, is listed. Hidden families still
     /// resolve by name, for documents and fallbacks that name them. The composite fonts
-    /// ([`FontDb::composite_font_names`]) come first. Cheap to call every frame.
+    /// ([`FontDb::composite_font_names`]) come first, and an installed family of the same name (in
+    /// any case) is not listed again: the name means the composite font. While a guard of this
+    /// thread lends composite fonts ([`FontDb::lend_composite_fonts`]), those are listed and not the
+    /// database's, and the list is built at each call. Otherwise it is cheap to call every frame.
     pub fn menu_family_list(&self) -> Arc<[String]> {
         let all = self.family_list();
+        if self.lends() {
+            return self.menu_families_of(&all);
+        }
         let mut cache = self.menu_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((from, list)) = cache.as_ref()
             && Arc::ptr_eq(from, &all)
@@ -257,14 +283,18 @@ impl FontDb {
         }
         // A rescan that changes which families the catalog lists also gives `all` a new list, so the
         // cache is rebuilt then.
+        let list = self.menu_families_of(&all);
+        *cache = Some((all, list.clone()));
+        list
+    }
+
+    /// [`FontDb::menu_family_list`] built from `all`, the families [`FontDb::family_list`] gives.
+    fn menu_families_of(&self, all: &[String]) -> Arc<[String]> {
         let key = |f: &str| f.to_ascii_lowercase();
         let cataloged: std::collections::HashSet<String> = self.catalog().families().iter().map(|f| key(f)).collect();
         let listed: std::collections::HashSet<String> = self.catalog().listed_families().iter().map(|f| key(f)).collect();
         let shown = |f: &&String| !f.starts_with('.') && (listed.contains(&key(f)) || !cataloged.contains(&key(f)));
-        let composites = self.composite_font_names();
-        let list: Arc<[String]> = composites.into_iter().chain(all.iter().filter(shown).cloned()).collect();
-        *cache = Some((all, list.clone()));
-        list
+        composites_first(self.composite_names_in_use(), all.iter().filter(shown).cloned())
     }
 
     /// Whether the installed fonts are cataloged, so lookups by family name no longer wait for
@@ -288,21 +318,27 @@ impl FontDb {
         if self.installed_fonts_ready() {
             return self.menu_family_list();
         }
-        let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
+        let documents = self.document_faces();
+        let mut v: Vec<String> = self.read_faces().iter().chain(&documents).map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        self.composite_font_names().into_iter().chain(v).collect()
+        composites_first(self.composite_names_in_use(), v.into_iter())
     }
 
     /// How a font menu labels `family`: the English name when `english` is on (Preferences › Type ›
     /// Show Font Names in English, the default), else the font's native-language name when it has
-    /// one. The document and commands still use the English family ([`Self::canonical`]).
+    /// one. The document and commands still use the English family ([`Self::canonical`]). A
+    /// composite font has its own name, also when an installed family shares it.
     pub fn family_display_name(&self, family: &str, english: bool) -> String {
+        if let Some(composite) = self.composite_font(family) {
+            return composite.name.clone();
+        }
         let (family, _) = self.canonical(family, "");
         if english {
             return family;
         }
-        if let Some(native) = self.read_faces().iter().find(|f| f.family.eq_ignore_ascii_case(&family)).and_then(|f| f.native_family.clone()) {
+        let native_of = |faces: &[Arc<FontFace>]| faces.iter().find(|f| f.family.eq_ignore_ascii_case(&family)).and_then(|f| f.native_family.clone());
+        if let Some(native) = native_of(&self.read_faces()) {
             return native;
         }
         // An installed family's, from its names in other languages, as a loaded face's is chosen
@@ -311,11 +347,15 @@ impl FontDb {
             let names: Vec<(Option<String>, String)> = f.localized_families.into_iter().map(|n| (n.language, n.name)).collect();
             pick_native_label(&f.family, &names)
         });
-        native.unwrap_or(family)
+        native.or_else(|| native_of(&self.document_faces())).unwrap_or(family)
     }
 
-    /// Style names available for `family`: upright styles by weight, then italics.
+    /// Style names available for `family`: upright styles by weight, then italics. A composite font
+    /// has none, also when an installed family shares its name: its parts name their own styles.
     pub fn styles(&self, family: &str) -> Vec<String> {
+        if self.composite_font(family).is_some() {
+            return Vec::new();
+        }
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
         let mut v: Vec<(bool, f32, String)> = Vec::new();
@@ -330,37 +370,103 @@ impl FontDb {
                 v.push((f.italic, f.weight, f.style));
             }
         }
+        for f in self.document_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
+            if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&f.style)) {
+                v.push((f.italic, f.weight, f.style.clone()));
+            }
+        }
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         v.dedup_by(|a, b| a.2 == b.2);
         v.into_iter().map(|t| t.2).collect()
     }
 
-    /// The style a style-less request gets for `family`: its face nearest Regular upright, by the
+    /// The style a style-less request gets for `family`: its face nearest an upright Regular of
+    /// normal width ([`super::build::StyleAsked`]), by the
     /// catalog's or the loaded faces' metadata. Unlike [`FontDb::face`] it reads no font files, so
-    /// the closest styles of many families cost little.
+    /// the closest styles of many families cost little. A composite font has none, as in
+    /// [`FontDb::styles`].
     pub fn closest_style(&self, family: &str) -> Option<String> {
+        if self.composite_font(family).is_some() {
+            return None;
+        }
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
-        let mut best: Option<(f32, String)> = None;
-        let consider = |best: &mut Option<(f32, String)>, weight: f32, italic: bool, style: &str| {
-            let d = super::build::weight_distance(weight, italic, 400.0, false);
-            if best.as_ref().is_none_or(|(b, _)| d < *b) {
-                *best = Some((d, style.to_string()));
+        let asked = super::build::StyleAsked::new("");
+        let mut best: Option<(super::build::StyleRank, String)> = None;
+        let mut consider = |rank: super::build::StyleRank, style: &str| {
+            if best.as_ref().is_none_or(|(b, _)| super::build::rank_order(&rank, b).is_lt()) {
+                best = Some((rank, style.to_string()));
             }
         };
+        let mut loaded = std::collections::HashSet::new();
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+            consider(asked.face_rank(f), &f.style);
+            loaded.insert(super::names::norm(&f.style));
         }
-        for f in self.catalog().styles(family) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+        // A cataloged face whose style is loaded is left to the loaded face, as a lookup leaves it
+        // when it decides whether to load the family ([`FontDb::nearer_unloaded`]).
+        for f in self.catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
+            consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }
-        best.map(|(_, style)| style)
+        // A document's own face answers as in a lookup ([`FontDb::face`]): for a family with no other
+        // face, or where its style is an exact match and the nearest other face's isn't.
+        let own = best.map(|(_, style)| style);
+        if own.as_ref().is_some_and(|style| super::build::answers_style(style, "")) {
+            return own;
+        }
+        match super::document::find_in(&self.document_faces(), family, "") {
+            Some(f) if own.is_none() || super::document::names_style(&f, "") => Some(f.style.clone()),
+            _ => own,
+        }
     }
 
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
         self.add_font_from(bytes, None, None)
+    }
+
+    /// Add user-supplied bytes for this session to both the catalog used by font pickers and
+    /// the loaded faces used to draw documents. Both share the catalog's file data.
+    pub fn add_session_font(&self, bytes: Vec<u8>) -> Result<usize, FontFileError> {
+        let candidates = enumerate_faces(&bytes);
+        #[cfg(any(test, feature = "test-fonts"))]
+        let _change = (!candidates.is_empty()).then(crate::test_fonts::font_change);
+        let catalog = self.catalog();
+        let mut faces = self.write_faces();
+        let mut candidates = candidates;
+        candidates.retain(|(index, spec)| {
+            let Ok(font) = skrifa::FontRef::from_index(&bytes, *index) else { return false };
+            let supported = [b"glyf", b"CFF ", b"CFF2", b"VARC"].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
+                || crate::bitmap::has_colour_bitmaps(&font);
+            let version = name(&font, &[StringId::VERSION_STRING]).unwrap_or_default();
+            supported
+                && harfrust::FontRef::from_index(&bytes, *index).is_ok()
+                && !faces.iter().any(|face| {
+                    face.family.eq_ignore_ascii_case(&spec.family) && face.style.eq_ignore_ascii_case(&spec.style) && face.version == version
+                })
+        });
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let entries = catalog.add_bytes_with_color_bitmaps(bytes, Source::User, &craft::font_catalog::Limits::default())?;
+        let Some(entry) = entries.first() else { return Ok(0) };
+        let data = catalog.load(entry)?;
+        let before = faces.len();
+        for (index, spec) in candidates {
+            if entries.iter().any(|entry| entry.index == index)
+                && let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
+                && !faces
+                    .iter()
+                    .any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version)
+            {
+                faces.push(Arc::new(face));
+            }
+        }
+        let added = faces.len() - before;
+        drop(faces);
+        self.changed();
+        Ok(added)
     }
 
     /// [`FontDb::add_font`] for the bytes of the file at `path` (when known), with the file's size
@@ -442,10 +548,15 @@ impl FontDb {
     fn files_written_again(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // The count moves before the record is cleared: a family recorded as read meanwhile
+            // either is cleared or sees the new count ([`FontDb::load_family_for_style`] checks it
+            // under the record's lock, taking `sys` inside it, so `sys` is released first here).
+            {
+                let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+                sys.scans = sys.scans.wrapping_add(1);
+                sys.misses.clear();
+            }
             self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
-            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.scans = sys.scans.wrapping_add(1);
-            sys.misses.clear();
         }
         self.changed();
     }
@@ -506,24 +617,7 @@ impl FontDb {
         });
         if !dropped.is_empty() {
             log::debug!("dropped {} font faces whose files are no longer installed or were written again", dropped.len());
-            // The faces instanced from them at other axis settings go with them, and so do the faces
-            // instanced from those in turn. Instances of faces that stay are kept.
-            {
-                let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
-                    if instanced.is_empty() {
-                        break;
-                    }
-                    for id in instanced {
-                        inst.recipes.remove(&id);
-                        inst.live.remove(&id);
-                        dropped.insert(id);
-                    }
-                }
-                inst.ids.retain(|(base, _), _| !dropped.contains(base));
-            }
-            self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
+            self.forget_faces(dropped);
             // A face of a host's index that arrived while an installed file drew it may be gone.
             self.forget_host_faces_loaded();
         }
@@ -536,6 +630,28 @@ impl FontDb {
         }
         self.changed();
         n
+    }
+
+    /// Drop what was made from the faces with the ids `dropped`, which the database no longer holds:
+    /// the faces instanced from them at other axis settings, the faces instanced from those in turn,
+    /// and the outlines of all of them. Instances of faces that stay are kept.
+    pub(super) fn forget_faces(&self, mut dropped: std::collections::HashSet<u32>) {
+        {
+            let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
+                if instanced.is_empty() {
+                    break;
+                }
+                for id in instanced {
+                    inst.recipes.remove(&id);
+                    inst.live.remove(&id);
+                    dropped.insert(id);
+                }
+            }
+            inst.ids.retain(|(base, _), _| !dropped.contains(base));
+        }
+        self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
     }
 
     /// Whether fonts were installed, removed or written again since the last scan (a font folder
@@ -553,14 +669,23 @@ impl FontDb {
     }
 }
 
+/// A font menu's families: `composites`, then those of `installed` that no composite font's name
+/// (in any case) hides.
+fn composites_first(composites: Vec<String>, installed: impl Iterator<Item = String>) -> Arc<[String]> {
+    let hidden: std::collections::HashSet<String> = composites.iter().map(|name| name.to_lowercase()).collect();
+    composites.into_iter().chain(installed.filter(|family| !hidden.contains(&family.to_lowercase()))).collect()
+}
+
 /// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
 /// font files) and no platform folders, font store or font service.
-fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
+pub(super) fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
     let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
     // A path that isn't a folder is a font file named by itself, read whatever its name (font
     // services keep fonts in files without an extension); one that becomes a folder is read as one.
     let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
     let catalog = catalog.with_lister(Arc::new(move || files.clone()));
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog.set_confined_dirs(confined_font_dirs());
     catalog.set_app_dirs(folders);
     catalog
 }

@@ -113,6 +113,7 @@ impl RasterExportOptions {
             precise: true,
             // Shapes meeting edge to edge leave no seam (#983).
             supersample: true,
+            rasterize_bands: true,
             rich_black: self.rich_black,
             ..Default::default()
         }
@@ -158,12 +159,18 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
@@ -249,10 +256,19 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// Bounds of the art an export draws: visible objects off template layers (guides left out),
 /// each measured by [`crate::effect_bounds`]: with its strokes and its effects (the effects of
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
-/// without effects of its own by the art it shows. `None` when nothing would be drawn.
+/// without effects of its own by the art it shows. A layer's own fills, strokes and effects are
+/// measured without its template sublayers ([`Document::without_template_sublayers`]). `None` when
+/// nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    art_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
+/// that hold them read: what a file that writes template layers draws.
+pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
@@ -263,7 +279,7 @@ pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
     let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
-    Some(Renderer::new().render_region(doc, r, scale, false))
+    Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
 }
 
 /// [`first_artboard`] as a PNG.
@@ -305,6 +321,8 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {

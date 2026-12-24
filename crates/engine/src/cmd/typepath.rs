@@ -23,6 +23,71 @@ pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
 }
 
+/// Resolve a recorded frame edit against a normal selection, using only the saved target marker.
+pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option<Vec<NodeId>>> {
+    if !s.replaying() || p.get("recordedTypePath") != Some(&Value::Bool(true)) {
+        return Ok(None);
+    }
+    let invalid = || super::bad(cmd, "a recorded frame edit needs one or more editable text frames selected");
+    if ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|value| !value.is_null()))
+        || super::switch_or(p, "defaultsOnly", false, cmd)?
+        || super::textedit::selection_scope(s).is_some_and(|(_, start, end, story)| start != end || story)
+    {
+        return Err(invalid());
+    }
+    let ids = replayable_frames(s).ok_or_else(invalid)?;
+    // The gradient commands leave out the art of graph designs, as `gradient_targets` does live.
+    let gradient = cmd == "paint.setGradientGeom" || cmd.starts_with("paint.freeform.");
+    let kept = |id: &NodeId| !gradient || s.active().is_some_and(|st| !st.doc.is_graph_design_art(*id));
+    if p.get("recordedSingleTypePath") == Some(&Value::Bool(true)) && ids.len() != 1 {
+        return Err(super::bad(cmd, "the saved point edit needs exactly one text frame selected"));
+    }
+    if let Some(at) = p.get("recordedTypePathAt") {
+        let id = at.as_u64().and_then(|at| usize::try_from(at).ok()).and_then(|at| ids.get(at)).copied().filter(kept);
+        let id = id.ok_or_else(|| super::bad(cmd, "the saved point edit needs an editable text frame at the same place in the selection"))?;
+        return Ok(Some(vec![id]));
+    }
+    let ids: Vec<NodeId> = ids.iter().copied().filter(kept).collect();
+    if ids.is_empty() { Err(invalid()) } else { Ok(Some(ids)) }
+}
+
+/// The selected objects when a recorded frame edit can address them: one or more objects, each
+/// with a selectable type path.
+pub(crate) fn replayable_frames(s: &Session) -> Option<&[NodeId]> {
+    let st = s.active()?;
+    let ids = st.selection.objects.as_slice();
+    let frame = |id: &NodeId| st.doc.node(*id).is_some_and(super::select::has_selectable_type_path);
+    (!ids.is_empty() && ids.iter().all(frame)).then_some(ids)
+}
+
+/// Keep the frame target and the resolved row in the saved step independently of UI selection. With
+/// `aligned` and no `item`, the row was resolved by its literal index in every frame, and the step
+/// says so.
+pub(crate) fn note_frame_edit(s: &mut Session, p: &Value, row: Option<usize>, stroke: Option<bool>) {
+    if replayable_frames(s).is_none() {
+        return;
+    }
+    s.note_journal("recordedTypePath", Value::Bool(true));
+    if p.get("item").is_none() {
+        s.note_journal("item", row.map_or(Value::Null, |index| serde_json::json!(index)));
+        if p.get("aligned") == Some(&Value::Bool(true)) {
+            s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
+        }
+    }
+    if let Some(stroke) = stroke {
+        s.note_journal("stroke", Value::Bool(stroke));
+    }
+}
+
+/// The type paths whose gradients can be edited. Graph designs regenerate their own artwork.
+pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let mut ids = targets(s, p)?;
+    if let Some(st) = s.active() {
+        ids.retain(|id| !st.doc.is_graph_design_art(*id));
+    }
+    Ok(ids)
+}
+
 /// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
 /// read without building the type path's geometry.
 fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
@@ -35,14 +100,18 @@ fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
 /// The fill (`fill`) or stroke of the type paths that `p`'s `item` names, as the Appearance panel
 /// lists them for a selected type path (paint order, from 0). Without `item`, the active row applies
 /// when it has the edited kind in every target; otherwise, and with null, the topmost one applies.
-/// An explicit index that is not a number, or that names no fill (or stroke) of
+/// The active row is a row of the first selected type path, so it does not apply when that path is
+/// generated graph art left out of `ids` ([`gradient_targets`]). An explicit index that is not a number, or that names no fill (or stroke) of
 /// every one of `ids`, is an error of command `cmd`.
 pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<Option<usize>> {
     let index = match p.get("item") {
+        // The journal keeps no null, so a recorded frame edit without a row edited the topmost one.
+        None if s.replaying() && p.get("recordedTypePath") == Some(&Value::Bool(true)) => return Ok(None),
         None => {
             let active = s.appearance_item().filter(|index| {
-                ids.iter().all(|id| {
-                    s.active().and_then(|st| st.doc.node(*id)).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill))
+                s.active().is_some_and(|st| {
+                    st.selection.subjects().first().is_none_or(|first| ids.contains(first) || !st.doc.is_graph_design_art(*first))
+                        && ids.iter().all(|id| st.doc.node(*id).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill)))
                 })
             });
             return Ok(active);
@@ -67,6 +136,7 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
 /// Resolve paint rows independently for aligned edits, preserving literal validation otherwise.
 pub(crate) fn row_items(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<std::collections::HashMap<NodeId, Option<usize>>> {
     if super::switch_or(p, "aligned", false, cmd)?
+        && !(s.replaying() && p.get("recordedLiteralTypePathRow") == Some(&Value::Bool(true)))
         && let Some(index) = p.get("item").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
     {
         item(s, p, ids.get(..1).unwrap_or(ids), fill, cmd)?;
@@ -120,9 +190,12 @@ pub(crate) fn shape_of(n: &Node) -> Option<Node> {
 /// without paint stays, with its options, as on a path; a type path left with no rows or stack
 /// effects stores none. Replies how many type paths changed; when none did, no undo step is recorded.
 pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnMut(&mut Appearance, NodeId, Rect) -> Result<()>) -> Result<usize> {
-    let before = s.appearance_item().and_then(|index| {
-        let id = *s.active()?.selection.objects.first()?;
-        let n = s.active()?.doc.node(id)?;
+    // A recorded frame edit can run with the outer text object selected. Inserting a
+    // frame fill displaces only rows in the frame's own Appearance stack.
+    let before = s.active().filter(|st| st.selection.is_type_paths()).and_then(|st| {
+        let index = s.appearance_item()?;
+        let id = *st.selection.objects.first()?;
+        let n = st.doc.node(id)?;
         Some((id, index, stored_items(n).iter().filter(|it| it.is_fill()).count()))
     });
     let changed = super::overprint::edit_counted(s, label, |d| {

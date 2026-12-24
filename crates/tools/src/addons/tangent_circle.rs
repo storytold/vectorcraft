@@ -441,7 +441,8 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<Value> {
     if p.get("radius").and_then(Value::as_f64) == Some(radius) {
         let points = p.get("points")?;
         let [a, b, c] = points.as_array()?.as_slice() else { return None };
-        return [a, b, c].into_iter().all(|q| point_of(q).is_some()).then(|| json!({ "points": points }));
+        // The canvas may have become smaller since the click.
+        return crate::circle::circle_of(&[point_of(a)?, point_of(b)?, point_of(c)?]).map(|_| json!({ "points": points }));
     }
     let first = curve_of(p.get("first")?)?;
     // The second segment and at most one on either side of it.

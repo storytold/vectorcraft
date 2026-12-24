@@ -12,7 +12,7 @@ use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
 use super::pathops::Beside;
-use super::select::{first_selectable, is_selectable, selectable_ids, walk_selectable};
+use super::select::{first_selectable, is_selectable, select_whole, selectable_ids, walk_selectable};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, f64_req, has_doc, has_selection, id_param, number_or, ok, str_param,
     switch_or, text_param,
@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recall Selection",
             ["Select"],
             None,
-            "{name} select the objects of a saved selection, leaving out those deleted since and those that are hidden or locked, inside a hidden or locked object or layer, on a template layer, or outside the isolated group or layer → {count}",
+            "{name} select the whole objects of a saved selection and clear picked mesh points, leaving out objects that were deleted, are hidden or locked, are inside a hidden or locked object or layer, are on a template layer, or are outside the isolated group or layer → {count}",
             has_saved_selection,
             recall_selection
         ),
@@ -538,7 +538,7 @@ fn recall_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = saved.get(i).map(|x| x.objects.clone()).unwrap_or_default();
     let st = s.doc()?;
     let can = selectable_ids(&st.doc, st.isolation);
-    s.select(|_, sel| sel.set(ids.into_iter().filter(|id| can.contains(id))))?;
+    select_whole(s, ids.into_iter().filter(|id| can.contains(id)))?;
     let st = s.doc_mut()?;
     st.recalled_selection.recall(&st.doc.saved_selections, i);
     Ok(json!({ "count": st.selection.len() }))
@@ -819,6 +819,9 @@ pub(crate) fn guide_ids(d: &vectorcraft_doc::Document) -> Vec<NodeId> {
 /// The `guide.list` indexes of ruler guides `ids`, in the order of `ids` (an id that is not a ruler
 /// guide is left out).
 pub fn guide_indexes(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<usize> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let all = guide_ids(d);
     ids.iter().filter_map(|id| all.binary_search(id).ok()).collect()
 }

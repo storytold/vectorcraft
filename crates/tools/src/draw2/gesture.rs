@@ -10,7 +10,8 @@
 //! Pencil line at 45° steps from the Constrain Angle instead, and Alt held at the press (with Alt
 //! key toggles to Smooth Tool off) draws a straight line at any angle. The Pencil ignores Smart
 //! Guides and Snap to Point: it shows no Smart Guides, hovering or drawing, and its ends follow the
-//! hand. Snap to Grid and Snap to Pixel still move its ends (`grid_snaps`). The Paintbrush records the pen pressure of each point (a stroke a pen
+//! hand. Snap to Pixel still moves its ends, and Snap to Grid those of its straight lines only: a
+//! freehand stroke keeps its ends off the grid (`grid_snaps`, `freehand_snaps`, #2958). The Paintbrush records the pen pressure of each point (a stroke a pen
 //! pressed less than fully on sends `[x, y, pressure]` points) for pressure-sensitive brushes, and
 //! the pen's tilt, barrel rotation and airbrush finger wheel where the pen reads them (`[x, y,
 //! pressure, tiltX, tiltY, rotation, wheel]` points, `null` for what a point lacks) for brushes
@@ -241,6 +242,10 @@ pub struct GestureTool {
     bristle_pen: Option<(PenPose, f64)>,
     /// A pen pressed less than fully at a point of the stroke whose pressure is kept.
     light: bool,
+    /// For the last released stroke that drew or erased with pressures from two or more points:
+    /// whether the pen read less than full pressure at any of them. `None` after any other release.
+    /// [`super::pressure_status`] reads it.
+    released_light: Option<bool>,
     /// Which way the pen leaned at the last point of the stroke where it leaned 1° or more from
     /// upright ([`super::pen_bearing`]), for the Eraser's tip outline.
     bearing: Option<f64>,
@@ -942,6 +947,7 @@ impl GestureTool {
             tip_alt: false,
             bristle_pen: None,
             light: false,
+            released_light: None,
             bearing: None,
             bearings: vec![],
             first_bearing: None,
@@ -958,14 +964,22 @@ impl GestureTool {
     /// Pixel (for drawing) and Snap to Grid turn off (`PointSnap::new`). Its ends snap: the press,
     /// and the release unless Shift keeps it on a 45° step.
     fn knife_snaps(&self, cx: &ToolContext) -> bool {
-        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.snap_to_grid
+        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.grid_overrides_snap_targets()
     }
 
-    /// Do the Pencil's ends snap? Only to the grid or to pixels, with View → Snap to Grid or Snap
-    /// to Pixel on: those are separate from Smart Guides (and turn them off), and the grid case is
-    /// its own question (#2958). Smart Guides and Snap to Point never move them.
+    /// Do the ends of the Pencil's straight line snap? Only to the grid or to pixels, with View →
+    /// Snap to Grid or Snap to Pixel on: those are separate from Smart Guides (and turn them off).
+    /// Smart Guides and Snap to Point never move them.
     fn grid_snaps(&self, cx: &ToolContext) -> bool {
         self.id == "pencil" && (cx.snap_to_grid || cx.snaps_to_pixel(crate::PixelOp::Drawing))
+    }
+
+    /// Do the ends of a freehand Pencil stroke snap? Only to pixels, with Snap to Pixel on. With
+    /// Snap to Grid on the ends of a new stroke stay where the pointer was: a grid point can be
+    /// several points away, and a stroke drawn by hand would jump there at each end (#2958). A
+    /// stroke that continues a path still ends on the grid, where it can meet another path's end.
+    fn freehand_snaps(&self, cx: &ToolContext) -> bool {
+        self.grid_snaps(cx) && (!cx.snap_to_grid || self.extend.is_some())
     }
 
     /// Does the end of a straight line without Shift snap: the Pencil's Alt line's to the grid or
@@ -976,7 +990,7 @@ impl GestureTool {
 
     /// Where a stroke or straight line released at `p` ends: where it snaps when its end snaps.
     fn release_end(&mut self, cx: &ToolContext, p: Point) -> Point {
-        if (self.grid_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
+        if (self.freehand_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
     }
 
     /// Is a straight line with its end at `end` back at its press point (within a pixel), so that
@@ -1033,10 +1047,11 @@ impl GestureTool {
         let Some(last) = self.poses.last_mut() else { return };
         let had_bearing = last.and_then(super::pen_bearing).is_some();
         *last = pose;
+        let previous_bearing = self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten();
         // The bearing is that of the last sample the pen leaned at, as `push` keeps it.
         self.bearing = match pose.and_then(super::pen_bearing) {
             Some(b) => Some(b),
-            None if had_bearing => self.poses.iter().rev().find_map(|q| q.and_then(super::pen_bearing)),
+            None if had_bearing => previous_bearing,
             None => self.bearing,
         };
         if let Some(b) = self.bearings.last_mut() {
@@ -1044,7 +1059,7 @@ impl GestureTool {
         }
         // The bearings carry forward, so the last sample gives the first bearing only when the one
         // before it has none.
-        if self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten().is_none() {
+        if previous_bearing.is_none() {
             self.first_bearing = self.bearing;
         }
     }
@@ -1327,6 +1342,13 @@ impl GestureTool {
         self.light && self.pressures.len() == self.points.len()
     }
 
+    /// For the last release that drew or erased with the stroke's pressures, whether the pen read
+    /// less than full pressure at any point. Each release's answer is given once. Smoothing and
+    /// redraws leave the existing pressure profiles in place.
+    pub fn take_released_light(&mut self) -> Option<bool> {
+        self.released_light.take()
+    }
+
     /// Does the release read the stroke's tilts and rotations ([`Self::stroke_json`]): a pose for
     /// every point? A mode set to Tilt, Bearing or Rotation during the drag leaves the points
     /// before it without one.
@@ -1440,7 +1462,7 @@ impl GestureTool {
     /// pressed fully all along), else `[x, y, pressure]` when a pen pressed less than fully
     /// anywhere (a mouse always presses fully), else `[x, y]`.
     fn stroke_json(&self) -> Value {
-        self.samples_json(&self.points.iter().copied().enumerate().collect::<Vec<_>>())
+        self.samples_json(self.points.iter().copied().enumerate())
     }
 
     /// The Pencil's or the Paintbrush's points as [`Self::stroke_json`] writes them, both ends
@@ -1460,12 +1482,12 @@ impl GestureTool {
         // The point it is joined at has the pen's reading of the press.
         let before = usize::from(joined.is_some());
         let settled = settle_ends(&pts, Settle::new(self.fidelity, cx.tol(1.0)));
-        self.samples_json(&settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)).collect::<Vec<_>>())
+        self.samples_json(settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)))
     }
 
     /// `samples`, each the index of a stroke sample and where it goes, in the form
     /// [`Self::stroke_json`] describes.
-    fn samples_json(&self, samples: &[(usize, Point)]) -> Value {
+    fn samples_json(&self, samples: impl Iterator<Item = (usize, Point)>) -> Value {
         let n = self.points.len();
         let pressed = self.pressures.len() == n && self.pressures.iter().any(|p| *p < 1.0);
         let poses = || self.poses.iter().flatten();
@@ -1473,7 +1495,7 @@ impl GestureTool {
         let posed = wheeled || (self.poses.len() == n && poses().any(|q| q.tilt.is_some() || q.rotation.is_some()));
         let round = |v: f32, k: f64| (f64::from(v) * k).round() / k;
         if posed {
-            let points = samples.iter().map(|&(i, p)| {
+            let points = samples.map(|(i, p)| {
                 let q = self.poses.get(i).copied().flatten().unwrap_or_default();
                 let (tilt, rotation) = (q.tilt.map(|t| t.map(|v| round(v, 100.0))), q.rotation.map(|r| round(r, 100.0)));
                 let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| round(*f, 1000.0));
@@ -1486,9 +1508,9 @@ impl GestureTool {
             Value::Array(points.collect())
         } else if pressed {
             let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| round(*f, 1000.0));
-            Value::Array(samples.iter().map(|&(i, p)| json!([p.x, p.y, pressure(i)])).collect())
+            Value::Array(samples.map(|(i, p)| json!([p.x, p.y, pressure(i)])).collect())
         } else {
-            Value::Array(samples.iter().map(|(_, p)| json!([p.x, p.y])).collect())
+            Value::Array(samples.map(|(_, p)| json!([p.x, p.y])).collect())
         }
     }
 
@@ -1739,6 +1761,20 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
+                    if self.id == "paintbrush"
+                        && cx.paintbrush_click_dot
+                        && let [first] = pts.as_slice()
+                    {
+                        let points = self.samples_json(std::iter::once((0, *first)));
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
@@ -1850,11 +1886,15 @@ impl Tool for GestureTool {
                 };
                 self.redraw = if self.draws_path() && !self.smoothing && self.extend.is_none() { self.find_redraw(cx, p) } else { None };
                 // A path continued starts at its end, one redrawn on it; a new one at the press,
-                // or on the grid or a pixel when they snap. A straight line is constrained from the
+                // or on a pixel when its ends snap (a straight line's on the grid too). A straight line is constrained from the
                 // end it continues, so it starts there.
                 let start = if let Some((_, _, end)) = extend.filter(|_| self.straight) {
                     end
-                } else if self.grid_snaps(cx) && !self.smoothing && self.extend.is_none() && self.redraw.is_none() {
+                } else if (if self.straight { self.grid_snaps(cx) } else { self.freehand_snaps(cx) })
+                    && !self.smoothing
+                    && self.extend.is_none()
+                    && self.redraw.is_none()
+                {
                     self.snap.press(cx, p, &[], None)
                 } else if self.knife_snaps(cx) {
                     // A straight Knife cut, its overlay and Shift's 45° steps start from the snapped point.
@@ -1863,6 +1903,7 @@ impl Tool for GestureTool {
                     p
                 };
                 self.clear();
+                self.released_light = None;
                 self.pressed = p;
                 self.push(start, ev);
                 vec![]
@@ -1878,8 +1919,8 @@ impl Tool for GestureTool {
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 let p = self.constrained_drag(cx, p, ev.mods);
                 let mut end = p;
-                if self.grid_snaps(cx) && !self.smoothing && !self.straight {
-                    // Where the stroke would end on the grid or a pixel: taken on release.
+                if self.freehand_snaps(cx) && !self.smoothing && !self.straight {
+                    // Where the stroke would end on a pixel: taken on release.
                     end = self.snap.drag(cx, p, None);
                 }
                 let p = if self.line_end_snaps(cx) {
@@ -1906,7 +1947,7 @@ impl Tool for GestureTool {
                 } else if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) || self.points.len() >= crate::MAX_STROKE_SAMPLES {
                     // A release here keeps the last point unless it snaps (`Up`), so the ring
                     // follows the point `finish` will test.
-                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.grid_snaps(cx));
+                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.freehand_snaps(cx));
                     let release_end = kept.unwrap_or(end);
                     self.near_start = self.release_closes_near_start(cx, release_end);
                     self.connects = self.connects_at(cx, release_end).is_some();
@@ -1948,7 +1989,7 @@ impl Tool for GestureTool {
                 } else {
                     // A release within a pixel of the last step gives it the pen's pose there.
                     self.refresh_last_pose(ev);
-                    if self.grid_snaps(cx)
+                    if self.freehand_snaps(cx)
                         && !self.smoothing
                         && self.points.len() > 1
                         && let Some(last) = self.points.last_mut()
@@ -1957,7 +1998,14 @@ impl Tool for GestureTool {
                         *last = end;
                     }
                 }
-                let out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                let mut out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                // A continuation appends pen samples; a redraw keeps the old pressure profile.
+                let draws = out.iter().any(|a| matches!(a, Action::Exec(..) | Action::Preview(..) | Action::Commit));
+                let kept = draws && !self.smoothing && self.redraw.is_none() && self.points.len() > 1 && self.pressures.len() == self.points.len();
+                self.released_light = kept.then_some(self.light);
+                if self.tip_modes().contains(&Variation::Pressure) {
+                    out.extend(super::pressure_status(self.released_light));
+                }
                 self.active = false;
                 self.began = false;
                 self.near_start = false;

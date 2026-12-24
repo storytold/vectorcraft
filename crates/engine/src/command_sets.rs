@@ -35,11 +35,12 @@ pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.p
 
 /// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
 /// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle
-/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, and the Ellipse
-/// tool's three Shift-clicks. Like [`DRAWS_SHAPE`], these commands take `select: false` to restore the
-/// prior selection in the same undo step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
-/// graph tools still select what they draw when Select Newly Drawn Objects is off.
-pub const DRAWS_NEW_ART: [&str; 12] = [
+/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, the Ellipse
+/// tool's three Shift-clicks, and the tools of plug-ins. Like [`DRAWS_SHAPE`], these commands take
+/// `select: false` to restore the prior selection in the same undo step. Quick Pen, Smart Pen,
+/// Parametric Shape, 3D Box and the graph tools still select what they draw when Select Newly Drawn
+/// Objects is off.
+pub const DRAWS_NEW_ART: [&str; 13] = [
     "shape.arc",
     "shape.threePointArc",
     "shape.spiral",
@@ -52,6 +53,7 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
     "connector.create",
     "shape.circleThroughPoints",
     "shape.curvatureCircle",
+    vectorcraft_tools::plugin_tool::COMMAND,
 ];
 
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
@@ -59,9 +61,13 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
+/// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
+/// selected for Change Case; the open drawings a font collection export lists by index; and the flag
+/// that keeps a screen export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 43] = [
+const REPLAY_ONLY: [(&str, &str); 48] = [
+    ("action.batch", "resolvedBatchSteps"),
+    ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
@@ -105,13 +111,34 @@ const REPLAY_ONLY: [(&str, &str); 43] = [
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
+    ("type.changeCase", "selectedText"),
+    ("document.exportFontCollection", "documents"),
+    ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
+    id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
+}
+
+/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
+/// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
+            if id == "document.editSvgSource" && m.contains_key("recorded") {
+                m.retain(|key, _| key == "recorded");
+                return;
+            }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
+                m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
+            }
+            if id == "select.all"
+                && let Some(editing) = m.get_mut("editing")
+                && !editing.is_null()
+            {
+                *editing = Value::Bool(true);
+            }
         }
     };
     strip(id, p);
@@ -120,6 +147,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
         && let Some(Value::Array(steps)) = p.get_mut("commands")
     {
         for step in steps {
+            if let Some(step) = step.as_object_mut() {
+                step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
+            }
             let id = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
             if let Some(p) = step.get_mut("params") {
                 strip(&id, p);
@@ -130,10 +160,13 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 
 /// Queries that apply the edit the active tool is computing before they run, as edits do
 /// ([`Session::finish_tool_edit`]): a batch runs edits, Find Objects with `select`, Select All
-/// Instances and Lock Guides change the selection, and the proof views, the preferences and added
-/// fonts can give the documents new revisions (they draw again, and type lays out again).
+/// Instances and Lock Guides change the selection, and the proof views, preferences and added fonts
+/// can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
+    "document.exportFontSpecimen",
+    "document.exportFontFeatures",
+    "document.exportFontCollection",
     "script.run",
     "command.batch",
     "document.find",
@@ -148,6 +181,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "prefs.reset",
     "prefs.import",
     "text.addFontFiles",
+    "text.useDocumentFonts",
 ];
 
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on
@@ -160,18 +194,34 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
+/// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
+/// or a plug-in run's end sets both, so these wait for it as edits do
+/// ([`crate::Session::execute`]).
+pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
+    id.starts_with("clipboard.import") || id == "object.repeater.geometry.copy"
+}
+
 /// Does command `id` first install the plug-ins still loading on other threads
 /// ([`crate::Session::finish_plugin_loads`])? Plug-in commands do, a plug-in's own commands
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
 /// queries that only read, and view commands, go ahead while the plug-ins load.
 pub fn waits_for_plugin_loads(id: &str) -> bool {
-    id.starts_with(vectorcraft_plugins::PREFIX) || waits_for_tool_edit(id)
+    (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a
 /// dynamic symbol instance's art selected, they read the instance as queries do
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
+
+const JOURNALED_FILE_QUERIES: &[&str] =
+    &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures", "document.exportFontCollection"];
+
+/// Whether this query writes a file and journals the successful write. With no path, a font
+/// export reads the preview on show and returns the bytes.
+pub fn journaled_file_query(id: &str, params: &Value) -> bool {
+    JOURNALED_FILE_QUERIES.contains(&id) && params.get("path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty())
+}
 
 /// Commands that act on the selection and take `ids` by selecting them first (`select.set`, with
 /// its checks), then running as on the selection: the result and the selection afterwards are the
@@ -209,6 +259,7 @@ pub(crate) const SELECTS_GIVEN_IDS: &[&str] = &[
     "object.reflect",
     "object.rotate",
     "object.scale",
+    "object.setLength",
     "object.shear",
     "object.ungroup",
 ];

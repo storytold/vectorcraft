@@ -36,6 +36,9 @@ fn one() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FillLayer {
     pub paint: Paint,
+    /// The original fill paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub plate_source: Option<Box<Paint>>,
     /// Transient source inks retained while exporting generated art. Copies keep attribution
     /// independently of object ids; serialization and paint evaluation leave it out.
     #[serde(skip)]
@@ -52,11 +55,32 @@ pub struct FillLayer {
     /// them out (Overprint Preview and Separations Preview show it).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub overprint: bool,
+    /// What Don't Fill Open Paths did with this fill in a document as it is drawn
+    /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
+    #[serde(skip)]
+    pub open: crate::open_fills::OpenFill,
 }
 
 impl FillLayer {
+    pub(super) fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
+        std::iter::once(&mut self.paint).chain(self.plate_source.as_deref_mut()).filter_map(|paint| match paint {
+            Paint::Gradient(gradient) => Some(&mut **gradient),
+            _ => None,
+        })
+    }
+
     pub fn new(paint: Paint) -> Self {
-        Self { paint, source_inks: None, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
+        Self {
+            paint,
+            plate_source: None,
+            source_inks: None,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            visible: true,
+            effects: vec![],
+            overprint: false,
+            open: Default::default(),
+        }
     }
 }
 
@@ -89,11 +113,21 @@ pub struct StrokeLayer {
     pub start_arrow: Option<Arrowhead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrowhead>,
+    /// The subpath whose end has the end arrowhead, counted through the path's subpaths in order
+    /// (a compound path's members one after another) without its open lone anchors. `None`, or an
+    /// index past them: the last subpath. The steps of a blend set it where the subpaths of the two
+    /// heads cannot be first and last. Like the pressure, it stays with this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_arrow_subpath: Option<usize>,
     /// Arrowhead scale in percent (start, end).
     #[serde(default = "hundreds", skip_serializing_if = "is_hundreds")]
     pub arrow_scale: (f64, f64),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
+    /// Where the width profile starts along a closed subpath, as a fraction `0..1` of its length.
+    /// Zero starts at the subpath's first anchor; open subpaths ignore it.
+    #[serde(default, deserialize_with = "deserialize_profile_start", skip_serializing_if = "crate::skip::is_default")]
+    pub profile_start: f64,
     /// Brush applied to the stroke (by brush name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush: Option<String>,
@@ -102,6 +136,10 @@ pub struct StrokeLayer {
     /// stroke only. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub brush_options: serde_json::Map<String, serde_json::Value>,
+    /// Whether a supporting brush uses the stroke's width profile as its size source.
+    /// Older files omit this flag and continue using the brush's own size source.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub brush_uses_width_profile: bool,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -213,10 +251,13 @@ impl StrokeLayer {
             dash: None,
             start_arrow: None,
             end_arrow: None,
+            end_arrow_subpath: None,
             arrow_scale: (100.0, 100.0),
             profile: None,
+            profile_start: 0.0,
             brush: None,
             brush_options: serde_json::Map::new(),
+            brush_uses_width_profile: false,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,
@@ -230,6 +271,11 @@ impl StrokeLayer {
             rotation: None,
             wheel: None,
         }
+    }
+    /// The index of the subpath, of a path's `count`, whose end has the end arrowhead
+    /// ([`Self::end_arrow_subpath`]). The start arrowhead is always on the first.
+    pub fn end_arrow_index(&self, count: usize) -> usize {
+        self.end_arrow_subpath.filter(|&i| i < count).unwrap_or(count.saturating_sub(1))
     }
     /// The least weight an arrowhead is drawn at, in points ([`Self::arrow_weight`]).
     pub const LEAST_ARROW_WEIGHT: f64 = 0.25;
@@ -252,9 +298,77 @@ impl StrokeLayer {
     pub fn arrow_reach(&self) -> f64 {
         self.head_reach(false).max(self.head_reach(true))
     }
+    /// Clear the per-stroke settings that belong to the previously applied brush.
+    pub fn clear_brush_options(&mut self) {
+        self.brush_options.clear();
+        self.brush_uses_width_profile = false;
+    }
+
+    /// Change the profile and let compatible brushes take their size from this explicit edit.
+    pub fn set_width_profile(&mut self, profile: Option<WidthProfile>) {
+        if self.profile.is_none() || profile.is_none() {
+            self.profile_start = 0.0;
+        }
+        self.brush_uses_width_profile = profile.is_some();
+        self.profile = profile;
+    }
+
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
+    }
+    /// [`Self::profile_start`] wrapped into `[0, 1)`, returning `0.0` when there is no profile or
+    /// the offset is non-finite.
+    pub fn profile_start_norm(&self) -> f64 {
+        if self.profile.is_none() {
+            return 0.0;
+        }
+        normalize_profile_start(self.profile_start)
+    }
+    /// Map a subpath arc-length fraction `path_t` (`0..=1`) to its width-profile coordinate.
+    /// Open subpaths ignore [`Self::profile_start`].
+    pub fn profile_t(&self, path_t: f64, closed: bool) -> f64 {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        if start == 0.0 {
+            return path_t;
+        }
+        let u = (path_t - start).rem_euclid(1.0);
+        if u >= 1.0 - 1e-12 { 0.0 } else { u }
+    }
+    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its subpath arc-length fraction
+    /// using normalized offset `start` (`0..1`).
+    pub fn shift_path_t(profile_t: f64, start: f64) -> f64 {
+        if start == 0.0 {
+            return profile_t;
+        }
+        let p = (profile_t + start).rem_euclid(1.0);
+        if p >= 1.0 - 1e-12 { 0.0 } else { p }
+    }
+    /// Map a width-profile coordinate `profile_t` (`0..=1`) to its arc-length fraction on the
+    /// subpath. Open subpaths ignore [`Self::profile_start`].
+    pub fn path_t(&self, profile_t: f64, closed: bool) -> f64 {
+        let start = if closed { self.profile_start_norm() } else { 0.0 };
+        Self::shift_path_t(profile_t, start)
+    }
+    /// (left, right) factors of `profile` at subpath fraction `path_t`. At a closed subpath's
+    /// shifted seam that is the wider of the one-sided widths the outline draws either side of it
+    /// (the profile's end coming in, its start going out), not an end point neither side uses;
+    /// positions just before or after the seam stay on their own side.
+    pub fn profile_width_at(&self, profile: &WidthProfile, path_t: f64, closed: bool) -> (f64, f64) {
+        if closed {
+            let start = self.profile_start_norm();
+            let raw = path_t - start;
+            let signed = raw - raw.round();
+            if signed.abs() <= 1e-12 {
+                let ((bl, br), (al, ar)) = profile.seam_limits();
+                return (bl.max(al), br.max(ar));
+            }
+            if start != 0.0 {
+                let u = if signed < 0.0 { (1.0 + signed).min(1.0 - 1e-12) } else { signed.max(1e-12) };
+                return profile.at(u);
+            }
+        }
+        profile.at(self.profile_t(path_t, closed))
     }
     /// The stroke's body across a path that is `closed` or open: how far it reaches from the path
     /// at full width (half the weight centred; the whole weight on one side when aligned inside or
@@ -300,6 +414,19 @@ impl StrokeLayer {
             _ => None,
         }
     }
+}
+
+/// Wrap `profile_start` into `[0, 1)`, treating non-finite or seam-adjacent values as `0.0`.
+pub fn normalize_profile_start(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let s = raw.rem_euclid(1.0);
+    if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
+fn deserialize_profile_start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(normalize_profile_start(<f64 as Deserialize>::deserialize(d)?))
 }
 
 /// The box an unplaced gradient on a stroke of `width` fits to: the geometric bounds grown by half

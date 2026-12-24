@@ -737,7 +737,9 @@ mod tests {
         run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
         let mut panel = Panel::new(app, show);
         let blank = |v: Option<String>| v.is_none_or(|v| v.is_empty());
-        assert!(blank(panel.value("Opacity")) && blank(panel.value("Blend Mode")));
+        // The opacity field is blank, and the blend mode menu has no mode: it reads as mixed.
+        assert!(blank(panel.value("Opacity")));
+        assert_eq!(panel.value("Blend Mode").as_deref(), Some("Mixed"));
         run_cmd(&mut panel.app(), "select.set", json!({"ids": [a]}));
         panel.frame();
         assert_eq!((panel.value("Opacity").as_deref(), panel.value("Blend Mode").as_deref()), (Some("50%"), Some("Screen")));

@@ -2,7 +2,7 @@ use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
 /// The line a transform turns a ruler guide's line into ([`Document::transformed_guide`]): vertical
@@ -751,6 +751,18 @@ impl Document {
     pub fn pattern_mut(&mut self, name: &str) -> Option<&mut PatternDef> {
         self.patterns.iter_mut().find(|p| p.name == name)
     }
+    pub fn symbol(&self, name: &str) -> Option<&Symbol> {
+        self.symbols.iter().find(|s| s.name == name)
+    }
+    /// The names of the patterns this document and `before` don't have alike: added, removed or
+    /// changed.
+    pub fn changed_patterns(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.patterns.iter().chain(&self.patterns).map(|p| &p.name).filter(|name| before.pattern(name) != self.pattern(name)).cloned().collect()
+    }
+    /// The names of the symbols this document and `before` don't have alike.
+    pub fn changed_symbols(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.symbols.iter().chain(&self.symbols).map(|s| &s.name).filter(|name| before.symbol(name) != self.symbol(name)).cloned().collect()
+    }
 
     /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
     /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
@@ -901,18 +913,32 @@ impl Document {
             }
         }
         let on_path = n.extras().objects_on_path.is_some();
+        let clip_paint = n.extras().clip_paint_bounds.is_some();
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
-            let old: Vec<Arc<Node>> = std::mem::take(ch);
+            let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }
+            if let NodeKind::Blend { children, spec } = &mut n.kind {
+                spec.remap_matches(&old, children);
+            }
+        }
+        // A clipping holder's separated paint can sit inside a plain group. The copy's bounds keep
+        // naming that paint, so include all ordinary descendants, not only the holder's direct children.
+        if clip_paint {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            node.walk(&mut |child| old.push(child.id));
+            n.walk(&mut |child| new.push(child.id));
+            let paint_ids = old.into_iter().zip(new).collect();
+            if let Some(bounds) = n.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+                bounds.rename(&paint_ids);
+            }
         }
         // An Objects on Path group names its path and its objects by id: the copy names the copies.
-        if let Some(e) = n.extras_if_any()
-            && let Some(on_path) = &mut e.objects_on_path
-        {
+        if let Some(on_path) = n.extras_if_any().and_then(|extras| extras.objects_on_path.as_mut()) {
             on_path.rename(&renamed);
         }
         // An Image Trace object names the objects its trace made by id: the copy names the copies of

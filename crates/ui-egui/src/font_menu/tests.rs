@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use craft::behavior::{EditEvent, Mixed, Preview};
+use craft::font_manager::picker::{FontFilters, FontPickerSettings, FontPickerStore};
 
 use crate::VectorcraftApp;
 
@@ -266,6 +267,22 @@ fn the_recently_added_filter_finds_its_families_again_when_the_clock_goes_back()
     assert!(!earlier.contains(&"Seeded".to_string()), "found again a day earlier: {earlier:?}");
 }
 
+/// The recheck time is read only while the Recently Added filter is on, and it reports whether the clock is past it.
+#[test]
+fn the_recently_added_recheck_follows_the_filter_and_the_clock() {
+    let mut app = app_with_type(&[]);
+    seed_recently_added(&mut app, clock(), Some(clock() + DAY));
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "the filter is off");
+    app.ui.font_filters.sets.push(super::ADDED_SET.into());
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), Some((clock() + DAY, false)), "before the recheck time");
+    assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY), Some((clock() + DAY, false)), "at the recheck time");
+    // A `SystemTime` counts in steps of 100 nanoseconds on Windows.
+    let tick = std::time::Duration::from_nanos(100);
+    assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY + tick), Some((clock() + DAY, true)), "just after the recheck time");
+    seed_recently_added(&mut app, clock(), None);
+    assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "a list with no recheck time");
+}
+
 /// The size a picker writes becomes Font Preview Size, which sizes every picker's rows, and the host is asked to
 /// write the preferences file. The document is left as it was: a font previewed on the selected type stays
 /// previewed, and the change adds no undo step.
@@ -306,6 +323,94 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
         app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_none(),
         "undo takes the type away: no step was added for the size"
     );
+}
+
+/// The default picker preferences, for a table cell's picker that changes none of them.
+struct DefaultStore;
+
+impl FontPickerStore for DefaultStore {
+    fn settings(&self) -> FontPickerSettings {
+        FontPickerSettings::default()
+    }
+
+    fn filters(&self) -> FontFilters {
+        FontFilters::default()
+    }
+
+    fn set_settings(&self, _: FontPickerSettings) {}
+
+    fn set_filters(&self, _: FontFilters) {}
+}
+
+/// The family fields that share one dropdown size, the bars' and the Character controls' in the Properties panel, and
+/// between them the picker of a Composite Fonts table cell. They are as wide as a docked panel in a window of any width.
+fn family_fields(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Bind, Show as _};
+    ui.set_width(crate::tests::panel_harness::ROOM.x);
+    super::font_fields(app, ui);
+    let sets = super::family_sets(None, &[]);
+    super::family_picker_with_store("Table font", Bind::given("Inter".to_owned()), &DefaultStore, &sets).show(ui);
+    crate::panels::character::controls(app, ui, craft::text::ui::character::CharacterRows::PROPERTIES);
+}
+
+/// A size dragged in the Properties panel's family dropdown is the size the bars' family dropdown opens at, and a
+/// Composite Fonts table cell's dropdown does not take it.
+#[test]
+fn the_family_dropdowns_share_a_dragged_size_and_a_table_cells_does_not_take_it() {
+    use craft::ui::runtime::overlay::open_popups;
+    use egui::{Key, Modifiers, Vec2, vec2};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app_with_type(&["Inter"]);
+    app.run("select.all", serde_json::json!({})).unwrap();
+    let mut panel = Panel::new(app, family_fields);
+    // A drag may take a dropdown to the window's edge, while one that opens keeps a margin there. This window has room
+    // for the dragged size and the margin, so the two sizes compare exactly.
+    panel.room(vec2(1600.0, 1600.0));
+    let popup = |panel: &Panel| {
+        let popups = open_popups(panel.ctx());
+        assert_eq!(popups.len(), 1, "the family dropdown is the one open popup: {popups:?}");
+        popups[0].2
+    };
+    let open = |panel: &mut Panel, field: &str| {
+        panel.focus(field);
+        panel.key(Key::ArrowDown, Modifiers::ALT);
+        for _ in 0..10 {
+            panel.frame();
+        }
+        popup(panel)
+    };
+    let close = |panel: &mut Panel| {
+        panel.key(Key::Escape, Modifiers::NONE);
+        for _ in 0..12 {
+            panel.frame();
+        }
+        assert!(open_popups(panel.ctx()).is_empty(), "Escape closes the dropdown");
+    };
+    let close_to = |a: Vec2, b: Vec2| (a - b).abs().max_elem() < 1.5;
+
+    let start = open(&mut panel, "Font family");
+    let corner = start.right_bottom() - Vec2::splat(3.0);
+    panel.drag_between(corner, corner + vec2(120.0, 90.0), Modifiers::NONE);
+    for _ in 0..3 {
+        panel.frame();
+    }
+    let dragged = popup(&panel);
+    assert!((dragged.size() - start.size()).min_elem() > 50.0, "the corner resizes the dropdown: {start:?} -> {dragged:?}");
+    let window = panel.ctx().content_rect();
+    assert!(
+        window.shrink(20.0).contains(dragged.right_bottom()),
+        "the dragged dropdown stays clear of the window's edges: {dragged:?} in {window:?}"
+    );
+    close(&mut panel);
+
+    let bar = open(&mut panel, "Font Family");
+    assert!(close_to(bar.size(), dragged.size()), "the bars' dropdown opens at the dragged size: {bar:?}, {dragged:?}");
+    close(&mut panel);
+
+    let table = open(&mut panel, "Table font");
+    assert!(!close_to(table.size(), dragged.size()), "the table cell's dropdown keeps its own size: {table:?}, {dragged:?}");
 }
 
 #[test]
@@ -397,4 +502,62 @@ fn a_stale_font_picker_cannot_cancel_a_new_interaction() {
     app.begin_interaction("New edit").unwrap();
     super::apply_preview(&mut app, owner, Preview::Ended, None);
     assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "New edit");
+}
+
+/// Drawing catalog samples does not load their document families on the UI thread.
+#[test]
+fn catalog_menu_samples_do_not_load_document_families_while_painting() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+
+    let families = ["Inter", "Source Sans 3", "Source Serif 4"];
+    let catalog = vectorcraft_text::FontDb::global().catalog();
+    assert!(families.iter().all(|family| catalog.resolve(family, "Regular").is_some()));
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        for (row, family) in families.iter().enumerate() {
+            let at = ui.max_rect().min + egui::vec2(0.0, row as f32 * 30.0);
+            let rect = egui::Rect::from_min_size(at, egui::vec2(160.0, 24.0));
+            super::paint_family_sample(&cx, rect, family, "Regular", None, false);
+        }
+    });
+
+    super::SAMPLE_DB_LOOKUPS.with(|count| count.set(0));
+    fixture.settle();
+    let ui_lookups = super::SAMPLE_DB_LOOKUPS.with(|count| count.replace(0));
+    assert_eq!(ui_lookups, 0, "catalog previews need no document-family lookups while painting");
+    assert_eq!(fixture.texts().iter().filter(|text| text.text == "Sample").count(), families.len());
+}
+
+/// Preview coverage is decided before painting, with the same supported-text and fallback results.
+#[test]
+fn custom_sample_coverage_is_not_checked_while_painting() {
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+    use craft::ui::testing::Fixture;
+
+    let mut fixture = Fixture::new(|ui| {
+        let requests = [(0, "Latin"), (1, "雅楽")];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).map(|(_, text)| *text);
+            let text = super::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                super::SAMPLE_COVERAGE_CHECKS.with(|count| count.set(0));
+                super::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+                let ui_checks = super::SAMPLE_COVERAGE_CHECKS.with(|count| count.replace(0));
+                assert_eq!(ui_checks, 0, "the paint pass does not check the document face's character coverage");
+            })
+        });
+    });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
+    fixture.settle();
+    let texts = fixture.texts();
+    assert!(texts.iter().any(|run| run.text == "Latin"), "supported text is shown: {texts:?}");
+    assert!(texts.iter().any(|run| run.text == "Sample"), "unsupported text shows the generic sample: {texts:?}");
 }

@@ -1,16 +1,20 @@
+use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
+use super::legacy_object::LEGACY_TEXT;
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PIXELS, MAX_PLACED_ELSEWHERE,
     MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
-    NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
+    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
+use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
@@ -62,7 +66,7 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
     #[cfg(any(test, feature = "work-count"))]
     crate::INCLUDED_EPS_READS.with(|n| n.set(n.get() + 1));
     let warnings = vectorcraft_doc::placed_document::with_previews(|| {
-        crate::import_names(bytes, true, false, crate::NameEncoding::default()).ok().map(|r| r.warnings)
+        crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok().map(|r| r.warnings)
     });
     EPS_CHECKS.with_borrow_mut(|c| {
         if c.len() >= MAX_EPS_CHECKS {
@@ -86,12 +90,59 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
-    /// A text object (`/AI11Text`): an empty group standing for it, named after its story.
-    pub(super) fn text_slot(&mut self, o: &Obj) -> Result<(), String> {
+    /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
+    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
+    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
+    /// updated, which takes the text's place.
+    fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
+        let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
+        let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
+        // A dictionary's art is one frame in it.
+        let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
+        let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
+        own.then_some((text, art))
+    }
+
+    /// `X=` in a text object's frame: its art goes on from the paint and the transparency before the
+    /// text, as the writer leaves out what doesn't change.
+    pub(super) fn begin_text_frame(&mut self) {
+        let Some((text, _)) = self.text_frame() else { return };
+        let (before, unread) = (text.gs.clone(), (text.pending_unread_fill, text.pending_unread_stroke));
+        let gs = &mut self.gs;
+        gs.take_paint(&before);
+        (gs.opacity, gs.blend, gs.isolate) = (before.opacity, before.blend, before.isolate);
+        (gs.knockout, gs.knockout_shape) = (before.knockout, before.knockout_shape);
+        (self.pending_unread_fill, self.pending_unread_stroke) = unread;
+    }
+
+    /// `X+` in a text object's frame: a frame that paints stays with the text object, and what
+    /// follows goes on from the frame's paint.
+    pub(super) fn end_text_frame(&mut self) {
+        let (gs, unread) = (self.gs.clone(), (self.pending_unread_fill, self.pending_unread_stroke));
+        let Some((text, art)) = self.text_frame() else { return };
+        text.gs.take_paint(&gs);
+        (text.pending_unread_fill, text.pending_unread_stroke) = unread;
+        let painted = match art.children.as_slice() {
+            [frame]
+                if frame.visible
+                    && matches!(frame.kind, NodeKind::Path { clipping: false, guide: false, .. })
+                    && frame.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) =>
+            {
+                Some((frame.clone(), (frame.opacity, frame.blend) != (text.gs.opacity, text.gs.blend)))
+            }
+            _ => None,
+        };
+        self.painted_frame = painted;
+    }
+
+    /// A text object (`/AI11Text`, what it holds from `start` in the data): an empty group standing
+    /// for it, named after its story.
+    pub(super) fn text_slot(&mut self, o: &Obj, start: usize) -> Result<(), String> {
+        let painted = self.painted_frame.take();
         if self.pattern.is_some() {
             self.unreadable("type in a pattern", false);
         }
-        self.left_out_of_symbol();
         // `1 /FreeUndo`: type in a drawn look. Its story is one of another text document
         // (`/AI11UndoFreeTextDocument`), which counts its stories on its own, so its slot has none.
         // In the look of a text object that has an appearance, the object itself follows the look,
@@ -100,6 +151,14 @@ impl<'a> Reader<'a> {
         let look = o.nums("FreeUndo").first() == Some(&1.0);
         let index = |key: &str| o.nums(key).first().copied().filter(|v| (0.0..f64::from(u32::MAX)).contains(v)).map(|v| v as u32);
         let (story, frame) = (index("StoryIndex").filter(|_| !look), index("FrameIndex").unwrap_or(0));
+        // Type in a symbol's art is kept as a slot that the import fills from the text document
+        // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
+        // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
+        // is moved off the canvas's space (an envelope's) or one without a template box to place it
+        // is left out.
+        if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+            self.left_out_of_symbol();
+        }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
         n.name = Some(match story {
@@ -113,6 +172,11 @@ impl<'a> Reader<'a> {
         n.knockout_shape = gs.knockout_shape;
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        if story.is_some()
+            && let Some(frame) = object_frame(o, self.lex.slice(start, self.lex.offset()))
+        {
+            self.slot_frames.insert(n.id, frame);
+        }
         // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
         // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
         // frame's slot is the story's. A story written twice, plainly and on `%_` lines, keeps
@@ -132,6 +196,9 @@ impl<'a> Reader<'a> {
                 _ => super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, n.id),
             }
             self.story_slots.insert(n.id, s);
+        }
+        if let Some(frame) = painted {
+            self.painted_frames.insert(n.id, frame);
         }
         self.add(n, hidden)
     }
@@ -193,6 +260,7 @@ impl<'a> Reader<'a> {
         } else {
             Affine::translate((target.x0, target.y0)) * Affine::scale_non_uniform(target.width() / bbox.width(), target.height() / bbox.height())
         } * Affine::translate((-bbox.x0, -bbox.y0));
+        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
@@ -285,8 +353,19 @@ impl<'a> Reader<'a> {
         }
         let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
+        let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
+            "f" => (true, false),
+            "s" => (false, true),
+            "b" => (true, true),
+            _ => (false, false),
+        };
         if bp.elements().is_empty() {
             return Ok(());
+        }
+        self.gs.fill_for.painted(clip && fill && fill_paint.is_none());
+        // `1 BB` can still stroke a clipping path a gradient fills ([`Self::stroke_last`]).
+        if stroke || !clip || fill_paint.is_none() {
+            self.gs.stroke_for.painted(clip && stroke && stroke_paint.is_none());
         }
         if op.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
             close(&mut bp);
@@ -298,12 +377,6 @@ impl<'a> Reader<'a> {
         let to_doc = self.space();
         let path = path_data(&(to_doc * bp), &kinds);
         let gs = self.gs.clone();
-        let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
-            "f" => (true, false),
-            "s" => (false, true),
-            "b" => (true, true),
-            _ => (false, false),
-        };
         // A symbol's art painted with a gradient the file doesn't define is left out.
         if (missing.0 && fill) || (missing.1 && stroke) {
             self.left_out_of_symbol();
@@ -371,9 +444,10 @@ impl<'a> Reader<'a> {
     }
 
     /// A gradient mesh's `X#` entry `vals`. In a symbol's art, corners are in the space an image's
-    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread.
+    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread. In
+    /// a pattern's definition they are read in plain art space: no file at hand has a mesh there.
     pub(super) fn mesh_entry(&mut self, vals: &[V]) {
-        let to_doc = self.image_space();
+        let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
                 Some(to_doc) => m.entry(vals, to_doc),
@@ -389,10 +463,16 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
-        let gs = self.gs.clone();
         // One mesh where the patches join up into the grid they say they make; else each patch is
-        // a mesh of its own, in a group.
-        match m.one_mesh() {
+        // a mesh of its own, in a group, up to a number of them.
+        let one = m.one_mesh();
+        if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
+            self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
+            return Ok(());
+        }
+        self.mixed_inks |= m.mixes_inks();
+        let gs = self.gs.clone();
+        match one {
             Ok(one) => {
                 let mut node = self.new_node(NodeKind::Mesh(one), &gs);
                 node.opacity = gs.opacity;
@@ -437,6 +517,8 @@ impl<'a> Reader<'a> {
         if !matches!(n.kind, NodeKind::Path { .. }) || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_))) {
             return;
         }
+        let clips = matches!(n.kind, NodeKind::Path { clipping: true, .. });
+        self.gs.stroke_for.painted(clips);
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
         if close_path
@@ -620,13 +702,18 @@ impl<'a> Reader<'a> {
             self.images_incomplete = true;
         }
         let opacity = opacity.filter(|_| alpha_len > 0);
-        // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
-        // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
-        // that the ink colorizes, as a Separation image opens from a PDF; its alpha channel
-        // becomes its opacity mask.
+        // An image in one ink's Separation space (`XC`) comes in as a grayscale image of the ink,
+        // black at 100 %, that the ink colorizes, as a Separation image opens from a PDF; its alpha
+        // channel becomes its opacity mask. The number in ImageMask's place says how its samples
+        // read. In the files seen so far it is 2 or 3 after `XC`. With 2 a sample is the gray the ink
+        // shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+        // sample), so it's kept as it is. With 3 it is the ink's tint, 255 (or a set bit) at 100 %
+        // (the PDF part's image holds the same bytes), so it's inverted. Any other number, or none,
+        // is read as tints too, as before 2 was told apart: no file seen so far shows how it reads.
         let ink = if channels == 1 && !image_mask { self.raster.as_mut().and_then(|r| r.ink.take()) } else { None };
+        let gray_levels = rest.first() == Some(&2.0);
         let inverted;
-        let samples = if ink.is_some() {
+        let samples = if ink.is_some() && !gray_levels {
             inverted = samples.iter().map(|b| !b).collect::<Vec<u8>>();
             inverted.as_slice()
         } else {
@@ -645,10 +732,17 @@ impl<'a> Reader<'a> {
             paint
         });
         let gray1 = *bits == 1.0 && channels == 1 && opacity.is_none();
-        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) {
+        let mask = image_mask && channels == 1 && *bits == 1.0;
+        // Small 8-bit gray images keep the same channels as large ones. An image
+        // in one ink still needs the colorization below.
+        let gray8 = channels == 1 && *bits == 8.0 && !image_mask && ink.is_none();
+        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 {
             // An image mask keeps the color that colorizes it, an ink image its ink.
-            let colorize = if image_mask && channels == 1 && *bits == 1.0 { Some(self.mask_paint()) } else { ink };
-            return self.large_image(samples, opacity, shape, k, &m, colorize);
+            let colorize = if mask { Some(self.mask_paint()) } else { ink };
+            let nodes = self.nodes;
+            let read = self.large_image(samples, opacity, shape, k, &m, colorize);
+            self.mask_tail = mask && self.nodes > nodes;
+            return read;
         }
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps a CMYK
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
@@ -658,9 +752,12 @@ impl<'a> Reader<'a> {
         {
             return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
         }
-        if image_mask && channels == 1 && *bits == 1.0 {
+        if mask {
             let paint = self.mask_paint();
-            return self.colorized_raster(samples, (row, 1), opacity, &m, (w as u32, h as u32), paint);
+            let nodes = self.nodes;
+            let read = self.colorized_raster(samples, (row, 1), opacity, &m, (w as u32, h as u32), paint);
+            self.mask_tail = self.nodes > nodes;
+            return read;
         }
         if let Some(paint) = ink {
             return self.colorized_raster(samples, (row, *bits as u8), opacity, &m, (w as u32, h as u32), paint);
@@ -710,7 +807,7 @@ impl<'a> Reader<'a> {
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
     /// colorized with `paint`: a 1-bit gray image whose ImageMask is 1, with the fill color (its 0
     /// bits, which open black with ImageMask 0, take that color, and its 1 bits are transparent; a
-    /// fill that isn't a solid color colorizes it black), or an ink's tints, inverted, with the ink.
+    /// fill that isn't a solid color colorizes it black), or an ink's gray levels with the ink.
     fn colorized_raster(
         &mut self,
         samples: &[u8],
@@ -740,10 +837,28 @@ impl<'a> Reader<'a> {
 
     /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
     /// solid color.
-    fn mask_paint(&self) -> Paint {
+    fn mask_paint(&mut self) -> Paint {
+        self.gs.used_by_art();
         match &self.gs.fill {
             p @ Paint::Solid { .. } => p.clone(),
             _ => Paint::solid(vectorcraft_color::Color::BLACK),
+        }
+    }
+
+    /// `N` after an image mask's `%AI5_EndRaster`: Illustrator didn't colorize it (it writes `F`
+    /// when it does), and the page paints it black, whatever fill an earlier object left in
+    /// effect. It stays an image mask, colorized black.
+    pub(super) fn uncolorized_mask(&mut self) {
+        self.mask_tail = false;
+        if !self.image_tail {
+            return;
+        }
+        if let Some(n) = self.last_object()
+            && matches!(n.kind, NodeKind::Image(_))
+            && n.extras().colorize.is_some()
+        {
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(vectorcraft_color::Color::BLACK)));
+            n.extras_mut().colorize_overprint = false;
         }
     }
 
@@ -798,7 +913,9 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
-        self.add_image_colorized(im, None, colorize, hidden)
+        self.add_image_colorized(im, None, colorize, hidden)?;
+        self.mask_tail = image_mask;
+        Ok(())
     }
 
     /// An image of `s` past [`raster::SMALL`] pixels, or reduced by the step `k`, or 1-bit gray:
@@ -954,11 +1071,15 @@ impl<'a> Reader<'a> {
         node.opacity = gs.opacity;
         node.blend = gs.blend;
         node.knockout_shape = gs.knockout_shape;
+        if mask.is_some() {
+            self.alpha_masked.insert(node.id);
+        }
         node.extras_mut().mask = mask.map(Box::new);
         node.extras_mut().colorize_overprint = colorize.is_some() && gs.overprint_fill;
         node.extras_mut().colorize = colorize.map(Box::new);
         self.add(node, hidden)?;
         self.image_tail = self.after_object;
+        self.mask_tail = false;
         Ok(())
     }
 
@@ -1076,6 +1197,7 @@ impl<'a> Reader<'a> {
         // An included EPS file shows its preview only when an image variable binds it, which the
         // importer notes then.
         if deferred.is_none() {
+            self.mixed_inks = true;
             self.warn(LINKED_PREVIEWS);
         }
         let id = NodeId(self.doc.peek_next_id());
@@ -1383,6 +1505,33 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
+/// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
+/// a stop or between its stops? It loses that mix once its stops are unlinked.
+fn gradients_mix_inks(doc: &Document) -> bool {
+    let spots = doc.spot_ink_names();
+    // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
+    let mixes = |g: &Gradient| {
+        let mut inks = BTreeSet::new();
+        for s in &g.stops {
+            let spot = s.swatch.as_ref().filter(|n| spots.contains(*n));
+            if s.tint > 0.0 && spot.is_some() {
+                inks.insert(spot);
+            }
+            if s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)) || (spot.is_none() && !is_white(&Paint::solid(s.color))) {
+                inks.insert(None);
+            }
+        }
+        inks.len() > 1
+    };
+    let mut found = false;
+    for layer in &doc.layers {
+        walk_with_masks(layer, &mut |n| {
+            found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient)));
+        });
+    }
+    found
+}
+
 pub(super) fn sane(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_SIDE)
 }
@@ -1435,7 +1584,37 @@ pub(crate) fn join_and(items: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadingEps, readable_eps};
+    use super::super::Swatch;
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_color::gradient::{GradientKind, GradientPaint, GradientStop};
+
+    /// A gradient between two spot inks counts where an object paints with it and where the art of
+    /// the object's opacity mask does.
+    #[test]
+    fn a_masks_gradient_between_spot_inks_mixes_inks() {
+        let gradient = |to: &str| {
+            let stop =
+                |offset: f32, ink: &str| GradientStop { swatch: Some(ink.into()), ..GradientStop::new(offset, Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+            let stops = vec![stop(0.0, "Harbor"), stop(1.0, to)];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let object = |id: u64, fill: Paint| Node::path(NodeId(id), PathData::default(), Appearance::basic(fill, Paint::None, 1.0));
+        let mixes = |fill: Paint, mask: Option<Paint>| {
+            let mut doc = Document::new(100.0, 100.0);
+            for name in ["Harbor", "Berry"] {
+                doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            let mut node = object(100, fill);
+            node.extras_mut().mask = mask.map(|paint| Box::new(OpacityMask::new(object(101, paint), true)));
+            doc.layers.push(Arc::new(node));
+            gradients_mix_inks(&doc)
+        };
+        let black = || Paint::solid(Color::BLACK);
+        assert!(mixes(gradient("Berry"), None), "an object's gradient");
+        assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
+        assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+    }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.
     #[test]

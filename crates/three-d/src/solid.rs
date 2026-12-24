@@ -28,7 +28,7 @@ pub(crate) use build::PLANES;
 pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, plane_faces, rings_bounds};
 #[cfg(test)]
 use build::{Camera, cuts, edge_distance, newell, section};
-pub use build::{extrude, extrude_side_size, extrude_surfaces, plane};
+pub use build::{extrude, extrude_side_size, extrude_surfaces, plane, plane_lines};
 pub use face_map::{FaceMap, MeshFace, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face};
 pub(crate) use inflate::inflate_faces;
 #[cfg(test)]
@@ -478,12 +478,12 @@ impl DepthPlane {
         let [nx, ny, nz] = self.normal;
         let (x, y) = (p.x - self.center.x, p.y - self.center.y);
         let z = match self.eye {
-            None => (nz.abs() > 1e-9).then(|| (self.offset - nx * x - ny * y) / nz)?,
+            None => (nz.abs() > 1e-9).then_some((self.offset - nx * x - ny * y) / nz)?,
             Some(e) => {
                 // On the ray through `p`, the point at depth z is at (x, y) × (e - z) / e.
                 let a = (nx * x + ny * y) / e;
                 let den = nz - a;
-                let z = (den.abs() > 1e-9).then(|| (self.offset - a * e) / den)?;
+                let z = (den.abs() > 1e-9).then_some((self.offset - a * e) / den)?;
                 (z < e).then_some(z)?
             }
         };

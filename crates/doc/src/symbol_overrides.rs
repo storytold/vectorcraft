@@ -5,11 +5,13 @@
 //! applied wherever an instance is drawn or exported ([`dynamic_art`]), and an instance's fill
 //! stains the art after them ([`instance_art`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
+use crate::pattern::MaskScope;
 use crate::{AppearanceItem, Node, NodeKind};
 
 /// Deepest object an override may name: groups nested this deep in the symbol's art.
@@ -59,7 +61,7 @@ impl SymbolOverride {
             }
         } else {
             if let Some(p) = &self.fill {
-                n.appearance.set_fill(p.clone());
+                crate::open_fills::set_instance_fill(n, p);
             }
             if let Some(p) = &self.stroke {
                 // A stroke without paint has no weight; painting it gives it 1 pt.
@@ -71,6 +73,7 @@ impl SymbolOverride {
                     s.width = 1.0;
                 }
                 n.appearance.set_stroke(p.clone());
+                crate::open_fills::settle_stroke(&mut n.appearance);
                 if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
                     stroke.plate_source = plate_stroke.cloned().map(Box::new);
                 }
@@ -143,6 +146,173 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
 }
 
+/// A copy of each object of symbol art `art` that `overrides` changes, with that change.
+pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
+    overrides.iter().filter_map(|o| {
+        let mut n = part(art, &o.path)?.clone();
+        o.apply(&mut n, None);
+        Some(n)
+    })
+}
+
+/// The path from the root of `art` to the group whose drawing an override of the object at `path`
+/// can turn on: the outermost clip group or clip layer on the way to it, or the object itself when it
+/// is a group or layer without a clipping path. `None` for other objects, under a hidden object
+/// and when `path` names no object.
+fn turned_on_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
+    let mut n = art;
+    for (at, &i) in path.iter().take(MAX_PATH_DEPTH).enumerate() {
+        if n.clips() {
+            return Some(&path[..at]);
+        }
+        n = groups_children(n)?.get(i as usize).filter(|c| c.visible)?;
+    }
+    (path.len() <= MAX_PATH_DEPTH && groups_children(n).is_some()).then_some(path)
+}
+
+/// The groups and layers of symbol art `art` that draw only with the paint overrides of instance
+/// `inst`, with the overrides on them and their strokes at the weights in the art: clip groups and
+/// clip layers left without art to show ([`Node::is_clip_without_art`]) until an override paints
+/// their clipping path, and groups and layers whose own appearance an override paints, which then
+/// paints along their members. `is_empty_clip` tells whether the clip group or clip layer at a path in
+/// `art` is one without art to show. `reserve` sets work aside for each group, as the art has it,
+/// before it is copied. `None` when `reserve` gives `None`: the work ran out.
+pub(crate) fn groups_shown_by_paint(
+    art: &Node,
+    inst: &Node,
+    is_empty_clip: impl Fn(&[u32], &Node) -> bool,
+    reserve: impl Fn(&Node) -> Option<()>,
+) -> Option<Vec<Node>> {
+    let mut groups: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+        if let Some(at) = turned_on_by(art, &o.path) {
+            groups.entry(at).or_default().push(o);
+        }
+    }
+    let mut shown = Vec::new();
+    for (at, overrides) in groups {
+        let Some(source) = part(art, at) else { continue };
+        // Overrides that only take paint away show nothing.
+        let adds_paint = |o: &&SymbolOverride| [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
+        if !overrides.iter().any(adds_paint) {
+            continue;
+        }
+        let paints_already = if source.clips() { !is_empty_clip(at, source) } else { source.appearance.paints_members() };
+        if paints_already {
+            continue;
+        }
+        reserve(source)?;
+        let mut n = source.clone();
+        for o in overrides {
+            if let Some(changed) = part_mut(&mut n, &o.path[at.len()..]) {
+                o.apply(changed, None);
+            }
+        }
+        let paints = if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
+        if paints {
+            // The group's own paint draws along the clipping frames in it.
+            shown.push(crate::symbols::without_hidden_members(&n, true).unwrap_or(n));
+        }
+    }
+    Some(shown)
+}
+
+/// The farthest the characters of the type in symbol art can paint past their glyphs once an override
+/// strokes them with a solid paint.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TypeReach {
+    /// [`crate::TextObject::char_paint_outset`].
+    outset: f64,
+    /// [`crate::TextObject::char_paint_radius`].
+    radius: f64,
+    /// The most the type is stretched, at least 1: contour distances grow with it.
+    stretch: f64,
+}
+
+impl TypeReach {
+    /// The reach of the type in `art`, the largest of each kind.
+    pub(crate) fn of(art: &Node) -> Self {
+        let stroked = SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        let mut most = TypeReach { stretch: 1.0, ..Default::default() };
+        art.walk(&mut |n| {
+            if !matches!(n.kind, NodeKind::Text(_)) {
+                return;
+            }
+            let mut n = n.clone();
+            stroked.apply(&mut n, None);
+            if let NodeKind::Text(t) = &n.kind {
+                most.outset = most.outset.max(t.char_paint_outset());
+                most.radius = most.radius.max(t.char_paint_radius(n.projection().as_ref()));
+                most.stretch = most.stretch.max(crate::image_quad::max_stretch(t.xf));
+            }
+        });
+        most
+    }
+}
+
+/// The farthest the paint overrides of instance `inst` can paint past the shapes of symbol art
+/// `art`: with strokes and fills, and with the characters of its type, which stretch with the art
+/// ([`crate::live::max_char_reach`]). `typed` is the reach of the type in the art. The paint of groups
+/// goes round the paint of their members, so their reaches add up.
+pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f64, f64) {
+    let (mut groups, mut objects, mut characters) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+        let Some(source) = part(art, &o.path) else { continue };
+        if matches!(source.kind, NodeKind::Text(_)) {
+            let contour = [&o.fill, &o.stroke].into_iter().flatten().map(Paint::contour_outset).fold(0.0, f64::max);
+            // A contour distance reaches √2 times as far along a diagonal.
+            let contour = contour * std::f64::consts::SQRT_2 * typed.stretch;
+            objects = objects.max(typed.outset + contour);
+            characters = characters.max(typed.radius + contour);
+            continue;
+        }
+        // Only its paint matters, so its members are not copied.
+        let mut alone = Node::group(source.id, vec![]);
+        alone.appearance = source.appearance.clone();
+        o.apply(&mut alone, None);
+        let own = alone.appearance.outset();
+        if groups_children(source).is_some() {
+            groups += own;
+        } else {
+            objects = objects.max(own);
+        }
+    }
+    (groups + objects, characters)
+}
+
+/// The part of a paint that can change the box of an object painted with it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PaintExtent {
+    None,
+    Solid,
+    /// The bits of how far it grows past an edge ([`Paint::contour_outset`]).
+    Gradient(u64),
+    /// The pattern's name: 9-slice guides place an object whose pattern draws symbol art in one piece.
+    Pattern(String),
+}
+
+impl PaintExtent {
+    fn of(paint: &Paint) -> Self {
+        match paint {
+            Paint::None => PaintExtent::None,
+            Paint::Solid { .. } => PaintExtent::Solid,
+            Paint::Gradient(_) => PaintExtent::Gradient(paint.contour_outset().to_bits()),
+            Paint::Pattern { pattern, .. } => PaintExtent::Pattern(pattern.clone()),
+        }
+    }
+}
+
+/// What decides which groups [`groups_shown_by_paint`] gives for `overrides`, how far they paint and
+/// how 9-slice guides place them: for each override of a fill or a stroke, its path and the
+/// [`PaintExtent`] of each of the two paints.
+pub(crate) type PaintKey = Vec<(Vec<u32>, [Option<PaintExtent>; 2])>;
+
+/// The [`PaintKey`] of `overrides`.
+pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
+    let extent = |p: &Option<Paint>| p.as_ref().map(PaintExtent::of);
+    overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
+}
+
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
@@ -151,12 +321,59 @@ fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_
     }
 }
 
-/// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied.
+/// Symbol art `art` as every instance draws it: its root is visible, whatever the root's own
+/// visibility, and the objects inside keep theirs. Art whose root is visible is shared.
+pub fn root_shown(art: &Arc<Node>) -> Arc<Node> {
+    if art.visible {
+        return art.clone();
+    }
+    let mut a = Node::clone(art);
+    a.visible = true;
+    Arc::new(a)
+}
+
+/// Symbol art `art` as instance `inst` shows it: a copy with a visible root ([`root_shown`]), the
+/// instance's overrides applied and its strokes scaled by the instance's
+/// [`Node::art_stroke_scale`]. Character strokes are left alone because they already scale with
+/// the instance's transform.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
+    a.visible = true;
     let extras = inst.extras();
     apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
+    let k = inst.art_stroke_scale();
+    if k != 1.0 {
+        scale_strokes_in(&mut a, k, MaskScope::default());
+    }
     a
+}
+
+/// Whether instance `inst` draws its symbol's art with its strokes scaled
+/// ([`Node::art_stroke_scale`] other than 1), so that it cannot share the art as the symbol has it.
+pub fn scales_art_strokes(inst: &Node) -> bool {
+    inst.art_stroke_scale() != 1.0
+}
+
+/// Multiply the stroke weights and dash lengths of `n` and of every object in it by `k`, including
+/// type path paint and the art of the opacity masks that the instance's transform moves with their
+/// objects ([`MaskScope::moves`]); an unlinked mask keeps its place and its weights. Leave character
+/// strokes alone because they already scale with the instance's transform. The instances in it
+/// multiply their own [`Node::art_stroke_scale`] by `k`. `n` is in the scope `outer`.
+fn scale_strokes_in(n: &mut Node, k: f64, outer: MaskScope) {
+    let scope = outer.at(n);
+    n.appearance.scale_strokes(k);
+    n.scale_art_strokes(k);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        ap.scale_strokes(k);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()).filter(|mask| scope.moves(mask)) {
+        scale_strokes_in(Arc::make_mut(&mut mask.art), k, scope.mask_art());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        scale_strokes_in(Arc::make_mut(c), k, scope);
+    }
 }
 
 thread_local! {
@@ -279,7 +496,8 @@ pub fn repaints(inst: &Node) -> bool {
 }
 
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
+/// Repeater colors then replace visible paints, including gradients, as direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((stain, amount)) = stain(inst)
@@ -287,6 +505,11 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
     {
         let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
         tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
+    }
+    if let Some(color) = inst.extras().repeater_color.as_deref() {
+        // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
+        let plate = inst.extras().plate_repeater_color.as_deref().unwrap_or(color);
+        crate::pattern::color_repeat_copy_for_plate(&mut a, color, plate);
     }
     a
 }
@@ -359,6 +582,26 @@ mod tests {
         assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
     }
 
+    /// An instance shows its symbol's art whatever the root's visibility, and a hidden object
+    /// inside the art stays hidden. Art whose root is visible is shared, not copied.
+    #[test]
+    fn an_instance_shows_art_whose_root_is_hidden() {
+        let mut hidden = art();
+        hidden.visible = false;
+        if let Some(first) = hidden.children_mut().and_then(|c| c.first_mut()) {
+            Arc::make_mut(first).visible = false;
+        }
+        let inst = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        let hidden = Arc::new(hidden);
+        for shown in [dynamic_art(&hidden, &inst), instance_art(&hidden, &inst), Node::clone(&root_shown(&hidden))] {
+            assert!(shown.visible);
+            assert_eq!(shown.children().unwrap().iter().map(|c| c.visible).collect::<Vec<_>>(), [false, true]);
+        }
+        assert!(!hidden.visible, "the symbol's own art is unchanged");
+        let visible = Arc::new(art());
+        assert!(Arc::ptr_eq(&root_shown(&visible), &visible));
+    }
+
     #[test]
     fn paths_name_objects_through_groups_only() {
         let a = art();
@@ -407,6 +650,225 @@ mod tests {
         let mut a = Node::group(NodeId(1), vec![Arc::new(path)]);
         apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
         assert_eq!(part(&a, &[0]).unwrap().appearance.stroke_width(), 1.0);
+    }
+
+    /// A symbol whose art is a group holding a square from 0 to 10 with a 2 pt stroke and type
+    /// with 1 pt character strokes, in a document with an instance of it scaled by 4.
+    fn stroked_symbol() -> (crate::Document, Node) {
+        let mut d = crate::Document::new(200.0, 200.0);
+        let square = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0),
+        );
+        let style = crate::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..crate::CharStyle::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::ZERO, "Hi", style))));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(text)]);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::scale(4.0) });
+        (d, inst)
+    }
+
+    #[test]
+    fn an_instance_shows_its_art_with_the_strokes_scaled() {
+        let (d, mut inst) = stroked_symbol();
+        let art = &d.symbols[0].art;
+        let widths = |a: &Node| {
+            let NodeKind::Text(t) = &part(a, &[1]).unwrap().kind else { panic!("type") };
+            (part(a, &[0]).unwrap().appearance.stroke_width(), t.runs[0].style.stroke_width)
+        };
+        assert_eq!(widths(&instance_art(art, &inst)), (2.0, 1.0), "an instance without a scale keeps the art's weights");
+        assert!(!scales_art_strokes(&inst));
+        inst.scale_art_strokes(3.0);
+        assert!(scales_art_strokes(&inst));
+        assert_eq!(widths(&dynamic_art(art, &inst)), (6.0, 1.0), "path strokes scale and character strokes keep their width");
+        assert_eq!(widths(&instance_art(art, &inst)), (6.0, 1.0));
+        assert_eq!(widths(art), (2.0, 1.0), "the symbol's art keeps its weights");
+    }
+
+    #[test]
+    fn a_scale_multiplies_and_clears_at_one() {
+        let (_, mut inst) = stroked_symbol();
+        inst.scale_art_strokes(2.0);
+        inst.scale_art_strokes(1.5);
+        assert!((inst.art_stroke_scale() - 3.0).abs() < 1e-12);
+        inst.scale_art_strokes(1.0 / 3.0);
+        assert_eq!(inst.extras().art_stroke_scale, None, "back to 1 clears it");
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            inst.scale_art_strokes(bad);
+            assert_eq!(inst.art_stroke_scale(), 1.0, "{bad} leaves it as it is");
+        }
+        let mut path = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        path.scale_art_strokes(2.0);
+        assert_eq!(path.extras().art_stroke_scale, None, "only instances take it");
+    }
+
+    #[test]
+    fn scaling_with_symbol_art_strokes_sets_the_scale() {
+        let scaled = |sc: crate::Scaling| {
+            let (_, mut inst) = stroked_symbol();
+            inst.transform(craft_geom::Affine::scale_non_uniform(2.0, 8.0), sc);
+            inst.art_stroke_scale()
+        };
+        let on = crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() };
+        assert!((scaled(on) - 4.0).abs() < 1e-12, "by the mean scale, the square root of 16");
+        assert_eq!(scaled(crate::Scaling { strokes: true, ..Default::default() }), 1.0, "Scale Strokes alone keeps the art's weights");
+        assert_eq!(scaled(crate::Scaling { symbol_art_strokes: true, ..Default::default() }), 1.0, "strokes off keeps them too");
+        // A group carries it to the instances in it.
+        let (_, inst) = stroked_symbol();
+        let mut g = Node::group(NodeId(50), vec![Arc::new(inst)]);
+        g.transform(craft_geom::Affine::scale(2.0), on);
+        assert_eq!(g.children().unwrap()[0].art_stroke_scale(), 2.0);
+    }
+
+    #[test]
+    fn a_native_file_keeps_the_scale_and_drops_one_it_cannot_use() {
+        let (_, mut inst) = stroked_symbol();
+        inst.scale_art_strokes(2.5);
+        let json = serde_json::to_string(&inst).unwrap();
+        assert_eq!(serde_json::from_str::<Node>(&json).unwrap().art_stroke_scale(), 2.5);
+        let (_, plain) = stroked_symbol();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("art_stroke_scale"), "an instance without one writes nothing");
+        let mut v = serde_json::to_value(&inst).unwrap();
+        for bad in [serde_json::json!(-1.0), serde_json::json!(0.0), serde_json::json!(1.0)] {
+            v["art_stroke_scale"] = bad.clone();
+            assert_eq!(serde_json::from_value::<Node>(v.clone()).unwrap().extras().art_stroke_scale, None, "{bad}");
+        }
+        let mut path = serde_json::to_value(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default())).unwrap();
+        path["art_stroke_scale"] = serde_json::json!(2.0);
+        assert_eq!(serde_json::from_value::<Node>(path).unwrap().extras().art_stroke_scale, None, "a path drops it");
+    }
+
+    #[test]
+    fn the_visual_box_grows_with_the_scaled_strokes() {
+        let (mut d, mut inst) = stroked_symbol();
+        // Leave the type out so the square's stroke alone decides the box.
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let visual = |d: &crate::Document, n: &Node| n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let geometric = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let kept = visual(&d, &inst);
+        assert!((kept.x1 - geometric.x1 - 1.0).abs() < 1e-6, "half the 2 pt stroke past the placed square: {kept:?}");
+        inst.scale_art_strokes(4.0);
+        let scaled = visual(&d, &inst);
+        assert!((scaled.x1 - geometric.x1 - 4.0).abs() < 1e-6, "half the 8 pt stroke: {scaled:?}");
+        assert!((scaled.x0 - geometric.x0 + 4.0).abs() < 1e-6, "{scaled:?}");
+        let quick = inst.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        assert!(quick.contains(craft_geom::Point::new(geometric.x1 + 3.5, 20.0)), "quick boxes take the strokes in too: {quick:?}");
+    }
+
+    #[test]
+    fn a_type_path_stroke_scales_with_the_art() {
+        let (mut d, mut inst) = stroked_symbol();
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Hi", crate::CharStyle::default());
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 3.0)));
+        let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        d.symbols[0].art = Arc::new(Node::group(NodeId(71), vec![Arc::new(text)]));
+        inst.scale_art_strokes(2.0);
+        let shown = dynamic_art(&d.symbols[0].art, &inst);
+        let NodeKind::Text(t) = &part(&shown, &[0]).unwrap().kind else { panic!("type") };
+        assert_eq!(t.type_path_paint.as_deref().map(Appearance::stroke_width), Some(6.0));
+    }
+
+    /// The strokes in an opacity mask scale where the instance's transform moves the mask: a linked
+    /// mask and the unlinked mask of a graph's copy of a design. Another unlinked mask keeps its place
+    /// and its strokes, as the transform of an inline graphic leaves it.
+    #[test]
+    fn strokes_scale_in_the_masks_that_move_with_the_art() {
+        let (d, mut inst) = stroked_symbol();
+        inst.scale_art_strokes(3.0);
+        let square = part(&d.symbols[0].art, &[0]).unwrap();
+        for (what, linked, design, want) in [("linked", true, false, 6.0), ("unlinked", false, false, 2.0), ("design copy", false, true, 6.0)] {
+            let mut masked = square.clone();
+            let mut mask = crate::OpacityMask::new(square.clone(), true);
+            mask.linked = linked;
+            masked.extras_mut().mask = Some(Box::new(mask));
+            masked.extras_mut().graph_design_art = design;
+            let mut art = Node::group(NodeId(60), vec![Arc::new(masked)]);
+            art.extras_mut().graph = design.then(Box::default);
+            let shown = dynamic_art(&art, &inst);
+            let shown = part(&shown, &[0]).unwrap();
+            let mask = shown.extras().mask.as_deref().unwrap();
+            assert_eq!((shown.appearance.stroke_width(), mask.art.appearance.stroke_width()), (6.0, want), "{what}");
+            let mut placed = art.clone();
+            placed.transform(craft_geom::Affine::scale(3.0), true);
+            let placed = part(&placed, &[0]).unwrap().extras().mask.as_deref().unwrap();
+            assert_eq!(placed.art.appearance.stroke_width(), want, "{what}, transformed");
+        }
+    }
+
+    #[test]
+    fn an_instance_in_symbol_art_reaches_as_far_as_its_scaled_strokes() {
+        let (mut d, mut inner) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        inner.scale_art_strokes(5.0);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(Node::group(NodeId(61), vec![Arc::new(inner)])) });
+        let outer = Node::new(NodeId(62), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::rotate(0.4) });
+        let reach = d.symbol_boxes().art("Outer").unwrap().reach;
+        assert!((reach - d.symbol_boxes().art("S").unwrap().reach * 5.0).abs() < 1e-9, "{reach}");
+        // Quick boxes of a turned instance grow by that reach.
+        let quick = outer.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        let exact = outer.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(quick.union(exact) == quick, "{quick:?} holds {exact:?}");
+    }
+
+    #[test]
+    fn brush_room_grows_with_the_scaled_strokes() {
+        let (mut d, plain) = stroked_symbol();
+        let mut square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        square.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let mut scaled = plain.clone();
+        scaled.scale_art_strokes(4.0);
+        let visual = |n: &Node| n.visual_bounds_with(&d.symbol_boxes().with_brush_art()).unwrap();
+        // 16 × the 2 pt stroke + 8 on each side, and 16 × 8 pt + 8 when the strokes scale by 4.
+        let grown = visual(&scaled).width() - visual(&plain).width();
+        assert!(grown >= 2.0 * 16.0 * 6.0, "{grown}");
+        // An instance of that scaled instance has room for it too.
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(Node::group(NodeId(61), vec![Arc::new(scaled)])) });
+        assert_eq!(d.symbol_boxes().brush_width("Outer"), Some(8.0));
+    }
+
+    #[test]
+    fn measuring_nested_scaled_instances_is_bounded() {
+        // Each symbol holds two instances of the one before it, so an instance of the last shows
+        // 2^14 squares through 14 levels.
+        let (mut d, _) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let mut name = "S".to_string();
+        for level in 0..14u64 {
+            let place = |x: f64, id: u64| {
+                let xf = craft_geom::Affine::translate((x, 0.0));
+                Arc::new(Node::new(NodeId(100 + id), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
+            };
+            let art = Node::group(NodeId(1000 + level), vec![place(0.0, level * 2), place(20.0, level * 2 + 1)]);
+            let next = format!("L{level}");
+            d.symbols.push(crate::Symbol { dynamic: false, name: next.clone(), art: Arc::new(art) });
+            name = next;
+        }
+        let mut inst = Node::new(NodeId(5000), NodeKind::SymbolInstance { symbol: name, xf: craft_geom::Affine::scale(2.0) });
+        inst.scale_art_strokes(2.0);
+        let boxes = d.symbol_boxes();
+        let visual = inst.visual_bounds_with(&boxes).unwrap();
+        assert!(boxes.art_measured() < 1000, "{} measures", boxes.art_measured());
+        let geometric = inst.geometric_bounds_with(&boxes).unwrap();
+        assert!(visual.union(geometric) == visual && visual.width() > geometric.width(), "{visual:?} {geometric:?}");
+    }
+
+    #[test]
+    fn a_box_in_a_turned_frame_takes_in_the_scaled_strokes() {
+        let (mut d, plain) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        d.set_symbol_nine_slice("S", Some(crate::SymbolNineSlice::default()));
+        let mut scaled = plain.clone();
+        scaled.scale_art_strokes(4.0);
+        let frame = craft_geom::Affine::rotate(0.3);
+        let measure = |n: &Node| n.transform_bounds_in(&d.symbol_boxes().with_exact_geometry(), frame, true).unwrap();
+        let (kept, wide) = (measure(&plain), measure(&scaled));
+        assert!(wide.union(kept) == wide && wide.width() > kept.width() + 4.0, "{kept:?} {wide:?}");
     }
 
     #[test]

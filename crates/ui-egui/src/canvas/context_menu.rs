@@ -111,7 +111,10 @@ fn canvas_icon(item: &Item) -> Option<IconId> {
 fn prepare(app: &mut VectorcraftApp, space: &CanvasSpace, at: Pos2) {
     let p = space.view.to_doc(at);
     let zoom = space.view.zoom;
-    let locked = hit_with(app, p, zoom, |doc, p, opt| Some(vectorcraft_doc::hit::locked_objects_at(doc, p, opt)));
+    let locked = hit_with(app, p, zoom, |doc, p, opt| {
+        let opt = vectorcraft_doc::hit::HitOptions { painted_live_art_only: app.session.prefs.select_blends_and_envelopes_by_art, ..opt };
+        Some(vectorcraft_doc::hit::locked_objects_at(doc, p, opt))
+    });
     app.ui.context_locked = app.session.active().map(|st| st.uid).zip(locked);
     app.ui.context_intertwine = app
         .session

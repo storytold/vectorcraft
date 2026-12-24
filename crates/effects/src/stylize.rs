@@ -234,6 +234,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         row: u64,
     }
     let mut chains: Vec<Chain> = vec![];
+    let mut xs: Vec<f64> = vec![];
     let mut row = 0u64;
     // Rows are counted, not summed: adding a step that is below the spacing of the numbers at `y`
     // would never move it.
@@ -242,7 +243,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) {
             break;
         }
-        let mut xs: Vec<f64> = vec![];
+        xs.clear();
         for pl in &polys {
             for w in pl.windows(2) {
                 let (a, bq) = (w[0], w[1]);
@@ -252,7 +253,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             }
         }
         xs.sort_by(f64::total_cmp);
-        let spans: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|s| (s[0] - overlap, s[1] + overlap)).collect();
+        let spans = xs.as_chunks::<2>().0.iter().map(|s| (s[0] - overlap, s[1] + overlap));
         let open = chains.len();
         for (a, bx) in spans {
             let jitter = |k: u64, v: f64| v * noise(seed, row, k, 3);
@@ -281,6 +282,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         }
         row += 1;
     }
+    drop(xs);
     let lines: Vec<SubPath> = chains
         .into_iter()
         .filter(|c| c.pts.len() >= 2)

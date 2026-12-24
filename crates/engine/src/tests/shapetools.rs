@@ -1131,6 +1131,18 @@ fn releasing_a_rectangle_drag_keeps_a_deliberate_selection_change() {
     assert_eq!(selected(&s), [drawn]);
 }
 
+/// Select All of the text being edited (`editing: true`), with no text being edited, leaves the
+/// art selection as it is, so releasing the drag still brings back the prior selection.
+#[test]
+fn releasing_a_rectangle_drag_restores_the_selection_after_select_all_of_text() {
+    let (mut s, seed) = seeded(false);
+    let drawn = rectangle_drag_in_a_panel_preview(&mut s);
+    s.execute("select.all", &json!({"editing": true})).unwrap();
+    assert_eq!(selected(&s), [drawn]);
+    gesture(&mut s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+    assert_eq!(selected(&s), [seed]);
+}
+
 #[test]
 fn a_failed_edit_during_a_rectangle_drag_leaves_its_selection_restoration_intact() {
     let (mut s, seed) = seeded(false);

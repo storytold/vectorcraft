@@ -151,7 +151,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, st: &Converter) -> Result<(), Stri
         // `object.setBounds` reports that nothing is selected.
         None => json!({ st.side.key(): pt }),
     };
-    let params = transform::with_pattern_switches(app, params);
+    let params = transform::panel_params(app, params);
     app.run("object.setBounds", params)?;
     Ok(())
 }

@@ -2341,24 +2341,47 @@ fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
 
 #[test]
 fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
-    let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
-    for (paint, says) in [(placed, "placement of its own"), (vectorcraft_doc::pattern::pattern_paint("Gone"), "not in this document")] {
-        for fill in [true, false] {
-            let (mut s, _) = doc_with_paints();
-            if fill {
-                s.paint.fill = paint.clone();
-            } else {
-                (s.paint.stroke, s.paint.stroke_width) = (paint.clone(), 1.0);
-            }
-            let (before, steps) = (art(&s), undo_steps(&s));
-            let e = failure(
-                &mut s,
-                if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" },
-            );
-            assert!(e.contains(says), "{e}");
-            assert_eq!((art(&s), undo_steps(&s)), (before, steps), "nothing changes");
+    let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
+    for fill in [true, false] {
+        let (mut s, _) = doc_with_paints();
+        if fill {
+            s.paint.fill = placed.clone();
+        } else {
+            (s.paint.stroke, s.paint.stroke_width) = (placed.clone(), 1.0);
         }
+        let (before, steps) = (art(&s), undo_steps(&s));
+        let e =
+            failure(&mut s, if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" });
+        assert!(e.contains("placement of its own"), "{e}");
+        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "nothing changes");
     }
+}
+
+/// New art has a pattern of the document in front, which the document of the path lacks.
+#[test]
+fn filled_true_throws_for_a_new_art_pattern_of_another_document() {
+    let (mut s, a) = doc_with_paints();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.edit("Pattern", |d, _| {
+        d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Elsewhere", vec![]));
+        Ok(())
+    })
+    .unwrap();
+    s.paint.fill = vectorcraft_doc::pattern::pattern_paint("Elsewhere");
+    let e = failure(&mut s, "app.documents[1].pathItems[0].filled = true;");
+    assert!(e.contains("not in this document"), "{e}");
+    s.set_active(0);
+    assert!(node(&s, a).appearance.fill_paint().is_none(), "nothing changes");
+}
+
+#[test]
+fn filled_true_gives_the_new_art_fill_from_before_a_missing_pattern() {
+    let (mut s, a) = doc_with_paints();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.paint.fill.clone();
+    s.paint.fill = vectorcraft_doc::pattern::pattern_paint("Gone");
+    log(&mut s, "app.activeDocument.pathItems[0].filled = true;");
+    assert_eq!(node(&s, a).appearance.fill_paint(), before);
 }
 
 #[test]

@@ -14,8 +14,13 @@ use crate::*;
 pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Folder {
+    /// A new empty folder `vectorcraft-links-<name>-<process id>-<n>` in the system temporary
+    /// folder, `n` counting this process's folders so two tests running at once under one name
+    /// don't remove each other's.
     pub(crate) fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -138,6 +143,15 @@ pub(crate) fn save(s: &mut Session, path: &str) {
 
 pub(crate) fn open(s: &mut Session, path: &str) -> Value {
     s.execute("document.open", &json!({"path": path})).unwrap()
+}
+
+#[test]
+fn two_folders_under_one_name_are_apart() {
+    let a = Folder::new("folder-twice");
+    let b = Folder::new("folder-twice");
+    write(&a.file("a.txt"), b"a");
+    drop(b);
+    assert!(a.0.join("a.txt").is_file(), "dropping one folder removed the other");
 }
 
 #[test]
@@ -2321,6 +2335,7 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     write(&pic, &png(600, 300, RED));
     let r = open(&mut s, &doc_path);
     assert_eq!((&r["missingLinks"], &r["modifiedLinks"], &r["updatedLinks"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview")), "{r}");
     let (b, im) = placed(&s);
     assert!(in_place(b) && (im.width, im.height) == (600, 300) && im.link.as_ref().is_some_and(|l| l.hash.is_some()), "{b:?} {im:?}");
     assert!(!s.doc().unwrap().doc.images[&im.key].is_proxy());
@@ -2331,6 +2346,88 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     s.execute("file.place", &json!({"path": alone, "link": false})).unwrap();
     let (_, im) = placed(&s);
     assert!((im.width, im.height) == (600, 300) && !s.doc().unwrap().doc.images[&im.key].is_proxy(), "{im:?}");
+}
+
+/// An imported pattern containing a linked raster with no saved preview, plus any additional art.
+/// Synthetic legacy Illustrator layer and pattern records.
+fn pattern_with_linked_placeholder(dir: &Folder, name: &str, link: &str, extra: &str) -> String {
+    let path = dir.file(name);
+    let source = format!(
+        "%!PS-Adobe-3.0\n%%Creator: Synthetic fixture\n%AI5_FileFormat 14.0\n%AI3_Cropmarks: 0 0 200 100\n\
+         %AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n\
+         %AI3_BeginPattern: (Raster Tile)\n(Raster Tile) 0 0 20 40\n%_0 A\n%_0 Xw\n%_Ae\n%_u\n%_%AI5_File:\n%_%AI5_BeginRaster\n\
+         %_({link}) 0 XG\n%_[ 10 0 0 10 0 40 ] 0 0 2 2 2 2 8 3 0 0 0 0 XF\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n\
+         %AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(Art) Ln\n0 A\n0 Xw\n\
+         (Raster Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 10 m\n20 90 L\n100 90 L\n100 10 L\n20 10 L\nf\n\
+         {extra}LB\n%AI5_EndLayer--\n%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n"
+    );
+    write(&path, source.as_bytes());
+    path
+}
+
+/// Each import notice follows the linked artwork still showing the corresponding preview or placeholder.
+#[test]
+fn imported_link_placeholder_notice_follows_the_art_that_remains() {
+    let dir = Folder::new("imported-placeholder-notice");
+    let rgb =
+        craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, RED.repeat(4)).unwrap();
+    let tiff = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    write(&dir.file("found.tif"), &tiff);
+    write(&dir.file("corrupt.tif"), b"not a TIFF");
+    write(&dir.file("found-preview.png"), &png(600, 300, RED));
+    write(&dir.file("corrupt-preview.png"), b"not a PNG");
+    let found = pattern_with_linked_placeholder(&dir, "found.ai", "found.tif", "");
+    let missing = pattern_with_linked_placeholder(&dir, "missing.ai", "missing.tif", "");
+    let corrupt = pattern_with_linked_placeholder(&dir, "corrupt.ai", "corrupt.tif", "");
+    let preview = "%AI5_BeginPlace\n[0.1 0 0 -0.1 120 80] 0 0 600 300 4 4 0\n(missing-preview.png)`\n\
+                   %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let mixed = pattern_with_linked_placeholder(&dir, "mixed.ai", "found.tif", preview);
+    let found_preview = preview.replace("missing-preview.png", "found-preview.png");
+    let corrupt_preview = preview.replace("missing-preview.png", "corrupt-preview.png");
+    let opposite = pattern_with_linked_placeholder(&dir, "opposite.ai", "missing.tif", &found_preview);
+    let both_missing = pattern_with_linked_placeholder(&dir, "both-missing.ai", "missing.tif", preview);
+    let both_found = pattern_with_linked_placeholder(&dir, "both-found.ai", "found.tif", &found_preview);
+    let corrupt_saved = pattern_with_linked_placeholder(&dir, "corrupt-saved.ai", "found.tif", &corrupt_preview);
+    let has_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"));
+    let has_preview_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview"));
+    let mut s = session();
+    for (path, want_placeholder, want_preview, want_missing) in [
+        (&found, false, false, 0),
+        (&missing, true, false, 1),
+        (&corrupt, true, false, 1),
+        (&mixed, false, true, 1),
+        (&opposite, true, false, 1),
+        (&both_missing, true, true, 2),
+        (&both_found, false, false, 0),
+        (&corrupt_saved, false, true, 1),
+    ] {
+        let reply = open(&mut s, path);
+        assert_eq!(reply["missingLinks"].as_array().unwrap().len(), want_missing, "{reply}");
+        assert_eq!(has_notice(&reply), want_placeholder, "{path}: {reply}");
+        assert_eq!(has_preview_notice(&reply), want_preview, "{path}: {reply}");
+        let doc = &s.doc().unwrap().doc;
+        let mut linked_pattern = vec![];
+        let mut linked_previews = vec![];
+        doc.visit_images(|_, im| {
+            if im.link.as_ref().is_some_and(|link| link.path.ends_with(".tif")) {
+                linked_pattern.push(doc.images[&im.key].is_proxy());
+            } else if im.link.as_ref().is_some_and(|link| link.path.ends_with(".png")) {
+                linked_previews.push(doc.images[&im.key].is_proxy());
+            }
+        });
+        assert_eq!(linked_pattern, [want_placeholder], "{path}");
+        if ![&found, &missing, &corrupt].contains(&path) {
+            assert_eq!(linked_previews, [want_preview], "{path}");
+        }
+    }
+    let reply = s.execute("file.newFromTemplate", &json!({"path": found})).unwrap();
+    assert_eq!(reply["missingLinks"], json!([]), "{reply}");
+    assert!(!has_notice(&reply), "{reply}");
+    let reply = s.execute("file.newFromTemplate", &json!({"path": opposite})).unwrap();
+    assert_eq!(reply["missingLinks"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(has_notice(&reply) && !has_preview_notice(&reply), "{reply}");
 }
 
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
@@ -2555,6 +2652,17 @@ fn confined_svg_output_checks_only_the_linked_images_it_writes() {
     let (mut s, _, a) = setup();
     s.execute("object.hide", &json!({"ids": [a.0]})).unwrap();
     hidden_art(&mut s, "hidden-object");
+    // A hidden image that clips is left out too: the file clips by its frame.
+    let (mut s, layer, a) = setup();
+    let square = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let square = NodeId(square["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut clip = doc.remove(a).unwrap();
+    std::sync::Arc::make_mut(&mut clip).visible = false;
+    let members = vec![clip, doc.remove(square).unwrap()];
+    let group = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(layer), 0, group).unwrap();
+    hidden_art(&mut s, "hidden-clip");
     // A template layer is never written, not even with hidden layers kept.
     let (mut s, layer, _) = setup();
     s.execute("layer.setProps", &json!({"ids": [layer.0], "template": true})).unwrap();
@@ -3183,6 +3291,72 @@ fn confined_svg_output_leaves_hidden_symbol_art_unchecked() {
     s.execute("object.hide", &json!({"ids": [a.0]})).unwrap();
     s.execute("select.set", &json!({"ids": [r, a.0]})).unwrap();
     s.execute("symbol.new", &json!({"name": "Mixed"})).unwrap();
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for format in ["svg", "svgz"] {
+        let p = json!({"format": format, "images": "link"});
+        assert!(!svg_text(&s.execute("document.serialize", &p).unwrap()).contains(&photo), "{p}");
+        let text = svg_text(&confine(roots.as_ref(), || s.execute("document.serialize", &p)).unwrap());
+        assert!(!text.contains(&photo), "{p}: {text}");
+        let kept = json!({"format": format, "images": "link", "hiddenLayers": true});
+        assert!(svg_text(&s.execute("document.serialize", &kept).unwrap()).contains(&photo), "{kept}");
+        let e = confine(roots.as_ref(), || s.execute("document.serialize", &kept)).unwrap_err().to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{kept}: {e}");
+    }
+}
+
+/// A confined caller's SVG of an instance whose symbol art has a hidden root, with a linked image
+/// outside the read roots in it: the file writes the art and names the image's file, so it is
+/// refused, with hidden layers left out too.
+#[test]
+fn confined_svg_output_checks_symbol_art_whose_root_is_hidden() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-symbol-root-away");
+    let home = Folder::new("svg-symbol-root-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap()["id"].clone();
+    let a = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [r, a.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mixed"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for format in ["svg", "svgz"] {
+        let p = json!({"format": format, "images": "link"});
+        assert!(svg_text(&s.execute("document.serialize", &p).unwrap()).contains(&photo), "{p}");
+        let e = confine(roots.as_ref(), || s.execute("document.serialize", &p)).unwrap_err().to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{p}: {e}");
+    }
+}
+
+/// A confined caller's SVG of a symbol whose art holds a hidden instance of another symbol, which
+/// has a hidden root and a linked image outside the read roots: the file leaves the instance out
+/// with the symbol it shows and is written, unless hidden layers are kept, which writes the image
+/// and refuses the file.
+#[test]
+fn confined_svg_output_leaves_the_symbol_of_a_hidden_instance_unchecked() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-symbol-nested-away");
+    let home = Folder::new("svg-symbol-nested-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let a = place(&mut s, &photo);
+    let inner = s.execute("symbol.new", &json!({"name": "Inner", "ids": [a.0]})).unwrap()["id"].clone();
+    s.execute("object.hide", &json!({"ids": [inner]})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [r, inner]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Outer"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = &mut doc.symbols.iter_mut().find(|d| d.name == "Inner").unwrap().art;
+    std::sync::Arc::make_mut(art).visible = false;
+    let outer = &doc.symbols.iter().find(|d| d.name == "Outer").unwrap().art;
+    let mut hidden = 0;
+    outer.walk(&mut |n| hidden += usize::from(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner") && !n.visible));
+    assert_eq!(hidden, 1, "the outer art holds the hidden instance");
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
     for format in ["svg", "svgz"] {
         let p = json!({"format": format, "images": "link"});

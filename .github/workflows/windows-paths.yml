@@ -10,9 +10,17 @@ on:
       - "crates/engine/src/cmd/links.rs"
       - "crates/engine/src/cmd/findfiles/**"
       - "crates/engine/src/cmd/fileio/access.rs"
+      - "crates/engine/src/cmd/plugin.rs"
+      - "crates/engine/src/cmd/plugin/context.rs"
+      - "crates/engine/src/store.rs"
+      - "crates/engine/src/store/**"
       - "crates/engine/src/tests/links.rs"
       - "crates/engine/src/tests/link_paths.rs"
+      - "crates/engine/src/tests/plugins.rs"
       - "crates/engine/src/tests/script_*.rs"
+      - "crates/engine/src/tests/store.rs"
+      - "crates/plugins/Cargo.toml"
+      - "crates/plugins/src/registry.rs"
       - ".github/workflows/windows-paths.yml"
 permissions:
   contents: read
@@ -21,10 +29,13 @@ concurrency:
   group: windows-paths-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # vectorcraft-engine's tests on Windows, through the suite's shared gate, for pull requests that
-  # change how the engine reads, compares or grants file paths (script file access, links, the
-  # Links folder, folder search). ci.yml runs these tests on Linux only, where a `\\?\` prefix, a
-  # drive letter's case or a mix of `\` and `/` never occurs.
+  # The library tests of vectorcraft-engine and vectorcraft-plugins on Windows, through the suite's
+  # shared gate, for pull requests that change how the engine reads, compares or grants file paths
+  # (script file access, links, the Links folder, folder search) or how the plug-in registry
+  # and the plug-in store check the files they open. ci.yml's Linux jobs do not exercise how Windows
+  # handles paths: the `\\?\` paths it returns for a resolved path or an open file, letter case in
+  # drive letters and names, `\` as a separator, and junctions. Some of these tests build only on
+  # Windows.
   #
   # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
   # pull request, so this workflow adds no cache entry of its own.
@@ -43,4 +54,7 @@ jobs:
       tools: ""
       targets: ""
       command: |
-        cargo test --locked -p vectorcraft-engine --lib
+        status=0
+        cargo test --locked -p vectorcraft-plugins --lib --no-fail-fast || status=$?
+        cargo test --locked -p vectorcraft-engine --lib --no-fail-fast || status=$?
+        exit "$status"

@@ -1548,6 +1548,7 @@ fn rasterize_says_when_an_image_could_not_be_decoded() {
     sel(&mut s, &[a, cut]);
     let r = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
     assert!(warns_undecoded(&r), "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "Rasterize returns each warning as a separate string");
     // The image still replaces the selection.
     assert!(matches!(node(&s, id_of(&r)).kind, NodeKind::Image(_)));
     assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(cut).is_none());
@@ -2215,6 +2216,90 @@ fn convert_to_artboards_gives_each_object_the_next_id_and_name() {
     let got = convert(&mut s);
     let top = format!("Artboard {}", u32::MAX);
     assert_eq!(got, named(&[(u32::MAX, "Artboard 1"), (1, &top), (2, &top), (3, &top)]));
+}
+
+/// The rectangles of the artboards after the first.
+fn added_boards(s: &Session) -> Vec<Rect> {
+    s.doc().unwrap().doc.artboards.iter().skip(1).map(|a| a.rect).collect()
+}
+
+/// Convert to Artboards moves every edge of each artboard out by the Convert to Artboards Offset, in when it is
+/// negative, for several objects in one undo step; `offset` wins over the preference.
+#[test]
+fn convert_to_artboards_grows_or_shrinks_by_the_offset() {
+    for (pref, params, by) in
+        [(0.0, json!({}), 0.0), (9.0, json!({}), 9.0), (-9.0, json!({}), -9.0), (9.0, json!({"offset": 4.5}), 4.5), (9.0, json!({"offset": 0}), 0.0)]
+    {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "convertToArtboardsOffset", "value": pref})).unwrap();
+        let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 50.0, 40.0, 60.0)];
+        sel(&mut s, &ids);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        assert_eq!(s.execute("artboard.convertToArtboards", &params).unwrap()["artboards"], 2);
+        let want = [Rect::new(900.0, 0.0, 1100.0, 100.0), Rect::new(1200.0, 50.0, 1240.0, 110.0)].map(|r| r.inflate(by, by));
+        assert_eq!(added_boards(&s), want, "preference {pref}, {params}");
+        assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()), "the objects are removed");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
+    }
+}
+
+/// An object that a negative offset leaves no width or height stays and makes no artboard. When that is every object, the
+/// command fails and changes nothing, with another message than for objects that have no area.
+#[test]
+fn convert_to_artboards_keeps_the_objects_a_negative_offset_would_empty() {
+    let mut s = session();
+    let (large, small) = (rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 20.0));
+    sel(&mut s, &[large, small]);
+    // Exactly half the small object's height leaves it no height.
+    let reply = s.execute("artboard.convertToArtboards", &json!({"offset": -10})).unwrap();
+    assert_eq!(reply["artboards"], 1);
+    assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("1 selected object(s)")), "{reply}");
+    assert_eq!(selected(&s), [small], "the object kept stays selected");
+    assert_eq!(added_boards(&s), [Rect::new(910.0, 10.0, 1090.0, 90.0)]);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(large).is_none() && d.node(small).is_some());
+
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap());
+    // 30 mm high and 15 mm down: an offset of -15 mm leaves a height of 1.4e-14 pt.
+    let mm = 72.0 / 25.4;
+    let metric = rect(&mut s, 1500.0, 15.0 * mm, 200.0, 30.0 * mm);
+    for (id, params, reason) in [
+        (metric, json!({"offset": -15.0 * mm}), "offset is too large"),
+        (small, json!({"offset": -10}), "offset is too large"),
+        (small, json!({"offset": -1000}), "offset is too large"),
+        (line, json!({"offset": -10}), "selection has no area"),
+        (line, json!({"offset": 10}), "selection has no area"),
+    ] {
+        sel(&mut s, &[id]);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let error = s.execute("artboard.convertToArtboards", &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{params}");
+        assert_eq!((undo_len(&s), selected(&s)), (undo, vec![id]), "{params}");
+    }
+}
+
+/// An `offset` that is not a number, and one that makes an artboard larger than `artboard.new` takes, are refused and
+/// change nothing.
+#[test]
+fn convert_to_artboards_refuses_a_bad_offset() {
+    let mut s = session();
+    let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 100.0)];
+    sel(&mut s, &ids);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for (offset, reason) in [
+        (json!("9"), "`offset` must be a number"),
+        (json!(null), "`offset` must be a number"),
+        (json!(true), "`offset` must be a number"),
+        (json!(1e300), "width and height must be more than 0 and at most"),
+    ] {
+        let error = s.execute("artboard.convertToArtboards", &json!({"offset": offset})).unwrap_err().to_string();
+        assert!(error.contains(reason), "{offset}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{offset}");
+        assert_eq!(undo_len(&s), undo, "{offset}");
+    }
 }
 
 /// Rearrange All Artboards refuses `columns` that are not a whole number (a fraction, a negative number or a string),
@@ -4135,6 +4220,100 @@ fn change_case_variants() {
     assert!(s.execute("type.changeCase", &json!({"case": "weird"})).is_err());
 }
 
+/// #8521: with a range (the characters the Type tool has selected) Change Case changes those
+/// characters only, and title and sentence case still read the words and sentences around them.
+#[test]
+fn change_case_changes_only_the_selected_characters() {
+    let mut s = session();
+    let t = text(&mut s, "hello wORLD. again here");
+    // "wORL": bytes 6 to 10.
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo wORLD. again here");
+    assert_eq!(done["end"], json!(3), "where the changed characters end");
+    s.execute("type.changeCase", &json!({"case": "lower", "id": t.0, "start": 6, "end": 10})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo worlD. again here");
+    s.execute("type.changeCase", &json!({"case": "title", "id": t.0, "start": 7, "end": 18})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo world. Again here", "a word's first letter outside the range stays");
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": t.0, "start": 0, "end": 23})).unwrap();
+    assert_eq!(plain(&s, t), "Hello world. Again here");
+    // A range takes one text object.
+    let u = text(&mut s, "other");
+    sel(&mut s, &[t, u]);
+    assert!(s.execute("type.changeCase", &json!({"case": "upper", "start": 0, "end": 2})).is_err());
+    assert_eq!(plain(&s, u), "other");
+}
+
+/// A `start` or `end` inside a character is refused, and the text and its undo history stay as they
+/// are: `ſ` takes two bytes, and upper case would replace all of it with `S`.
+#[test]
+fn change_case_refuses_a_range_that_splits_a_character() {
+    let mut s = session();
+    let t = text(&mut s, "ſtop");
+    let undo = history(&s);
+    for (start, end) in [(0, 1), (1, 3), (1, 1)] {
+        let err = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": start, "end": end})).unwrap_err().to_string();
+        assert!(err.contains("inside a character"), "{start}..{end}: {err}");
+        assert_eq!((plain(&s, t), history(&s)), ("ſtop".to_string(), undo), "{start}..{end}");
+    }
+    let done = s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 2})).unwrap();
+    assert_eq!(plain(&s, t), "Stop");
+    assert_eq!(done["end"], json!(1), "where the changed characters end");
+}
+
+/// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
+/// case leaves the first word of a frame that starts mid-sentence in lower case.
+#[test]
+fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let b = rect(&mut s, 200.0, 10.0, 150.0, 200.0);
+    sel(&mut s, &[a, b]);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, b).trim().is_empty(), "the story runs on into the second frame");
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": [a.0, b.0]})).unwrap();
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    assert_eq!(plain(&s, a) + &plain(&s, b), expected);
+    s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
+    let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
+    assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+    // Characters selected in the second frame read the frame before them: the sentence began there,
+    // so sentence case leaves the second frame's first word in lower case.
+    s.execute("type.changeCase", &json!({"case": "lower", "ids": [a.0, b.0]})).unwrap();
+    let second = plain(&s, b);
+    let first = second.len() - second.trim_start().len();
+    let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
+    assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
+}
+
+/// Change Case over every frame of a threaded story looks up which frame follows which once for the
+/// command, not once for each frame.
+#[test]
+fn change_case_goes_through_the_threads_once_for_many_frames() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(6);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let mut frames = vec![a];
+    for k in 0..5 {
+        frames.push(rect(&mut s, 200.0 + 160.0 * f64::from(k), 10.0, 150.0, 60.0));
+    }
+    sel(&mut s, &frames);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, frames[3]).trim().is_empty(), "the story runs on into the fourth frame");
+    let ids: Vec<u64> = frames.iter().map(|f| f.0).collect();
+    let scans = crate::cmd::threads::thread_scans();
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": ids})).unwrap();
+    assert_eq!(crate::cmd::threads::thread_scans() - scans, 1, "the threads are gone through once");
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    let read: String = frames.iter().map(|f| plain(&s, *f)).collect();
+    assert_eq!(read, expected[..read.len()], "the frames read as one text");
+}
+
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
 /// Mtavruli back to it) instead of capitalizing it; upper case still gives Mtavruli.
 #[test]
@@ -4356,6 +4535,41 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
+/// Convert To Point Type keeps each line of area type where it was when the frame had room for
+/// only some of the spaces typed at its end: point type counts them all, so the type moves by what
+/// the frame left out, or, when its lines differ, each paragraph's right indent takes it. A line
+/// with no typed spaces stays where it was too.
+#[test]
+fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_place() {
+    // Where each line's first glyph is, by line.
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| (t.xf * lay.glyphs[l.glyph_start].origin).x).collect::<Vec<_>>()
+    };
+    let spaced = format!("Zorbin{}", " ".repeat(20));
+    for words in [spaced.clone(), format!("{spaced}\nNext"), format!("Next\n{spaced}"), format!("Next\u{2028}Wave\n{spaced}")] {
+        for justify in ["center", "right"] {
+            let case = format!("{words:?} {justify}");
+            let mut s = session();
+            let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+            s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+            let before = starts(&s, t);
+            let cut = words.split(['\n', '\u{2028}']).position(|p| p.ends_with(' ')).unwrap();
+            assert!(before[cut].abs() < 0.05, "{case}: the spaces take their line to the frame's left edge, at {}", before[cut]);
+            sel(&mut s, &[t]);
+            s.execute("type.convertToPointType", &json!({})).unwrap();
+            let NodeKind::Text(tt) = &node(&s, t).kind else { panic!("type") };
+            assert!(matches!(tt.kind, TextKind::Point), "{case}");
+            let after = starts(&s, t);
+            assert_eq!(after.len(), before.len(), "{case}");
+            for (k, (a, b)) in after.iter().zip(&before).enumerate() {
+                assert!((a - b).abs() < 1e-3, "{case}: line {k} moved from {b} to {a}");
+            }
+        }
+    }
+}
+
 #[test]
 fn type_conversion_availability_requires_its_source_kind() {
     let mut s = session();
@@ -4570,11 +4784,10 @@ fn inserted_characters_take_the_given_font() {
     assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
-/// character inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A character inserted while typing keeps the typing first, as a step of its own, and goes in at
+/// the caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+fn inserting_a_character_while_typing_keeps_the_typing() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();
     s.prefs.real_time_drawing = false;
@@ -5391,8 +5604,8 @@ fn lock_guides_deselects_the_guides_of_every_open_document() {
     assert_eq!((selected(&s), selected_guides(&s)), (vec![], vec![]));
 }
 
-/// A failed batch and a canceled undo group bring back the selection from before them, without
-/// the guide paths that Lock Guides locked inside them.
+/// A failed batch, a batch whose step panics and a canceled undo group bring back the selection from
+/// before them, without the guide paths that Lock Guides locked inside them.
 #[test]
 fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     let mut s = session();
@@ -5402,6 +5615,13 @@ fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
     assert!(s.guides_locked());
     assert!(selected(&s).is_empty(), "after the failed batch");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    sel(&mut s, &[g]);
+    let steps = json!([{"command": "view.guides.lock", "params": {"locked": true}}, {"command": "view.capsLock", "params": {"on": true}}]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    assert!(matches!(s.execute("command.batch", &json!({"commands": steps})), Err(EngineError::Internal { .. })));
+    assert!(s.guides_locked());
+    assert!(selected(&s).is_empty(), "after the panic");
     s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
     sel(&mut s, &[g]);
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();
@@ -6266,6 +6486,29 @@ fn selection_tool_drags_a_ruler_guide() {
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     drag(&mut s, v, (170.0, 120.0), (180.0, 120.0));
     assert_eq!((guides(&s), bounds(&s, a).x0), (vec![(true, 170.0)], 120.0));
+}
+
+/// A guide drag ends where the button is released, as a copy when Alt is down then, in one undo step
+/// named for the copy or the move it made.
+#[test]
+fn a_ruler_guide_goes_where_it_is_released_with_the_alt_of_the_release() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    for (held, released, after, label) in
+        [(false, true, vec![(true, 150.0), (true, 180.0)], "Copy Guide"), (true, false, vec![(true, 180.0)], "Move Guide")]
+    {
+        let mut s = session();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        let n = undo_len(&s);
+        for (kind, x, alt) in [(PointerKind::Down, 150.0, held), (PointerKind::Drag, 170.0, held), (PointerKind::Up, 180.0, released)] {
+            s.pointer(&PointerEvent::new(kind, x, 120.0).with_mods(Mods { alt, ..Default::default() }), v).unwrap();
+        }
+        assert_eq!(guides(&s), after);
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (n + 1, label));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(guides(&s), [(true, 150.0)]);
+    }
 }
 
 // ---------- File ----------

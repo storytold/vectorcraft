@@ -235,7 +235,7 @@ fn body(ui: &mut Ui, files: &[(String, String)], form: &mut Form) {
                 form.file = crate::io::file_url(&path.to_string_lossy());
             }
         }
-        let mut row = PathRow::new(caption("File or URL:"), Bind::bound(&mut form.file)).button(tl!("Choose…"));
+        let mut row = PathRow::new(caption(tl_later!("File or URL:")), Bind::bound(&mut form.file)).button(tl!("Choose…"));
         if !cx.env.host().is_some_and(|host| host.files().can_pick()) {
             row = row.browse_reason(tl!("To link a script here, enter its URL."));
         }

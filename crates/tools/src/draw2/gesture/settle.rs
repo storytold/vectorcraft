@@ -78,17 +78,16 @@ pub(super) fn settle_ends(pts: &[Point], by: Settle) -> Vec<(usize, Point)> {
         parts.push((part, lower_bound.map(|from| from.saturating_sub(at))));
         lower_bound = corner;
     }
-    parts.push((rest, lower_bound));
-    let mut out: Vec<(usize, Point)> = Vec::with_capacity(pts.len());
-    let split = parts.len() > 1;
+    let split = !parts.is_empty();
+    // The first part retains the original stroke buffer's capacity. It also settles its start.
+    let mut out = rest;
+    settle_last(&mut out, by, lower_bound, split);
+    out.reverse();
+    settle_last(&mut out, by, None, false);
+    out.reverse();
+    // A part after a split starts at the turn the pointer went on from, which stays.
     for (mut part, lower_bound) in parts.into_iter().rev() {
         settle_last(&mut part, by, lower_bound, split);
-        // A part after a split starts at the turn the pointer went on from, which stays.
-        if out.is_empty() {
-            part.reverse();
-            settle_last(&mut part, by, None, false);
-            part.reverse();
-        }
         let joined = out.last().zip(part.first()).is_some_and(|(a, b)| a.0 == b.0);
         out.extend(part.into_iter().skip(usize::from(joined)));
     }
@@ -109,15 +108,18 @@ pub(super) fn settle_ends(pts: &[Point], by: Settle) -> Vec<(usize, Point)> {
 fn pause_wobbles(pts: &[(usize, Point)], stretch: f64) -> Vec<(usize, Option<usize>)> {
     let (Some(&(_, first)), Some(&(_, last))) = (pts.first(), pts.last()) else { return vec![] };
     let gap = stretch * MIN_STEP;
-    let mut kept: Vec<(usize, Point)> = vec![];
-    for (at, &(_, p)) in pts.iter().enumerate() {
-        if kept.last().is_none_or(|(_, q)| q.distance(p) >= gap) {
-            kept.push((at, p));
+    // Each sharp turn: where in `pts` it is, where it lies and whether it turns back. Only the last
+    // two points at least `gap` apart need to be retained between accepted samples.
+    let mut previous = None;
+    let mut latest: Option<(usize, Point)> = None;
+    let sharp = pts.iter().enumerate().filter_map(|(index, &(_, c))| {
+        if !latest.is_none_or(|(_, q)| q.distance(c) >= gap) {
+            return None;
         }
-    }
-    // Each sharp turn: where in `pts` it is, where it lies and whether it turns back.
-    let sharp = kept.windows(3).filter_map(|w| {
-        let &[(_, a), (at, b), (_, c)] = w else { return None };
+        let before = previous;
+        previous = latest.replace((index, c));
+        let (_, a) = before?;
+        let (at, b) = previous?;
         let (into, out) = (b - a, c - b);
         let cos = into.dot(out) / (into.hypot() * out.hypot());
         (cos < WOBBLE_COS).then_some((at, b, cos < TURN_BACK_COS))
@@ -287,12 +289,15 @@ fn settle_last(pts: &mut Vec<(usize, Point)>, by: Settle, lower_bound: Option<us
     let Some(&(_, start)) = pts.get(from) else { return };
     let line = end - start;
     let len = line.hypot();
-    let moved = pts.split_off(from + 1);
+    let mut kept = from + 1;
     // The steps along the line, none so short beside its neighbors that the curve fitted through
     // the points would run past one of them and back.
     let gap = by.stretch * MIN_STEP;
     let mut along = 0.0;
-    for (i, p) in moved {
+    // Accepted projected points are written back no later than their original index, leaving the
+    // unread samples intact.
+    for read in from + 1..pts.len() {
+        let (i, p) = pts[read];
         let d = (p - start).dot(line) / len;
         if i != last && d >= along + gap && d <= len - gap {
             // The step to the end is at least a quarter of the one before it.
@@ -300,9 +305,11 @@ fn settle_last(pts: &mut Vec<(usize, Point)>, by: Settle, lower_bound: Option<us
                 break;
             }
             along = d;
-            pts.push((i, start + line * (d / len)));
+            pts[kept] = (i, start + line * (d / len));
+            kept += 1;
         }
     }
+    pts.truncate(kept);
     pts.push((last, end));
 }
 

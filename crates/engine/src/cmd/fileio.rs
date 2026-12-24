@@ -38,6 +38,12 @@ pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
+mod freehand;
+
+/// Maximum input accepted by the FreeHand reader, in bytes.
+pub fn freehand_input_limit() -> usize {
+    vectorcraft_freehand::Limits::default().max_input
+}
 pub(crate) mod imagemap;
 pub(crate) mod importer;
 pub mod jxlread;
@@ -46,8 +52,11 @@ mod load;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
-    preview_with_clip, preview_with_dcs_key, preview_with_metadata, size_note,
+    preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
+#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
+mod avifbox;
+mod avifread;
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -79,8 +88,8 @@ use serde_json::{Value, json};
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
 pub(crate) use batch::{
-    KEEP_NEW_ART_PAINTS, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file,
-    skipped_restoration,
+    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REPEAT_COMMITTED_TRANSFORM,
+    RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -88,9 +97,9 @@ pub use encode::{
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::include_artboard_fill;
-pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
-pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
+pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
+pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
+pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
@@ -99,16 +108,16 @@ pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
     Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,
     read_for_open, read_for_open_asking, texture_image,
 };
-pub(crate) use load::{check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
-pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, image_maps, mesh_file_names, mesh_files, textures};
+pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures};
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;
@@ -124,18 +133,19 @@ pub(crate) use psdslices::over as psd_slices;
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
-    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder, file_reads,
-    leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job, save_plan,
-    save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
+    file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
+    save_plan, save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
 pub(crate) use screens::{
-    PARAM_KEYS as SCREEN_PARAM_KEYS, ROW_KEYS as SCREEN_ROW_KEYS, UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS,
-    check_settings as check_screen_settings, export as export_screens, file_names_of as screen_file_names_of, safe_file_name,
-    sharing_names as sharing_screen_names, store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
+    PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
+    UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
+    file_names_of as screen_file_names_of, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
+    with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
-    PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenSize,
+    PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenExportSettings, ScreenSize,
     builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
@@ -163,20 +173,29 @@ mod formats;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
+pub(crate) use access::check_svg_source_images;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
-pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::write_export_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub use access::write_new_file_with;
+pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
+pub use access::{
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, read_document_stream, read_document_stream_for,
+    write_file_with, write_save_file, write_save_file_with,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
+#[cfg(any(unix, windows))]
+pub(crate) use access::naming_refused;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
-    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_file, read_file_head, shown_link,
-    shown_path, write_file, write_new_file,
+    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
+    shown_link, shown_path, write_file, write_new_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
@@ -187,16 +206,26 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
-pub use export_names::{artboard_file_names, in_document_portal, portal_grants_only, with_black_output};
-pub(crate) use export_names::{artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, write_or_return};
+
+/// An export failure for a folder obtained from saved settings: hide its path outside the read roots.
+pub fn name_export_error(error: EngineError, folder: &str) -> EngineError {
+    access::naming_in_error(error, folder)
+}
+
+pub use export_names::{
+    ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
+};
+pub(crate) use export_names::{
+    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_or_return,
+};
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{
-    DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_DOCUMENT_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS,
-    builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters,
-    open_extensions, open_exts, open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_exts, place_filters,
-    places_with_importer, plugin_formats, read_extensions, readable_format, readable_format_for_name, reads_as_dwg, titled_for_export,
-    writable_format,
+    DOC_EXTS, DOCX_EXTS, DialogFilter, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_DOCUMENT_EXTS, TEXT_EXTS,
+    UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
+    label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
+    place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, readable_format,
+    readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
 pub(crate) use formats::{is_own_title, reads};
 
@@ -210,6 +239,8 @@ mod tests_artboard_fill;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
+#[cfg(test)]
+mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]
@@ -292,6 +323,8 @@ mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 
+#[cfg(test)]
+mod tests_avifread;
 #[cfg(test)]
 mod tests_heifread;
 #[cfg(test)]

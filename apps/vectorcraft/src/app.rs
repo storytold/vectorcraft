@@ -1,7 +1,7 @@
 #[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
 use super::gpu;
 use super::nightly_session;
-use super::prefs::{flush, save_tick};
+use super::prefs::{save_at_exit, save_tick};
 #[cfg(not(target_os = "macos"))]
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
@@ -94,7 +94,7 @@ impl eframe::App for App {
         {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
-            self.app.titlebar_inset = inset.unwrap_or(mac_window::DEFAULT_INSET);
+            self.app.titlebar_inset = inset.unwrap_or(0.0);
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -118,6 +118,8 @@ impl eframe::App for App {
         if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
             ui.ctx().request_repaint_after(due.saturating_duration_since(now));
         }
+        #[cfg(windows)]
+        self.explorer_icons_tick(ui.ctx());
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -153,7 +155,12 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
+        // A graphics failure in the first frames ends the window here and starts the app again.
+        #[cfg(feature = "wgpu")]
+        let started_up = self.frames >= super::gpu::STARTUP_FRAMES;
+        #[cfg(not(feature = "wgpu"))]
+        let started_up = true;
+        file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();
@@ -214,9 +221,9 @@ impl App {
             });
         }
         if self.graphics_lost && ctx.input(|i| i.viewport().close_requested()) {
-            // The window can't show the Save Changes question: it closes, and the next launch
-            // offers the changes back.
-            vectorcraft_ui_egui::background::wait_all(&mut self.app);
+            // The window can't show the Save Changes question: it closes once the files being
+            // written are done, and the next launch offers the changes back.
+            self.app.close_without_questions();
             return;
         }
         // An app that stays in Safe Mode leaves later launches to start their own app with plug-ins.
@@ -235,12 +242,20 @@ impl App {
             #[cfg(target_os = "macos")]
             let files = open_documents::take();
             #[cfg(not(target_os = "macos"))]
-            let files = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
-            if !files.is_empty() {
+            let request = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
+            #[cfg(not(target_os = "macos"))]
+            let files = request.files;
+            #[cfg(target_os = "macos")]
+            let bring_forward = !files.is_empty();
+            #[cfg(not(target_os = "macos"))]
+            let bring_forward = !files.is_empty() || !request.rejected_names.is_empty();
+            if bring_forward {
                 bring_window_forward(ctx);
             }
             open_files(&mut self.app, held);
             open_files(&mut self.app, files);
+            #[cfg(not(target_os = "macos"))]
+            report_not_unicode(&mut self.app, &request.rejected_names);
         }
         let now = ctx.input(|i| i.time);
         if let Some(w) = &self.winit_window {
@@ -252,8 +267,34 @@ impl App {
             }
         }
         self.app.tick(ctx);
-        if self.app.ui.status == "quit" {
+        // A hidden window runs the control channel's commands here, without a UI pass.
+        #[cfg(windows)]
+        self.explorer_icons_tick(ctx);
+        if self.app.quits() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Carries a change of Show App Icon Instead of Artwork in File Explorer to the thumbnail
+    /// handler. A run without preferences leaves the user's setting as it is.
+    #[cfg(windows)]
+    fn explorer_icons_tick(&mut self, ctx: &egui::Context) {
+        if !super::prefs::prefs_enabled() {
+            return;
+        }
+        let mut explorer = super::windows_explorer_icons::Registry::default();
+        let (on, now) = (self.app.session.prefs.explorer_app_icon, std::time::Instant::now());
+        let carried = self.explorer_icons.tick(on, now, &mut explorer);
+        if let Some(wait) = self.explorer_icons.retry_in(now) {
+            ctx.request_repaint_after(wait);
+        }
+        if let Err(e) = carried {
+            let message = format!("Couldn't change the icons File Explorer shows: {e}");
+            log::warn!("{message}");
+            // File › Exit's "quit" stays: the status carries it to the window.
+            if self.app.ui.status != "quit" {
+                self.app.status(message);
+            }
         }
     }
 }
@@ -346,5 +387,19 @@ pub(crate) fn open_files(app: &mut VectorcraftApp, files: Vec<String>) {
         if let Err(e) = vectorcraft_ui_egui::io::open_reporting(app, &f) {
             eprintln!("vectorcraft: {f}: {e}");
         }
+    }
+}
+
+/// Why command-line files whose paths are not valid Unicode did not open.
+pub(crate) const NOT_UNICODE: &str =
+    "a path that is not valid Unicode can't be opened. Rename the file or folder shown with \u{FFFD} and open it again";
+
+/// Report the command-line files whose paths are not valid Unicode (`names`, with U+FFFD in place
+/// of what could not be read) as one failed open, so a long list fits one dialog. Each whole path
+/// is shown: the part that is not valid Unicode may be a folder's name. An empty list reports
+/// nothing.
+pub(crate) fn report_not_unicode(app: &mut VectorcraftApp, names: &[String]) {
+    if !names.is_empty() {
+        vectorcraft_ui_egui::io::report_open_error(app, &names.join(", "), NOT_UNICODE);
     }
 }

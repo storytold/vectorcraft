@@ -688,21 +688,20 @@ impl MemberWidget {
     /// its order along the path that is neither hidden nor locked: only when the selection is one
     /// editable Objects on Path group on a path with length, and no anchors are Direct-Selected.
     pub fn all(doc: &Document, selection: &Selection, zoom: f64) -> Vec<Self> {
-        one_group(doc, selection, zoom).map(|g| Self::in_group(doc, selection, &g)).unwrap_or_default()
+        one_group(doc, selection, zoom).map(|g| Self::in_group(doc, selection, &g).collect()).unwrap_or_default()
     }
 
     /// The widgets of the group `g`, the selection.
-    fn in_group(doc: &Document, selection: &Selection, g: &Group) -> Vec<Self> {
+    fn in_group<'a>(doc: &'a Document, selection: &'a Selection, g: &'a Group<'_>) -> impl Iterator<Item = Self> + 'a {
         let (group, rec) = (g.id, g.rec);
-        let at = g.measured.stops(rec.members.len(), rec.spacing, rec.start);
+        let at = g.measured.iter_stops(rec.members.len(), rec.spacing, rec.start);
         let editable = doc.editable();
         rec.members
             .iter()
             .zip(at)
             .enumerate()
-            .filter(|(_, (m, (p, _)))| p.x.is_finite() && p.y.is_finite() && editable(m.id))
-            .map(|(index, (m, (at, _)))| Self { group, member: m.id, index, at, chosen: selection.on_path_member == Some(m.id) })
-            .collect()
+            .filter(move |(_, (m, (p, _)))| p.x.is_finite() && p.y.is_finite() && editable(m.id))
+            .map(move |(index, (m, (at, _)))| Self { group, member: m.id, index, at, chosen: selection.on_path_member == Some(m.id) })
     }
 
     /// The widget of the group `g` of `cx` nearest `p`, when `p` is within reach of it; of widgets
@@ -752,7 +751,7 @@ impl Widgets {
     pub fn of(doc: &Document, selection: &Selection, zoom: f64) -> Self {
         let Some(g) = one_group(doc, selection, zoom) else { return Self::default() };
         Self {
-            members: MemberWidget::in_group(doc, selection, &g),
+            members: MemberWidget::in_group(doc, selection, &g).collect(),
             rotate_all: RotateAllWidget::in_group(doc, &g, zoom),
             space: SpaceWidget::in_group(doc, &g, zoom),
             move_all: MoveAllWidget::in_group(doc, &g, zoom),
@@ -1006,6 +1005,11 @@ impl Tool for ObjectsOnPathTool {
         "objectsOnPath"
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+        self.pointer = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let released_away = ev.kind == PointerKind::Up && self.held_at != Some(p);
@@ -1084,12 +1088,12 @@ impl Tool for ObjectsOnPathTool {
                 vec![]
             }
             PointerKind::Up => {
+                self.hover = None;
                 let click = self.press.take().filter(|press| press.click_eligible && press.start.distance(p) < cx.tol(3.0));
                 let Some(AttachPress { start, .. }) = click else {
                     return vec![];
                 };
                 let Some((path, _)) = target(cx, start) else { return vec![unattached_status(cx, start)] };
-                self.hover = None;
                 let mut out =
                     vec![Action::Exec("object.objectsOnPath.attach".into(), json!({ "path": path.0, "pivot": self.pivot, "rotate": self.rotate }))];
                 out.extend([SELECT_OBJECTS, CLICK_PATH].map(|m| Action::ClearStatus(m.into())));
@@ -1246,6 +1250,15 @@ mod tests {
         assert_eq!(t.cursor(&cx, Point::new(200.0, 500.0), Mods::default()), Cursor::Arrow, "away from paths");
         t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         assert_eq!(t.overlays(&cx).len(), 1, "the path is highlighted");
+        t.hover_ended(&cx);
+        assert!(t.overlays(&cx).is_empty(), "leaving the canvas removes the target hover outline");
+        t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
+        assert_eq!(t.overlays(&cx).len(), 1, "the highlight returns on reentry");
+        t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
+        t.pointer(&cx, &ev(PointerKind::Drag, on.x, on.y + 20.0));
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y + 20.0)).is_empty());
+        assert!(t.overlays(&cx).is_empty(), "non-attaching release removes the old highlight");
+        t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
         t.pointer(&cx, &ev(PointerKind::Drag, on.x + 1.0, on.y));
         let acts = t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y));
@@ -1618,6 +1631,22 @@ mod tests {
         n.extras_mut().objects_on_path = Some(Box::new(vectorcraft_doc::objects_on_path::ObjectsOnPath { spacing, start, ..rec }));
         vectorcraft_doc::objects_on_path::place(n, &symbols);
         (d, g, sel)
+    }
+
+    #[test]
+    fn member_hover_disappears_when_the_pointer_leaves_the_canvas() {
+        let (doc, _, selection) = group_doc(0.0);
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = ObjectsOnPathTool::default();
+        let hover = ev(PointerKind::Move, 0.0, 300.0);
+        tool.pointer(&context, &hover);
+        let ring = member_hover(&context, hover.pos).expect("the pointer is over a selected group's member widget");
+        assert!(tool.overlays(&context).contains(&ring));
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(tool.overlays(&context).contains(&ring));
     }
 
     /// The Space and start a drag's last action previews, to 1/1,000,000 pt.

@@ -637,7 +637,8 @@ fn export_workspace(app: &mut VectorcraftApp, key: &str, path: Option<String>) -
     }
     let filters = vec![FileFilter::new(tl!("VectorCraft Workspace"), &[WORKSPACE_EXT])];
     let context = WriteContext { owner: Owner::Free, over: None };
-    write_named_in(app, context, path, "Workspace.vcworkspace", filters, bytes, |app, path| {
+    let filename = crate::io::dated_settings_filename("Workspace", WORKSPACE_EXT);
+    write_named_in(app, context, path, &filename, filters, bytes, |app, path| {
         app.status("Workspace exported");
         Ok(json!({"path": path}))
     })

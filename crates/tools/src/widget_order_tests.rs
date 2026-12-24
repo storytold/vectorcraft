@@ -84,7 +84,7 @@ fn objects(d: &mut Document, dx: f64, big: usize) -> Vec<(&'static str, Node)> {
     centered.edit_attrs(|a| a.show_center = Some(true));
     out.push(("rectangle with its center shown", centered));
     let ellipse = |d: &mut Document, y: f64| {
-        with_live(d.alloc_id(), LiveShape::Ellipse { w: 120.0, h: 60.0, pie: (0.0, 90.0), xf: Affine::translate((dx + 200.0, y)) })
+        with_live(d.alloc_id(), LiveShape::Ellipse { w: 120.0, h: 60.0, pie: (0.0, 90.0), xf: Affine::translate((dx + 200.0, y)), anchors: 4 })
     };
     out.push(("ellipse", ellipse(d, 50.0)));
     let mut hidden_center = ellipse(d, 150.0);

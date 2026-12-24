@@ -15,11 +15,11 @@
 //! `overprints: "preserve"`, `flattenerPreset: "medium"` or a saved preset's name, `level: 3`).
 //! A native file's Version is a menu of the versions VectorCraft writes
 //! (`version`, named by the releases that read each). A
-//! `.ai` file's Version comes first: PDF-compatible, or legacy version 7 (`aiVersion: "7"`, a file
-//! per artboard), which takes only Transparent Images (`transparentImages`), Hidden Objects
-//! (`hiddenObjects`: a hidden layer, omitted or made visible), Text (`outlineText`: editable or
-//! outlines) and, with several artboards, a picker of the artboards to save (thumbnails to check,
-//! field `boards`, saved as `range`).
+//! `.ai` file's Version comes first: PDF-compatible, the same with version 14's editing data
+//! (`aiVersion: "14"`), or legacy version 7 (`aiVersion: "7"`, a file per artboard), which takes
+//! only Transparent Images (`transparentImages`), Hidden Objects (`hiddenObjects`: a hidden layer,
+//! omitted or made visible), Text (`outlineText`: editable or outlines) and, with several artboards,
+//! a picker of the artboards to save (thumbnails to check, field `boards`, saved as `range`).
 //!
 //! A menu holds text, so the numeric options a menu sets (`version`, `level`, `artboard`, and a
 //! legacy file's `outlineText`) are held as the text of their value and read back by [`typed`].
@@ -283,7 +283,7 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
     let row = |kind| Param::new(o.name, label.clone(), kind).tooltip(o.description);
     let fixed = |entries: &[(&str, &'static str)]| vec![row(menu(entries))];
     match o.name {
-        "aiVersion" => return fixed(&[("pdf", tl!("PDF-compatible")), ("7", tl!("Legacy (version 7)"))]),
+        "aiVersion" => return fixed(&[("pdf", tl!("PDF-compatible")), ("14", tl!("PDF-compatible (version 14)")), ("7", tl!("Legacy (version 7)"))]),
         "transparentImages" => return fixed(&[("flatten", tl!("Flatten")), ("omit", tl!("Omit"))]),
         "hiddenObjects" => return fixed(&[("layer", tl!("Hidden Layer")), ("omit", tl!("Omit")), ("visible", tl!("Make Visible"))]),
         "outlineText" if legacy => return fixed(&[("false", tl!("Editable")), ("true", tl!("Outlines"))]),
@@ -498,10 +498,11 @@ impl craft::behavior::ItemSource<usize> for Boards {
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
 /// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
-/// release after 0.25.2).
-const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// release after 0.25.2, 6 from the release after 0.27).
+const NATIVE_VERSIONS: [(u32, &str); 6] = [(6, "0.28"), (5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
-/// The native version the dialog will write (the current one unless chosen).
+/// The native version the dialog will write: the one chosen, which starts at the version
+/// `file.formatOptions` gives for the document (5, or 6 on an infinite canvas).
 fn native_version_of(fields: &DialogFields) -> u32 {
     let chosen = fields.int("version").or_else(|| fields.text("version").and_then(|t| t.trim().parse().ok()));
     chosen.and_then(|v| u32::try_from(v).ok()).unwrap_or(vectorcraft_format::VERSION)
@@ -669,6 +670,13 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         .filter(|o| fileio::file_reads(f, legacy, o.name))
         .filter_map(|o| d.get(o.name).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|v| (o.name.to_string(), typed(o, v.clone()))))
         .collect();
+    // The native Preview checkbox shares its key with the dialogs' live-preview switch, which
+    // `form::json_of` leaves out.
+    if fileio::file_reads(f, legacy, "preview")
+        && let Some(preview) = flag(fields, "preview")
+    {
+        options.insert("preview".into(), json!(preview));
+    }
     if uncompressed(fields) {
         // Use Compression shows off there, whatever it held before.
         options.remove("compress");

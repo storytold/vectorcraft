@@ -18,7 +18,7 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The page thumbnails of `pdf`, in file order: (width, height, RGB pixels).
-fn thumbnails(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+pub(super) fn thumbnails(pdf: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
     let mut out = vec![];
     let mut from = 0;
     while let Some(at) = find(pdf, b"<</Width ", from) {

@@ -3155,3 +3155,19 @@ fn classic_revolves_seams_are_round() {
         assert!(seams > 0, "{what}: seams checked");
     }
 }
+
+/// The isometric presets tilt by atan(1/√2) exactly, so each object axis draws at √(2/3) of its length in all
+/// four views, as a true isometric view draws it.
+#[test]
+fn the_isometric_presets_foreshorten_every_axis_equally() {
+    assert!((ISOMETRIC_TILT - 0.5f64.sqrt().atan().to_degrees()).abs() < 1e-12);
+    let isometric: Vec<_> = ROTATION_PRESETS.iter().filter(|(id, _)| id.starts_with("isometric")).collect();
+    assert_eq!(isometric.len(), 4);
+    for (id, [x, y, z]) in isometric {
+        let view = vectorcraft_three_d::Revolve { rotation_x: *x, rotation_y: *y, rotation_z: *z, ..Default::default() };
+        for (axis, p) in view.view_axes().into_iter().enumerate() {
+            let drawn = p.x.hypot(p.y);
+            assert!((drawn - (2.0f64 / 3.0).sqrt()).abs() < 1e-12, "{id}: axis {axis} draws at {drawn}");
+        }
+    }
+}

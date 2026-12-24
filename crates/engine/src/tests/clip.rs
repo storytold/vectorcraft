@@ -70,6 +70,52 @@ fn art_and_donut(s: &mut Session) -> (NodeId, NodeId) {
     (art, donut)
 }
 
+/// A group with a live Pathfinder effect as the clipping path: the screen, clicks and the SVG and PDF
+/// output all clip by what the effect leaves.
+#[test]
+fn a_clipping_groups_pathfinder_effect_shapes_the_clip_everywhere() {
+    let mut s = session();
+    let mut rect = |x: f64, y: f64, w: f64, h: f64| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap());
+    let art = rect(0.0, 0.0, 100.0, 100.0);
+    let (back, front) = (rect(10.0, 10.0, 80.0, 80.0), rect(50.0, 10.0, 40.0, 80.0));
+    select(&mut s, &[back, front]);
+    let mask = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [mask.0], "effect": "pathfinder.subtract"})).unwrap();
+    let r = render(&s);
+    assert!(opaque(&r, 30, 50), "the back square less the front one");
+    assert!(!opaque(&r, 70, 50), "what the front square takes away");
+    assert_eq!((hit(&s, 30.0, 50.0), hit(&s, 70.0, 50.0)), (Some(art), None));
+    assert_outputs_agree(&mut s, &[(5, 50), (30, 50), (70, 50), (95, 50)]);
+}
+
+/// A clipping path that paints through Vector Halftone clips by its outline in the SVG and PDF output
+/// too, not by its dots.
+#[test]
+fn a_clipping_paths_halftone_dots_do_not_clip_the_output() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap());
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.edit("fill", |d, _| {
+        let gray = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.7, 0.7, 0.7));
+        d.node_mut(art).unwrap().appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        d.node_mut(mask).unwrap().appearance.set_fill(gray);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [mask.0], "effect": "addon.color.halftone", "params": {"frequency": 5}})).unwrap();
+    // Closer together than the dots, whose cells are 14.4 pt wide.
+    let probes: Vec<(u32, u32)> = (25..76).step_by(5).flat_map(|x| (25..76).step_by(5).map(move |y| (x, y))).collect();
+    assert_eq!(probes.len(), 121);
+    let r = render(&s);
+    assert!(probes.iter().all(|&(x, y)| opaque(&r, x, y)), "the art fills the clip on the canvas");
+    assert_outputs_agree(&mut s, &probes);
+    assert_outputs_agree(&mut s, &[(10, 50), (90, 50)]);
+}
+
 #[test]
 fn compound_clip_keeps_its_hole_and_release_gives_the_compound_back() {
     let mut s = session();
@@ -549,9 +595,10 @@ fn review_hidden_effects_leave_empty_overlap_bounds_empty() {
     assert_eq!(s.transform_box(&[g]).unwrap().rect, bounds, "Transform measures the mask's overlap");
 }
 
-/// Rectangular probes retain the common filled region, including across nested masks.
+/// Rectangular probes retain the common filled region in Preview, including across nested masks.
+/// Outline view draws the art past the mask, so a marquee there touches it whatever the region.
 #[test]
-fn review_outline_marquee_requires_a_common_region() {
+fn review_marquee_requires_a_common_region_in_preview() {
     let mut s = session();
     let art = id_of(&s.execute("shape.rectangle", &json!({"x": 4.1, "y": 4.1, "width": 0.4, "height": 0.4})).unwrap());
     let triangle = |s: &mut Session, pts: &[(f64, f64)]| {
@@ -565,11 +612,15 @@ fn review_outline_marquee_requires_a_common_region() {
     let mask = group_of(&mut s, &[a, b]);
     select(&mut s, &[art, mask]);
     s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let in_view = |s: &Session, outline: bool| {
+        vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, craft_geom::Rect::new(3.0, 3.0, 8.0, 8.0), None, true, outline, false)
+    };
     let picked = |s: &Session| {
-        vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, craft_geom::Rect::new(3.0, 3.0, 8.0, 8.0), None, true, true, false)
+        assert!(in_view(s, true).contains(&art), "Outline view draws the art past the mask");
+        in_view(s, false)
     };
     assert!(!picked(&s).contains(&art), "disjoint triangles cannot expose the art");
-    assert!(picked(&s).contains(&a), "the clipping contours remain editable even without an overlap");
+    assert!(in_view(&s, true).contains(&a), "the clipping contours remain editable even without an overlap");
     s.edit("hide second member", |d, _| {
         d.node_mut(b).unwrap().visible = false;
         Ok(())

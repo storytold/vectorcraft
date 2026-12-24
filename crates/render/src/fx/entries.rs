@@ -1,4 +1,5 @@
-use super::raster::ViewCrop;
+use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
+use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -26,45 +27,129 @@ pub(super) struct Content<'a> {
     /// Where the image of the Rasterize first in these effects is kept for the effects after a
     /// split ([`Renderer::raster_fx`]), which draw this content more than once.
     pub(super) kept: Option<&'a Kept>,
+    /// The image of the part of a split stack before these effects, which drawing this content
+    /// draws: a raster of the content can hold its charge ([`super::work`]).
+    pub(super) split: Option<&'a Kept>,
 }
 
 /// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]). It
 /// is made the first time the effects after the split draw the content and drawn from here the
 /// other times, so the content before the split is drawn once.
 pub(crate) struct Kept {
-    /// Where the effects after the split take the content from: the visible area grown by how
-    /// far they paint.
+    /// Where the effects after the split take the content from
+    /// ([`super::raster::carried_window`]).
     pub(super) window: Rect,
-    /// The view and pixel size of the split's frame, when the image is over
+    /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
-    pub(super) frame: Option<(Affine, f64)>,
-    pub(super) image: std::cell::RefCell<Option<KeptImage>>,
+    pub(super) frame: Option<(Affine, f64, f64)>,
+    /// The kept pixels in live draws and in those that plan Rasterize bands for coverage
+    /// ([`crate::RenderOptions::plans_coverage`]), respectively.
+    images: [std::cell::RefCell<Option<KeptImage>>; 2],
+    /// The symbols that making each of them charged.
+    works: [std::cell::Cell<RasterWork>; 2],
+    /// The band pixels that making each of them charged.
+    bands: [std::cell::RefCell<KeptBands>; 2],
+    /// The charge of each of them in this draw, once it is made or a reused raster that holds it
+    /// has charged it.
+    charges: [std::cell::Cell<Option<ImageCharge>>; 2],
     /// Kept for the placements of a path's Rasterize image that the Transform effects after it
     /// copy ([`Renderer::draw_staged`]): it holds only the image on its own grid
     /// ([`KeptImage::Grid`]), and each placement keeps its own raster across frames.
     pub(super) shared: bool,
 }
 
+/// The band pixels of a [`Kept`] image.
+#[derive(Clone, Default)]
+pub(super) struct KeptBands {
+    /// The charge, with the image's own pixels as a shared draw.
+    pub(super) pixels: BandPixels,
+    /// The number of that shared draw, when the image plans bands.
+    pub(super) draw: Option<u64>,
+}
+
 impl Kept {
+    /// Keep an image for the passes that draw the effects after a split.
+    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64, f64)>) -> Self {
+        Self { window, frame, ..Self::empty(false) }
+    }
+
+    fn empty(shared: bool) -> Self {
+        Self {
+            window: Rect::ZERO,
+            frame: None,
+            images: Default::default(),
+            works: Default::default(),
+            bands: Default::default(),
+            charges: Default::default(),
+            shared,
+        }
+    }
+
+    /// The pixels kept for this opacity mode.
+    pub(super) fn image(&self, coverage_opacity: bool) -> &std::cell::RefCell<Option<KeptImage>> {
+        &self.images[usize::from(coverage_opacity)]
+    }
+
+    /// The symbols that making the image of this opacity mode charged.
+    pub(super) fn work(&self, coverage_opacity: bool) -> &std::cell::Cell<RasterWork> {
+        &self.works[usize::from(coverage_opacity)]
+    }
+
+    /// The band pixels that making the image of this opacity mode charged.
+    pub(super) fn bands(&self, coverage_opacity: bool) -> &std::cell::RefCell<KeptBands> {
+        &self.bands[usize::from(coverage_opacity)]
+    }
+
+    /// The charge of the image of this opacity mode in this draw.
+    pub(super) fn charge(&self, coverage_opacity: bool) -> &std::cell::Cell<Option<ImageCharge>> {
+        &self.charges[usize::from(coverage_opacity)]
+    }
+
+    /// Whether the kept image of this opacity mode is on its own grid.
+    pub(super) fn holds_grid(&self, coverage_opacity: bool) -> bool {
+        matches!(&*self.image(coverage_opacity).borrow(), Some(KeptImage::Grid(..)))
+    }
+
+    /// Share images on their own grids, and their charges, with another placement of the same effect.
+    pub(super) fn copy_grids_from(&self, source: &Self) {
+        for mode in [false, true] {
+            let target = self.image(mode);
+            if target.borrow().is_none()
+                && let Some(grid @ KeptImage::Grid(..)) = source.image(mode).borrow().clone()
+            {
+                *target.borrow_mut() = Some(grid);
+                self.work(mode).set(source.work(mode).get());
+                *self.bands(mode).borrow_mut() = source.bands(mode).borrow().clone();
+            }
+            // A reused raster can hold the charge of an image that no placement has drawn.
+            if self.charge(mode).get().is_none()
+                && let Some(charge) = source.charge(mode).get().filter(|c| c.grid)
+            {
+                self.charge(mode).set(Some(charge));
+            }
+        }
+    }
+
     /// A [`Kept`] for the placements of one path's Rasterize image (`shared`).
     pub(super) fn for_placements() -> Self {
-        Kept { window: Rect::ZERO, frame: None, image: std::cell::RefCell::new(None), shared: true }
+        Self::empty(true)
     }
 }
 
 #[derive(Clone)]
 pub(super) enum KeptImage {
-    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
-    /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
-    /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback
-    /// and contour fallbacks.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize),
+    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
+    /// content that failed to decode while it was made: each draw of the image from here counts
+    /// them again ([`crate::paint::DecodeFailures::count_again`]).
+    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
+    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, draft fallback
-    /// pixels, a stroke lobe fallback and contour fallbacks.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize),
+    /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
+    /// depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -88,11 +173,20 @@ pub(crate) struct ShadowEntry {
     /// Made for the object before it moved ([`Renderer::move_shadow`]), or made over rasters
     /// made before their objects moved: only a frame rendered while interacting draws it.
     pub(super) moved: bool,
-    /// How many images in the silhouette failed to decode while the raster was made, as
+    /// The images in the silhouette that failed to decode while the raster was made, as
     /// [`PixelEntry::failed`].
-    pub(super) failed: u64,
+    pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
+    /// How many Rasterize band fallbacks each reuse of this shadow reports.
+    pub(super) rasterize_band_fallbacks: u64,
+    /// The banded request, the reach of effects above the shadow, and their crop.
+    pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
+    /// What drawing the silhouette charged the frame's allowances: each frame that reuses the
+    /// shadow charges it again.
+    pub(super) charge: RasterCharge,
+    /// The shadows and glows drawn into the silhouette whose own silhouettes left out a symbol.
+    pub(super) short: Vec<ShortShadow>,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
@@ -105,6 +199,8 @@ pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// Whether the silhouette contains draft fallback pixels.
     pub(super) showed_still: bool,
+    /// Whether the silhouette depends on the frame's remaining Rasterize band work.
+    pub(super) band_work_fallback: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,
@@ -113,12 +209,14 @@ pub(super) struct Shadow {
     /// For a raster cropped to the view, or made over a raster that is ([`ShadowEntry::view`]), the
     /// rect it was made for, in this frame's device pixels ([`ViewCrop::served`]).
     pub(super) cropped: Option<Rect>,
+    /// [`RasterCharge::left_out_at`] of its silhouette.
+    pub(super) left_out_at: Option<(u64, u64)>,
 }
 
 impl ShadowEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes()
+        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>()
     }
 }
 
@@ -256,6 +354,10 @@ pub(crate) struct Reads {
     /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
     /// can hold them too.
     pub(super) three_d: bool,
+    /// Gradients with neighboring stops linked to two swatches
+    /// ([`vectorcraft_color::Gradient::links_two_inks`]): which swatches are spot inks. Symbol,
+    /// pattern and brush art can hold them too.
+    pub(super) spots: bool,
 }
 
 impl Reads {
@@ -283,6 +385,7 @@ impl Reads {
                 text: true,
                 plugins: reads.plugins,
                 three_d: true,
+                spots: true,
             };
         }
         reads
@@ -309,7 +412,7 @@ impl Reads {
     /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
     /// the plug-ins as `self` reads them.
     pub(super) fn with_definitions(self) -> Self {
-        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, spots: true, ..self }
     }
 
     /// Adds what `n` and its descendants read. `drawn` is whether `n` draws: a hidden child does
@@ -335,7 +438,9 @@ impl Reads {
                                 && effects::classic_shading(&e.params).surface.id() != "wireframe"
                                 && !effects::surface_maps(&e.params).is_empty()))
                 });
+        let two_inks = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Gradient(g) if g.gradient.links_two_inks());
         for item in &n.appearance.items {
+            self.spots |= two_inks(item.paint());
             self.patterns |= pattern(item.paint());
             self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
         }
@@ -359,6 +464,7 @@ impl Reads {
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
+                self.spots |= t.runs.iter().any(|r| two_inks(&r.style.fill) || two_inks(&r.style.stroke));
             }
             _ => {}
         }
@@ -409,7 +515,7 @@ impl Inputs {
 
 /// What raster contents read from the document by name or key, and the color settings, as a frame
 /// finds them ([`Renderer::doc_inputs`]): hashes of the patterns' tilings
-/// ([`crate::pattern::hash_tiling`]), of the symbols' names and art, of the images' keys and
+/// ([`crate::pattern::hash_tiling`]), of the symbols' names, art, 9-slice guides and natural sizes, of the images' keys and
 /// pixels and of the swatches' and patterns' names, the address of the color settings, and whether
 /// the patterns' and symbols' art has a plug-in effect. Art, pixels and previews are hashed by the
 /// addresses of their shared values, and names, keys, tiles, tile types and overlaps are hashed by
@@ -443,6 +549,11 @@ impl DocInputs {
     /// tilings and art.
     pub(crate) fn same_art(&self, other: &DocInputs) -> bool {
         (self.patterns, self.symbols) == (other.patterns, other.symbols)
+    }
+
+    /// Whether `self` and `other` were made from the same patterns: their names, tilings and art.
+    pub(crate) fn same_patterns(&self, other: &DocInputs) -> bool {
+        self.patterns == other.patterns
     }
 }
 

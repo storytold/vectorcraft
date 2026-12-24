@@ -17,6 +17,8 @@ symbol-read-count = []
 locked-artboard-count = []
 # `vectorcraft_doc::swatches::swatch_scans` for other crates' tests (dev-dependencies only).
 swatch-scans = []
+# `vectorcraft_doc::visual_boxes_measured` for other crates' tests (dev-dependencies only).
+visual-box-count = []
 
 [dependencies]
 craft-geom = { workspace = true }
@@ -45,6 +47,6 @@ flate2 = { workspace = true }
 zune-jpeg = { workspace = true }
 jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
-# The counter vectorcraft-ui-egui's tests turn on, also when this crate is tested without
+# The counters vectorcraft-ui-egui's tests turn on, also when this crate is tested without
 # vectorcraft-ui-egui (`cargo xtask ci shard`).
-vectorcraft-doc = { path = ".", features = ["swatch-scans"] }
+vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count"] }

@@ -188,7 +188,11 @@ impl Component for GraphicHandles<'_> {
     type Output = GraphicHandlesOutput;
 
     fn style(cx: &StyleCx<'_>, _: GraphicHandlesStyleKey) -> GraphicHandlesStyle {
-        GraphicHandlesStyle { metrics: Metrics::new(), ink: cx.color(cx.tokens.color.accent.solid), edge: cx.color(cx.tokens.color.surface.panel) }
+        GraphicHandlesStyle {
+            metrics: Metrics::new(),
+            ink: cx.color(cx.tokens.color.accent.indicator),
+            edge: cx.color(cx.tokens.color.surface.panel),
+        }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {

@@ -322,6 +322,8 @@ pub(crate) mod stored {
     /// [`legacy`] on platform `p`.
     pub(super) fn legacy_on(overrides: &Value, set: Option<&str>, holds: &Value, p: Platform) -> Profiles {
         let mut ov = from_value(overrides.clone());
+        // Mouse buttons go before the edit primaries are pinned, so an entry they leave empty gets its defaults there.
+        shortcut_editor::drop_clicks(&mut ov, p);
         // A hold on Zoom In expands its defaults without the shifted alias, which this old set never had.
         add_holds(&mut ov, holds);
         pin_edit_primaries(&mut ov, p);
@@ -620,7 +622,7 @@ mod tests {
                 let want = defaults_of(&e.key, p);
                 let got = km.default_bindings(&command_in(&e.key, &snapshot.effects));
                 assert_eq!(got, want, "{p:?} {}", e.key);
-                assert!(want.iter().all(|b| !km.is_reserved(&b.trigger.chord)), "{p:?} {}: a default on a reserved chord", e.key);
+                assert!(want.iter().all(|b| !km.reserves(&b.trigger)), "{p:?} {}: a default on a reserved chord", e.key);
             }
             let clear = km.default_bindings(&command_of("edit.clear"));
             assert!(clear.contains(&vc_binding("Backspace").unwrap()), "{p:?}: Clear has Backspace");
@@ -648,6 +650,19 @@ mod tests {
                 let moved = keymap(&stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p));
                 assert_eq!(run(&moved, alias), Some(command_of("tool:pen")), "{p:?} saved {alias}");
                 assert_eq!(run(&moved, primary), Some(command_of(edit)), "{p:?} primary {edit} stays");
+            }
+        }
+    }
+
+    /// An old file's mouse-button binding goes before the alias rule runs, so Cut, Copy and Paste
+    /// load as if they had no saved binding and do not take back the function key another entry has.
+    #[test]
+    fn old_mouse_button_bindings_go_before_the_function_key_rule() {
+        for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            for (alias, edit) in [("F2", "edit.cut"), ("F3", "edit.copy"), ("F4", "edit.paste")] {
+                let clicked = stored::legacy_on(&json!({edit: "Shift+MMB", "tool:pen": alias}), None, &Value::Null, p);
+                let plain = stored::legacy_on(&json!({"tool:pen": alias}), None, &Value::Null, p);
+                assert_eq!(clicked, plain, "{p:?} {edit}");
             }
         }
     }

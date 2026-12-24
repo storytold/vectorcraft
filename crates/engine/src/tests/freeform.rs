@@ -84,6 +84,26 @@ fn new_stops_recolour_the_points() {
     assert_eq!((f.points[0].color.to_hex(), f.points.last().unwrap().color.to_hex()), ("#ff0000".into(), "#0000ff".into()));
 }
 
+#[test]
+fn skip_freeform_stops_leave_selected_freeform_points_unchanged() {
+    let (mut s, freeform) = freeform_rect();
+    let before = points(&s, freeform);
+    let linear = shape(&mut s, "shape.rectangle", 300.0, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "linear"}));
+    run(&mut s, "select.set", json!({"ids": [linear.0, freeform.0]}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(&mut s, "paint.editGradient", json!({"stops": stops.clone(), "skipFreeform": true}));
+    assert_eq!(points(&s, freeform).points, before.points, "the freeform points keep their colors");
+    let edited = fill_gradient(&s, linear).gradient.stops.iter().map(|st| st.color.to_hex()).collect::<Vec<_>>();
+    assert_eq!(edited, ["#ff0000", "#0000ff"], "the linear gradient takes the stops");
+    let e = s.execute("paint.editGradient", &json!({"stops": stops.clone(), "skipFreeform": 1})).unwrap_err().to_string();
+    assert!(e.contains("skipFreeform"), "{e}");
+    // The params are still checked against the freeform gradient left out.
+    run(&mut s, "select.set", json!({"ids": [freeform.0]}));
+    assert!(s.execute("paint.editGradient", &json!({"stops": stops, "skipFreeform": true, "spread": "repeat"})).is_err());
+    assert_eq!(points(&s, freeform).points, before.points);
+}
+
 /// A CMYK color's inks.
 fn inks(c: Color) -> [f32; 4] {
     match c {

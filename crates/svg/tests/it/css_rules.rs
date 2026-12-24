@@ -125,7 +125,7 @@ fn ellipses_round_fully_and_options_change_units_and_names() {
     let mut e =
         Node::path(d.alloc_id(), shapes::ellipse(Rect::new(0.0, 0.0, 72.0, 36.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     if let NodeKind::Path { live, .. } = &mut e.kind {
-        *live = Some(Box::new(LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY }));
+        *live = Some(Box::new(LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 }));
     }
     let e = add(&mut d, e);
     let a = rect(&mut d, (0.0, 0.0, 10.0, 10.0), 0.0);
@@ -146,6 +146,23 @@ fn ellipses_round_fully_and_options_change_units_and_names() {
     // No dimensions: no width or height.
     let r = one(&d, a, &CssOptions { dimensions: false, ..CssOptions::default() });
     assert!(prop(&r, "width").is_none() && prop(&r, "height").is_none());
+}
+
+/// A live ellipse of more than 4 anchors is a border radius of 50%, as one of 4 is. The curves of 3
+/// anchors stray from the ellipse that draws, so it is art CSS can't draw.
+#[test]
+fn a_live_ellipse_of_few_anchors_is_no_border_radius() {
+    for (anchors, round) in [(3, false), (8, true)] {
+        let mut d = doc();
+        let shape = LiveShape::Ellipse { w: 72.0, h: 36.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors };
+        let mut e = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { live, .. } = &mut e.kind {
+            *live = Some(Box::new(shape));
+        }
+        let e = add(&mut d, e);
+        let r = one(&d, e, &CssOptions::default());
+        assert_eq!((prop(&r, "border-radius"), r.unsupported.is_none()), (round.then_some("50%"), round), "{anchors}: {r:?}");
+    }
 }
 
 /// Type whose font size measures the cap height gives the em size it is drawn at: 14 pt measuring

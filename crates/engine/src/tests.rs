@@ -16,13 +16,16 @@ mod assets_3d;
 mod attributes;
 mod bboxrotate;
 mod bevels;
-mod blendfidelity;
+pub(crate) mod blendfidelity;
 mod blendopts;
+mod blendpaint;
 mod blendspine;
+mod bristle_strokes;
 mod brushlib;
 mod brushsym;
 mod build;
 mod cancel;
+mod canvas;
 mod caret_kerning;
 mod charstroke;
 mod circle_through;
@@ -40,6 +43,7 @@ pub(super) mod colormgmt;
 mod colorthemes;
 mod colourfonts;
 mod compare;
+mod compound_path_holes;
 mod compound_shape;
 mod compoundpaint;
 mod constrain_new;
@@ -70,6 +74,8 @@ mod envelope_distort;
 mod envelope_edit;
 mod escape_during_drag;
 pub(super) mod expand;
+mod expand_incomplete_effects;
+mod expand_own_effects;
 mod expand_symbols;
 mod eyedropper;
 mod file;
@@ -90,6 +96,7 @@ mod gradpresets;
 mod gradspan;
 mod guide_clipboard;
 mod halftone;
+mod history_bookmarks;
 mod history_document;
 mod history_mem;
 mod ids_without_selection;
@@ -120,7 +127,10 @@ pub(super) mod linkspanel;
 mod linkwatch;
 mod liquify;
 mod live;
+mod live_ellipse_anchors;
 mod livecorners;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
@@ -129,15 +139,21 @@ mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
+mod newtype;
 mod objects_on_path;
 mod objexpand;
+mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
+mod outside_align;
 mod overprint;
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs;
+mod paintbrush_click_dot;
+mod paintbrush_pressure_status;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;
@@ -146,6 +162,8 @@ mod params;
 mod params_cache;
 mod path_menu_enabled;
 mod pathfinder_clip;
+mod pathfinder_effects;
+mod pathlength;
 mod pathops;
 mod pathtype;
 mod pattern;
@@ -161,7 +179,11 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
 mod plugin_events;
+mod plugin_files;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -176,6 +198,7 @@ mod printps;
 mod printtiling;
 mod proxyitems;
 mod puppetwarp;
+mod push_together;
 mod quickpen;
 mod rasterfilters;
 mod rastersettings;
@@ -187,6 +210,7 @@ mod repeat_edit;
 mod repeater;
 mod save;
 mod saveoptions;
+mod scale_symbol_art_strokes;
 mod scalestrokes;
 mod script_actions;
 mod script_console;
@@ -207,6 +231,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_palettes;
+mod script_plugins;
 mod script_print;
 mod script_raster_capture;
 mod script_run;
@@ -231,6 +256,8 @@ mod slices;
 mod smartguides;
 mod smooth_path;
 mod spelling;
+mod splitkeys;
+mod step_subjects;
 mod store;
 mod stored_path;
 mod strokegeom;
@@ -238,6 +265,7 @@ mod strokegradient;
 mod strokereach;
 mod strokeux;
 mod stylelib;
+mod stylelib_brushes;
 mod stylepanel;
 mod styles;
 mod svgfilter;
@@ -259,16 +287,20 @@ mod three_point_arc;
 mod tileedge;
 mod tints;
 mod toolsettings;
+mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;
 mod turn_direction;
+mod turnedkeys;
 mod typearea;
+pub(super) mod typeclip;
 mod typeglyphbounds;
 mod typepath;
 mod typescale;
 mod typeundo;
 mod undo_during_drag;
+mod ungroup_keeps_clips;
 mod units;
 mod variables;
 mod warp_images;
@@ -287,6 +319,14 @@ fn session() -> Session {
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
+}
+
+/// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
+pub(crate) fn unapply_typing(s: &mut Session) {
+    let st = s.active_mut().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    st.doc = it.doc.clone();
+    st.revision = it.revision;
 }
 
 /// The active document's selected ruler guides, by their `guide.list` indexes.
@@ -980,16 +1020,18 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     let undo = s.doc().unwrap().history.undo.len();
     let h = "`horizontal` must be one of left, center, right";
     let v = "`vertical` must be one of top, center, bottom";
+    let align_h = "`horizontal` must be one of left, center, right, outsideLeft, outsideRight";
+    let align_v = "`vertical` must be one of top, center, bottom, outsideTop, outsideBottom";
     let to = "`to` must be one of selection, artboard, key";
     let align_to = "`to` must be one of selection, artboard, key, auto";
     for (cmd, p, msg) in [
-        ("object.align", json!({"horizontal": "middle"}), h),
-        ("object.align", json!({"vertical": "centre"}), v),
-        ("object.align", json!({"horizontal": true}), h),
+        ("object.align", json!({"horizontal": "middle"}), align_h),
+        ("object.align", json!({"vertical": "centre"}), align_v),
+        ("object.align", json!({"horizontal": true}), align_h),
         ("object.align", json!({"horizontal": "left", "to": "page"}), align_to),
         ("object.align", json!({"horizontal": "left", "to": 0}), align_to),
         ("object.align", json!({"horizontal": "left", "bounds": false}), "`bounds` must be one of preview, geometric"),
-        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), v),
+        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), align_v),
         ("object.distribute", json!({"horizontal": "middle"}), h),
         ("object.distribute", json!({"vertical": "centre"}), v),
         ("object.distribute", json!({"horizontal": "left", "vertical": "middle"}), v),
@@ -1442,6 +1484,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
+        }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -2706,6 +2751,24 @@ fn inspect_lists_everything() {
     assert!(s.commands().len() > 100);
 }
 
+#[test]
+fn inspect_point_ruby_keeps_the_existing_point_text_shape() {
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢字", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": "漢字".len(), "insert": "漢字", "ruby": ruby})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text.create returns point text") };
+    assert_eq!(text.plain_text(), "漢字");
+    assert_eq!(text.ruby, ruby, "the fixture's benign annotation is stored");
+
+    let v = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
+    let summary = &v["nodes"][0];
+    assert_eq!(summary["text"], "漢字");
+    assert!(summary.get("overflow").is_none(), "point text keeps its existing summary fields: {summary}");
+    assert!(summary.get("fitScale").is_none(), "point text has no fit scale: {summary}");
+    assert!(summary.get("rubyOmitted").is_none(), "ordinary Ruby remains present in layout: {summary}");
+}
+
 /// A compound path reports the paint that lives on it, and any node reports a blend other than Normal.
 #[test]
 fn inspect_reports_compound_paint_and_blend() {
@@ -2768,18 +2831,21 @@ fn joined_compound_paths_keep_their_holes() {
         s.execute("select.set", &json!({"ids": [outer.0, inner.0]})).unwrap();
         rings.push(made(&mut s, "object.compoundPath.make"));
     }
+    let turns = |s: &Session, id: u64| -> Vec<f64> {
+        let d = &s.doc().unwrap().doc;
+        d.node(NodeId(id)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect()
+    };
+    let drawn: Vec<f64> = rings.iter().flat_map(|&r| turns(&s, r)).collect();
     s.execute("select.set", &json!({"ids": rings})).unwrap();
     made(&mut s, "object.group");
     let c = made(&mut s, "object.compoundPath.make");
-    let d = &s.doc().unwrap().doc;
-    let turns: Vec<f64> =
-        d.node(NodeId(c)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect();
+    let turns = turns(&s, c);
     assert_eq!(turns.len(), 6);
     for ring in turns.chunks(2) {
         assert_eq!(ring[0], -ring[1], "a hole runs against its outline: {turns:?}");
     }
-    // The rings in front run against the backmost one (#1197).
-    assert_eq!((turns[2], turns[4]), (-turns[0], -turns[0]), "{turns:?}");
+    // The rings are apart, so each runs the way it did.
+    assert_eq!(turns, drawn, "each contour keeps its direction");
 }
 /// `document.node {summary: true}` answers the `document.inspect` shape for one node:
 /// the same fields the full-tree summary carries, without serializing the whole tree.
@@ -4609,6 +4675,209 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     assert!(s.doc().unwrap().doc.node(c).is_some());
 }
 
+/// An untagged PNG supplies display RGB, including when Mosaic turns it into gray tiles.
+fn mosaic_preserves_display_samples(gray: bool) {
+    use vectorcraft_color::{Color, Paint, cms};
+    let rgb = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+    let want = if gray { [0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]; 3] } else { rgb };
+    let raster = vectorcraft_trace::Raster::from_fn(12, 4, |x, _| {
+        if x < 4 {
+            [200, 60, 40, 255]
+        } else if x < 8 {
+            [200, 60, 40, 128]
+        } else {
+            [0, 255, 0, 0]
+        }
+    });
+    let png = raster.encode_png();
+    for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+        let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = session();
+            s.execute("edit.assignProfile", &json!({"rgb": profile})).unwrap();
+            s.execute("file.place", &json!({"name": "tiles.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+            assert_eq!(cms::active_settings().rgb, profile);
+            let st = s.doc().unwrap();
+            let vectorcraft_doc::NodeKind::Image(image) = &st.doc.node(st.selection.objects[0]).unwrap().kind else {
+                panic!("expected a placed image")
+            };
+            let source = &st.doc.images[&image.key];
+            let (_, icc, _) = source.grid_samples_with_profile(1, 1).unwrap();
+            assert!(icc.is_none(), "the fixture is untagged");
+            let decoded = vectorcraft_trace::Raster::decode(&source.bytes).unwrap();
+            assert_eq!(decoded.pixel(0, 0), [200, 60, 40, 255]);
+            assert_eq!(decoded.pixel(4, 0), [200, 60, 40, 128]);
+            assert_eq!(decoded.pixel(8, 0)[3], 0);
+            if profile == cms::PROPHOTO_RGB {
+                let misread = Color::rgb(want[0], want[1], want[2]).to_rgb();
+                assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+            }
+            let result = s.execute("object.createObjectMosaic", &json!({"columns": 3, "rows": 1, "gray": gray})).unwrap();
+            assert_eq!(result["tiles"], json!(2));
+            let st = s.doc().unwrap();
+            let group = st.doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+            let tiles = group.children().unwrap();
+            assert_eq!(tiles.len(), 2);
+            for (tile, alpha) in tiles.iter().zip([1.0, 128.0 / 255.0]) {
+                assert!((tile.opacity - alpha).abs() < 1e-6);
+                let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("expected a solid tile") };
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}, gray={gray}: {shown:?} vs {want:?}");
+            }
+        });
+    }
+}
+
+// Shared synthetic tagged image fixture for the image-to-vector color guards.
+pub(crate) const TAGGED_INK: [u8; 3] = [140, 75, 60];
+
+pub(crate) fn prophoto_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+
+    let pixels = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(cms::icc_bytes(cms::PROPHOTO_RGB).unwrap().to_vec()).unwrap();
+    image::DynamicImage::ImageRgba8(pixels).write_with_encoder(encoder).unwrap();
+    png
+}
+
+pub(crate) fn tagged_working_display(blob: &vectorcraft_doc::ImageBlob) -> [f32; 3] {
+    use vectorcraft_color::cms::{self, IccProfile, Intent, ProfileKind};
+
+    let (_, bytes, kind) = blob.grid_samples_with_profile(1, 1).unwrap();
+    assert_eq!(kind, ProfileKind::Rgb);
+    let bytes = bytes.expect("placement retained the ICC profile");
+    assert_eq!(bytes[..], cms::icc_bytes(cms::PROPHOTO_RGB).unwrap()[..]);
+    assert!(vectorcraft_doc::cmyk::valid_icc(&bytes, *b"RGB "));
+    let source = IccProfile::from_bytes(None, &bytes).unwrap();
+    assert_eq!(cms::active().uses_rgb_icc(&source), cms::active_settings().rgb == cms::PROPHOTO_RGB);
+    let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
+    let shown = source.to_srgb_into(&native, Intent::RelativeColorimetric).unwrap();
+    assert!(shown.iter().zip(native).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
+    shown
+}
+
+pub(crate) fn assert_tagged_ink(color: vectorcraft_color::Color, expected: [f32; 3]) {
+    use vectorcraft_color::Color;
+
+    let shown = color.to_rgb();
+    assert!(shown.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{shown:?} vs {expected:?}");
+    let Color::Rgb { r, g, b } = color else { panic!("expected working RGB") };
+    if vectorcraft_color::cms::active_settings().rgb == vectorcraft_color::cms::PROPHOTO_RGB {
+        let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
+        assert!([r, g, b].iter().zip(native).all(|(a, b)| (a - b).abs() <= 1.0 / 25_500.0), "working RGB: {color:?} vs {native:?}");
+    }
+}
+
+#[test]
+fn object_mosaic_preserves_tagged_working_rgb() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_other_rgb_profiles() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::SRGB);
+    mosaic_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::{Paint, cms};
+
+    let mut profile = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    let be = |bytes: &[u8], at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&profile, 128)).map(|i| 132 + i * 12).find(|&i| &profile[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&profile, entry + 4);
+    assert!(be(&profile, entry + 8) >= 14);
+    // A one-entry curve tag holds its gamma in unsigned 8.8 fixed point: 1.0 here.
+    profile[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    profile[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+    let source = vectorcraft_doc::source_icc::source_profile(Some(&profile), false).expect("non-sRGB gray");
+    let shown = source.to_srgb_into(&[128.0 / 255.0], cms::Intent::RelativeColorimetric).unwrap();
+    let gray = shown.iter().sum::<f32>() / 3.0;
+    assert!(gray > 0.65);
+    let pixels = image::ImageBuffer::from_pixel(4, 4, image::LumaA([128u8, 128]));
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(profile).unwrap();
+    image::DynamicImage::ImageLumaA8(pixels).write_with_encoder(encoder).unwrap();
+
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        s.execute("file.place", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        let result = s.execute("object.createObjectMosaic", &json!({"columns": 1, "rows": 1})).unwrap();
+        let group = s.doc().unwrap().doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+        let tile = &group.children().unwrap()[0];
+        assert!((tile.opacity - 128.0 / 255.0).abs() < 1e-6);
+        let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("a solid tile") };
+        for component in color.to_rgb() {
+            assert!((component - gray).abs() <= 2.0 / 255.0, "{color:?} vs {gray}");
+        }
+    });
+}
+
+fn mosaic_tagged_rgb(working: &str) {
+    use vectorcraft_color::{Paint, cms};
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
+    let [r, g, b] = TAGGED_INK;
+    let png = prophoto_png(12, 4, |x, _| {
+        if x < 4 {
+            [r, g, b, 255]
+        } else if x < 8 {
+            [r, g, b, 128]
+        } else {
+            [0, 255, 0, 0]
+        }
+    });
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+        s.execute("file.place", &json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        let st = s.doc().unwrap();
+        let id = st.selection.objects[0];
+        let vectorcraft_doc::NodeKind::Image(image) = &st.doc.node(id).unwrap().kind else { panic!("expected a placed image") };
+        let expected = tagged_working_display(&st.doc.images[&image.key]);
+        let undo = st.history.undo.len();
+        let result = s.execute("object.createObjectMosaic", &json!({"columns": 3, "rows": 1})).unwrap();
+        assert_eq!(result["tiles"], json!(2));
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        let group = st.doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+        let tiles = group.children().unwrap();
+        assert_eq!(tiles.len(), 2);
+        for (tile, alpha) in tiles.iter().zip([1.0, 128.0 / 255.0]) {
+            assert!((tile.opacity - alpha).abs() < 1e-6);
+            let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("expected a solid tile") };
+            assert_tagged_ink(color, expected);
+        }
+    });
+}
+
+#[test]
+fn object_mosaic_preserves_display_rgb_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_rgb_in_working_space") {
+        return;
+    }
+    mosaic_preserves_display_samples(false);
+}
+
+#[test]
+fn object_mosaic_preserves_display_gray_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_gray_in_working_space") {
+        return;
+    }
+    mosaic_preserves_display_samples(true);
+}
+
 #[test]
 fn object_mosaic_tiles_follow_the_image_colours() {
     let mut s = session();
@@ -5098,21 +5367,129 @@ fn a_panic_after_an_edit_leaves_undo_and_redo_as_they_were() {
 #[test]
 fn a_panic_rolls_back_other_documents_and_keeps_the_active_one() {
     let mut s = session();
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let second = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let second = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let second_uid = s.doc().unwrap().uid;
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     let first_uid = s.doc().unwrap().uid;
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    let picks = s.draw_mode_picks;
+    // Give the other document a parked target eligible to resume on the same mode pick.
+    let second_left = Some((second, picks));
+    s.docs[1].draw_inside_left = second_left;
     let second_before = s.docs[1].doc.clone();
     let steps = s.docs[1].history.undo.len();
     let r = s.run_guarded("test.panic", |s| {
-        s.docs[1].history.undo.clear();
-        Arc::make_mut(&mut s.docs[1].doc).remove(second)?;
+        s.execute("document.activate", &json!({"index": 1}))?;
+        assert_eq!(s.doc()?.uid, second_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(second)));
+        assert_eq!(s.docs[0].draw_inside_left, Some((first, picks)));
+        assert_eq!(s.doc()?.draw_inside_left, None);
+        s.execute("view.drawMode", &json!({"mode": "normal"}))?;
+        let st = s.doc_mut()?;
+        st.history.undo.clear();
+        Arc::make_mut(&mut st.doc).remove(second)?;
         s.run_nested(|_| panic!("boom"))
     });
-    assert!(matches!(r, Err(EngineError::Internal { .. })));
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
     assert!(Arc::ptr_eq(&s.docs[1].doc, &second_before));
     assert_eq!(s.docs[1].history.undo.len(), steps);
     assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(first)));
+    assert_eq!(s.draw_mode_picks, picks);
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+    assert_eq!(s.docs[1].draw_inside_left, second_left);
+}
+
+/// A document opened by a command stays open after the command panics, and its parked Draw
+/// Inside target is cleared so a later Draw Normal pick cannot bring it back on activation.
+#[test]
+fn a_panic_clears_draw_inside_parked_in_a_new_document() {
+    let mut s = session();
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.new", &json!({"width": 400, "height": 400}))?;
+        let target = rect(s, 10.0, 10.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [target.0]}))?;
+        s.execute("view.drawMode", &json!({"mode": "inside"}))?;
+        s.execute("document.activate", &json!({"index": 0}))?;
+        assert_eq!(s.docs[1].draw_inside_left, Some((target, s.draw_mode_picks)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 2);
+    assert_eq!(s.docs[1].draw_inside_left, None);
+    s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+}
+
+/// When a command closes the active document and then panics, the closed tab stays closed and
+/// the fallback tab resumes Draw Inside on its parked target.
+#[test]
+fn a_panic_resumes_draw_inside_on_the_fallback_document() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let target = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    assert_eq!(s.active, Some(1));
+    assert_eq!(s.docs[0].draw_inside_left, Some((target, s.draw_mode_picks)));
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        assert_eq!(s.doc()?.uid, first_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+}
+
+/// When a command closes the document in Draw Inside and then panics, the closed document stays
+/// closed and Draw Inside ends: the object with the same id in the document left in front is not
+/// drawn into.
+#[test]
+fn a_panic_discards_draw_inside_when_its_document_stays_closed() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let target = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    assert_eq!(first, target);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+    let shape = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.parent_of(shape).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()));
+    assert!(matches!(d.node(first).unwrap().kind, NodeKind::Path { clipping: false, .. }));
 }
 
 /// New layers and sublayers share one "Layer N" numbering, whatever art the document holds, and
@@ -5690,6 +6067,393 @@ fn panel_preview_journals_direct_commands_only_when_kept() {
                 assert_ne!(s.doc().unwrap().doc, shown, "{ending} discards the direct edits with the old preview");
             }
         }
+    }
+}
+
+/// Direct commands that a canceled or replaced panel preview drops are journaled, so a replay keeps
+/// what they did outside the previewed document (here the clipboard) and still drops their edits.
+#[test]
+fn panel_preview_journals_dropped_direct_commands() {
+    for preview in ["none", "single", "batch"] {
+        for ending in ["cancel", "replace", "failed preview"] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let before = s.doc().unwrap().doc.clone();
+            s.begin_interaction("Move").unwrap();
+            match preview {
+                "single" => {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                "batch" => {
+                    let batch = json!({"commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+                    s.preview("command.batch", &batch).unwrap();
+                }
+                _ => {}
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "replace" => {
+                    s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                    s.commit_interaction().unwrap();
+                }
+                _ => {
+                    assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+                    s.commit_interaction().unwrap();
+                }
+            }
+            if ending != "replace" {
+                assert_eq!(s.doc().unwrap().doc, before, "{preview} {ending}: the direct move is dropped with the preview");
+            }
+            s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+            let mut replay = Session::new();
+            for (command, params) in s.journal.since(0) {
+                replay.replay(command, params).unwrap_or_else(|e| panic!("{preview} {ending}: {command} fails on replay: {e}"));
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{preview} {ending}: replay pastes what the live session copied");
+            assert_eq!(replay.paint, s.paint, "{preview} {ending}: replay keeps the same new-art paints");
+            let entry = s.journal.since(0).iter().find(|(id, p)| id == "command.batch" && p["discard"] == true);
+            let (_, entry) = entry.unwrap_or_else(|| panic!("{preview} {ending}: the dropped commands are journaled"));
+            assert_eq!(entry["preview"].is_object(), preview != "none", "{preview} {ending}: the entry names the preview they ran on");
+            assert!(
+                s.journal_for_action(0).iter().all(|(id, p)| !(id == "command.batch" && p["discard"] == true)),
+                "{preview} {ending}: an action leaves the dropped commands out"
+            );
+        }
+    }
+}
+
+/// An undo group begun inside a panel's preview is journaled where it began, and the Copy that the
+/// canceled preview drops stays in the journal when the group is canceled, as it stays on the clipboard.
+#[test]
+fn a_dropped_preview_copy_replays_around_undo_groups() {
+    for begin_inside in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if !begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        if begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (command, params) in s.journal.since(0) {
+            replay.replay(command, params).unwrap_or_else(|e| panic!("begin inside {begin_inside}: {command} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "begin inside {begin_inside}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group with an edit drops the dropped preview's Copy from the journal with the
+/// group's other commands, as it drops a Copy run in the group outside a preview.
+#[test]
+fn a_canceled_undo_group_drops_the_dropped_preview_copy_like_a_copy() {
+    for in_preview in [false, true] {
+        let mut s = session();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if in_preview {
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        if in_preview {
+            s.cancel_interaction().unwrap();
+        }
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        let copies = s.journal.since(0).iter().filter(|(id, p)| id == "edit.copy" || (id == "command.batch" && p["discard"] == true)).count();
+        assert_eq!(copies, 0, "in preview {in_preview}: the group's Copy is dropped with it");
+    }
+}
+
+/// The steps of a batch with `discard: true` run as they ran in the live preview: a Document Color
+/// Mode step leaves the new-art paints to the preview's end, so a shape drawn after it and copied keeps
+/// the paints it was drawn with, and the paints stay as they were.
+#[test]
+fn a_discarding_batch_runs_its_steps_as_the_preview_ran_them() {
+    let mut s = session();
+    let paint = s.paint.clone();
+    let steps = json!([
+        {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+        {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}},
+        {"command": "edit.copy"}
+    ]);
+    s.execute("command.batch", &json!({"discard": true, "commands": steps})).unwrap();
+    assert_eq!(s.paint, paint, "the new-art paints stay as they were");
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().find_map(|item| match item {
+        vectorcraft_doc::AppearanceItem::Fill(fill) => Some(fill.paint.clone()),
+        _ => None,
+    });
+    assert_eq!(fill.as_ref(), Some(&paint.fill), "the copy has the paints the shape was drawn with");
+}
+
+/// The undo group of another document does not take the dropped preview's Copy: canceling that group
+/// keeps it in the journal, as on the clipboard.
+#[test]
+fn another_documents_undo_group_keeps_the_dropped_preview_copy() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("file.new", &json!({})).unwrap();
+    rect(&mut s, 50.0, 50.0, 20.0, 20.0);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.journal.since(0).iter().any(|(id, p)| id == "command.batch" && p["discard"] == true), "the dropped Copy stays journaled");
+}
+
+/// `command.batch` with `discard: true` runs its steps on the preview and cancels them: the document
+/// and its undo history stay as they were, and the clipboard keeps what a step copied.
+#[test]
+fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let (doc, history) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let discard = |steps: Value| {
+        json!({
+            "discard": true, "preview": {"command": "object.move", "params": {"dx": 10, "dy": 0}},
+            "commands": steps
+        })
+    };
+    let copy = json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(copy)).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc, "the steps' edits are undone");
+    assert_eq!(s.doc().unwrap().history.undo.len(), history, "no undo step is added");
+    assert_eq!(
+        s.journal.since(0).last().unwrap().1,
+        discard(json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]))
+    );
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert_eq!((bounds.x0, bounds.y0), (20.0, 25.0), "the copy holds the object as the preview and the steps left it");
+    for (params, error) in [
+        (json!({"discard": true, "commands": []}), "requires a nonempty `commands`"),
+        (json!({"discard": 1, "commands": [{"command": "edit.copy"}]}), "`discard` must be true or false"),
+        (json!({"preview": {"command": "edit.copy"}, "commands": [{"command": "edit.copy"}]}), "`preview` requires `discard: true`"),
+        (discard(json!([{"command": "edit.undoGroup.begin"}])), "is not a step of a batch with `discard: true`"),
+        (
+            discard(json!([{"command": "shape.drawTrail", "params": {"commands": [
+                {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 40, "height": 40}}
+            ]}}])),
+            "`shape.drawTrail` is not a step of a batch with `discard: true`",
+        ),
+        (
+            discard(json!([{"command": "plugin.panelEvent", "params": {"id": "panel", "event": {"type": "click", "target": "go"}}}])),
+            "`plugin.panelEvent` is not a step of a batch with `discard: true`",
+        ),
+        (
+            json!({"discard": true, "preview": {"command": "edit.undoGroup.end", "params": {"cancel": true}}, "commands": [{"command": "edit.copy"}]}),
+            "is not the preview of a batch with `discard: true`",
+        ),
+        (
+            json!({
+                "discard": true, "preview": {"command": "command.batch", "params": {"commands": [{"command": "edit.undoGroup.end"}]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "`edit.undoGroup.end` is not the preview of a batch with `discard: true`",
+        ),
+        (discard(json!([{"command": "view.drawMode", "params": {"mode": "behind"}}, {"command": "file.new"}])), "cannot switch documents"),
+        (
+            discard(json!([{"command": "paint.setFill", "params": {"color": "#ff0000", "defaultsOnly": true}}, {"command": "file.new"}])),
+            "cannot switch documents",
+        ),
+        (discard(json!([{"command": "edit.clearHistory"}])), "it ended the preview it ran in"),
+        (
+            json!({
+                "discard": true,
+                "preview": {"command": "command.batch", "params": {"commands": [
+                    {"command": "edit.clearHistory"}, {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+                ]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "the preview `command.batch` ended the preview it ran in",
+        ),
+        (
+            json!({"discard": true, "requireSavePath": true, "commands": [{"command": "document.save"}]}),
+            "the document has no file of its own to save to",
+        ),
+        (discard(json!([{"command": "view.capsLock", "params": {"on": true}}, {"command": "file.new"}])), "cannot switch documents"),
+        (json!({"discard": true, "artboard": 0, "commands": [{"command": "edit.copy"}]}), "`artboard` is not accepted with `discard: true`"),
+    ] {
+        let state = |s: &Session| {
+            let (draw_mode, picks) = (s.draw_mode, s.draw_mode_picks);
+            (
+                s.docs.len(),
+                s.doc().unwrap().doc.clone(),
+                s.doc().unwrap().history.undo.len(),
+                s.journal.len(),
+                s.paint.clone(),
+                s.caps_lock,
+                draw_mode,
+                picks,
+            )
+        };
+        let before = state(&s);
+        let e = s.execute("command.batch", &params).unwrap_err().to_string();
+        assert!(e.contains(error), "{params}: {e}");
+        assert_eq!(state(&s), before, "{params}: nothing changes");
+    }
+    // The entry records what a step took from the preferences, as a batch's own steps do.
+    let arc = json!([{"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(arc)).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["commands"][0]["params"].get("easeEnds").is_some(), "{entry}");
+    // So does the preview.
+    let previewed = json!({
+        "discard": true, "preview": {"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}},
+        "commands": [{"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &previewed).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
+}
+
+/// An undo group neither begins nor ends in a preview, a batch's steps included, so the commands a
+/// canceled preview drops are never journaled with one as their preview, and a replay runs them.
+#[test]
+fn an_undo_group_does_not_begin_or_end_in_a_preview() {
+    let in_batch = |id: &str| json!({"commands": [{"command": id}, {"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+    for (command, params) in [
+        ("edit.undoGroup.begin", json!({})),
+        ("edit.undoGroup.end", json!({})),
+        ("command.batch", in_batch("edit.undoGroup.begin")),
+        ("command.batch", in_batch("edit.undoGroup.end")),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Move").unwrap();
+        let e = s.preview(command, &params).unwrap_err().to_string();
+        assert!(e.contains("in a preview"), "{params}: {e}");
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{params}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{params}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group drops a batch with `discard: true` whole, also when its preview is a batch
+/// of its own, whose steps are not the entry's.
+#[test]
+fn a_canceled_undo_group_drops_a_discarding_batch_with_a_batch_preview_whole() {
+    let mut s = session();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let discard = json!({
+        "discard": true,
+        "preview": {"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dy": 0}}]}},
+        "commands": [{"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 10, "height": 10}}, {"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &discard).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    let left: Vec<_> = s.journal.since(0).iter().filter(|(id, _)| id == "command.batch").map(|(_, p)| p.clone()).collect();
+    assert!(left.is_empty(), "the group's discarding batch is dropped whole: {left:?}");
+}
+
+/// A dropped Document Color Mode preview, on its own or as a step of a batch preview, replays with the
+/// new-art paints the live preview left: the preview puts back the paints it started from, so the
+/// steps after it draw with those paints.
+#[test]
+fn a_dropped_color_mode_preview_replays_with_the_live_new_art_paints() {
+    let mode = json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}});
+    for (command, params) in [("file.documentColorMode", mode["params"].clone()), ("command.batch", json!({"commands": [mode.clone()]}))] {
+        let mut s = session();
+        s.prefs.new_art_basic = false;
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Document Color Mode").unwrap();
+        s.preview(command, &params).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = false;
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{command}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{command}: replay pastes the shape with the paints it was drawn with live");
+        assert_eq!(replay.paint, s.paint, "{command}: replay keeps the same new-art paints");
+    }
+}
+
+/// A dropped preview that selected art with other paints, begun with a dot selected (which gives new
+/// art no look), replays with the new-art paints the live cancel put back, while a shape drawn in the
+/// preview has the paints of the art it selected.
+#[test]
+fn a_dropped_preview_begun_from_a_dot_replays_with_the_opening_new_art_paints() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let other = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("path.freehand", &json!({"points": [[100, 100]], "dot": true, "style": "brush"})).unwrap();
+    let opening = s.paint.clone();
+    s.begin_interaction("Select").unwrap();
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert_ne!(s.paint.fill, opening.fill, "the preview gives new art the paints of the art it selects");
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint, opening, "the cancel puts back the opening paints");
+    let mut replay = Session::new();
+    let replay_journal = |replay: &mut Session, s: &Session, from: usize| {
+        for (id, p) in s.journal.since(from) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{id} fails on replay: {e}"));
+        }
+    };
+    replay_journal(&mut replay, &s, 0);
+    assert_eq!(replay.paint, s.paint, "replay puts back the opening paints");
+    let replayed = s.journal.len();
+    s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+    replay_journal(&mut replay, &s, replayed);
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay pastes the shape with the paints it was drawn with live");
+}
+
+/// A batch with `discard: true` whose preview has an unknown key, in the preview, in its params or in
+/// a step of a batch preview, or that names an unknown command, as its preview, as a step of a batch
+/// preview or as a step, fails before it ends a preview that is open: that preview stays open and can
+/// still be canceled.
+#[test]
+fn a_discarding_batch_checks_its_preview_before_it_ends_an_open_preview() {
+    let copy = json!([{"command": "edit.copy"}]);
+    for (preview, commands) in [
+        (json!({"command": "object.move", "param": {"dx": 5}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5, "dz": 1}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dz": 1}}]}}), copy.clone()),
+        (json!({"command": "object.mvoe", "params": {}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.mvoe", "params": {"dx": 5}}]}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5}}), json!([{"command": "edit.copy"}, {"command": "edit.cpoy"}])),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        let before = s.doc().unwrap().doc.clone();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        let batch = json!({"discard": true, "preview": preview, "commands": commands});
+        let e = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(e.contains("unknown"), "{preview}: {e}");
+        assert!(s.doc().unwrap().interaction.is_some(), "{preview}: the open preview stays open");
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{preview}: the open preview's Move is canceled");
     }
 }
 

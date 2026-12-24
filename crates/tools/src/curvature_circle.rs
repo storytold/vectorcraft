@@ -30,7 +30,8 @@ use std::collections::HashSet;
 use craft_geom::curvature::{CurvatureCircle, NoCircle, curvature_circle_on_with};
 use craft_geom::{PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{MAX_COORD, NodeId};
+use vectorcraft_doc::NodeId;
+use vectorcraft_doc::canvas::coord_limit;
 
 use crate::option_check;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -187,7 +188,8 @@ fn drawn_path(c: &CurvatureCircle, o: &Options) -> PathData {
 
 /// Does the circle stay on the canvas, as `shape.curvatureCircle` checks it?
 fn on_canvas(c: &CurvatureCircle, o: &Options) -> bool {
-    drawn_path(c, o).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= MAX_COORD))
+    let limit = coord_limit();
+    drawn_path(c, o).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit))
 }
 
 impl Tool for CurvatureCircleTool {

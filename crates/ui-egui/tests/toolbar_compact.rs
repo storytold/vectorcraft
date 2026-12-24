@@ -52,7 +52,6 @@ struct ToolbarGeometry {
     cells: Vec<Rect>,
     row_pitch: Option<f32>,
     column_pitch: Option<f32>,
-    panel_width: f32,
 }
 
 fn pitch(mut centers: Vec<f32>) -> Option<f32> {
@@ -139,14 +138,11 @@ impl ToolbarFrames {
         tools.sort();
         let mut cells: Vec<Rect> = found.into_iter().map(|(_, r)| r).collect();
         cells.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
-        // PLAN: assumed the Tools rail's screen-reader name is "Tools"
-        let panel_width = self.nodes.iter().find(|n| n.label() == Some("Tools")).and_then(access_rect).map_or(0.0, |r| r.width());
         ToolbarGeometry {
             tools,
             row_pitch: pitch(cells.iter().map(|r| r.center().y).collect()),
             column_pitch: pitch(cells.iter().map(|r| r.center().x).collect()),
             cells,
-            panel_width,
         }
     }
 
@@ -156,6 +152,17 @@ impl ToolbarFrames {
         let geometry = self.frame();
         assert!(geometry.cells.len() > 10 && !geometry.tools.is_empty(), "actual Tools widgets were measured: {geometry:?}");
         geometry
+    }
+
+    /// The width of the Tools rail, the one toolbar these tests name "Tools". The bar that drags the rail has the same name,
+    /// and the order of the nodes differs between builds.
+    fn rail_width(&self) -> f32 {
+        let named: Vec<_> = self.nodes.iter().filter(|n| n.label() == Some("Tools")).map(|n| (n.role(), access_rect(n))).collect();
+        let rails: Vec<Option<Rect>> = named.iter().filter(|(role, _)| *role == egui::accesskit::Role::Toolbar).map(|(_, rect)| *rect).collect();
+        match rails[..] {
+            [Some(rail)] if rail.is_positive() => rail.width(),
+            _ => panic!("the window shows one toolbar named Tools, with a size; the nodes with that name: {named:?}"),
+        }
     }
 
     fn tool_rect(&self, tool: &str) -> Rect {
@@ -203,15 +210,16 @@ fn compact_tools_advanced_and_edited_layouts_keep_their_tool_sets() {
             } else {
                 app.run("toolbar.removeTool", json!({"tool": "selection"})).unwrap();
             }
-            observations.push(ToolbarFrames::new(app, 1600.0).settled());
+            let mut frames = ToolbarFrames::new(app, 1600.0);
+            observations.push((frames.settled(), frames.rail_width()));
         }
-        let regular = &observations[0];
-        let compact = &observations[1];
+        let (regular, regular_width) = &observations[0];
+        let (compact, compact_width) = &observations[1];
         assert_eq!(regular.tools, compact.tools, "same Advanced/edited tool IDs, advanced={advanced}");
         assert_eq!(regular.cells.len(), compact.cells.len());
         assert!(compact.row_pitch.unwrap() < regular.row_pitch.unwrap());
         assert!(compact.column_pitch.unwrap() < regular.column_pitch.unwrap());
-        assert!(compact.panel_width < regular.panel_width);
+        assert!(compact_width < regular_width, "the compact rail is narrower: {compact_width} against {regular_width}");
         if !advanced {
             assert!(!compact.tools.iter().any(|id| id == "selection"), "the user's main-toolbar edit remains");
         }
@@ -238,6 +246,40 @@ fn compact_tools_do_not_resize_named_toolbars_or_torn_off_strips() {
     assert!(same(before[0], after[0]), "the named toolbar's button: {:?} then {:?}", before[0], after[0]);
     assert!(same(before[1], after[1]), "the strip's button: {:?} then {:?}", before[1], after[1]);
     assert!(after[2].x < before[2].x && after[2].y < before[2].y, "the Tools rail's button shrinks: {:?} then {:?}", before[2], after[2]);
+}
+
+/// Tool Icon Size covers every toolbar: the Tools rail, a toolbar made with New Toolbar with its Add Tool… button and a
+/// command's icon, and a torn-off strip grow together, each button inside its toolbar.
+#[test]
+fn tool_icon_size_enlarges_named_toolbars_and_torn_off_strips() {
+    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
+    let _language = Language::english();
+    let mut app = main_toolbar_app(false, Some(false));
+    app.run("window.toolbar.new", json!({"name": "Named"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Named"})).unwrap();
+    app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Named"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    let mut frames = ToolbarFrames::new(app, 1600.0);
+    let mut sizes = |size: &str| {
+        frames.app.run("prefs.set", json!({"key": "toolIconSize", "value": size})).unwrap();
+        frames.settled();
+        let toolbars: Vec<Rect> = frames.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::Toolbar).filter_map(access_rect).collect();
+        let named = |label: &str| frames.nodes.iter().find(|n| n.label() == Some(label)).and_then(access_rect);
+        let mut buttons = ["selection", "artboard", "addAnchor"].map(|tool| (tool, frames.tool_rect(tool))).to_vec();
+        for label in ["Add Tool…", "Group"] {
+            buttons.push((label, named(label).unwrap_or_else(|| panic!("{label} is drawn"))));
+        }
+        for (name, rect) in &buttons {
+            assert!(toolbars.iter().any(|bar| bar.expand(0.5).contains_rect(*rect)), "{size}: {name} {rect:?} is inside a toolbar: {toolbars:?}");
+        }
+        buttons.into_iter().map(|(name, rect)| (name, rect.size())).collect::<Vec<_>>()
+    };
+    let (regular, large) = (sizes("regular"), sizes("extraLarge"));
+    for ((name, before), (_, after)) in regular.iter().zip(&large) {
+        assert!(after.x > before.x && after.y > before.y, "{name} grows: {before:?} to {after:?}");
+    }
+    let [rail, named, strip] = [large[0].1, large[1].1, large[2].1];
+    assert!(same(rail, named) && same(rail, strip), "the tools of every toolbar are one size: {large:?}");
 }
 
 /// Removes every member named `key`, wherever it sits in `value`.

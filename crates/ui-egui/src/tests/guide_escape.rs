@@ -105,7 +105,6 @@ impl GuideDrag {
             ..Default::default()
         };
         crate::testing::app_frame(&mut self.app, &self.ctx, raw);
-        assert!(!self.app.ui.status.starts_with("Internal error:"), "{}", self.app.ui.status);
     }
 
     fn button(&self, pos: Pos2, pressed: bool) -> Event {

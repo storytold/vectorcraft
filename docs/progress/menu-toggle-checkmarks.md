@@ -1,0 +1,1 @@
+User Interface › Menus › Use Checkmarks for Menu Toggles keeps a fixed label for menu toggles whose labels normally change with state. A checkmark shows that the setting is on. The `menuToggleCheckmarks` preference defaults to off. The MCP guide lists the affected menu items.

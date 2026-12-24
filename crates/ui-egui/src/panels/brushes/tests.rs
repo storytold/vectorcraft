@@ -7,13 +7,15 @@ use craft::ui::display::Picture;
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::testing::layout::in_region;
 use craft::ui::testing::{Fixture, Target, pointer};
-use egui::{Modifiers, PointerButton, Pos2, vec2};
+use egui::{Key, Modifiers, PointerButton, Pos2, vec2};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
 use crate::dialogs::{brush_options, new_brush};
 use crate::i18n::LangExt as _;
+use crate::tests::panel_harness::Panel;
+use crate::tests::picks::{answer_dialog, open_dialogs};
 
 /// Where the panel sits in the trial's window, 236 pt wide as in the dock, and the drag source under it.
 const PANEL: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 236.0, y: 1000.0 } };
@@ -554,8 +556,9 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     let mut t = Trial::new();
     let app = t.app();
     let st = app.session.active().unwrap();
+    let shown = document_brushes(st);
     let order: Vec<String> =
-        rows((st.uid, st.reverts), &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
+        rows((st.uid, st.reverts), &shown, &by_name(&shown), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
     drop(app);
     assert_eq!(order[..4], ["3 pt. Round", "6 pt. Flat", "10 pt. Oval", "Dots"]);
     let undo = |t: &Trial| undo_count(&t.app());
@@ -901,11 +904,136 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     // Rows of one name that reach the panel unnumbered still show the first, in one row.
     let st = app.session.active().unwrap();
     let raw: Vec<Shown> = twins.iter().map(|b| Shown::of(&st.doc, b)).collect();
-    let shown = by_name(&raw)["Twin"];
+    let first = by_name(&raw);
+    let shown = first["Twin"];
     assert_eq!(shown.ty, "art");
     assert_eq!(shown.def, got, "the first of two rows of one name is the one shown");
-    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
+    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &first, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
     assert_eq!(keys, [BrushKey::brush((st.uid, st.reverts), "Twin")], "one row, under the first one's type");
+    assert!(rows((st.uid, st.reverts), &raw, &first, &["art".into()]).is_empty(), "hiding the first type must not show its duplicate");
+}
+
+/// The panel on a new document, in List View with `list`, else in Thumbnail View, with the brush `name` clicked.
+fn clicked(list: bool, name: &str) -> Panel {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.ui.brushes_view.list = list;
+    let mut panel = Panel::new(app, show);
+    panel.click(name);
+    panel
+}
+
+/// In List View F2 renames a brush in its row as one undo step, and it stays the current brush.
+#[test]
+fn f2_in_list_view_renames_the_brush_in_its_row() {
+    let mut panel = clicked(true, "Charcoal");
+    let steps = undo_count(&panel.app());
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Soot");
+    assert!(panel.shows_value("Soot"), "the rename field is open in the row");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let all = names(&app);
+    assert!(all.contains(&"Soot".into()) && !all.contains(&"Charcoal".into()), "{all:?}");
+    assert_eq!(undo_count(&app), steps + 1);
+    assert_eq!(brushes(&app).1.as_deref(), Some("Soot"));
+    assert!(open_dialogs(&app).is_empty(), "no dialog opens");
+}
+
+/// Renaming a brush of a multi-selection, in its row or in Brush Options, keeps every brush selected, the renamed one by
+/// its new name. That holds for the current brush too.
+#[test]
+fn a_renamed_brush_stays_in_the_multi_selection() {
+    let selected = |panel: &Panel| {
+        let app = panel.app();
+        let (list, current) = brushes(&app);
+        targets(&app, &list, current.as_deref())
+    };
+    for list in [true, false] {
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        assert_eq!(selected(&panel), ["Charcoal", "Dots"]);
+        panel.key(Key::F2, Modifiers::NONE);
+        if list {
+            panel.type_text("Specks");
+            panel.key(Key::Enter, Modifiers::NONE);
+        } else {
+            answer_with_name(&mut panel.app(), "Specks");
+        }
+        panel.frame();
+        assert_eq!(selected(&panel), ["Charcoal", "Specks"], "list view: {list}");
+
+        assert_eq!(brushes(&panel.app()).1.as_deref(), Some("Charcoal"));
+        panel.app().run("ui.brushOptions", json!({"name": "Charcoal"})).unwrap();
+        answer_with_name(&mut panel.app(), "Soot");
+        panel.frame();
+        assert_eq!(selected(&panel), ["Soot", "Specks"], "list view: {list}: the current brush is renamed");
+    }
+}
+
+/// OK on the open Brush Options with the name `name`.
+fn answer_with_name(app: &mut VectorcraftApp, name: &str) {
+    let open = open_dialogs(app);
+    assert_eq!(open.len(), 1, "one dialog is open");
+    assert_eq!(open[0].key.as_deref(), Some(brush_options::KIND));
+    answer_dialog(app, open[0].id, &[("name", json!(name))], true);
+}
+
+/// An empty name, the brush's own name and Escape keep the name and record no undo step. A name another brush has is
+/// refused with a message.
+#[test]
+fn a_rename_in_the_row_that_gives_no_new_name_changes_nothing() {
+    for (typed, key, refused) in
+        [(" ", Key::Enter, false), ("Charcoal", Key::Enter, false), ("Soot", Key::Escape, false), ("Confetti", Key::Enter, true)]
+    {
+        let mut panel = clicked(true, "Charcoal");
+        let before = names(&panel.app());
+        let steps = undo_count(&panel.app());
+        panel.app().ui.status.clear();
+        panel.key(Key::F2, Modifiers::NONE);
+        panel.type_text(typed);
+        assert!(panel.shows_value(typed), "{typed:?}: the rename field is open");
+        panel.key(key, Modifiers::NONE);
+        let app = panel.app();
+        assert_eq!(names(&app), before, "{typed:?}");
+        assert_eq!(undo_count(&app), steps, "{typed:?}");
+        assert_eq!(app.ui.status.contains("Confetti"), refused, "{typed:?}: {}", app.ui.status);
+    }
+}
+
+/// In Thumbnail View F2 opens the Brush Options of the brush with the keyboard cursor, past the rules between types,
+/// and no field in the tile. Its OK renames the brush.
+#[test]
+fn f2_in_thumbnail_view_opens_the_brush_options_of_the_brush_at_the_cursor() {
+    for (clicks, arrow, at_cursor) in [("Tapered Stroke", false, "Tapered Stroke"), ("6 pt. Flat", true, "10 pt. Oval")] {
+        let mut panel = clicked(false, clicks);
+        if arrow {
+            panel.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let steps = undo_count(&panel.app());
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_role(at_cursor, Role::TEXT_INPUT) && !panel.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
+        let mut app = panel.app();
+        let open = open_dialogs(&app);
+        assert_eq!(open.last().and_then(|d| d.fields.as_ref()).map(|f| &f["name"]), Some(&json!(at_cursor)));
+        assert_eq!(undo_count(&app), steps, "opening the dialog records no undo step");
+        answer_with_name(&mut app, "Renamed");
+        let all = names(&app);
+        assert!(all.contains(&"Renamed".into()) && !all.contains(&at_cursor.into()), "{all:?}");
+        assert_eq!(undo_count(&app), steps + 1);
+    }
+}
+
+/// A rename open in a row does not move into the brush's tile when the view changes to Thumbnail View.
+#[test]
+fn a_rename_open_in_a_row_does_not_move_into_a_tile() {
+    let mut panel = clicked(true, "Charcoal");
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Draft");
+    assert!(panel.shows_value("Draft"), "the rename field is open in the row");
+    panel.app().ui.brushes_view.list = false;
+    panel.frame();
+    assert!(panel.shows("Charcoal") && !panel.shows_value("Draft"), "the tile holds no field");
 }
 
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several
@@ -1069,7 +1197,7 @@ fn brush_preview_retains_brushes_used_by_symbols() {
     let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
     let brush =
         Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }) };
-    let mut dependency = vectorcraft_brush::defaults()[0].clone();
+    let mut dependency = vectorcraft_brush::find(&doc, "3 pt. Round").unwrap();
     dependency.name = "preview".into();
     vectorcraft_brush::store(&mut doc, &[dependency.clone(), brush.clone()]);
     let mut def = serde_json::to_value(&brush).unwrap();
@@ -1153,7 +1281,7 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     use vectorcraft_color::cms;
 
     let mut doc = Document::new(100.0, 100.0);
-    let def = serde_json::to_value(&vectorcraft_brush::defaults()[0]).unwrap();
+    let def = serde_json::to_value(vectorcraft_brush::find(&doc, "3 pt. Round").unwrap()).unwrap();
     let original = preview_key(&doc, &def, vec![]).0;
     doc.unknown.insert("unrelated".into(), json!(true));
     assert_eq!(preview_key(&doc, &def, vec![]).0, original);

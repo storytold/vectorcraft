@@ -4,6 +4,8 @@ pub struct Letters {
     pub(crate) plan: crate::font_opentype::Plan,
     pub(crate) baseline: i16,
     pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
+    pub(crate) named_glyphs: BTreeMap<String, (BezPath, u16)>,
+    pub(crate) fitted_offsets: BTreeMap<char, f64>,
 }
 
 impl std::ops::Deref for Letters {
@@ -16,7 +18,7 @@ impl std::ops::Deref for Letters {
 #[cfg(test)]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
-        Self { baseline: 800, glyphs: entries.into(), plan: Default::default() }
+        Self { baseline: 800, glyphs: entries.into(), named_glyphs: BTreeMap::new(), plan: Default::default(), fitted_offsets: BTreeMap::new() }
     }
 }
 
@@ -24,7 +26,11 @@ use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
     tables::{
-        cmap::{Cmap, CmapSubtable, EncodingRecord, PlatformId, SequentialMapGroup},
+        cmap::{
+            Cmap, Cmap14, CmapSubtable, DefaultUvs, EncodingRecord, NonDefaultUvs, PlatformId, SequentialMapGroup, UnicodeRange, UvsMapping,
+            VariationSelector,
+        },
+        gdef::Gdef,
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
@@ -34,7 +40,7 @@ use write_fonts::{
         os2::{Os2, SelectionFlags},
         post::Post,
     },
-    types::{Fixed, GlyphId, NameId, Tag, Version16Dot16},
+    types::{Fixed, GlyphId, NameId, Tag, Uint24, Version16Dot16},
 };
 
 pub(crate) fn validate_coordinates(path: &BezPath) -> Result<(), String> {
@@ -127,6 +133,47 @@ pub(crate) fn master_outline(sources: &[&BezPath], index: usize) -> Result<Simpl
 
 pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool {
     !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
+}
+
+/// Whether a contour of `before` runs the other way in `after`. A crossing contour with lobes in both directions
+/// has no single direction, so the sign of its area alone does not count as a reversal.
+pub(crate) fn contours_reverse(before: &BezPath, after: &BezPath) -> Result<bool, String> {
+    for (before, after) in before.subpaths().zip(after.subpaths()) {
+        if before.area() * after.area() < 0.
+            && runs_one_way(&BezPath::from_vec(before.to_vec()))?
+            && runs_one_way(&BezPath::from_vec(after.to_vec()))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every filled part of `contour` winds the way its signed area does. The winding is read on both sides of
+/// each drawn edge, because normalizing drops thin lobes, and of each edge of the fill, which splits edges where they
+/// cross. At most `MAX_PROBES` edges are read because each reading scans the contour.
+fn runs_one_way(contour: &BezPath) -> Result<bool, String> {
+    use craft_geom::{FillRule, ParamCurve, PathData};
+    const MAX_PROBES: usize = 4096;
+    let fill = craft_pathops::try_normalize(&PathData::from_bezpath(contour), FillRule::NonZero)
+        .map_err(|e| format!("The rounded outline could not be checked.\n{e}"))?
+        .to_bezpath();
+    let forward = contour.area() > 0.;
+    let step = (contour.elements().len() + fill.elements().len()).div_ceil(MAX_PROBES).max(1);
+    for edge in contour.segments().chain(fill.segments()).step_by(step) {
+        let along = edge.eval(0.501) - edge.eval(0.499);
+        if along.hypot() == 0. {
+            continue;
+        }
+        let across = along.turn_90().normalize() * 1e-5;
+        for point in [edge.eval(0.5) + across, edge.eval(0.5) - across] {
+            let winding = contour.winding(point);
+            if winding != 0 && (winding > 0) != forward {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
@@ -270,49 +317,104 @@ pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, Str
     Ok(pairs)
 }
 
-fn add_kerning(font: &mut FontBuilder<'_>, ids: &BTreeMap<char, u16>, input: &str) -> Result<(), String> {
+fn add_positioning(
+    font: &mut FontBuilder<'_>,
+    ids: &BTreeMap<char, u16>,
+    input: &str,
+    anchors: &crate::font_components::Anchors,
+    mut gdef: Option<Gdef>,
+) -> Result<(), String> {
     use write_fonts::tables::{
         gpos::{Gpos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
     use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
+    let positions_marks = anchors.positions_marks();
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     for (a, b, value) in parse_pairs(input)? {
+        if positions_marks && (anchors.is_mark(a) || anchors.is_mark(b)) {
+            return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
+        }
         let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
         if pairs.insert(key, value).is_some() {
             return Err(invalid.into());
         }
     }
-    let n = pairs.len() as u16;
-    let power = n.ilog2() as u16;
-    let range = 6 << power;
-    let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
-    let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-    for ((a, b), v) in pairs {
-        words.extend([a, b, v as u16]);
-        sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
-            GlyphId16::new(b),
-            ValueRecord::default().with_x_advance(v),
-            ValueRecord::default(),
-        ));
+    let mut features = Vec::new();
+    let mut lookups = Vec::new();
+    if !pairs.is_empty() {
+        let n = pairs.len() as u16;
+        let power = n.ilog2() as u16;
+        let range = 6 << power;
+        let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
+        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
+        for ((a, b), v) in pairs {
+            words.extend([a, b, v as u16]);
+            sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
+                GlyphId16::new(b),
+                ValueRecord::default().with_x_advance(v),
+                ValueRecord::default(),
+            ));
+        }
+        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        let coverage = sets.keys().copied().collect();
+        let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
+        lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+        font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
     }
-    let coverage = sets.keys().copied().collect();
-    let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
-    let lookup = PositionLookup::Pair(Lookup::new(LookupFlag::empty(), vec![pos.into()]));
-    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0])), vec![]))]);
-    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0]))]);
-    font.add_table(&Gpos::new(scripts, features, LookupList::new(vec![lookup]))).map_err(|e| e.to_string())?;
-    font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
+    if let Some((lookup, classes)) = anchors.positioning(ids) {
+        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
+        lookups.push(lookup);
+        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    }
+    if let Some(gdef) = gdef {
+        font.add_table(&gdef).map_err(|e| e.to_string())?;
+    }
+    if !features.is_empty() {
+        let lang = LangSys::new((0..features.len() as u16).collect());
+        let mut tags = std::collections::BTreeSet::from([Tag::new(b"DFLT")]);
+        if anchors.positions_marks() {
+            tags.extend(anchors.positioned_scripts());
+        }
+        let scripts = ScriptList::new(tags.into_iter().map(|tag| ScriptRecord::new(tag, Script::new(Some(lang.clone()), vec![]))).collect());
+        font.add_table(&Gpos::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
-pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+/// Check that the family name has 1 to 48 ASCII letters, digits, spaces or hyphens.
+pub(crate) fn validate_family(family: &str) -> Result<(), String> {
     let family = family.trim();
     if family.is_empty() || family.len() > 48 || !family.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-') {
         return Err("Use 1 to 48 letters A to Z, digits, spaces or hyphens for the family.".into());
     }
-    if letters.is_empty() || letters.len() > MAX_MAPPED_GLYPHS {
+    Ok(())
+}
+
+pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+    validate_family(family)?;
+    validate_layout_settings(letters, pairs)
+}
+
+/// Names used by the generated nominal glyphs and the font's built-in glyphs are reserved.
+pub(crate) fn validate_named_glyph_names<'a>(
+    nominal: impl IntoIterator<Item = char>,
+    named: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut names: std::collections::BTreeSet<_> = nominal.into_iter().map(crate::font_formats::glyph_name).collect();
+    names.extend(["space".to_owned(), ".notdef".to_owned(), crate::font_formats::glyph_name(' ')]);
+    for name in named {
+        if !names.insert(name.to_owned()) {
+            return Err(format!("Use a distinct glyph name.\n{name}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
+    if (letters.is_empty() && letters.named_glyphs.is_empty()) || letters.len() + letters.named_glyphs.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
     }
     for (&ch, (_, width)) in letters.iter() {
@@ -320,9 +422,17 @@ pub(crate) fn validate_settings(letters: &Letters, family: &str, pairs: &str) ->
             return Err(format!("Invalid character or width.\nU+{:04X}", ch as u32));
         }
     }
+    if !letters.named_glyphs.is_empty() {
+        validate_named_glyph_names(letters.keys().copied(), letters.named_glyphs.keys().map(String::as_str))?;
+    }
+    for (name, (_, width)) in &letters.named_glyphs {
+        if *width > 16000 {
+            return Err(format!("Use a glyph advance within 16,000 font units.\n{name}"));
+        }
+    }
     if !pairs.trim().is_empty() {
         let ids = letters.keys().enumerate().map(|(i, &c)| (c, i as u16 + 2)).collect();
-        add_kerning(&mut FontBuilder::new(), &ids, pairs)?;
+        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors, None)?;
     }
     Ok(())
 }
@@ -343,6 +453,60 @@ pub(crate) fn compile_otf(letters: &Letters, family: &str, pairs: &str) -> Resul
 
 pub(crate) fn compile_woff2(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
     woff2(&sfnt(letters, family, pairs, Flavor::Web)?, letters.plan.metadata.version_parts()?)
+}
+
+fn add_variation_cmap(
+    cmap: &mut Cmap,
+    nominal: &BTreeMap<char, u16>,
+    named: &BTreeMap<String, u16>,
+    glyph_count: u16,
+    sequences: &[crate::font_opentype::VariationSequence],
+) -> Result<(), String> {
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let mappings = sequences
+        .iter()
+        .map(|sequence| {
+            let glyph =
+                sequence.glyph.as_ref().map(|name| named.get(name).copied().ok_or_else(|| format!("Missing named glyph.\n{name}"))).transpose()?;
+            Ok::<_, String>(craft_font_cmap::Mapping { base: sequence.base, selector: sequence.selector, glyph })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let records = craft_font_cmap::compile(mappings, glyph_count, |character| nominal.get(&character).copied()).map_err(|error| error.to_string())?;
+    let selectors: Vec<_> = records
+        .into_iter()
+        .map(|record| {
+            let ranges: Vec<_> =
+                record.defaults.into_iter().map(|range| UnicodeRange::new(Uint24::new(u32::from(range.start)), range.additional_count)).collect();
+            let mappings: Vec<_> =
+                record.non_defaults.into_iter().map(|mapping| UvsMapping::new(Uint24::new(u32::from(mapping.base)), mapping.glyph)).collect();
+            let defaults = (!ranges.is_empty()).then(|| DefaultUvs::new(ranges.len() as u32, ranges));
+            let alternatives = (!mappings.is_empty()).then(|| NonDefaultUvs::new(mappings.len() as u32, mappings));
+            VariationSelector::new(Uint24::new(u32::from(record.selector)), defaults, alternatives)
+        })
+        .collect();
+    let mut table = Cmap14::new(0, selectors.len() as u32, selectors);
+    table.length = u32::try_from(write_fonts::dump_table(&table).map_err(|error| error.to_string())?.len())
+        .map_err(|_| "Variation sequences exceed the cmap table size limit.")?;
+    let index = cmap.encoding_records.partition_point(|record| record.platform_id == PlatformId::Unicode);
+    cmap.encoding_records.insert(index, EncodingRecord::new(PlatformId::Unicode, 5, CmapSubtable::Format14(table)));
+    Ok(())
+}
+
+fn post_table(letters: &Letters, cff: bool) -> Post {
+    let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
+        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
+        let names =
+            [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
+        Post::new_v2(names)
+    } else {
+        Post { version: Version16Dot16::VERSION_3_0, ..Default::default() }
+    };
+    post.italic_angle = Fixed::from_i32(i32::from(letters.plan.italic_angle));
+    post.underline_position = (-100).into();
+    post.underline_thickness = 50.into();
+    post
 }
 
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
@@ -369,7 +533,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     }
     let mut ids = BTreeMap::from([(' ', 1u16)]);
     let mut builder = GlyfLocaBuilder::new();
-    let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(300, 0)];
+    let authored = letters.plan.font_metrics;
+    let (ascent, descent) = authored.vertical(letters.baseline);
+    let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(authored.space_advance, 0)];
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let fallback = outline(&missing)?;
@@ -379,11 +545,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut contours = 2;
     let mut right = 600 - bounds.x_max;
     let mut cff_glyphs = Vec::new();
+    let (mut cap_top, mut x_top) = (None, None);
     for (&ch, (path, width)) in letters.iter() {
         let offset = letters.plan.bearing_offset(ch);
-        let bbox = if cff {
+        let bbox = if cff && letters.plan.is_variable() {
+            crate::font_formats::positioned_cubic_outline(path, offset).map_err(|e| format!("{e}\n{ch}"))?.1
+        } else if cff {
             let (bbox, program) = crate::font_formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
-            cff_glyphs.push((ch, program));
+            cff_glyphs.push((crate::font_formats::glyph_name(ch), program));
             bbox
         } else {
             let g = crate::font_opentype::base_outline(letters, ch).map_err(|e| format!("{e}\n{ch}"))?;
@@ -393,16 +562,44 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
             g.bbox
         };
         bounds = bounds.union(bbox);
+        // Unset cap and x-heights take the tops of the H and x glyphs.
+        match ch {
+            'H' if bbox.y_max > 0 => cap_top = Some(bbox.y_max),
+            'x' if bbox.y_max > 0 => x_top = Some(bbox.y_max),
+            _ => {}
+        }
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
     }
+    let mut named_ids = BTreeMap::new();
+    for (name, (path, width)) in &letters.named_glyphs {
+        let bbox = if cff && letters.plan.is_variable() {
+            crate::font_formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?.1
+        } else if cff {
+            let (bbox, program) = crate::font_formats::cff_glyph(path, *width, 0).map_err(|error| format!("{error}\n{name}"))?;
+            cff_glyphs.push((name.clone(), program));
+            bbox
+        } else {
+            let glyph = outline(path).map_err(|error| format!("{error}\n{name}"))?;
+            points = points.max(glyph.contours.iter().map(|contour| contour.len()).sum::<usize>());
+            contours = contours.max(glyph.contours.len());
+            builder.add_glyph(&glyph).map_err(|error| error.to_string())?;
+            glyph.bbox
+        };
+        bounds = bounds.union(bbox);
+        right = right.min((*width as i16).saturating_sub(bbox.x_max));
+        named_ids.insert(name.clone(), metrics.len() as u16);
+        metrics.push(LongMetric::new(*width, bbox.x_min));
+    }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
-    let mut cmap = Cmap::from_mappings(ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    let mut mapped = ids.clone();
+    mapped.entry('\u{a0}').or_insert(1);
+    let mut cmap = Cmap::from_mappings(mapped.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
     if supplementary_metadata && !ids.keys().any(|&ch| ch > '\u{ffff}') {
         let mut groups: Vec<SequentialMapGroup> = Vec::new();
-        for (&ch, &id) in &ids {
+        for (&ch, &id) in &mapped {
             let code = u32::from(ch);
             let id = u32::from(id);
             if let Some(group) = groups.last_mut()
@@ -418,6 +615,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         cmap.encoding_records.insert(1, EncodingRecord::new(PlatformId::Unicode, 4, full.clone()));
         cmap.encoding_records.push(EncodingRecord::new(PlatformId::Windows, 10, full));
     }
+    add_variation_cmap(&mut cmap, &mapped, &named_ids, count, &letters.plan.variation_sequences)?;
     for record in &cmap.encoding_records {
         if let write_fonts::tables::cmap::CmapSubtable::Format4(table) = &*record.subtable
             && 16 + 8 * table.end_code.len() + 2 * table.glyph_id_array.len() > usize::from(u16::MAX)
@@ -465,8 +663,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let angle = letters.plan.italic_angle;
     let (caret_rise, caret_run) = if angle == 0 { (1, 0) } else { (1000, (1000. * (-f64::from(angle)).to_radians().tan()).round() as i16) };
     let hhea = Hhea {
-        ascender: letters.baseline.into(),
-        descender: (letters.baseline - 1000).into(),
+        ascender: ascent.into(),
+        descender: descent.into(),
+        line_gap: authored.line_gap.into(),
         caret_slope_rise: caret_rise,
         caret_slope_run: caret_run,
         number_of_h_metrics: count,
@@ -477,7 +676,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ..Default::default()
     };
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
-    let ranges = unicode_ranges(ids.keys().copied());
+    let ranges = unicode_ranges(ids.keys().copied().chain(['\u{a0}']));
+    let code_pages = windows_code_pages(&ids);
+    let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
+    let typographic = authored.has_typographic_override();
+    let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
+    if typographic {
+        selection.insert(SelectionFlags::USE_TYPO_METRICS);
+    }
     let os = Os2 {
         x_avg_char_width: avg as i16,
         us_weight_class: if style.bold() { 700 } else { 400 },
@@ -485,24 +691,26 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ach_vend_id: Tag::new(b"NONE"),
         fs_selection: selection,
         us_first_char_index: 32,
-        us_last_char_index: ids.keys().next_back().map_or(32, |&c| (c as u32).min(65535) as u16),
-        s_typo_ascender: letters.baseline,
-        s_typo_descender: letters.baseline - 1000,
-        us_win_ascent: bounds.y_max.max(letters.baseline) as u16,
-        us_win_descent: bounds.y_min.min(letters.baseline - 1000).unsigned_abs(),
+        us_last_char_index: ids.keys().next_back().map_or(0xa0, |&c| (c as u32).clamp(0xa0, 0xffff) as u16),
+        s_typo_ascender: ascent,
+        s_typo_descender: descent,
+        s_typo_line_gap: authored.line_gap,
+        us_win_ascent: bounds.y_max.max(ascent) as u16,
+        us_win_descent: bounds.y_min.min(descent).unsigned_abs(),
+        ul_code_page_range_1: (extended || code_pages != 0).then_some(code_pages),
+        ul_code_page_range_2: (extended || code_pages != 0).then_some(0),
+        sx_height: extended.then_some(authored.x_height.or(x_top).unwrap_or(0)),
+        s_cap_height: extended.then_some(authored.cap_height.or(cap_top).unwrap_or(0)),
+        us_default_char: extended.then_some(0),
+        us_break_char: extended.then_some(32),
+        us_max_context: extended.then_some(letters.plan.max_context().max(kern_context).min(usize::from(u16::MAX)) as u16),
         ul_unicode_range_1: ranges[0],
         ul_unicode_range_2: ranges[1],
         ul_unicode_range_3: ranges[2],
         ul_unicode_range_4: ranges[3],
         ..Default::default()
     };
-    let post = Post {
-        version: Version16Dot16::VERSION_3_0,
-        italic_angle: Fixed::from_i32(i32::from(angle)),
-        underline_position: (-100).into(),
-        underline_thickness: 50.into(),
-        ..Default::default()
-    };
+    let post = post_table(letters, cff);
     let maxp = Maxp {
         num_glyphs: count,
         max_points: Some(points as u16),
@@ -520,7 +728,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         max_component_depth: Some(0),
     };
     let mut font = FontBuilder::new();
-    crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
+    let gdef = crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
@@ -532,14 +740,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         .map_err(|e| e.to_string())?;
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
-        let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
-        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
+        if !letters.plan.is_variable() {
+            let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
+            font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
+        }
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
-    if !pairs.trim().is_empty() {
-        add_kerning(&mut font, &ids, pairs)?;
-    }
+    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)
@@ -596,6 +804,33 @@ fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let total = u32::try_from(out.len()).map_err(|_| invalid)?;
     out[8..12].copy_from_slice(&total.to_be_bytes());
     Ok(out)
+}
+
+fn windows_code_pages(ids: &BTreeMap<char, u16>) -> u32 {
+    use encoding_rs::{
+        WINDOWS_874, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+    };
+    [
+        (0, WINDOWS_1252),
+        (1, WINDOWS_1250),
+        (2, WINDOWS_1251),
+        (3, WINDOWS_1253),
+        (4, WINDOWS_1254),
+        (5, WINDOWS_1255),
+        (6, WINDOWS_1256),
+        (7, WINDOWS_1257),
+        (8, WINDOWS_1258),
+        (16, WINDOWS_874),
+    ]
+    .into_iter()
+    .filter(|&(_, encoding)| {
+        (0x20_u8..=u8::MAX).all(|byte| {
+            encoding
+                .decode_without_bom_handling_and_without_replacement(&[byte])
+                .is_none_or(|decoded| decoded.chars().all(|ch| ch.is_control() || matches!(ch, ' ' | '\u{a0}') || ids.contains_key(&ch)))
+        })
+    })
+    .fold(0, |bits, (bit, _)| bits | (1 << bit))
 }
 
 fn unicode_ranges(chars: impl Iterator<Item = char>) -> [u32; 4] {
@@ -787,6 +1022,20 @@ fn unicode_ranges(chars: impl Iterator<Item = char>) -> [u32; 4] {
 mod tests {
     use super::*;
     use craft_geom::Shape;
+
+    #[test]
+    fn windows_code_page_requires_printable_repertoire() {
+        let mut ids: BTreeMap<_, _> = ('!'..='~')
+            .chain('\u{a1}'..='\u{ff}')
+            .chain("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".chars())
+            .enumerate()
+            .map(|(i, ch)| (ch, i as u16 + 2))
+            .collect();
+        assert_eq!(windows_code_pages(&ids) & 0b101, 0b001);
+        ids.remove(&'€');
+        assert_eq!(windows_code_pages(&ids) & 1, 0);
+    }
+
     #[test]
     fn web_font_preserves_the_true_type_table_stream() -> Result<(), String> {
         let path = Rect::new(0., 0., 500., 700.).to_path(0.1);
@@ -819,6 +1068,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn exported_variation_sequences_resolve_named_glyphs_and_defaults() -> Result<(), String> {
+        use crate::font_opentype::{Features, VariationSequence};
+        let nominal = Rect::new(40., 0., 240., 400.).to_path(0.1);
+        let alternate = Rect::new(70., 0., 470., 600.).to_path(0.1);
+        let mut letters = Letters::from([('A', (nominal, 500))]);
+        letters.named_glyphs.insert("A.alt".into(), (alternate, 700));
+        let features = Features {
+            variation_sequences: vec![
+                VariationSequence { base: 'A', selector: '\u{FE00}', glyph: None },
+                VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("A.alt".into()) },
+                VariationSequence { base: '\u{20000}', selector: '\u{E0100}', glyph: Some("A.alt".into()) },
+            ],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        for bytes in [compile(&letters, "Variation Test", "")?, compile_otf(&letters, "Variation Test", "")?] {
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let a = face.glyph_index('A').ok_or("Missing nominal glyph")?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing alternate glyph")?;
+            assert_eq!(face.glyph_variation_index('A', '\u{FE00}'), Some(a));
+            assert_eq!(face.glyph_variation_index('\u{20000}', '\u{E0100}'), Some(alt));
+            assert_ne!(a, alt);
+            assert!(face.glyph_index('\u{20000}').is_none());
+            assert_eq!(face.glyph_hor_advance(a), Some(500));
+            assert_eq!(face.glyph_hor_advance(alt), Some(700));
+            assert_eq!(face.glyph_bounding_box(alt).map(|bounds| (bounds.x_min, bounds.x_max, bounds.y_max)), Some((70, 470, 600)));
+        }
+        let variable = Features { width_axis: true, ..features.clone() };
+        variable.apply(&mut letters)?;
+        for bytes in [compile(&letters, "Variable Variation Test", "")?, compile_otf(&letters, "Variable Variation Test", "")?] {
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing variable alternate")?;
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+            assert_eq!(face.glyph_hor_advance(alt), Some(525));
+        }
+        // A fractional outline that survives nominal quantization must also survive at the
+        // narrow endpoint. Scaling the raw fractions first would collapse both x coordinates.
+        for (left, right) in [(1.34, 1.51), (2., 3.), (-3., -2.)] {
+            letters.named_glyphs.insert("A.alt".into(), (Rect::new(left, 0., right, 700.).to_path(0.1), 700));
+            let bytes = compile_otf(&letters, "Narrow Variation Test", "")?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing narrow alternate")?;
+            assert_eq!(face.glyph_index_by_name("A.alt"), Some(alt));
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+            assert_eq!(face.glyph_hor_advance(alt), Some(525));
+            assert!(face.glyph_bounding_box(alt).is_some_and(|bounds| bounds.x_max > bounds.x_min), "{left} to {right}");
+        }
+
+        let invalid = Features {
+            variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
+            ..Default::default()
+        };
+        assert!(invalid.apply(&mut letters).is_err());
+        Ok(())
+    }
     #[test]
     fn exported_font_maps_unicode_and_preserves_metrics_and_pairs() -> Result<(), String> {
         let path = Rect::new(40., 0., 540., 700.).to_path(0.1);

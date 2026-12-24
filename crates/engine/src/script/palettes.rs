@@ -46,6 +46,7 @@ pub struct ScriptPalette {
     /// Its controls, as the last `show()`, `add()` or handler left them.
     pub dialog: ScriptUiDialog,
     pub visible: bool,
+    draw_errors: Vec<String>,
     /// The SHA-256 the file grants of the script that first showed it are kept for, which its
     /// handlers' runs keep using: the grants allowed with Always. A grant allowed once is the
     /// showing run's alone, as for any later run of the script.
@@ -146,7 +147,7 @@ impl Palettes {
             return Err(format!("show: a session keeps at most {MAX_PALETTES} script palettes; close one first"));
         }
         self.last_id += 1;
-        self.list.push(ScriptPalette { id: self.last_id, engine: engine.to_string(), file, dialog, visible: true, grants });
+        self.list.push(ScriptPalette { id: self.last_id, engine: engine.to_string(), file, dialog, visible: true, draw_errors: Vec::new(), grants });
         if !actions.is_empty() {
             self.actions.push((self.last_id, actions.to_vec()));
         }
@@ -158,6 +159,11 @@ impl Palettes {
         let Some(p) = self.find(id, engine) else { return false };
         p.dialog = dialog;
         true
+    }
+
+    /// Keep and return diagnostics that have yet to reach the console for this palette.
+    pub(crate) fn draw_errors(&mut self, id: u64, engine: &str, errors: Vec<String>) -> Vec<String> {
+        self.find(id, engine).map_or_else(Vec::new, |p| scriptui::retain_draw_errors(&mut p.draw_errors, errors))
     }
 
     /// `hide()`. → false when it is closed.

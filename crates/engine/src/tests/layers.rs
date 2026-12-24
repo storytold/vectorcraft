@@ -903,6 +903,29 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     assert_eq!(children(&s, layer), vec![front, under, back]);
 }
 
+#[test]
+fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() {
+    for with_art in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let mask = rect(&mut s, 0.0);
+        run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let nested = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+        run(&mut s, "layer.setCurrent", json!({"id": nested.0}));
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": 120}));
+        if with_art {
+            let art = rect(&mut s, 40.0);
+            assert_eq!(parent(&s, art), Some(nested));
+        }
+        run(&mut s, "edit.clear", json!({"ids": [mask.0]}));
+        assert_eq!(children(&s, layer), vec![sub]);
+        assert_eq!(children(&s, sub), vec![nested]);
+        assert!(children(&s, nested).iter().any(|&id| node(&s, id).is_ruler_guide()));
+        assert_eq!(node(&s, layer).clips(), with_art);
+    }
+}
+
 /// In Draw Behind a new layer goes directly below the current layer, at its level, in one undo
 /// step; `top` and `below` keep their meaning, Draw Inside and Draw Normal keep it above, and new
 /// sublayers are not affected.

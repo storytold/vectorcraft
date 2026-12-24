@@ -176,6 +176,13 @@ impl Node {
         let e = self.extras();
         matches!(self.kind, NodeKind::Image(_)) && e.colorize_opaque && e.colorize.as_deref().is_some_and(|p| !p.is_none())
     }
+
+    /// Whether this opaque colorized image ([`Self::colorize_opaque`]) that overprints
+    /// ([`Self::colorize_overprints`]) draws its white pixels clear on the canvas while Overprint
+    /// Preview is off ([`crate::NodeExtras::colorize_clear_on_screen`]).
+    pub fn colorize_clear_on_screen(&self) -> bool {
+        self.extras().colorize_clear_on_screen && self.colorize_opaque() && self.colorize_overprints()
+    }
 }
 
 /// Whether fill or stroke row `i` of an image draws: it is visible, has a paint and an opacity
@@ -216,7 +223,9 @@ const RESHAPING_EFFECTS: [&str; 12] = [
 /// Any other effect (a shadow, a glow, a raster effect, a color adjustment, a plug-in effect)
 /// paints colors of its own.
 pub fn reshapes_only(id: &str) -> bool {
-    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p)) || RESHAPING_EFFECTS.contains(&id)
+    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p))
+        || RESHAPING_EFFECTS.contains(&id)
+        || crate::open_fills::is_part_effect(id)
 }
 
 /// Whether `n` is an image with no pixels of its own and a colorize paint.

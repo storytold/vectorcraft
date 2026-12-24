@@ -392,11 +392,12 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let xml_id = s.prefs.identify_objects_by == "xmlId";
     let st = s.doc()?;
     let vars = &st.doc.variables.variables;
+    let objects = st.doc.variables.objects_by_name();
     let variables: Vec<Value> = variable_order(st, xml_id)
         .into_iter()
         .filter_map(|i| vars.get(i))
         .map(|v| {
-            let bindings = st.doc.variables.objects_of(&v.name).len();
+            let bindings = objects.get(v.name.as_str()).map_or(0, Vec::len);
             json!({"name": v.name, "kind": v.kind.label(), "bindings": bindings})
         })
         .collect();
@@ -612,10 +613,11 @@ pub fn variable_order(st: &crate::DocState, xml_id: bool) -> Vec<usize> {
     let sort = st.variables_sort;
     let mut order: Vec<usize> = (0..vars.len()).collect();
     if sort.by != VariableSortKey::Defined {
+        let objects = if sort.by == VariableSortKey::Object { st.doc.variables.objects_by_name() } else { BTreeMap::new() };
         order.sort_by_cached_key(|&i| {
             let v = &vars[i];
             let (rank, label) = match sort.by {
-                VariableSortKey::Object => match st.doc.variables.objects_of(&v.name).as_slice() {
+                VariableSortKey::Object => match objects.get(v.name.as_str()).map(Vec::as_slice).unwrap_or_default() {
                     [] => (0, String::new()),
                     [one] => (1, st.doc.node(*one).map(|n| n.identify_label(xml_id)).unwrap_or_default()),
                     _ => (2, String::new()),

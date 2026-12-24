@@ -7,18 +7,20 @@
 //! tile, draws without end): importers and the native reader merge deeper objects into the group
 //! around them and leave such instances and paints out
 //! ([`Document::limit_depth`], with [`merged_note`] and [`symbols_note`] as their warnings), and
-//! the engine refuses an edit that would nest deeper ([`Document::too_deep`]).
+//! the engine refuses an edit that would nest deeper ([`Document::too_deep`]). All of it holds for
+//! the art of the layers, the symbols, the patterns, the graph designs and the pattern that pattern
+//! editing's Cancel puts back.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use vectorcraft_color::Paint;
 
-use crate::{Document, Node, NodeKind};
+use crate::{Document, Node, NodeKind, PatternDef, Symbol};
 
 /// The deepest an object may be: a top-level layer is 1 deep, what it holds 2, and so on (the art
-/// of an opacity mask is one deeper than the object it masks). A symbol's or pattern's art counts
-/// from 1 again.
+/// of an opacity mask is one deeper than the object it masks). A symbol's, pattern's or graph
+/// design's art counts from 1 again.
 ///
 /// A native file writes three levels of JSON for each level of objects, and its reader stops at
 /// 128 levels: 32 leaves the deepest object 29 of them for its own data, so every document that
@@ -167,6 +169,19 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
     true
 }
 
+/// [`limit`] for art that is one object (a symbol's, a graph design's). The object itself is 1
+/// deep, so it stays the one object it is.
+fn limit_one(art: &mut Arc<Node>) -> bool {
+    let mut held = vec![art.clone()];
+    if limit(&mut held, 1)
+        && let Some(one) = held.pop()
+    {
+        *art = one;
+        return true;
+    }
+    false
+}
+
 /// A symbol (`false`) or a pattern (`true`) of the document, by name: what art draws by name, an
 /// instance its symbol's art and a pattern paint its tile's.
 type Def<'a> = (bool, &'a str);
@@ -189,13 +204,13 @@ fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
     symbol.into_iter().chain(patterns)
 }
 
-/// [`Heights`] of the document's symbols and patterns. Without recursion: they may use one
+/// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one
 /// another in a chain of any length. Their own art is within [`MAX_DEPTH`].
-fn heights(doc: &Document) -> Heights<'_> {
+fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a> {
     // Each one's own depth, and what its art uses with the deepest use of each.
     type Own<'a> = (usize, Vec<(Def<'a>, usize)>);
-    let arts = (doc.symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
-        .chain(doc.patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])));
+    let arts = (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
+        .chain(patterns.iter().map(|p| ((true, p.name.as_str()), &p.art[..])));
     let mut own: HashMap<Def, Own> = HashMap::new();
     for (def, art) in arts {
         let (mut deepest, mut used) = (0, HashMap::<Def, usize>::new());
@@ -273,7 +288,7 @@ impl DrawnHeights {
     /// draws deeper than [`MAX_DRAWN_DEPTH`], has none.
     pub fn of(doc: &Document) -> Self {
         let mut out = Self::default();
-        for ((pattern, name), h) in heights(doc) {
+        for ((pattern, name), h) in heights(&doc.symbols, &doc.patterns) {
             if let Some(h) = h {
                 let map = if pattern { &mut out.patterns } else { &mut out.symbols };
                 map.insert(name.to_string(), h);
@@ -340,10 +355,23 @@ fn strip(nodes: &mut Vec<Arc<Node>>, depth: usize, bad: &dyn Fn(Def, usize) -> b
     changed
 }
 
+/// [`strip`] for art that is one object (a symbol's, a graph design's): an instance alone was the
+/// whole art, so an empty group stands in for it.
+fn strip_one(art: &mut Arc<Node>, bad: &dyn Fn(Def, usize) -> bool) -> bool {
+    let mut held = vec![art.clone()];
+    if !strip(&mut held, 1, bad) {
+        return false;
+    }
+    *art = held.pop().unwrap_or_else(|| Arc::new(Node::group(art.id, vec![])));
+    true
+}
+
 impl Document {
     /// Is anything nested deeper than [`MAX_DEPTH`], or drawn deeper than [`MAX_DRAWN_DEPTH`]
-    /// (a symbol or pattern that uses itself is)? With `before` (this document before an edit,
-    /// itself within the caps), only what the edit changed is looked at.
+    /// (a symbol or pattern that uses itself is), in the art of the layers, symbols, patterns,
+    /// graph designs or the original of the pattern being edited? With `before` (this document
+    /// before an edit, itself within the caps), only what the edit changed is looked at, and every
+    /// use of symbols and patterns when one of them changed.
     pub fn too_deep(&self, before: Option<&Document>) -> bool {
         fn symbol(d: &Document, i: usize) -> Option<&[Arc<Node>]> {
             d.symbols.get(i).map(|s| std::slice::from_ref(&s.art))
@@ -351,6 +379,19 @@ impl Document {
         fn pattern(d: &Document, i: usize) -> Option<&[Arc<Node>]> {
             d.patterns.get(i).map(|p| &p.art[..])
         }
+        fn design(d: &Document, i: usize) -> Option<&[Arc<Node>]> {
+            d.graph_designs.get(i).map(|g| std::slice::from_ref(&g.art))
+        }
+        fn original(d: &Document) -> Option<&[Arc<Node>]> {
+            d.pattern_edit.as_ref()?.original.as_ref().map(|p| &p.art[..])
+        }
+        // The art nothing draws by name: the layers, the graph designs, the pattern being edited
+        // as it was.
+        let unnamed = |before: Option<&Document>, over: &dyn Fn(&Node, usize) -> bool| {
+            deeper(&self.layers, before.map(|b| &b.layers[..]), 1, over)
+                || (0..self.graph_designs.len()).any(|i| design(self, i).is_some_and(|art| deeper(art, before.and_then(|b| design(b, i)), 1, over)))
+                || original(self).is_some_and(|art| deeper(art, before.and_then(original), 1, over))
+        };
         let nested = |_: &Node, _: usize| false;
         if (0..self.symbols.len()).any(|i| symbol(self, i).is_some_and(|art| deeper(art, before.and_then(|b| symbol(b, i)), 1, &nested)))
             || (0..self.patterns.len()).any(|i| pattern(self, i).is_some_and(|art| deeper(art, before.and_then(|b| pattern(b, i)), 1, &nested)))
@@ -358,9 +399,9 @@ impl Document {
             return true;
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
-            return deeper(&self.layers, before.map(|b| &b.layers[..]), 1, &nested);
+            return unnamed(before, &nested);
         }
-        let heights = heights(self);
+        let heights = heights(&self.symbols, &self.patterns);
         if heights.values().any(Option::is_none) {
             return true;
         }
@@ -374,24 +415,18 @@ impl Document {
                 && b.patterns.iter().zip(&self.patterns).all(|(x, y)| x.name == y.name && same(&x.art, &y.art))
         });
         let over = |n: &Node, d: usize| uses(n).any(|u| undrawable(&heights, u, d));
-        deeper(&self.layers, before.map(|b| &b.layers[..]), 1, &over)
+        unnamed(before, &over)
     }
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
     /// patterns were left out.
     fn limit_depths(&mut self) -> (bool, bool) {
         let mut merged = limit(&mut self.layers, 1);
-        for s in &mut self.symbols {
-            // The art itself is 1 deep, so it stays the one object it is.
-            let mut art = vec![s.art.clone()];
-            if limit(&mut art, 1)
-                && let Some(one) = art.pop()
-            {
-                s.art = one;
-                merged = true;
-            }
+        for art in self.symbols.iter_mut().map(|s| &mut s.art).chain(self.graph_designs.iter_mut().map(|g| &mut g.art)) {
+            merged |= limit_one(art);
         }
-        for p in &mut self.patterns {
+        let original = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
+        for p in self.patterns.iter_mut().chain(original) {
             merged |= limit(&mut p.art, 1);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
@@ -400,7 +435,7 @@ impl Document {
         // The symbols and patterns that can't be drawn lose what their art uses: each is then as
         // deep as its own art, and what uses it can be drawn.
         let (symbols, patterns): (Vec<usize>, Vec<usize>) = {
-            let heights = heights(self);
+            let heights = heights(&self.symbols, &self.patterns);
             let bad = |def: Def| heights.get(&def).is_some_and(Option::is_none);
             (
                 (0..self.symbols.len()).filter(|i| self.symbols.get(*i).is_some_and(|s| bad((false, s.name.as_str())))).collect(),
@@ -410,11 +445,9 @@ impl Document {
         let mut left_out = !(symbols.is_empty() && patterns.is_empty());
         let all = |_: Def, _: usize| true;
         for i in symbols {
-            let Some(s) = self.symbols.get_mut(i) else { continue };
-            let mut art = vec![s.art.clone()];
-            strip(&mut art, 1, &all);
-            // (An instance alone was the whole art: an empty group stands in.)
-            s.art = art.pop().unwrap_or_else(|| Arc::new(Node::group(s.art.id, vec![])));
+            if let Some(s) = self.symbols.get_mut(i) {
+                strip_one(&mut s.art, &all);
+            }
         }
         for i in patterns {
             if let Some(p) = self.patterns.get_mut(i) {
@@ -422,12 +455,15 @@ impl Document {
             }
         }
         // Then the uses drawn too deep where they are.
-        let mut layers = self.layers.clone();
-        left_out |= {
-            let heights = heights(self);
-            strip(&mut layers, 1, &|used, depth| undrawable(&heights, used, depth))
-        };
-        self.layers = layers;
+        let heights = heights(&self.symbols, &self.patterns);
+        let bad = |used: Def, depth: usize| undrawable(&heights, used, depth);
+        left_out |= strip(&mut self.layers, 1, &bad);
+        for g in &mut self.graph_designs {
+            left_out |= strip_one(&mut g.art, &bad);
+        }
+        if let Some(p) = self.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()) {
+            left_out |= strip(&mut p.art, 1, &bad);
+        }
         (merged, left_out)
     }
 
@@ -569,6 +605,133 @@ mod tests {
         assert!(d.limit_depth());
         assert!(!d.too_deep(None));
         assert!(d.symbols.first().is_some_and(|s| s.art.children().is_some()), "still one object");
+    }
+
+    fn design(art: Arc<Node>) -> crate::GraphDesign {
+        crate::GraphDesign { name: "g".into(), art }
+    }
+
+    /// Pattern editing of `p`, whose art was `art`.
+    fn editing(art: Arc<Node>) -> Option<crate::PatternEdit> {
+        Some(crate::PatternEdit { pattern: "p".into(), layer: NodeId(1), original: Some(crate::PatternDef::new("p", vec![art])) })
+    }
+
+    /// The one object of the first graph design, or of the original of the pattern being edited.
+    fn kept_art(d: &Document) -> &Arc<Node> {
+        let original = d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| &p.art);
+        d.graph_designs.iter().map(|g| &g.art).chain(original).next().expect("the art is still there")
+    }
+
+    /// Puts art in a document where only a graph design or only pattern editing's original holds it.
+    type Place = fn(&mut Document, Arc<Node>);
+    const PLACES: [(&str, Place); 2] =
+        [("graph design", |d, art| d.graph_designs = vec![design(art)]), ("pattern being edited", |d, art| d.pattern_edit = editing(art))];
+
+    #[test]
+    fn graph_designs_and_the_original_of_an_edited_pattern_are_limited_too() {
+        for (what, place) in PLACES {
+            let mut before = Document::new(10.0, 10.0);
+            place(&mut before, nested(MAX_DEPTH - 1));
+            assert!(!before.too_deep(None) && !before.clone().limit_depth(), "{what}: at the cap");
+            let mut d = before.clone();
+            place(&mut d, nested(MAX_DEPTH + 3));
+            assert!(d.too_deep(None), "{what}");
+            assert!(d.too_deep(Some(&before)), "{what}: an edit that nests it deeper");
+            let mut warnings = vec![];
+            d.limit_depth_noting(&mut warnings);
+            assert_eq!(warnings, [merged_note()], "{what}");
+            assert!(!d.too_deep(None), "{what}");
+            let mut paths = 0;
+            kept_art(&d).walk(&mut |n: &Node| paths += usize::from(n.children().is_none()));
+            assert_eq!(paths, MAX_DEPTH + 4, "{what}: every path is kept, in the one object");
+        }
+        // A second design is looked at too, beside one an edit left as it was.
+        let mut before = Document::new(10.0, 10.0);
+        before.graph_designs = vec![design(nested(1))];
+        let mut after = before.clone();
+        after.graph_designs.push(design(nested(MAX_DEPTH)));
+        assert!(after.too_deep(Some(&before)));
+        // So is every object of the original.
+        let mut d = Document::new(10.0, 10.0);
+        d.pattern_edit = editing(nested(1));
+        let original = d.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()).expect("the original");
+        original.art.push(nested(MAX_DEPTH));
+        assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+    }
+
+    #[test]
+    fn graph_designs_and_the_original_of_an_edited_pattern_lose_what_is_drawn_too_deep() {
+        // s0 draws as deep as anything may, so nothing can hold it; s1 draws 4 less, so an instance
+        // of it can be 4 deep.
+        let mut base = symbols(MAX_DRAWN_DEPTH / 4, 3, "none");
+        base.layers.clear();
+        assert!(!base.too_deep(None));
+        for (what, place) in PLACES {
+            let mut fits = base.clone();
+            place(&mut fits, in_groups(3, instance(1, "s1")));
+            assert!(!fits.too_deep(None) && !fits.clone().limit_depth(), "{what}");
+            let mut d = fits.clone();
+            place(&mut d, Arc::new(Node::group(NodeId(5), vec![instance(1, "s0"), instance(2, "s1")])));
+            assert!(d.too_deep(None) && d.too_deep(Some(&fits)), "{what}");
+            let mut warnings = vec![];
+            d.limit_depth_noting(&mut warnings);
+            assert_eq!(warnings, [symbols_note()], "{what}");
+            assert!(!d.too_deep(None), "{what}");
+            let left: Vec<_> = kept_art(&d).children().into_iter().flatten().map(|n| n.id).collect();
+            assert_eq!(left, [NodeId(2)], "{what}: only the instance drawn too deep goes");
+            // An edit of a symbol alone can make the art that uses it draw too deep.
+            let mut before = symbols(MAX_DRAWN_DEPTH / 4 - 1, 3, "none");
+            before.layers.clear();
+            place(&mut before, instance(1, "s0"));
+            let mut after = before.clone();
+            let last = after.symbols.last_mut().expect("the last symbol");
+            last.art = in_groups(4, last.art.clone());
+            assert!(!before.too_deep(None) && after.too_deep(Some(&before)), "{what}");
+        }
+        // One object deeper than an instance of s1 can be.
+        let mut d = base.clone();
+        d.graph_designs = vec![design(in_groups(4, instance(1, "s1")))];
+        assert!(d.too_deep(None));
+        // A design that is nothing but such an instance stays, as an empty group.
+        let mut d = base.clone();
+        d.graph_designs = vec![design(instance(1, "s0"))];
+        assert!(d.limit_depth() && !d.too_deep(None));
+        assert_eq!(d.graph_designs.len(), 1);
+        assert!(d.graph_designs[0].art.children().is_some_and(|c| c.is_empty()) && d.graph_designs[0].art.id == NodeId(1));
+    }
+
+    #[test]
+    fn graph_designs_and_the_original_of_an_edited_pattern_lose_pattern_paints_drawn_too_deep() {
+        // q0 is painted with q1 and so on, each tile `last` or MAX_DEPTH deep.
+        let chain = |last: usize| {
+            let mut d = Document::new(10.0, 10.0);
+            for i in 0..4 {
+                let deep = if i == 3 { last } else { MAX_DEPTH };
+                let tile = in_groups(deep - 1, painted(2, &format!("q{}", i + 1)));
+                d.patterns.push(crate::PatternDef::new(&format!("q{i}"), vec![tile]));
+            }
+            d
+        };
+        for (what, place) in PLACES {
+            // Together one less than anything may draw: an object of its own can be painted with q0.
+            let mut before = chain(MAX_DEPTH - 1);
+            place(&mut before, painted(1, "q0"));
+            assert!(!before.too_deep(None) && !before.clone().limit_depth(), "{what}");
+            // An edit of the last tile alone makes the paint draw too deep.
+            let mut after = before.clone();
+            after.patterns = chain(MAX_DEPTH).patterns;
+            assert!(after.too_deep(Some(&before)), "{what}");
+            let mut warnings = vec![];
+            after.limit_depth_noting(&mut warnings);
+            assert_eq!(warnings, [symbols_note()], "{what}");
+            assert!(!after.too_deep(None), "{what}");
+            assert_eq!(uses(kept_art(&after)).count(), 0, "{what}: the object is kept without the paint");
+        }
+    }
+
+    /// `art` in `levels` groups.
+    fn in_groups(levels: usize, art: Arc<Node>) -> Arc<Node> {
+        (0..levels).fold(art, |art, _| Arc::new(Node::group(NodeId(4), vec![art])))
     }
 
     fn instance(id: u64, of: &str) -> Arc<Node> {

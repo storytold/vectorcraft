@@ -1,10 +1,12 @@
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
+use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, LabelKind, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger,
+    Bind, BodyCx, Entry, Gap, LabelKind, LiveRoom, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel,
+    Trigger,
 };
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
@@ -14,63 +16,192 @@ use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
-use vectorcraft_engine::WindowView;
+use vectorcraft_engine::doc::CanvasKind;
+
+/// The navigation controls' displayed values and their conversion inputs.
+#[derive(PartialEq)]
+struct Navigation {
+    cur: usize,
+    zoom: Option<f64>,
+    document: Size,
+    scaling: f32,
+    print: Option<f64>,
+    shown_zoom: Option<f64>,
+    canvas: CanvasKind,
+    has_view: bool,
+    turned: usize,
+    degrees: f64,
+}
+
+impl Navigation {
+    fn of(app: &VectorcraftApp) -> Self {
+        let st = app.session.active();
+        let count = st.map_or(0, |d| d.doc.artboards.len());
+        let cur = crate::panels::artboards::selected(app, count);
+        let view = app.view();
+        let rotation = view.map_or(0.0, |v| v.rotation);
+        let print = app.print_ppi();
+        Self {
+            cur,
+            zoom: app.canvas_view().map(|v| v.zoom),
+            document: st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height())),
+            scaling: app.ui_scaling(),
+            print,
+            shown_zoom: view.map(|v| crate::state::zoom_display_percent(v.zoom, print)),
+            canvas: app.canvas_of(None),
+            has_view: view.is_some(),
+            turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
+            // Adding 0.0 turns the -0 of a small negative angle into 0.
+            degrees: rotation.round() + 0.0,
+        }
+    }
+}
+
+fn readout_format(app: &VectorcraftApp) -> std::sync::Arc<craft::i18n::Format> {
+    app.host.i18n().map_or_else(|| crate::i18n::shared().format(), craft::i18n::I18n::format)
+}
+
+fn pointer_readout(app: &VectorcraftApp, format: &craft::i18n::Format) -> ([String; 2], &'static str) {
+    let unit = app.session.general_unit();
+    let origin = app.ruler_origin();
+    let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
+        .map(|(axis, value)| value.map(|v| format!("{axis}: {} {}", format.number_ungrouped(unit.from_pt(v), 2), unit.suffix())).unwrap_or_default());
+    (pointer, unit.suffix())
+}
+
+fn timing_readout(app: &VectorcraftApp, format: &craft::i18n::Format, render: &str, ui_name: &str) -> [String; 3] {
+    let fps = if app.perf.fps > 0.0 { format!("{} fps", format.number_ungrouped(app.perf.fps, 0)) } else { "\u{2013} fps".into() };
+    [
+        format!("{render} {} ms", format.number_ungrouped(app.perf.render_ms, 1)),
+        format!("{ui_name} {} ms", format.number_ungrouped(app.perf.frame_ms, 1)),
+        fps,
+    ]
+}
+
+/// The navigator and its surrounding status slot share the reading of the artboard names.
+fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
+    crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
+        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+    })
+}
+
+/// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
+/// happen in the body, so those passes must run it.
+pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    if app.ui.status_bar_show == StatusBarShow::DateTime || app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+        return None;
+    }
+    let held = crate::canvas::held_mods(ctx);
+    let lang = crate::i18n::current();
+    let busy = busy_labels(app);
+    let message = busy.is_empty().then(|| {
+        let notes = status_notes(&app.ui);
+        (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
+    });
+    let artboards = artboard_names_version(app, ctx);
+    Some(crate::dock::inputs::generation(
+        ctx,
+        "status-slot",
+        (
+            Navigation::of(app),
+            artboards,
+            // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
+            // bar. Language and number format changes can resize their reserved rooms.
+            lang,
+            readout_format(app).generation(),
+            (super::control_bar::SnapChecks::of(app), app.session.prefs.hide_status_bar_snapping),
+            app.ui.status_bar_show,
+            info_text(app, &held).0,
+            app.session.script_running(),
+            busy.first().map(|label| crate::i18n::msg(label)),
+            busy.len(),
+            message,
+        ),
+    ))
+}
+
+/// The room the status bar leaves for its pointer position readout.
+fn pointer_room() -> LiveRoom {
+    LiveRoom::new("status-bar-pointer")
+}
+
+/// The room the status bar leaves for its timings.
+fn timings_room() -> LiveRoom {
+    LiveRoom::new("status-bar-timings")
+}
+
+/// Shows the status bar's pointer position readout and timings in the rooms the bar left for them in this pass. Call
+/// it after the window's shell, outside the status slot, so the slot replays while only these readouts change.
+pub fn status_readouts(app: &VectorcraftApp, ui: &mut Ui) {
+    let format = readout_format(app);
+    pointer_room().show(ui, |ui| pointer_content(app, &format, ui));
+    timings_room().show(ui, |ui| timings_content(app, &format, ui));
+}
+
+/// The pointer position readout in its room.
+fn pointer_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut Ui) {
+    // With no hover point the axes stay empty and keep their width.
+    let (pointer, suffix) = pointer_readout(app, format);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let pointer = PointerReadout { texts: &pointer, suffix, format_version: format.generation(), format };
+        let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
+    });
+}
+
+/// The timings in their room.
+fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut Ui) {
+    let lang = crate::i18n::current();
+    let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
+    let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
+    let times = timing_readout(app, format, render, ui_name);
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        let timings = Timings { times: &times, render_name: render, ui_name, format_version: format.generation(), format };
+        let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
+    });
+}
 
 /// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // A replay audit's run of the body checks a replay: it is not a run of the pass.
+    #[cfg(test)]
+    if !craft::ui::testing::in_audit_run(ui.ctx()) {
+        tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
+    }
     let held = crate::canvas::held_mods(ui.ctx());
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
-    let print = app.print_ppi();
     let st = app.session.active();
-    let nab = st.map_or(0, |d| d.doc.artboards.len());
-    let cur = crate::panels::artboards::selected(app, nab);
-    let view = app.view();
-    let rotation = view.map_or(0.0, |v| v.rotation);
+    let nav = Navigation::of(app);
     let lang = crate::i18n::current();
-    let canvas_zoom = app.canvas_view().map(|v| v.zoom);
-    // PLAN: assumed Artboard::rect has `width()` and `height()`.
-    let document = st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height()));
-    let scaling = app.ui_scaling();
-    let turned = ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX);
-    // An angle between the presets, from the Rotate View tool or `view.rotate`, shows in whole degrees; adding 0.0
-    // turns the -0 of a small negative angle into 0.
-    let degrees = rotation.round() + 0.0;
     let mut picks = Vec::new();
     let shows: Vec<Entry<StatusBarShow>> =
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
-    let unit = app.session.general_unit();
-    let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
-    let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
-    let shown_zoom = view.map(|v| crate::state::zoom_display_percent(v.zoom, print));
 
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = Vec::new();
-    // With no hover point the axes stay empty and keep their width.
-    let origin = app.ruler_origin();
-    let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
-        .map(|(axis, value)| value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default());
-    let suffix = unit.suffix();
-    // No rate until the window has drawn continuously for a moment (`frame_rate`).
-    let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
-    let times = [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps];
     let checks = super::control_bar::SnapChecks::of(app);
     // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
     // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
-    // Each group's row stays outside its memoized view, so the bar sees the row's rank.
+    // Each group's row stays outside its memoized view, so the bar sees the row's rank. The pointer position and the
+    // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
+    // bar, so the bar replays while only they change.
+    let shown: &VectorcraftApp = app;
+    let format = readout_format(shown);
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            let pointer = PointerReadout { texts: &pointer, suffix };
-            let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
+            let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
-            let timings = Timings { times: &times, render_name: render, ui_name };
-            let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
+            let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
+        // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
+        if shown.session.prefs.hide_status_bar_snapping {
+            return;
+        }
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
@@ -82,16 +213,26 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom =
-            ZoomControls { zoom: canvas_zoom, document, scaling, print, shown_zoom, has_view: view.is_some(), lang, picked: Outbox::new(&mut picks) };
+        let zoom = ZoomControls {
+            zoom: nav.zoom,
+            document: nav.document,
+            scaling: nav.scaling,
+            print: nav.print,
+            shown_zoom: nav.shown_zoom,
+            canvas: nav.canvas,
+            has_view: nav.has_view,
+            lang,
+            picked: Outbox::new(&mut picks),
+        };
         let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
-        let rotation = Rotation { has_view: view.is_some(), turned, degrees, lang, picked: Outbox::new(&mut picks) };
+        let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
-        let artboards = st.map_or_else(Vec::new, |d| d.doc.artboards.iter().map(|a| a.name.as_str()).collect());
-        let navigator = ArtboardNavigator { cur, artboards, lang, picked: Outbox::new(&mut picks) };
+        let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
+        let names_version = artboard_names_version(app, ui.ctx());
+        let navigator = ArtboardNavigator { cur: nav.cur, artboards, names_version, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
@@ -125,6 +266,11 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     });
+    // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
+    // measures and runs none of them: the bar reads the sizes in every run.
+    for room in [pointer_room(), timings_room()] {
+        room.size(ui.ctx());
+    }
 
     if stop {
         app.session.script_interrupt().set();
@@ -192,6 +338,9 @@ struct ZoomControls<'a> {
     print: Option<f64>,
     /// The view's zoom percentage, which the Zoom Presets menu checks.
     shown_zoom: Option<f64>,
+    /// The active document's canvas, whose zoom range the Zoom Presets menu lists stops within.
+    #[memo_props(hash = "a canvas kind: standard or infinite")]
+    canvas: CanvasKind,
     /// Whether the active document has a view to zoom.
     has_view: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -220,7 +369,7 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
         }
     }
-    let presets = zoom_presets(p.shown_zoom, p.print);
+    let presets = zoom_presets(p.shown_zoom, p.print, p.canvas);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
     if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
         p.picked.send(NavigationPick::Preset(preset));
@@ -251,7 +400,9 @@ struct ArtboardNavigator<'a> {
     cur: usize,
     /// The names of the active document's artboards, in order, which the navigator lists. Edits that leave them
     /// alone, such as the frames of a drag, replay the controls.
-    artboards: Vec<&'a str>,
+    #[memo_props(covered_by = "names_version", reason = "the artboard names and their order are sampled for this version")]
+    artboards: &'a [vectorcraft_doc::Artboard],
+    names_version: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// What the controls chose in the pass.
@@ -308,7 +459,7 @@ fn show_artboards(p: &mut ArtboardNavigator<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::Artboard(json!(to)));
         }
     }
-    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, name)| Entry::new(i, format!("{}  {}", i + 1, name))).collect();
+    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, board)| Entry::new(i, format!("{}  {}", i + 1, board.name))).collect();
     let mut go = None;
     Field::new(tl!("Artboard")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
         // With no document the navigator shows a dash, as the info readout does.
@@ -341,14 +492,23 @@ struct PointerReadout<'a> {
     texts: &'a [String; 2],
     /// The General unit's suffix, which sizes each readout's room.
     suffix: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
+}
+
+/// The formatted numeric sample that reserves space for each pointer coordinate.
+pub(super) fn pointer_sample(format: &craft::i18n::Format) -> String {
+    format.number_ungrouped(-8888.88, 2)
 }
 
 /// The pointer position readout of the status bar, from [`PointerReadout`].
 fn show_pointer(p: &mut PointerReadout<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::POINTER_RUNS.with(|n| n.set(n.get() + 1));
+    let sample = pointer_sample(p.format);
     for (axis, text) in ["X", "Y"].into_iter().zip(p.texts) {
-        Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: -8888.88 {}", p.suffix)).show(ui);
+        Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: {sample} {}", p.suffix)).show(ui);
     }
 }
 
@@ -362,6 +522,9 @@ struct Timings<'a> {
     render_name: &'a str,
     /// The name the UI readout starts with, which sizes its room.
     ui_name: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
 }
 
 /// The timings of the status bar, from [`Timings`].
@@ -370,9 +533,11 @@ fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
     tests::TIMING_RUNS.with(|n| n.set(n.get() + 1));
     let [render, frame, fps] = p.times;
     let readout = |text: &str, sample: String| Text::new(text.to_owned()).shade(Shade::Faint).sample(sample);
-    readout(render, format!("{} 8888.8 ms", p.render_name)).show(ui);
-    readout(frame, format!("{} 8888.8 ms", p.ui_name)).show(ui);
-    readout(fps, "8888 fps".into()).show(ui);
+    let format = p.format;
+    let sample = format.number_ungrouped(8888.8, 1);
+    readout(render, format!("{} {sample} ms", p.render_name)).show(ui);
+    readout(frame, format!("{} {sample} ms", p.ui_name)).show(ui);
+    readout(fps, format!("{} fps", format.number_ungrouped(8888.0, 0))).show(ui);
 }
 
 /// What the status bar's snapping toggles and Snapping menu read. The bar replays each while these hold still and
@@ -416,6 +581,321 @@ fn show_snapping_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
         p.picked.send(ran);
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::I18n;
+    use std::sync::Arc;
+    let (i18n, problems) = I18n::from_owned([], &[]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_format(craft::i18n::Format::from_tag(tag));
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
+}
+
+/// What the bar shows as work in progress: the running script, then background jobs, the saves and exports queued
+/// behind them, opens and places. The first
+/// names the progress; the rest are counted.
+fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
+    app.session
+        .script_running()
+        .then_some("Running a script")
+        .into_iter()
+        .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
+        .chain(app.background.queued_labels())
+        .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
+        .collect()
+}
+
+/// An entry of the Zoom Presets menu beside the status bar's zoom field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoomPreset {
+    /// A zoom stop, in the percent `view.setZoom` takes.
+    Percent(f64),
+    /// Fit on Screen (`view.fitArtboard`).
+    FitOnScreen,
+    /// Fit All (`view.fitAll`).
+    FitAll,
+}
+
+/// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
+/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range`]) at
+/// the `print` setting is left out, since `view.setZoom` would set the nearest end of the range instead.
+fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = canvas.zoom_range();
+    let reachable = |pct: &f64| {
+        let zoom = crate::state::zoom_from_display_percent(*pct, print);
+        zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
+    };
+    let stops = crate::state::zoom_stop_percents(canvas);
+    let mut entries: Vec<Entry<ZoomPreset>> = stops
+        .rev()
+        .filter(reachable)
+        .map(|pct| {
+            let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
+            // Within 0.01 percentage points, or 1% of a stop below 1% (an infinite canvas's stops are that close).
+            let near = |s: f64| (s - pct).abs() < 0.01_f64.min(pct * 0.01);
+            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(near))
+        })
+        .collect();
+    entries.push(Entry::separator());
+    entries.push(Entry::new(ZoomPreset::FitOnScreen, tl!("Fit on Screen")));
+    entries.push(Entry::new(ZoomPreset::FitAll, tl!("Fit All")));
+    entries
+}
+
+/// What the status bar's info field shows, chosen from the Show menu that a click on the field
+/// opens (`view.statusBarShow`). Kept with the UI state ([`crate::UiState::status_bar_show`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StatusBarShow {
+    /// The name of the artboard the navigator shows.
+    ArtboardName,
+    /// The name of the tool in use.
+    #[default]
+    CurrentTool,
+    /// The date and time.
+    DateTime,
+    /// How many steps the active document can undo and redo.
+    Undos,
+    /// The profile the active document's colors use.
+    ColorProfile,
+}
+
+impl StatusBarShow {
+    /// Every choice, in the Show menu's order.
+    pub const ALL: [StatusBarShow; 5] =
+        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+
+    /// The `show` param of `view.statusBarShow`.
+    pub fn param(self) -> &'static str {
+        match self {
+            StatusBarShow::ArtboardName => "artboardName",
+            StatusBarShow::CurrentTool => "currentTool",
+            StatusBarShow::DateTime => "dateTime",
+            StatusBarShow::Undos => "undos",
+            StatusBarShow::ColorProfile => "colorProfile",
+        }
+    }
+
+    /// The choice whose param is `param`.
+    pub fn from_param(param: &str) -> Option<StatusBarShow> {
+        StatusBarShow::ALL.into_iter().find(|s| s.param() == param)
+    }
+
+    /// The Show menu's label, in the interface language.
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusBarShow::ArtboardName => tl!("Artboard Name"),
+            StatusBarShow::CurrentTool => tl!("Current Tool"),
+            StatusBarShow::DateTime => tl!("Date and Time"),
+            StatusBarShow::Undos => tl!("Number of Undos"),
+            StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+        }
+    }
+}
+
+/// Serde reader for the saved choice ([`crate::UiState::status_bar_show`]): a value this version
+/// does not know reads as Current Tool.
+pub fn deserialize_status_bar_show<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StatusBarShow, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(v.as_str().and_then(StatusBarShow::from_param).unwrap_or_default())
+}
+
+/// `view.statusBarShow {show}`: the info field shows that readout from now on → the choice.
+pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let key = "show";
+    let Some(show) = p.get(key).and_then(serde_json::Value::as_str).and_then(StatusBarShow::from_param) else {
+        let all: Vec<&str> = StatusBarShow::ALL.iter().map(|s| s.param()).collect();
+        return Err(format!("`{key}` must be one of {}", all.join(", ")));
+    };
+    app.ui.status_bar_show = show;
+    Ok(json!(show.param()))
+}
+
+/// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
+/// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
+/// lends while it is held (`held`).
+pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
+    let st = app.session.active();
+    match app.ui.status_bar_show {
+        StatusBarShow::CurrentTool => {
+            let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
+                .map(|t| {
+                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
+                    let shown = tl!(t.label);
+                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
+                })
+                .unwrap_or("");
+            (tool.to_string(), None)
+        }
+        StatusBarShow::ArtboardName => {
+            let name = st.and_then(|d| {
+                let n = d.doc.artboards.len();
+                d.doc.artboards.get(crate::panels::artboards::selected(app, n)).map(|a| a.name.clone())
+            });
+            (name.unwrap_or_default(), None)
+        }
+        StatusBarShow::DateTime => {
+            let dates = app.host.i18n().map_or_else(|| crate::i18n::shared().dates(), craft::i18n::I18n::dates);
+            let (text, next) = date_time_now(&dates);
+            (text, Some(next))
+        }
+        StatusBarShow::Undos => {
+            let (undos, redos) = (crate::i18n::colon(tl!("Undos")), crate::i18n::colon(tl!("Redos")));
+            let format = readout_format(app);
+            let text = st
+                .map(|d| format!("{undos} {}  {redos} {}", format.integer(d.history.undo.len() as u64), format.integer(d.history.redo.len() as u64)));
+            (text.unwrap_or_default(), None)
+        }
+        StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+    }
+}
+
+/// The profile `doc`'s colors use for its color mode, as the context it draws through has it
+/// ([`vectorcraft_engine::cmd::colormgmt::doc_cms`]): the one assigned (Edit › Assign Profile), else
+/// the working space of that mode (Edit › Color Settings), also when the assigned one is not
+/// available.
+pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
+    let cms = vectorcraft_engine::cmd::colormgmt::doc_cms(doc);
+    let settings = cms.settings();
+    let name = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Rgb => &settings.rgb,
+        vectorcraft_doc::ColorMode::Cmyk => &settings.cmyk,
+    };
+    vectorcraft_color::cms::canonical_name(name).to_string()
+}
+
+/// The info field's date and time, in the host's formatting region and to the minute.
+pub(super) fn date_time_label(dates: &DateFormat, at: DateTime) -> String {
+    dates.format(at, DateStyle::DATE_TIME)
+}
+
+/// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let now = DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    (date_time_label(dates, now), 60 - u64::from(now.second))
+}
+
+/// The web build reads no time zone, so it shows the date and time in UTC.
+#[cfg(target_arch = "wasm32")]
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = DateTime::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), TimeZone::Utc);
+    (format!("{} UTC", date_time_label(dates, now)), 60 - u64::from(now.second))
+}
+
+/// The status message in the interface language. While it is the error of the last script run
+/// and that error's message is text the script supplied, or a plug-in run's notice
+/// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
+/// it are translated.
+pub(crate) fn status_message(app: &VectorcraftApp) -> String {
+    let status = app.ui.status.as_str();
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
+    }
+    if let Some((original, warnings)) = &app.ui.status_command_warnings
+        && original == status
+    {
+        return crate::i18n::msg_list(warnings);
+    }
+    if let Some((original, parts)) = &app.ui.status_print_parts
+        && original == status
+    {
+        return crate::i18n::msg_print_parts(parts);
+    }
+    if let Some((original, notice)) = &app.ui.status_plugin_event
+        && original == status
+    {
+        use vectorcraft_engine::plugin_events::Failure;
+        let text = match &notice.failure {
+            Some(Failure::Handler { error }) => crate::i18n::fmt(&crate::i18n::msg(Failure::HANDLER), &[("event", notice.event), ("error", error)]),
+            Some(Failure::EventsOff { count }) => {
+                let template = if *count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER };
+                crate::i18n::fmt(&crate::i18n::msg(template), &[("n", &count.to_string())])
+            }
+            None => notice.text.clone(),
+        };
+        return format!("{}: {text}", notice.name);
+    }
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
+    let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
+    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
+    if let Some((before, kept, after)) = app.session.script_authored_failure()
+        && is(&before, kept, &after)
+    {
+        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
+    }
+    if let Some((before, kept, after)) = &app.ui.status_kept
+        && is(before, kept, after)
+    {
+        return crate::i18n::msg_keeping(before, kept, after);
+    }
+    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
+    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
+        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
+    }
+    crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
+}
+
+/// Most notes the status message's hover and access information list.
+const MAX_LISTED_NOTES: usize = 30;
+
+/// The notes behind the status message (an open's, a save's or an export's,
+/// [`crate::state::UiState::status_notes`]) when there are several and the status bar still shows
+/// the message they came with, else none.
+fn status_notes(ui: &crate::state::UiState) -> &[String] {
+    let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
+    notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
+}
+
+/// `notes` in the interface language, one to a line, with a count of any omitted notes.
+/// When the limit would hide skipped black-point compensation, list that warning first.
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
+    use vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
+
+    let lang = crate::i18n::current();
+    let most = most.min(MAX_LISTED_NOTES);
+    let priority = if most > 0 && notes.len() > most {
+        notes.iter().enumerate().find(|(_, note)| note.as_str() == CMYK_BPC_WARNING).filter(|(index, _)| *index >= most)
+    } else {
+        None
+    };
+    let ordinary = notes.iter().take(most - usize::from(priority.is_some())).enumerate();
+    let mut lines: Vec<String> = priority
+        .into_iter()
+        .chain(ordinary)
+        .map(|(index, note)| {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+                Some(text) => text.localized(lang, note),
+                None => crate::i18n::note(lang, note),
+            });
+            format!("• {shown}")
+        })
+        .collect();
+    if notes.len() > most {
+        lines.push(format!("… (+{})", notes.len() - most));
+    }
+    lines.join("\n")
+}
+
+/// The hint of the Zoom tool with Performance › Animated Zoom on.
+pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";
 
 #[cfg(test)]
 mod tests {
@@ -521,6 +1001,69 @@ mod tests {
         /// How many times this thread ran the status bar's snapping toggles and Snapping menu ([`show_snap_toggles`]
         /// and [`show_snapping_menu`]).
         pub(super) static SNAPPING_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's body ([`status_bar`]).
+        pub(super) static BAR_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The status bar as the window shows it: in the shell's status slot, versioned by [`status_version`], with its
+    /// pointer position and timings filled in after the shell.
+    fn shell_status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        use craft::ui::runtime::env::WindowKey;
+        use craft::ui::shell::AppShell;
+        let ctx = ui.ctx().clone();
+        let _ = AppShell::new(WindowKey::main())
+            .status(true, |app| status_version(app, &ctx), |ui, _, app: &mut VectorcraftApp| status_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+        status_readouts(app, ui);
+    }
+
+    /// How many times this thread ran the status bar's body.
+    fn bar_runs() -> u64 {
+        BAR_RUNS.with(std::cell::Cell::get)
+    }
+
+    /// What screen readers read of the status bar over a new document with the pointer at 7, 5 and the timings 1.5 ms,
+    /// 4.2 ms and 60 fps, as the bar read with the readouts drawn inside it.
+    const BAR_READ_OUT: [&str; 24] = [
+        "0 Some(Node(Status)) Status Bar",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(SpinButton)) Zoom",
+        "3 Some(Node(TextRun)) ",
+        "1 Some(Node(Button)) Zoom Presets",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(ComboBox)) Rotation",
+        "1 Some(Node(Button)) First Artboard",
+        "1 Some(Node(Button)) Previous Artboard",
+        "1 Some(Node(Group)) ",
+        "2 Some(Node(ComboBox)) Artboard",
+        "1 Some(Node(Button)) Next Artboard",
+        "1 Some(Node(Button)) Last Artboard",
+        "1 Some(Node(Label)) Selection",
+        "1 Some(Node(Button)) Show",
+        "1 Some(Node(Label)) X: 7.00 pt",
+        "1 Some(Node(Label)) Y: 5.00 pt",
+        "1 Some(Node(Label)) render 1.5 ms",
+        "1 Some(Node(Label)) ui 4.2 ms",
+        "1 Some(Node(Label)) 60 fps",
+        "1 Some(Node(Button)) Smart Guides",
+        "1 Some(Node(Button)) Snap to Point",
+        "1 Some(Node(Button)) Snap to Grid",
+        "1 Some(Node(Button)) Snapping",
+    ];
+
+    /// What screen readers read of the status bar in `panel`'s latest frame, from the bar's node on, each entry's
+    /// depth counted from the bar.
+    fn bar_read_out(panel: &Panel) -> Vec<String> {
+        let all = panel.read_out();
+        let depth = |entry: &str| entry.split(' ').next().and_then(|d| d.parse::<usize>().ok()).unwrap_or(0);
+        let Some(start) = all.iter().position(|entry| entry.ends_with(" Status Bar")) else { return Vec::new() };
+        let top = depth(&all[start]);
+        all[start..]
+            .iter()
+            .take_while(|entry| *entry == &all[start] || depth(entry) > top)
+            .map(|entry| format!("{}{}", depth(entry) - top, &entry[entry.find(' ').unwrap_or(0)..]))
+            .collect()
     }
 
     /// How many times this thread ran the status bar's pointer readout, timings and snapping controls.
@@ -531,9 +1074,10 @@ mod tests {
     /// A status bar over a new 300 by 200 point document, settled.
     fn settled_status_bar() -> Panel {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        test_readout_region(&mut app, "en-US");
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let mut panel = Panel::new(app, status_bar);
+        let mut panel = Panel::new(app, shell_status_bar);
         panel.room(egui::vec2(1600.0, 300.0));
         panel.frame();
         panel.frame();
@@ -553,29 +1097,32 @@ mod tests {
         assert!(panel.shows("Smart Guides") && panel.shows("Snapping"), "the replayed controls still show");
     }
 
-    /// A pointer move over the canvas runs the pointer readout alone, and the readout shows the new position.
+    /// A pointer move over the canvas runs the pointer readout alone, and the readout shows the new position. The bar
+    /// replays.
     #[test]
     fn a_pointer_move_runs_only_the_pointer_readout() {
         let mut panel = settled_status_bar();
-        let before = readout_runs();
+        let (before, bar) = (readout_runs(), bar_runs());
         panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
         panel.frame();
         let after = readout_runs();
         assert!(after.0 > before.0, "the pointer readout runs");
         assert_eq!((after.1, after.2), (before.1, before.2), "the timings and the snapping controls replay");
+        assert_eq!(bar_runs(), bar, "the bar replays");
         assert!(panel.texts().iter().any(|(text, _)| text.starts_with("X: 7")), "the readout shows the new X: {:?}", panel.texts());
         panel.app().hover_doc = None;
         panel.frame();
         assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("X:")), "leaving the canvas empties the readout");
     }
 
-    /// A new written time runs the timings alone and shows it; a time that writes as before replays them.
+    /// A new written time runs the timings alone and shows it, and the bar replays; a time that writes as before
+    /// replays the timings too.
     #[test]
     fn a_new_time_runs_only_the_timings() {
         let mut panel = settled_status_bar();
         panel.app().perf.frame_ms = 4.71;
         panel.frame();
-        let before = readout_runs();
+        let (before, bar) = (readout_runs(), bar_runs());
         panel.app().perf.frame_ms = 4.74;
         panel.frame();
         assert_eq!(readout_runs(), before, "4.74 ms writes as 4.7 ms, as 4.71 ms does");
@@ -584,7 +1131,105 @@ mod tests {
         let after = readout_runs();
         assert!(after.1 > before.1, "a new time runs the timings");
         assert_eq!((after.0, after.2), (before.0, before.2), "the pointer readout and the snapping controls replay");
+        assert_eq!(bar_runs(), bar, "the bar replays while only the time changes");
         assert!(panel.texts().iter().any(|(text, _)| text.ends_with(" 12.5 ms")), "the timings show it: {:?}", panel.texts());
+    }
+
+    /// Thirty frames that each write a new frame time run the bar's body in none of them, and each shows its time.
+    #[test]
+    fn frames_that_change_only_the_frame_time_replay_the_bar() {
+        let mut panel = settled_status_bar();
+        let bar = bar_runs();
+        for frame in 0..30_u32 {
+            let ms = 4.0 + f64::from(frame) * 0.5;
+            panel.app().perf.frame_ms = ms;
+            panel.frame();
+            let shown = format!(" {ms:.1} ms");
+            assert!(panel.texts().iter().any(|(text, _)| text.ends_with(&shown)), "frame {frame} shows{shown}: {:?}", panel.texts());
+        }
+        assert_eq!(bar_runs(), bar, "the bar's body runs in none of the 30 frames");
+    }
+
+    /// The whole window runs one pass in each of thirty frames that write a new frame time.
+    #[test]
+    fn a_window_whose_frame_time_changes_runs_one_pass_a_frame() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut time = 0.0;
+        let mut frame = |ms: f64| {
+            time += 0.25;
+            app.now_override = Some(time);
+            app.perf.frame_ms = ms;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0)));
+            let input = egui::RawInput { time: Some(time), screen_rect, ..Default::default() };
+            crate::testing::app_frame(&mut app, &ctx, input).platform_output.num_completed_passes
+        };
+        for _ in 0..8 {
+            frame(4.0);
+        }
+        let passes: Vec<_> = (0..30_u32).map(|n| frame(4.5 + f64::from(n) * 0.5)).collect();
+        assert_eq!(passes, vec![1; 30], "a new frame time costs no extra pass");
+    }
+
+    /// At every width, with room for the readouts or none, the replayed bar is what a fresh run of it shows and reads,
+    /// also after a run that changed only its message: the replay audit panics at the first difference.
+    #[test]
+    fn a_bar_of_any_width_replays_as_a_fresh_run() {
+        use craft::ui::testing::audit_replays;
+        let mut panel = settled_status_bar();
+        let mut left_out = 0;
+        for width in [1600.0_f32, 1300.0, 1100.0, 900.0, 700.0, 500.0] {
+            panel.room(egui::vec2(width, 300.0));
+            for lang in ["de", "en"] {
+                panel.app().run("prefs.set", json!({"key": "interfaceLanguage", "value": lang})).unwrap();
+                panel.frame();
+                panel.frame();
+                panel.app().status(format!("{lang} at {width}"));
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), true);
+                panel.frame();
+                panel.frame();
+                audit_replays(panel.ctx(), false);
+            }
+            left_out += usize::from(!panel.texts().iter().any(|(text, _)| text.ends_with(" fps")));
+        }
+        assert!((1..6).contains(&left_out), "some of the widths leave the timings out: {left_out}");
+    }
+
+    /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
+    /// trailing group's snapping toggles, in order between the Show button and those toggles.
+    #[test]
+    fn the_readouts_stand_where_the_bar_drew_them() {
+        let mut panel = settled_status_bar();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.frame();
+        panel.frame();
+        let texts = panel.texts();
+        let (show, guides) = (panel.rect("Show"), panel.rect("Smart Guides"));
+        let mut left = show.right();
+        for prefix in ["X: 7", "Y: 5", "render ", "ui ", "\u{2013} fps"] {
+            let at = texts.iter().find(|(shown, _)| shown.starts_with(prefix)).map(|(_, at)| *at).unwrap_or_else(|| panic!("no {prefix}: {texts:?}"));
+            assert!((at.top() - guides.top()).abs() < 0.5, "{prefix} stands at {at:?}, its top on the toggles' top {guides:?}");
+            assert!(at.left() >= left, "{prefix} at {at:?} follows what stands before it");
+            left = at.right();
+        }
+        assert!(left <= guides.left(), "the readouts stand before the snapping toggles");
+    }
+
+    /// Screen readers read the status bar with its readouts as before: the readouts' nodes stand inside the bar's live
+    /// region, in the bar's order, with the same roles and names.
+    #[test]
+    fn the_readouts_read_in_the_bar_as_before() {
+        let mut panel = settled_status_bar();
+        panel.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
+        panel.app().perf.frame_ms = 4.2;
+        panel.app().perf.render_ms = 1.5;
+        panel.app().perf.fps = 60.0;
+        panel.frame();
+        panel.frame();
+        assert_eq!(bar_read_out(&panel), BAR_READ_OUT, "what screen readers read of the status bar");
     }
 
     /// A snapping toggle or preference changed elsewhere runs the snapping controls, and they show it: the toggle's
@@ -610,6 +1255,36 @@ mod tests {
         panel.click("Snapping");
         panel.click_role("Snap to Tangent", Role::MENU_ITEM_CHECK_BOX);
         assert_eq!(panel.app().session.prefs.snap_tangent, tangent, "the menu's row flips the preference it shows");
+    }
+
+    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the
+    /// bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
+    /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.
+    #[test]
+    fn hiding_the_snapping_controls_removes_only_them_from_the_bar() {
+        const SNAPPING: [&str; 4] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Snapping"];
+        let mut panel = settled_status_bar();
+        let set = |panel: &mut Panel, key: &str, value: bool| {
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            panel.frame();
+            panel.frame();
+        };
+        let snaps = |panel: &Panel| crate::chrome::control_bar::SnapChecks::of(&panel.app());
+        let (shown, before) = (bar_read_out(&panel), snaps(&panel));
+        for name in SNAPPING {
+            assert!(panel.shows(name), "the bar shows {name} by default");
+        }
+        set(&mut panel, "hidePropertiesSnapOptions", true);
+        assert_eq!(bar_read_out(&panel), shown, "the Properties panel's setting leaves the bar alone");
+
+        set(&mut panel, "hideStatusBarSnapping", true);
+        let rest: Vec<String> = shown.iter().filter(|entry| !SNAPPING.iter().any(|name| entry.ends_with(&format!(" {name}")))).cloned().collect();
+        assert_eq!(rest.len() + SNAPPING.len(), shown.len(), "each snapping control is one entry of the bar");
+        assert_eq!(bar_read_out(&panel), rest, "only the snapping controls leave the bar");
+        assert!(snaps(&panel) == before, "hiding the controls changes no snapping");
+
+        set(&mut panel, "hideStatusBarSnapping", false);
+        assert_eq!(bar_read_out(&panel), shown, "the controls come back");
     }
 
     /// Frames that change nothing the zoom and navigation controls show replay them instead of laying them out again;
@@ -736,21 +1411,21 @@ mod tests {
 
     #[test]
     fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
-        let presets = zoom_presets(Some(200.0), None);
+        let presets = zoom_presets(Some(200.0), None, CanvasKind::Standard);
         let labels: Vec<String> = presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
         assert_eq!(labels.first().map(String::as_str), Some("64000%"));
         assert_eq!(labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["3.13%", "Fit on Screen", "Fit All"]);
         let checked: Vec<_> = presets.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
         assert_eq!(checked, [ZoomPreset::Percent(200.0)]);
-        assert!(zoom_presets(None, None).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+        assert!(zoom_presets(None, None, CanvasKind::Standard).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
     }
 
     /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at
     /// the ends of the list can fall outside the view's zoom range; the menu lists only the stops a pick sets exactly.
     #[test]
     fn the_zoom_presets_leave_out_stops_outside_the_zoom_range_at_print_size() {
-        let percents = |print: Option<f64>| -> Vec<f64> {
-            zoom_presets(None, print)
+        let on = |print: Option<f64>, canvas: CanvasKind| -> Vec<f64> {
+            zoom_presets(None, print, canvas)
                 .iter()
                 .filter_map(|e| match e.value() {
                     Some(ZoomPreset::Percent(pct)) => Some(*pct),
@@ -758,7 +1433,8 @@ mod tests {
                 })
                 .collect()
         };
-        let stops: Vec<f64> = crate::state::zoom_stop_percents().collect();
+        let percents = |print: Option<f64>| on(print, CanvasKind::Standard);
+        let stops: Vec<f64> = crate::state::zoom_stop_percents(CanvasKind::Standard).collect();
         let n = stops.len();
         assert_eq!(percents(None).len(), n, "at 1:1 every stop is in range");
         let dense = crate::state::print_ppi(true, Some(96.0));
@@ -767,7 +1443,18 @@ mod tests {
         let sparse = crate::state::print_ppi(true, Some(40.0));
         assert_eq!(percents(sparse).first(), Some(&stops[n - 1]), "64000% at 40 PPI is in range");
         assert_eq!(percents(sparse).last(), Some(&stops[2]), "3.13% and 4.17% at 40 PPI are below the lowest zoom, 6.25% is not");
-        let (min, max) = WindowView::ZOOM_RANGE;
+        // An infinite canvas lists its own stops, further both ways, and a standard canvas's stops are among them.
+        let infinite = on(None, CanvasKind::Infinite);
+        assert_eq!(infinite.first(), Some(&10_000_000.0), "{infinite:?}");
+        assert!(infinite.last().is_some_and(|p| (p - 0.0001).abs() < 1e-12), "{infinite:?}");
+        // Close low stops are told apart: only the shown one is checked.
+        let low_zoom = infinite[infinite.len() - 2];
+        let low = zoom_presets(Some(low_zoom), None, CanvasKind::Infinite);
+        let checked: Vec<_> = low.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
+        assert_eq!(checked, [ZoomPreset::Percent(low_zoom)]);
+        assert!(stops.iter().all(|s| infinite.contains(s)), "{infinite:?}");
+        assert!(on(sparse, CanvasKind::Infinite).contains(&stops[0]), "3.13% at 40 PPI is in an infinite canvas's range");
+        let (min, max) = CanvasKind::Standard.zoom_range();
         for print in [None, dense, sparse] {
             for pct in percents(print) {
                 let zoom = crate::state::zoom_from_display_percent(pct, print);
@@ -850,309 +1537,3 @@ mod tests {
         assert_eq!(panel.value_role("Artboard", Role::COMBO_BOX).as_deref(), Some("\u{2013}"), "the empty navigator reads as a dash");
     }
 }
-
-/// What the bar shows as work in progress: the running script, then background jobs, opens and places. The first
-/// names the progress; the rest are counted.
-fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
-    app.session
-        .script_running()
-        .then_some("Running a script")
-        .into_iter()
-        .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
-        .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
-        .collect()
-}
-
-/// An entry of the Zoom Presets menu beside the status bar's zoom field.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ZoomPreset {
-    /// A zoom stop, in the percent `view.setZoom` takes.
-    Percent(f64),
-    /// Fit on Screen (`view.fitArtboard`).
-    FitOnScreen,
-    /// Fit All (`view.fitAll`).
-    FitAll,
-}
-
-/// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
-/// and Fit All. A stop whose zoom falls outside the view's zoom range ([`WindowView::ZOOM_RANGE`]) at the `print`
-/// setting is left out, since `view.setZoom` would set the nearest end of the range instead.
-fn zoom_presets(shown: Option<f64>, print: Option<f64>) -> Vec<Entry<ZoomPreset>> {
-    let (min, max) = WindowView::ZOOM_RANGE;
-    let reachable = |pct: &f64| {
-        let zoom = crate::state::zoom_from_display_percent(*pct, print);
-        zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
-    };
-    let stops = crate::state::zoom_stop_percents();
-    let mut entries: Vec<Entry<ZoomPreset>> = stops
-        .rev()
-        .filter(reachable)
-        .map(|pct| {
-            let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
-            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(|s| (s - pct).abs() < 0.01))
-        })
-        .collect();
-    entries.push(Entry::separator());
-    entries.push(Entry::new(ZoomPreset::FitOnScreen, tl!("Fit on Screen")));
-    entries.push(Entry::new(ZoomPreset::FitAll, tl!("Fit All")));
-    entries
-}
-
-/// What the status bar's info field shows, chosen from the Show menu that a click on the field
-/// opens (`view.statusBarShow`). Kept with the UI state ([`crate::UiState::status_bar_show`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StatusBarShow {
-    /// The name of the artboard the navigator shows.
-    ArtboardName,
-    /// The name of the tool in use.
-    #[default]
-    CurrentTool,
-    /// The date and time.
-    DateTime,
-    /// How many steps the active document can undo and redo.
-    Undos,
-    /// The profile the active document's colors use.
-    ColorProfile,
-}
-
-impl StatusBarShow {
-    /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
-
-    /// The `show` param of `view.statusBarShow`.
-    pub fn param(self) -> &'static str {
-        match self {
-            StatusBarShow::ArtboardName => "artboardName",
-            StatusBarShow::CurrentTool => "currentTool",
-            StatusBarShow::DateTime => "dateTime",
-            StatusBarShow::Undos => "undos",
-            StatusBarShow::ColorProfile => "colorProfile",
-        }
-    }
-
-    /// The choice whose param is `param`.
-    pub fn from_param(param: &str) -> Option<StatusBarShow> {
-        StatusBarShow::ALL.into_iter().find(|s| s.param() == param)
-    }
-
-    /// The Show menu's label, in the interface language.
-    pub fn label(self) -> &'static str {
-        match self {
-            StatusBarShow::ArtboardName => tl!("Artboard Name"),
-            StatusBarShow::CurrentTool => tl!("Current Tool"),
-            StatusBarShow::DateTime => tl!("Date and Time"),
-            StatusBarShow::Undos => tl!("Number of Undos"),
-            StatusBarShow::ColorProfile => tl!("Document Color Profile"),
-        }
-    }
-}
-
-/// Serde reader for the saved choice ([`crate::UiState::status_bar_show`]): a value this version
-/// does not know reads as Current Tool.
-pub fn deserialize_status_bar_show<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StatusBarShow, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    Ok(v.as_str().and_then(StatusBarShow::from_param).unwrap_or_default())
-}
-
-/// `view.statusBarShow {show}`: the info field shows that readout from now on → the choice.
-pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let key = "show";
-    let Some(show) = p.get(key).and_then(serde_json::Value::as_str).and_then(StatusBarShow::from_param) else {
-        let all: Vec<&str> = StatusBarShow::ALL.iter().map(|s| s.param()).collect();
-        return Err(format!("`{key}` must be one of {}", all.join(", ")));
-    };
-    app.ui.status_bar_show = show;
-    Ok(json!(show.param()))
-}
-
-/// The info field's text for the choice in the Show menu, and for Date and Time the seconds until
-/// the minute it shows ends (when the bar draws again). Current Tool names the selection tool Cmd
-/// lends while it is held (`held`).
-pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
-    let st = app.session.active();
-    match app.ui.status_bar_show {
-        StatusBarShow::CurrentTool => {
-            let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
-                .map(|t| {
-                    // The catalog keys carry the full label ("Selection Tool"); only English drops the suffix.
-                    let shown = tl!(t.label);
-                    if crate::i18n::current() == crate::i18n::Lang::EN { shown.trim_end_matches(" Tool") } else { shown }
-                })
-                .unwrap_or("");
-            (tool.to_string(), None)
-        }
-        StatusBarShow::ArtboardName => {
-            let name = st.and_then(|d| {
-                let n = d.doc.artboards.len();
-                d.doc.artboards.get(crate::panels::artboards::selected(app, n)).map(|a| a.name.clone())
-            });
-            (name.unwrap_or_default(), None)
-        }
-        StatusBarShow::DateTime => {
-            let (text, next) = date_time_now();
-            (text, Some(next))
-        }
-        StatusBarShow::Undos => {
-            let (undos, redos) = (crate::i18n::colon(tl!("Undos")), crate::i18n::colon(tl!("Redos")));
-            let text = st.map(|d| format!("{undos} {}  {redos} {}", d.history.undo.len(), d.history.redo.len()));
-            (text.unwrap_or_default(), None)
-        }
-        StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
-    }
-}
-
-/// The profile `doc`'s colors use for its color mode, as the context it draws through has it
-/// ([`vectorcraft_engine::cmd::colormgmt::doc_cms`]): the one assigned (Edit › Assign Profile), else
-/// the working space of that mode (Edit › Color Settings), also when the assigned one is not
-/// available.
-pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
-    let cms = vectorcraft_engine::cmd::colormgmt::doc_cms(doc);
-    let settings = cms.settings();
-    let name = match doc.color_mode {
-        vectorcraft_doc::ColorMode::Rgb => &settings.rgb,
-        vectorcraft_doc::ColorMode::Cmyk => &settings.cmyk,
-    };
-    vectorcraft_color::cms::canonical_name(name).to_string()
-}
-
-/// `[year, month, day, hour, minute, second]` as the info field shows it: `2026-11-15 14:03`.
-pub(super) fn date_time_label([y, mo, d, h, mi, _]: [i64; 6]) -> String {
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
-}
-
-/// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
-#[cfg(not(target_arch = "wasm32"))]
-fn date_time_now() -> (String, u64) {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
-    let parts = [
-        i64::from(now.year()),
-        i64::from(now.month()),
-        i64::from(now.day()),
-        i64::from(now.hour()),
-        i64::from(now.minute()),
-        i64::from(now.second()),
-    ];
-    (date_time_label(parts), 60 - u64::from(now.second().min(59)))
-}
-
-/// The web build reads no time zone, so it shows the date and time in UTC.
-#[cfg(target_arch = "wasm32")]
-fn date_time_now() -> (String, u64) {
-    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let parts = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
-    (format!("{} UTC", date_time_label(parts)), 60 - u64::try_from(parts[5].clamp(0, 59)).unwrap_or(0))
-}
-
-/// The status message in the interface language. While it is the error of the last script run
-/// and that error's message is text the script supplied, or a plug-in run's notice
-/// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
-/// it are translated.
-pub(crate) fn status_message(app: &VectorcraftApp) -> String {
-    let status = app.ui.status.as_str();
-    if let Some(shown) = reveal_status(&app.ui, status) {
-        return shown;
-    }
-    if let Some((original, warnings)) = &app.ui.status_command_warnings
-        && original == status
-    {
-        return crate::i18n::msg_list(warnings);
-    }
-    if let Some((original, parts)) = &app.ui.status_print_parts
-        && original == status
-    {
-        return crate::i18n::msg_print_parts(parts);
-    }
-    if let Some((original, notice)) = &app.ui.status_plugin_event
-        && original == status
-    {
-        use vectorcraft_engine::plugin_events::Failure;
-        let text = match &notice.failure {
-            Some(Failure::Handler { error }) => crate::i18n::fmt(&crate::i18n::msg(Failure::HANDLER), &[("event", notice.event), ("error", error)]),
-            Some(Failure::EventsOff { count }) => {
-                let template = if *count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER };
-                crate::i18n::fmt(&crate::i18n::msg(template), &[("n", &count.to_string())])
-            }
-            None => notice.text.clone(),
-        };
-        return format!("{}: {text}", notice.name);
-    }
-    if !app.ui.status_startup_note_text.is_empty()
-        && let Some((original, notes)) = &app.ui.status_notes
-        && original == status
-        && let Some(index) = notes.iter().position(|note| note == status)
-        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
-    {
-        return note.localized(crate::i18n::current(), status);
-    }
-    let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
-    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
-    if let Some((before, kept, after)) = app.session.script_authored_failure()
-        && is(&before, kept, &after)
-    {
-        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
-    }
-    if let Some((before, kept, after)) = &app.ui.status_kept
-        && is(before, kept, after)
-    {
-        return crate::i18n::msg_keeping(before, kept, after);
-    }
-    let fallback = vectorcraft_engine::LOBE_FALLBACK_WARNING;
-    if let Some(warning) = status.strip_suffix(fallback).and_then(|base| base.strip_suffix("; ")) {
-        return format!("{}; {}", crate::i18n::msg(warning), crate::i18n::msg(fallback));
-    }
-    crate::i18n::msg(status)
-}
-
-fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
-    let (base, error) = ui.status_reveal_error.as_ref()?;
-    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
-    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
-}
-
-/// Most notes the status message's hover and access information list.
-const MAX_LISTED_NOTES: usize = 30;
-
-/// The notes behind the status message (an open's, a save's or an export's,
-/// [`crate::state::UiState::status_notes`]) when there are several and the status bar still shows
-/// the message they came with, else none.
-fn status_notes(ui: &crate::state::UiState) -> &[String] {
-    let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
-    notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
-}
-
-/// `notes` in the interface language, one to a line, with a count of any omitted notes.
-/// When the limit would hide skipped black-point compensation, list that warning first.
-pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
-    use vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
-
-    let lang = crate::i18n::current();
-    let most = most.min(MAX_LISTED_NOTES);
-    let priority = if most > 0 && notes.len() > most {
-        notes.iter().enumerate().find(|(_, note)| note.as_str() == CMYK_BPC_WARNING).filter(|(index, _)| *index >= most)
-    } else {
-        None
-    };
-    let ordinary = notes.iter().take(most - usize::from(priority.is_some())).enumerate();
-    let mut lines: Vec<String> = priority
-        .into_iter()
-        .chain(ordinary)
-        .map(|(index, note)| {
-            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
-                Some(text) => text.localized(lang, note),
-                None => crate::i18n::message(lang, note),
-            });
-            format!("• {shown}")
-        })
-        .collect();
-    if notes.len() > most {
-        lines.push(format!("… (+{})", notes.len() - most));
-    }
-    lines.join("\n")
-}
-
-/// The hint of the Zoom tool with Performance › Animated Zoom on.
-pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

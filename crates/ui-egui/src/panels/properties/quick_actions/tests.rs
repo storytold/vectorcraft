@@ -27,6 +27,39 @@ fn front_rect(app: &mut VectorcraftApp) -> (Value, Value) {
     (back, front)
 }
 
+#[test]
+fn unchanged_quick_actions_share_the_list_until_art_changes() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let first = super::super::shown_quick_actions(&mut app);
+    let repeated = super::super::shown_quick_actions(&mut app);
+    assert!(std::sync::Arc::ptr_eq(&first, &repeated));
+    rect(&mut app, 100.0);
+    let changed = super::super::shown_quick_actions(&mut app);
+    assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+}
+
+/// Fonts loaded or scanned while the selection stays keep the list for a path and for type, and listing it again
+/// gives the same actions. A composite font lent to this thread changes the layout inputs here and on no other thread.
+#[test]
+fn a_font_change_keeps_the_quick_actions_list() {
+    let mut app = new_app();
+    let path = rect(&mut app, 20.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    for (kind, id) in [("path", path), ("type", text)] {
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let first = super::super::shown_quick_actions(&mut app);
+        assert!(!first.is_empty(), "{kind}: the selection offers Quick Actions");
+        let font = vectorcraft_doc::CompositeFont::new("Quick Actions Composite", "Source Sans 3", "Regular");
+        let inputs = vectorcraft_text::layout_inputs();
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&font));
+        assert_ne!(vectorcraft_text::layout_inputs(), inputs, "{kind}: the lent font changes the layout inputs");
+        let kept = super::super::shown_quick_actions(&mut app);
+        assert!(std::sync::Arc::ptr_eq(&first, &kept), "{kind}: the list is kept when the fonts change");
+        assert_eq!(shown(&mut app), kept.to_vec(), "{kind}: listing again gives the same actions");
+    }
+}
+
 /// Places a PDF of two rectangles and returns the folder that keeps the link available.
 fn place_pdf(app: &mut VectorcraftApp) -> crate::tests_folder::Folder {
     let mut source = new_app();
@@ -439,6 +472,19 @@ fn smart_punctuation_is_listed_for_selected_type() {
     assert!(!lists_smart_punctuation(&mut app));
 }
 
+/// The More Quick Actions menu offers Bold, Italic and Other… (Size) for selected type, though with no type selected
+/// they set new type.
+#[test]
+fn bold_italic_and_other_size_are_listed_for_selected_type() {
+    let mut app = new_app();
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    for id in ["type.bold", "type.italic", "type.highlightFontSize"] {
+        assert!(more.iter().any(|m| m["command"] == id), "{id}");
+    }
+}
+
 /// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
 #[test]
 fn inline_symbol_needs_a_text_edit_and_a_symbol() {
@@ -452,8 +498,7 @@ fn inline_symbol_needs_a_text_edit_and_a_symbol() {
     app.run(ADD, json!({"command": inline})).unwrap();
     // Call the listing directly so the command counter stays the same between calls.
     let lists_inline = |app: &mut VectorcraftApp| list(app).unwrap()["more"].as_array().unwrap().iter().any(|row| row["command"] == inline);
-    let pinned_enabled =
-        |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).into_iter().find(|action| action.id == inline).unwrap().enabled;
+    let pinned_enabled = |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).iter().find(|action| action.id == inline).unwrap().enabled;
     assert!(!lists_inline(&mut app));
     assert!(!pinned_enabled(&mut app));
 
@@ -538,7 +583,8 @@ fn envelope_edit_labels_follow_the_edit_mode() {
         let listed = list(app).unwrap();
         let more = listed["more"].as_array().unwrap();
         assert!(more.iter().any(|row| row["command"] == edit && row["label"] == label), "{more:?}");
-        let button = super::super::shown_quick_actions(app).into_iter().find(|action| action.id == edit).unwrap();
+        let buttons = super::super::shown_quick_actions(app);
+        let button = buttons.iter().find(|action| action.id == edit).unwrap();
         assert_eq!(button.label, format!("Envelope Distort: {label}"));
     };
     check_labels(&mut app, "Edit Contents");
@@ -1178,4 +1224,85 @@ fn perspective_match_plane_and_edit_text_use_the_first_selected_object() {
     assert!(listed_of(&mut app, commands).is_empty());
     app.run("select.set", json!({"ids": [text, plain]})).unwrap();
     assert_eq!(listed_of(&mut app, commands), commands);
+}
+
+/// The Tools submenu of Add to Quick Actions adds a button that chooses the tool, after the defaults, and the
+/// preferences keep it for that kind of selection.
+#[test]
+fn an_added_tool_chooses_the_tool_and_comes_back_after_a_restart() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let defaults = default_ids(&mut app);
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.click("More Quick Actions");
+    for row in ["Add to Quick Actions", "Tools", "Pen Tool"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    assert_eq!(panel.app().ui.quick_actions.get("path").and_then(|l| l.last()).map(String::as_str), Some("tool:pen"));
+    assert!(panel.shows("Pen Tool"), "the panel shows the added button: {:?}", panel.texts());
+    panel.click("Pen Tool");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_id(), "pen");
+
+    let mut app = new_app();
+    app.ui = restarted(&panel.app());
+    front_rect(&mut app);
+    let mut expected = defaults;
+    expected.push("tool:pen".to_string());
+    assert_eq!(ids(&mut app), expected, "added at the end, kept after a restart");
+    let listed = app.run(LIST, json!({})).unwrap();
+    let pen = listed["tools"].as_array().unwrap().iter().find(|t| t["command"] == "tool:pen").unwrap().clone();
+    assert_eq!((pen["shown"].clone(), pen["addable"].clone()), (json!(true), json!(false)));
+    // Another kind of selection keeps its default Quick Actions.
+    let a = rect(&mut app, 100.0);
+    let b = rect(&mut app, 200.0);
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    assert_eq!(ids(&mut app), default_ids(&mut app));
+}
+
+/// `tool.select` with a tool is the same button as `tool:` and the tool's id; a tool shown already, an unknown tool
+/// and a tool param that is no tool are refused and change nothing; a tool button moves and goes out as any other.
+#[test]
+fn tools_are_added_once_by_either_id_and_unknown_tools_are_refused() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let added = app.run(ADD, json!({"command": "tool.select {\"tool\":\"curvature\"}"})).unwrap();
+    assert_eq!(added["actions"].as_array().unwrap().last().unwrap(), &json!({"command": "tool:curvature", "label": "Curvature Tool"}));
+    let saved = app.ui.quick_actions.clone();
+    for refused in ["tool:curvature", "tool.select {\"tool\":\"curvature\"}", "tool:noSuchTool", "tool.select {\"tool\":\"noSuchTool\"}"] {
+        assert!(app.run(ADD, json!({"command": refused})).is_err(), "{refused}");
+        assert_eq!(app.ui.quick_actions, saved, "{refused}");
+    }
+    let listed = app.run(LIST, json!({})).unwrap();
+    assert!(listed["tools"].as_array().unwrap().iter().any(|t| t["command"] == "tool:pen" && t["addable"] == true));
+    let shown_ids = ids(&mut app);
+    let before = shown_ids[shown_ids.len() - 2].clone();
+    app.run(MOVE, json!({"command": "tool:curvature", "by": -1})).unwrap();
+    let moved = ids(&mut app);
+    assert_eq!(moved[moved.len() - 2..], ["tool:curvature".to_string(), before]);
+    app.run(REMOVE, json!({"command": "tool.select {\"tool\":\"curvature\"}"})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id.starts_with("tool:")));
+}
+
+/// A tool kept in the preferences by the id of a menu item that chooses it (`tool.select` with the tool) is the tool's
+/// button: it shows once, is not added again, and moves and goes out by its `tool:` id.
+#[test]
+fn a_tool_kept_by_its_menu_item_id_is_the_tools_button() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let mut kept = default_ids(&mut app);
+    kept.push("tool.select {\"tool\":\"pen\"}".to_string());
+    app.ui.quick_actions.insert("path".to_string(), kept);
+    let shown_ids = ids(&mut app);
+    assert_eq!(shown_ids.last().map(String::as_str), Some("tool:pen"));
+    let saved = app.ui.quick_actions.clone();
+    assert!(app.run(ADD, json!({"command": "tool:pen"})).is_err());
+    assert_eq!(app.ui.quick_actions, saved);
+    app.run(MOVE, json!({"command": "tool:pen", "by": -1})).unwrap();
+    let moved = ids(&mut app);
+    assert_eq!(moved[moved.len() - 2], "tool:pen");
+    app.run(REMOVE, json!({"command": "tool:pen"})).unwrap();
+    assert!(!ids(&mut app).iter().any(|id| id == "tool:pen"));
+    assert!(!app.ui.quick_actions.get("path").is_some_and(|list| list.iter().any(|id| id.contains("pen"))));
 }

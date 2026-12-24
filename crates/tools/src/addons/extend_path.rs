@@ -32,12 +32,18 @@ struct End {
     sp: SubPath,
 }
 
+struct Drag {
+    end: End,
+    original_length: f64,
+    length: f64,
+}
+
 #[derive(Default)]
 pub struct ExtendPathTool {
     mode: Mode,
     hover: Option<End>,
     /// The end being dragged and the length the drag asks for.
-    drag: Option<(End, f64)>,
+    drag: Option<Drag>,
 }
 
 /// [`ExtendMode`], with the default the tool starts with.
@@ -118,15 +124,17 @@ impl Tool for ExtendPathTool {
             PointerKind::Down => {
                 let Some(end) = end_at(cx, ev.pos) else { return vec![] };
                 self.hover = None;
-                self.drag = Some((end, 0.0));
+                let original_length = length_of(&end.sp);
+                self.drag = Some(Drag { end, original_length, length: 0.0 });
                 vec![Action::Begin(LABEL.into())]
             }
             PointerKind::Drag | PointerKind::Up => {
-                let Some((end, _)) = self.drag.take() else { return vec![] };
-                let length = self.length_at(cx, &end, ev.pos, ev.mods);
-                let preview = Action::Preview("addon.pathtools.extend".into(), self.params(&end, length));
+                let Some(mut drag) = self.drag.take() else { return vec![] };
+                let length = self.length_at(cx, &drag.end, ev.pos, ev.mods);
+                let preview = Action::Preview("addon.pathtools.extend".into(), self.params(&drag.end, length));
                 if ev.kind == PointerKind::Drag {
-                    self.drag = Some((end, length));
+                    drag.length = length;
+                    self.drag = Some(drag);
                     return vec![preview];
                 }
                 // Back where it started: nothing to keep.
@@ -162,13 +170,14 @@ impl Tool for ExtendPathTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let size = 7.0;
-        if let Some((end, length)) = &self.drag {
-            let total = length_of(&end.sp) + length;
+        if let Some(drag) = &self.drag {
+            let end = &drag.end;
+            let total = drag.original_length + drag.length;
             return vec![
                 Overlay::Anchor { p: end.p, color: BLUE, filled: false, size },
                 Overlay::Measure {
                     p: end.p + kurbo::Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                    text: format!("Length: {}\nΔ: {}", cx.len(total), cx.len(*length)),
+                    text: format!("Length: {}\nΔ: {}", cx.len(total), cx.len(drag.length)),
                 },
             ];
         }
@@ -251,7 +260,8 @@ mod tests {
         assert_eq!(cmd, "addon.pathtools.extend");
         assert_eq!((params["id"].clone(), params["end"].clone(), params["mode"].clone()), (json!(id.0), json!("end"), json!("straight")));
         assert!((params["length"].as_f64().unwrap() - 40.0).abs() < 1e-6);
-        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Length: 140"))));
+        let expected = format!("Length: {}\nΔ: {}", cx.len(140.0), cx.len(40.0));
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &expected)));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 160.0, 100.0));
         assert!(matches!(up.as_slice(), [Action::Preview(_, p), Action::Commit] if (p["length"].as_f64().unwrap() + 40.0).abs() < 1e-6), "{up:?}");
         // The start end too, and Shift steps the length.
@@ -261,6 +271,8 @@ mod tests {
         let drag = t.pointer(&cx, &shifted);
         let Some(Action::Preview(_, params)) = drag.first() else { panic!("{drag:?}") };
         assert_eq!((params["end"].clone(), params["length"].clone()), (json!("start"), json!(13.0)));
+        let expected = format!("Length: {}\nΔ: {}", cx.len(113.0), cx.len(13.0));
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &expected)));
         // Back on the end: nothing to keep.
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 100.0, 100.0)), vec![Action::Cancel]);
     }
