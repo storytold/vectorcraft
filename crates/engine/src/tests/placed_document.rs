@@ -3207,6 +3207,45 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     }
 }
 
+/// Editing a swatch of the document in a file saved for an older version leaves the color of placed
+/// art whose own file has another swatch of that name.
+#[test]
+fn saved_for_older_apps_placed_colors_do_not_follow_the_documents_swatch() {
+    let ink = |c: [u8; 3]| Paint::Solid { color: Color::rgb8(c[0], c[1], c[2]), swatch: Some("Ink".into()), tint: 1.0 };
+    let swatch =
+        |c: [u8; 3]| vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb8(c[0], c[1], c[2])), global: true, spot: false };
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.push(swatch(RED));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, rect(500, 0.0, 100.0, Appearance::basic(ink(RED), Paint::None, 0.0))).unwrap();
+    d.raise_next_id(1000);
+    let dir = Folder::new("placed-older-swatches");
+    let src = dir.file("strip.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // The saved art keeps its ids: keep the document's apart from the file's.
+    host.raise_next_id(5000);
+    host.swatches.push(swatch(BLUE));
+    let layer = host.layers[0].id;
+    // Above the placed strip, which covers (150, 125) to (250, 175).
+    host.insert(Some(layer), 0, rect(4000, 0.0, 100.0, Appearance::basic(ink(BLUE), Paint::None, 0.0))).unwrap();
+    place(&mut s, &src);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+
+    open(&mut s, &older);
+    assert!(!s.doc().unwrap().doc.has_placed());
+    s.execute("swatch.edit", &json!({"name": "Ink", "color": "#00a000"})).unwrap();
+    let shown = picture(&s);
+    for (x, y, want) in [(200, 150, RED), (50, 25, [0, 160, 0])] {
+        let got = picture_at(&shown, x, y);
+        assert!(near(got, want), "at {x}, {y}: {got:?}");
+    }
+}
+
 #[test]
 fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let dir = Folder::new("placed-precision");

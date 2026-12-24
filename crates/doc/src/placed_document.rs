@@ -954,6 +954,68 @@ impl PlacedSwatchLinks {
         }
         out
     }
+
+    /// Let the links to the swatches of `file` stay that differ from those of `host` only in the
+    /// links that this drops: a tint or a gradient whose base swatch `host` defines differently.
+    fn share_relinked(&mut self, file: &Document, host: &Document) {
+        // A link names the first swatch of its name.
+        let mut seen = BTreeSet::new();
+        let mut waiting: Vec<(&Swatch, &Swatch)> = file
+            .swatches_iter()
+            .filter(|w| seen.insert(w.name.as_str()) && matches!(self.links.get(&w.name), Some(None)))
+            .filter_map(|w| Some((w, host.swatch(&w.name)?)))
+            .filter(|(w, held)| (w.global, w.spot) == (held.global, held.spot))
+            .collect();
+        // A swatch is compared after those it links to. Swatches that link to each other stay dropped.
+        let mut undecided: BTreeSet<&str> = waiting.iter().map(|(w, _)| w.name.as_str()).collect();
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(w, held)| {
+                let (mut paint, mut early) = (w.paint.clone(), false);
+                paint.map_links(&mut |_, link, _| {
+                    early |= link.as_deref().is_some_and(|base| base != w.name && undecided.contains(base));
+                    false
+                });
+                if early {
+                    return true;
+                }
+                undecided.remove(w.name.as_str());
+                // A gradient swatch's paint can name the swatch itself.
+                self.links.insert(w.name.clone(), Some(w.name.clone()));
+                self.relink_paint(&mut paint);
+                if paint != held.paint {
+                    self.links.insert(w.name.clone(), None);
+                }
+                false
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Link the colors of `paint` as [`Self::relink`] says. Without private names, the link of a
+    /// gradient to its own swatch too. True when any changed.
+    fn relink_paint(&self, paint: &mut Paint) -> bool {
+        let colors = paint.map_links(&mut |_, link, _| self.relink(link));
+        let gradient = match paint {
+            Paint::Gradient(g) if self.private.is_none() => self.relink(&mut g.swatch),
+            _ => false,
+        };
+        colors | gradient
+    }
+
+    /// The paints of `art` and its subtree linked by [`Self::relink_paint`]; how many changed. The
+    /// art stays shared when none does.
+    fn relink_art(&self, art: &mut Arc<Node>) -> usize {
+        crate::swatches::map_tree(art, &mut |p| {
+            if !matches!(p, Paint::Solid { .. } | Paint::Gradient(_)) {
+                return None;
+            }
+            let mut paint = p.clone();
+            self.relink_paint(&mut paint).then_some(paint)
+        })
+    }
 }
 
 impl PlacedReads {
@@ -1521,19 +1583,34 @@ impl Document {
             };
             // The swatch links go in the art that is mounted.
             let read = if editable { read.map(ReadDocument::editable) } else { read };
-            let links = self.placed_reads.own_swatches.as_ref().zip(read.as_ref()).map(|(own, e)| {
-                let own = own.clone();
-                PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w))
+            let own = self.placed_reads.own_swatches.clone();
+            let links = read.as_ref().and_then(|e| match &own {
+                Some(own) => Some(PlacedSwatchLinks::new(&e.doc, &p.key, self, true, |w| own.get(&w.name).map(|own| own == w))),
+                // An editable copy keeps the art as the document's own, so its links name the
+                // document's swatches from then on. Those that the files before this one added count.
+                None if editable => {
+                    let mut links = PlacedSwatchLinks::new(&e.doc, &p.key, self, false, |w| self.swatch(&w.name).map(|held| held == w));
+                    links.share_relinked(&e.doc, self);
+                    links.changes().then_some(links)
+                }
+                None => None,
             });
             let read = match (read, &links) {
+                (Some(e), Some(links)) if own.is_none() => Some(relinked_designs(relinked(e, links), links)),
                 (Some(e), Some(links)) => Some(relinked(e, links)),
                 (read, _) => read,
             };
             Arc::make_mut(&mut self.placed_reads.files).insert(p.key.clone(), read.clone());
             let Some(e) = read else { continue };
+            let held = self.swatches.len();
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
                 relink_resources(self, &namespace, &links);
+                if own.is_none() {
+                    for w in self.swatches.iter_mut().skip(held) {
+                        links.relink_paint(&mut w.paint);
+                    }
+                }
                 let private = links.private_swatches(&e.doc);
                 // Mounting a file again replaces the definitions it gave before.
                 self.swatches.retain(|w| !private.contains_key(&w.name));
@@ -1687,7 +1764,7 @@ fn nesting(mut key: &str) -> usize {
 /// `read` with [`ReadDocument::expanded_art`] linked by `links`; the same read when no link changes.
 fn relinked(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocument> {
     let mut art = read.art.clone();
-    match crate::swatches::map_shared_solid_paints(&mut art, &mut |_, link, _| links.relink(link)) {
+    match links.relink_art(&mut art) {
         0 => read,
         _ => Arc::new(ReadDocument { linked: Some(art), ..(*read).clone() }),
     }
@@ -1703,7 +1780,19 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
     let symbols = d.symbols.iter_mut().filter(|s| added(&mounted.symbols, &s.name)).map(|s| &mut s.art);
     let tiles = d.patterns.iter_mut().filter(|p| added(&mounted.patterns, &p.name)).flat_map(|p| &mut p.art);
     for art in symbols.chain(tiles) {
-        crate::swatches::map_shared_solid_paints(art, &mut |_, link, _| links.relink(link));
+        links.relink_art(art);
+    }
+}
+
+/// `read` with its graph designs linked by `links`; the same read when no link changes.
+fn relinked_designs(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocument> {
+    let mut designs = read.doc.graph_designs.clone();
+    match designs.iter_mut().map(|g| links.relink_art(&mut g.art)).sum::<usize>() {
+        0 => read,
+        _ => {
+            let doc = Document { graph_designs: designs, ..(*read.doc).clone() };
+            Arc::new(ReadDocument { doc: Arc::new(doc), ..(*read).clone() })
+        }
     }
 }
 

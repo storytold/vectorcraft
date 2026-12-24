@@ -11954,6 +11954,43 @@ fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
     }
 }
 
+/// A piece that the warp squeezed to a line can hold hidden art deeper than its clipping path. It is
+/// written outside the clipping group around the other pieces when that group would put the art too
+/// deep for the document that reads it.
+#[test]
+fn deep_hidden_art_in_a_squeezed_piece_keeps_its_clipping_path() {
+    // GUARDS: with one more group around it, the hidden clipping group read back without its path.
+    // Inside 27 groups on a layer, the pieces' own clipping paths fit in one more group.
+    for around in [26, 27] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            let square = shapes::rectangle(Rect::new(30.0, 20.0, 40.0, 30.0));
+            let mut clip = Node::path(d.alloc_id(), square.clone(), Default::default());
+            clip.set_clipping_path(true);
+            let filled = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let children = vec![Arc::new(clip), Arc::new(filled)];
+            let mut hidden = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            hidden.visible = false;
+            let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+            let parts = piece.children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("not an image") };
+            im.xf = Affine::new([2.0, 0.0, 0.0, 0.0, 20.0, 30.0]);
+            parts.push(Arc::new(hidden));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut hidden = vec![];
+        back.layers[0].walk(&mut |n| {
+            if let Some(children) = n.children().filter(|_| !n.visible) {
+                hidden.push((n.clips(), children.len()));
+            }
+        });
+        assert_eq!(hidden, [(true, 2)], "inside {around} groups");
+    }
+}
+
 /// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
 /// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
 /// the art of a live object does, are not taken for the object bound by that id.
