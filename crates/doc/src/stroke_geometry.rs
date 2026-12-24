@@ -204,8 +204,9 @@ pub fn with_trim_inner_lobes<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f`, which outlines strokes of constant width enlarged by `scale`, trimming the inner lobes
-/// that the strokes lose at their own size. The previous cutoff returns afterwards.
-fn with_enlarged_lobe_cutoff<R>(scale: f64, f: impl FnOnce() -> R) -> R {
+/// that the strokes lose at their own size. The canvas trims character strokes so, whatever the
+/// type's transform. The previous cutoff returns afterwards.
+pub fn with_enlarged_lobe_cutoff<R>(scale: f64, f: impl FnOnce() -> R) -> R {
     /// Restores the previous cutoff when the operation returns or unwinds.
     struct Restore(f64);
 

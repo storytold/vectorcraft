@@ -1356,7 +1356,14 @@ impl Exporter<'_> {
                         // One copy at a time: art this large can reach the area from many tiles.
                         for (n, _) in art {
                             let mut n = n.clone();
-                            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+                            // The placement scales strokes and effects, as in the space of the tile.
+                            let scaling = vectorcraft_doc::Scaling {
+                                strokes: true,
+                                effects: Some(vectorcraft_effects::scale_effect),
+                                symbol_art_strokes: true,
+                                patterns: true,
+                                ..Default::default()
+                            };
                             vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
                             self.node(s, &n, area, true);
                         }
@@ -1426,9 +1433,9 @@ impl Exporter<'_> {
     }
 
     /// Paint character stroke `st` of the glyphs `bp`, whose text space `text_xf` places, in a space
-    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]).
-    /// `bounds` places its unplaced gradients. False, with nothing painted, for a stroke that
-    /// [`Self::stroke`] writes in text space.
+    /// enlarged to about the size the stroke is shown at ([`stroke::enlarged_for_writer`]), which
+    /// [`Self::tile_placement`] gives: it includes `text_xf`. `bounds` places its unplaced gradients.
+    /// False, with nothing painted, for a stroke that [`Self::stroke`] writes in text space.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enlarged_stroke(
         &mut self,
@@ -1441,36 +1448,85 @@ impl Exporter<'_> {
         text_xf: Affine,
     ) -> bool {
         let area = self.area_paint(&st.paint, false) && st.path_gradient().is_none();
-        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, text_xf, area) else { return false };
-        let (bp, st) = (&enlarged.path, &enlarged.stroke);
-        // Tiles written one by one take only their placement from the paint's transform, so enlarging
-        // it would thin the strokes in them.
+        let placement = self.tile_placement;
+        // A tiling pattern stays one when it is enlarged: whole periods bring it near 0 first.
+        let mut near = None;
         if let Paint::Pattern { pattern, xf } = &st.paint
-            && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf, self.pattern_depth))
+            && let Some(def) = self.doc.pattern(pattern).filter(|def| super::paint::writes_tiling(def, *xf, self.pattern_depth))
+        {
+            let paint = Paint::Pattern { pattern: pattern.clone(), xf: super::paint::near_placement(*xf, def.period()) };
+            near = Some((def, StrokeLayer { paint, ..st.clone() }));
+        }
+        let st = near.as_ref().map_or(st, |(_, st)| st);
+        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, placement, area) else { return false };
+        let (bp, st) = (&enlarged.path, &enlarged.stroke);
+        if let (Some((def, _)), Paint::Pattern { xf, .. }) = (&near, &st.paint)
+            && !super::paint::writes_tiling(def, *xf, self.pattern_depth)
         {
             return false;
         }
         let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
-        let space = text_xf * Affine::scale(enlarged.scale.recip());
+        let back = Affine::scale(enlarged.scale.recip());
+        let space = text_xf * back;
         let transform = xf(space);
         let Some(region) = region else {
             s.push_transform(&transform);
             let path = to_path(s, bp);
             s.pop();
             let Some(path) = path else { return false };
-            enlarged.outlined(|| {
+            self.tile_placement = placement * back;
+            // A path enlarged by less than it is shown at is outlined larger by the rest.
+            let scale = enlarged.scale * vectorcraft_doc::image_quad::max_stretch(self.tile_placement).max(1.0);
+            stroke::with_enlarged_lobe_cutoff(scale, || {
                 self.stroke(s, (bp, None), &path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
             });
+            self.tile_placement = placement;
             return true;
         };
         // The page in the enlarged space. A transform that draws nothing has none.
         let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
+        self.tile_placement = placement * back;
         overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
             s.push_transform(&transform);
             ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
             s.pop();
         });
+        self.tile_placement = placement;
         true
+    }
+
+    /// Paint character stroke `st` of the glyphs `bp` (`path`) in text space, which `text_xf` places
+    /// and [`Self::tile_placement`] includes. The inner lobes trimmed are those that the stroke loses
+    /// at its own size, as on the canvas. `bounds` places its unplaced gradients.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn text_space_stroke(
+        &mut self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        st: &StrokeLayer,
+        page: Rect,
+        bounds: Rect,
+        overprint: PaintOverprint,
+        text_xf: Affine,
+    ) {
+        let placement = self.tile_placement;
+        let stretch = vectorcraft_doc::image_quad::max_stretch(placement).max(1.0);
+        let transform = xf(text_xf);
+        if !matches!(st.paint, Paint::Pattern { .. }) || !self.area_paint(&st.paint, false) {
+            stroke::with_enlarged_lobe_cutoff(stretch, || {
+                self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&transform));
+            });
+            return;
+        }
+        // The strokes in the pattern's tiles are trimmed at the size they are placed at.
+        let geometry = craft_geom::PathData::from_bezpath(bp);
+        let region = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&geometry, FillRule::NonZero, st, placement));
+        let page = if text_xf.determinant().abs() > 0.0 { text_xf.inverse().transform_rect_bbox(page) } else { page };
+        overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            s.push_transform(&transform);
+            ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
+            s.pop();
+        });
     }
 
     fn contour_stroke_left_out(&mut self) {

@@ -3896,3 +3896,52 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
         vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
     }
 }
+
+/// An "O" set at `size` in `style`, whose lengths are in sizes, and shown at 84 pt.
+fn enlarged_o(size: f64, style: vectorcraft_doc::CharStyle) -> Document {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    doc_with(|d| {
+        let style = CharStyle { size, stroke_width: style.stroke_width * size, ..style };
+        let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+        text.xf *= Affine::scale(84.0 / size);
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    })
+}
+
+/// The fill and the plain stroke of type set at a thousandth of a point and enlarged 60,000 times
+/// look as those of the same type set at 14 pt: their numbers keep the page's precision.
+#[test]
+fn tiny_enlarged_type_keeps_its_fill_and_plain_stroke() {
+    use vectorcraft_doc::CharStyle;
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let black = || Paint::solid(Color::BLACK);
+    let filled = CharStyle { fill: black(), ..CharStyle::default() };
+    let outlined = CharStyle { fill: Paint::None, stroke: black(), stroke_width: 0.1, ..CharStyle::default() };
+    for style in [filled, outlined] {
+        let tiny = enlarged_o(0.0014, style.clone());
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = render_artboard(&enlarged_o(14.0, style));
+        assert!(canvas.ink() > 200, "the type shows on the canvas");
+        assert_similar(&canvas, &render_artboard(&back), 24.0, 0.003);
+    }
+}
+
+/// The image of a contour gradient in enlarged type has the pixels of the size the type is shown at.
+#[test]
+fn a_contour_image_in_enlarged_type_is_sampled_for_the_page() {
+    let width = |size: f64| {
+        let mut g = GradientPaint::new(Gradient::new(
+            GradientKind::Contour,
+            vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+        ));
+        g.contour = Some(vectorcraft_color::ContourGradient { distance: size / 10.0, ..Default::default() });
+        let mut d = enlarged_o(size, vectorcraft_doc::CharStyle { fill: Paint::Gradient(Box::new(g)), ..Default::default() });
+        d.raster_effects_ppi = 144.0;
+        let page = page_of(&d, &opts(&d));
+        let digits = page.split("/Width ").nth(1).expect("an image").split(' ').next().unwrap().to_string();
+        digits.parse::<u32>().unwrap()
+    };
+    let (tiny, set, large) = (width(0.014), width(14.0), width(84.0));
+    assert!(large > 60, "{large} pixels");
+    assert!(tiny.abs_diff(large) <= 2 && set.abs_diff(large) <= 2, "{tiny} and {set} pixels, {large} at the shown size");
+}

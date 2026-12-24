@@ -574,9 +574,11 @@ impl Writer<'_> {
         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
         // Character strokes are outlined in text space before the instance transforms them.
         let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
+        let saved_group_scale = std::mem::replace(&mut self.group_scale, scale.map_or(1.0, |s| s.group_scale));
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.group_scale = saved_group_scale;
         self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
@@ -897,6 +899,17 @@ struct StrokeScale {
     /// whose strokes are planned as any others.
     outline_scale: Option<OutlineScale>,
     extra_decimals: u8,
+    /// [`Writer::group_scale`] in the group the type is written in.
+    group_scale: f64,
+}
+
+/// How many more decimals coordinates take where `xf` enlarges them.
+pub(super) fn extra_decimals(xf: Affine) -> u8 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    // Each local coordinate is rounded independently. Both errors can add in the same
+    // document-space direction, so use the largest absolute row sum of the transform.
+    let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
+    coordinate_scale.log10().ceil().max(0.0) as u8
 }
 
 /// Translation, rotation and reflection preserve both stroke weight and dash lengths.
@@ -909,14 +922,10 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
     }
     let length = x.max(y);
     let even = !(x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length);
-    // Each local coordinate is rounded independently. Both errors can add in the same
-    // document-space direction, so use the largest absolute row sum of the transform.
-    let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
-    let extra_decimals = coordinate_scale.log10().ceil().max(0.0) as u8;
     let scale = a.hypot(c).max(b.hypot(d));
     let scale = if scale.is_finite() { scale } else { 1.0 };
     let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
-    Some(StrokeScale { outline_scale, extra_decimals })
+    Some(StrokeScale { outline_scale, extra_decimals: extra_decimals(xf), group_scale: vectorcraft_doc::image_quad::max_stretch(xf) })
 }
 
 #[cfg(test)]

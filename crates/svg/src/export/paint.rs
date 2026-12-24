@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
+use super::text::extra_decimals;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
     LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
@@ -318,6 +319,7 @@ impl Writer<'_> {
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let saved_group_scale = std::mem::replace(&mut self.group_scale, 1.0);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The tile takes no part in a knockout group around the object.
@@ -341,6 +343,7 @@ impl Writer<'_> {
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
+        self.group_scale = saved_group_scale;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -640,8 +643,9 @@ impl Writer<'_> {
     /// field, which SVG can't express, is sampled as the canvas samples it (at twice the box's size
     /// in points); a linear, radial, conic or diamond gradient at the document's raster effects resolution
     /// (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot inks side by
-    /// side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). Nothing is
-    /// written for an empty box.
+    /// side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). Art that is
+    /// drawn enlarged ([`Self::drawn_scale`]) is sampled for that size. Nothing is written for an
+    /// empty box.
     ///
     /// A conic gradient (SVG has none) with opaque stops that isn't drawn as pixels is written as
     /// [`CONIC_WEDGES`] solid wedges around its center in the same clip group instead, each
@@ -685,14 +689,15 @@ impl Writer<'_> {
             self.warn("diamond gradients are written as four linear gradients clipped to their shapes");
             None
         } else {
+            let enlarged = self.drawn_scale().max(1.0);
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()));
+                let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()) * enlarged);
                 let field = g.freeform_on(b).model_field(spread_scale(b));
                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                 (field.display_grid(b, cols, rows).flat_map(|([r, g, bl], a)| [q(r), q(g), q(bl), q(a)]).collect(), cols, rows)
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
-                let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
+                let along = |len: f64| (len * k * enlarged).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
                 let (cols, rows) = (along(cover.width()), along(cover.height()));
                 let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
@@ -741,8 +746,7 @@ impl Writer<'_> {
         self.depth += 1;
         match href {
             Some(href) => {
-                let (x, y, w, h) = (self.num(cover.x0), self.num(cover.y0), self.num(cover.width()), self.num(cover.height()));
-                let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
+                let [x, y, w, h, tr] = self.image_rect(cover);
                 let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
                 self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{aspect} xlink:href=\"{href}\"/>"));
             }
@@ -821,7 +825,7 @@ impl Writer<'_> {
         }
         self.filter_context.note_filter_dependent_art();
         if self.filter_context.active {
-            let [x, y, w, h, tr] = self.contour_rect(bounds);
+            let [x, y, w, h, tr] = self.image_rect(bounds);
             let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
             self.line(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} pointer-events=\"none\"/>"));
         }
@@ -841,16 +845,27 @@ impl Writer<'_> {
         self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
     }
 
-    /// The values of the `x`, `y`, `width` and `height` of a contour gradient's `bounds`, and its
-    /// `transform` attribute (nothing for the identity).
-    fn contour_rect(&self, bounds: Rect) -> [String; 5] {
+    /// The values of the `x`, `y`, `width` and `height` of a gradient's image over `bounds`, and its
+    /// `transform` attribute (nothing for the identity). Where [`Self::xf`] enlarges the image, its
+    /// place and size take more decimals.
+    fn image_rect(&self, bounds: Rect) -> [String; 5] {
         let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-        [self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()), tr]
+        let extra = if self.drawn_scale() > 1.0 { extra_decimals(self.xf) } else { 0 };
+        let decimals = self.decimals.saturating_add(extra);
+        let [x, y, w, h] = [bounds.x0, bounds.y0, bounds.width(), bounds.height()].map(|v| fmt_num(v, decimals));
+        [x, y, w, h, tr]
+    }
+
+    /// How many times its own size the art being painted is drawn at, at most in any direction:
+    /// through [`Self::xf`] and the transform of the group type is written in.
+    fn drawn_scale(&self) -> f64 {
+        let scale = vectorcraft_doc::image_quad::max_stretch(self.xf) * self.group_scale;
+        // A turn stretches by a little more or less than 1.
+        if (scale - 1.0).abs() < 1e-9 { 1.0 } else { scale }
     }
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
-        let [a, b, c, d, _, _] = self.xf.as_coeffs();
-        let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
+        let scale = self.drawn_scale() * self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(&shown, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
             return Some(());
@@ -871,7 +886,7 @@ impl Writer<'_> {
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
-        let [x, y, w, h, tr] = self.contour_rect(raster.bounds);
+        let [x, y, w, h, tr] = self.image_rect(raster.bounds);
         let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
         self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{attrs}{aspect} xlink:href=\"{href}\"/>"));

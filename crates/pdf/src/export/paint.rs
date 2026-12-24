@@ -35,7 +35,7 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth
 /// it is farther than [`MAX_NEAR_ART`]: the tiles stay where they are, and the numbers written for
 /// it stay small. A strongly slanted placement can round to periods that end farther away, and then
 /// stays as it is.
-fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
+pub(super) fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
     let distance = |at: Affine| at.translation().x.abs().max(at.translation().y.abs());
     if distance(at) <= MAX_NEAR_ART {
         return at;

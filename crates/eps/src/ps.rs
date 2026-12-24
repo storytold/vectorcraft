@@ -75,8 +75,8 @@ pub(crate) fn push_path(s: &mut String, bp: &BezPath, places: u32) {
     }
 }
 
-/// Append the matrix operand of the placement `m` of a pattern's tile, to nine decimals: a tile
-/// drawn at a small scale keeps its size and place. A scale or slant too small for those keeps nine
+/// Append the matrix operand of the placement `m` of a pattern's tile or of type, to nine decimals:
+/// art drawn at a small scale keeps its size and place. A scale or slant too small for those keeps nine
 /// digits, unless it is what rounding left of a turn.
 pub(crate) fn push_placement(s: &mut String, m: Affine) {
     let coeffs = m.as_coeffs();

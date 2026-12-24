@@ -165,6 +165,45 @@ fn a_stretched_freeform_character_stroke_covers_the_whole_outline() {
     assert!(solid.0.abs_diff(gradient.0) <= 1 && solid.1.abs_diff(gradient.1) <= 1, "{solid:?} vs {gradient:?}");
 }
 
+/// The images of gradients on small type that is enlarged have the pixels of the size the type is
+/// shown at, and cover the type there, whether or not the type has a stroke.
+#[test]
+fn gradient_images_on_enlarged_type_are_sampled_for_the_shown_size() {
+    use vectorcraft_color::{ContourGradient, GradientMethod, GradientStop};
+    let shown = |size: f64, height: f64, contour: bool, stroke: bool| {
+        let paint = if contour {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.5, 1.0))];
+            Paint::Gradient(Box::new(GradientPaint {
+                contour: Some(ContourGradient { distance: 0.05 * size, ..Default::default() }),
+                ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+            }))
+        } else {
+            blue_yellow(GradientMethod::Perceptual)
+        };
+        let style = CharStyle {
+            size,
+            fill: paint,
+            stroke: if stroke { Paint::solid(Color::BLACK) } else { Paint::None },
+            stroke_width: 0.02 * size,
+            ..Default::default()
+        };
+        let mut text = TextObject::point(Point::new(40.0, 120.0), "H", style);
+        text.xf *= Affine::scale_non_uniform(120.0 / size, height / size);
+        let mut d = doc_with(Node::new(NodeId(0), NodeKind::Text(Box::new(text))));
+        d.raster_effects_ppi = 144.0;
+        export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg
+    };
+    for (contour, stroke) in [(false, false), (false, true), (true, false), (true, true)] {
+        for height in [120.0, 60.0] {
+            let case = format!("contour {contour}, stroke {stroke}, {height} pt tall");
+            let (tiny, full) = (shown(0.012, height, contour, stroke), shown(120.0, height, contour, stroke));
+            let (few, many) = (png_of(&tiny).width(), png_of(&full).width());
+            assert!(many > 120 && few.abs_diff(many) <= 2, "{case}: {few} pixels across, {many} at the shown size");
+            assert_similar(&render_artboard(&import(&full).unwrap()), &render_artboard(&import(&tiny).unwrap()), 40.0, 0.01);
+        }
+    }
+}
+
 #[test]
 fn linked_images_write_the_gradient_next_to_the_svg_and_characters_stay_linear() {
     let d = doc_with(Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0)), Appearance::basic(freeform(), Paint::None, 0.0)));

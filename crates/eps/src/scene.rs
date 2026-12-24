@@ -400,8 +400,9 @@ pub(crate) struct Scene<'a> {
     /// or its box in text space while a type object's characters are drawn ([`Self::text`]) and in
     /// pattern space while a pattern's tiles are ([`Self::tiles`]).
     region: Rect,
-    /// The placements of the pattern tiles being drawn (the identity outside one): outlines, and
-    /// the images and steps of a gradient, are as fine as their size on the page asks for.
+    /// The placements of the pattern tiles and the type being drawn (the identity outside them):
+    /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
+    /// page asks for.
     placed: Affine,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
@@ -608,7 +609,8 @@ impl<'a> Scene<'a> {
         self.body.push('\n');
     }
 
-    /// Decimals the art drawn here is written with: more in a tile that its placement enlarges.
+    /// Decimals the art drawn here is written with: more in a tile or type that its placement
+    /// enlarges.
     fn places(&self) -> u32 {
         ps::places_at(max_stretch(self.placed))
     }
@@ -1277,15 +1279,25 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Paint character stroke `st` of the glyphs `bp` in text space, which `xf` places. A stroke
-    /// written as its outline is drawn in a space enlarged to about the size it is shown at
-    /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
-    /// number is written with.
-    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect, xf: Affine) {
+    /// Paint character stroke `st` of the glyphs `bp` in text space, which [`Self::placed`] places.
+    /// A stroke written as its outline is drawn in a space enlarged to about the size it is shown at
+    /// ([`stroke::enlarged_for_writer`]). Other strokes are drawn in text space. The inner lobes
+    /// trimmed are those the stroke loses at its own size, as on the canvas.
+    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect) {
         let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
-        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, xf, paints_area(&st.paint)) };
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, paints_area(&st.paint)) };
         let Some((enlarged, area)) = enlarged else {
-            self.stroke(bp, FillRule::NonZero, st, bounds);
+            let stretch = max_stretch(self.placed).max(1.0);
+            if matches!(st.paint, Paint::Pattern { .. }) {
+                // The strokes in the pattern's tiles are trimmed at the size they are placed at.
+                let (path, placed) = (PathData::from_bezpath(bp), self.placed);
+                let area = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&path, FillRule::NonZero, st, placed));
+                self.note_item(st.opacity, st.blend);
+                let overprint = self.overprints(st.overprint, &st.paint);
+                self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint, st.paint_bounds(bounds), overprint);
+            } else {
+                stroke::with_enlarged_lobe_cutoff(stretch, || self.stroke(bp, FillRule::NonZero, st, bounds));
+            }
             return;
         };
         let st = &enlarged.stroke;
@@ -1293,40 +1305,23 @@ impl<'a> Scene<'a> {
         let bounds = larger.transform_rect_bbox(bounds);
         self.line("q");
         let _ = writeln!(self.body, "1 {} div dup scale", ps::num(enlarged.scale));
-        let region = self.region;
+        let (region, placed) = (self.region, self.placed);
         self.region = larger.transform_rect_bbox(region);
+        self.placed = placed * Affine::scale(enlarged.scale.recip());
         match area {
             Some(area) => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
-                let area = area.to_bezpath();
-                match &st.paint {
-                    Paint::Pattern { pattern, xf } if invertible(*xf) => self.placed_pattern(&area, pattern, *xf, overprint),
-                    paint => self.fill(&area, FillRule::NonZero, &paint.stroke_as_fill(), st.paint_bounds(bounds), overprint),
-                }
+                self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);
             }
-            None => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+            None => {
+                // A path enlarged by less than it is shown at is outlined larger by the rest.
+                let scale = enlarged.scale * max_stretch(self.placed).max(1.0);
+                stroke::with_enlarged_lobe_cutoff(scale, || self.stroke(&enlarged.path, FillRule::NonZero, st, bounds));
+            }
         }
-        self.region = region;
+        (self.region, self.placed) = (region, placed);
         self.line("Q");
-    }
-
-    /// Fill `bp` with pattern `name` as the canvas draws it: the tiles are drawn in pattern space,
-    /// and `xf`, which has an inverse, scales the strokes in them with their art.
-    fn placed_pattern(&mut self, bp: &BezPath, name: &str, xf: Affine, overprint: bool) {
-        let on = self.overprint_on(overprint);
-        self.line("q");
-        self.push_path(bp);
-        self.body.push_str(clip_op(FillRule::NonZero));
-        let _ = writeln!(self.body, "{} cm", ps::matrix(xf));
-        let to_pattern = xf.inverse();
-        let area = to_pattern.transform_rect_bbox(bp.bounding_box());
-        let region = self.region;
-        self.region = to_pattern.transform_rect_bbox(region);
-        self.paint_overprinting(overprint, &Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, area, area);
-        self.region = region;
-        self.line("Q");
-        self.overprint_off(on);
     }
 
     /// The line width, cap, join, miter limit and dashes of `st` at `width`.
@@ -1414,10 +1409,12 @@ impl<'a> Scene<'a> {
             self.text_items(below, bp, tb);
         }
         self.line("q");
-        self.push_matrix(t.xf);
+        ps::push_placement(&mut self.body, t.xf);
+        self.line(" cm");
         // Color glyphs' art and the tiles of character patterns are placed in text space.
-        let region = self.region;
+        let (region, placed) = (self.region, self.placed);
         self.region = t.xf.inverse().transform_rect_bbox(region);
+        self.placed = placed * t.xf;
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
@@ -1467,10 +1464,10 @@ impl<'a> Scene<'a> {
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds, t.xf);
+                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds);
             }
         }
-        self.region = region;
+        (self.region, self.placed) = (region, placed);
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);
