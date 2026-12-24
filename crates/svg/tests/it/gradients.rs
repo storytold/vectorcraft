@@ -189,15 +189,18 @@ fn links_to_an_id_given_twice_lead_to_the_last() {
     assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
 }
 
-/// A later element with the `xml:id` that a gradient has ends the links to that id, so `y` takes its
-/// spread from `z`. An object with an empty `id` in another namespace before it gets another id on
-/// import: the gradients then link in a circle that `a` links into, and `y`, which has the stops,
-/// takes no spread.
+/// A later element with the id that a gradient has ends the links to that id, so `y` takes its spread
+/// from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those inside it. An
+/// object with an empty `id` in another namespace before its `xml:id` gets another id. Without the id
+/// the gradients link in a circle that `a` links into, and `y`, which has the stops, takes no spread.
 #[test]
-fn a_later_xml_id_ends_the_links_while_the_element_keeps_it() {
+fn a_later_element_ends_the_links_while_it_keeps_the_id() {
     for (last, spread) in [
         ("<rect xml:id='x'/>", GradientSpread::Reflect),
         ("<circle xml:id='x' r='1'/>", GradientSpread::Reflect),
+        ("<text id='x'>t</text>", GradientSpread::Reflect),
+        ("<use id='x'/>", GradientSpread::Reflect),
+        ("<text><tspan id='x'>t</tspan></text>", GradientSpread::Pad),
         ("<circle q:id='' xml:id='x' r='1' xmlns:q='urn:test'/>", GradientSpread::Pad),
     ] {
         let svg = format!(

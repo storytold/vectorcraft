@@ -871,7 +871,7 @@ impl Files {
         let mut edits = Edits::default();
         let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
         self.set_spent(spent.add(cost));
-        super::links::open_circles(&xml, &mut edits, false);
+        super::links::open_circles(&xml, &mut edits);
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
@@ -1276,7 +1276,7 @@ mod tests {
     /// the id a gradient has ends the links to it, so `y` keeps its link and the spread of `z`.
     #[test]
     fn links_in_svg_images_end_at_any_later_element_with_the_id() {
-        for last in [r#"<text id="x"/>"#, r#"<use id="x"/>"#, r#"<circle xml:id="x"/>"#] {
+        for last in [r#"<text id="x"/>"#, r#"<text><tspan id="x">t</tspan></text>"#, r#"<use id="x"/>"#, r#"<circle xml:id="x"/>"#] {
             let svg = format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><linearGradient id="a" href="#y"/><linearGradient id="x" href="#y"/><linearGradient id="y" href="#z"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="z" href="#x" spreadMethod="reflect"/>{last}<rect width="4" height="4" fill="url(#y)"/></svg>"##
             );
@@ -1306,6 +1306,21 @@ mod tests {
         assert_eq!(bytes("#b"), bytes(""));
     }
 
+    /// Asserts that a file and an SVG image of `body` are read, but are too deep with the style `rules`.
+    fn assert_rules_nest_too_deep(rules: &str, body: &str) {
+        for (rules, fits) in [("", true), (rules, false)] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><style>{rules}</style>{body}<rect width='4' height='4'/></svg>"
+            );
+            let read = crate::import(&svg);
+            assert!(if fits { read.is_ok() } else { matches!(read, Err(SvgError::TooDeep(_))) }, "{fits}");
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert_eq!((matches!(kind, Some(ImageKind::SVG(_))), files.left_out().len()), (fits, usize::from(!fits)));
+        }
+    }
+
     /// Once a link of each pair of patterns is left out, rules paint every pattern with the next one:
     /// that chain is past the depth cap, in a file and in an SVG image.
     #[test]
@@ -1314,17 +1329,18 @@ mod tests {
         let pairs: String = (0..=MAX_ELEMENT_DEPTH)
             .map(|i| format!("<pattern id='p{i}' href='#c{i}'><rect/></pattern><pattern id='c{i}' href='#p{i}'/><pattern id='e{i}' href='#c{i}'/>"))
             .collect();
-        let svg = |rules: &str| {
-            format!("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><style>{rules}</style>{pairs}<rect width='4' height='4'/></svg>")
-        };
-        for (rules, fits) in [("", true), (rules.as_str(), false)] {
-            let read = crate::import(&svg(rules));
-            assert!(if fits { read.is_ok() } else { matches!(read, Err(SvgError::TooDeep(_))) }, "{fits}");
-            let files = Files::default();
-            let resolver = files.resolver(1);
-            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg(rules).into_bytes()), &usvg::Options::default());
-            assert_eq!((matches!(kind, Some(ImageKind::SVG(_))), files.left_out().len()), (fits, usize::from(!fits)));
-        }
+        assert_rules_nest_too_deep(&rules, &pairs);
+    }
+
+    /// The same without a circle of links: the rules match the key written in place of a data URL, and
+    /// mask the image in each mask with the next mask.
+    #[test]
+    fn masks_nested_by_the_keys_of_data_urls_count_toward_the_depth_cap() {
+        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#i{i}[href='{DATA_URL_KEY}0']{{mask:url(#m{})}}", i + 1)).collect();
+        let masks: String = (0..=MAX_ELEMENT_DEPTH)
+            .map(|i| format!("<mask id='m{i}'><image id='i{i}' href='data:image/png,' width='1' height='1'/></mask>"))
+            .collect();
+        assert_rules_nest_too_deep(&rules, &masks);
     }
 
     /// An SVG file of 2 × 2 showing `hrefs`.

@@ -159,17 +159,46 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
     Ok(())
 }
 
+/// What usvg makes of `xml` and how deep it nests. The styles are measured before [`depth::height`] copies
+/// them.
+fn measured(xml: &roxmltree::Document) -> Result<(budget::Cost, usize), SvgError> {
+    let spent = budget::check(xml, budget::Cost::limits(), usize::MAX)?;
+    let height = depth::height(xml, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))?;
+    Ok((spent, height))
+}
+
 /// The XML of `edited`, the text the prepass edited, and how deep it nests: `height`, as before the
-/// edits, unless a rule with an attribute selector can match what they changed. The styles are measured
-/// before [`depth::height`] copies them.
+/// edits, unless a rule with an attribute selector can match what they changed.
 fn parse_edited(edited: &str, height: usize) -> Result<(roxmltree::Document<'_>, usize), SvgError> {
     let xml = parse(edited)?;
-    if !prepass::has_attribute_selectors(&xml) {
-        return Ok((xml, height));
-    }
-    budget::check(&xml, budget::Cost::limits(), usize::MAX)?;
-    let height = depth::height(&xml, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))?;
+    let height = if prepass::has_attribute_selectors(&xml) { measured(&xml)?.1 } else { height };
     Ok((xml, height))
+}
+
+/// The text usvg reads, what usvg makes of it and how deep it nests. The text is `src`, which the prepass
+/// and [`text::prepare`] made, with a link of each circle that usvg would follow without end left out
+/// ([`links`]). `xml` is the XML of `src`, and `height` how deep it nests. `spent` is what usvg makes of
+/// the SVG as it came, which stays when nothing changed that (`changed` says that `src` differs from it).
+fn as_read<'s>(
+    src: &'s str,
+    xml: &roxmltree::Document,
+    changed: bool,
+    spent: budget::Cost,
+    height: usize,
+) -> Result<(Cow<'s, str>, budget::Cost, usize), SvgError> {
+    // Found in this text, where each element has the id usvg gives it: a made-up one, or that of the
+    // `<text>` it stands for.
+    let mut edits = Edits::default();
+    links::open_circles(xml, &mut edits);
+    let opened = edits.apply(src);
+    // Before usvg copies what `<use>`s show and the style values of each copy.
+    let (spent, height) = match &opened {
+        // A rule can match an empty link.
+        Cow::Owned(text) if prepass::has_attribute_selectors(xml) => measured(&parse(text)?)?,
+        _ if changed => (budget::check(xml, budget::Cost::limits(), usize::MAX)?, height),
+        _ => (spent, height),
+    };
+    Ok((opened, spent, height))
 }
 
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
@@ -228,12 +257,11 @@ pub(crate) fn import_finding(
     warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
-    // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
-    let spent = match &src {
-        Cow::Borrowed(_) if !rewritten => spent,
-        Cow::Borrowed(_) => budget::check(&xml, budget::Cost::limits(), usize::MAX)?,
-        Cow::Owned(prepared) => budget::check(&parse(prepared)?, budget::Cost::limits(), usize::MAX)?,
+    let prepared = match &src {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(prepared) => Some(parse(prepared)?),
     };
+    let (src, spent, height) = as_read(&src, prepared.as_ref().unwrap_or(&xml), rewritten || prepared.is_some(), spent, height)?;
     let files = found.files;
     files.spent_by_svg(spent);
     let tree = {

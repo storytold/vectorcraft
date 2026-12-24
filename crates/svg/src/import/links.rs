@@ -55,11 +55,10 @@ struct Links<'a, 'i> {
 }
 
 impl<'a, 'i> Links<'a, 'i> {
-    /// `loses_id` says which elements of `xml` can be without their id in the text usvg reads.
-    fn read(xml: &'a roxmltree::Document<'i>, loses_id: impl Fn(XNode) -> bool) -> Self {
+    fn read(xml: &'a roxmltree::Document<'i>) -> Self {
         // An id refers to the last element usvg keeps with it
         // (`usvg-0.48.1/src/parser/svgtree/parse.rs:116`), so the links of the others aren't followed.
-        let named: HashMap<_, _> = elements(xml).filter(|n| !loses_id(*n)).filter_map(|n| Some((id(n)?, n))).collect();
+        let named: HashMap<_, _> = elements(xml).filter_map(|n| Some((id(n)?, n))).collect();
         let mut links = Links::default();
         for n in elements(xml) {
             let (Some(kind), Some(id), Some((at, target))) = (kind(n), id(n), budget::link(n)) else { continue };
@@ -130,17 +129,36 @@ impl<'a, 'i> Links<'a, 'i> {
 
 /// The elements of `xml` that usvg keeps with their ids, in document order. It skips an element it
 /// doesn't read, and a `<style>`, with all they hold. Of what a `<text>` holds it keeps only text
-/// elements, which are left out here (they have no links that are followed), and of a `<use>` only
-/// what it shows, without the ids.
+/// elements ([`is_text_part`]), and of a `<use>` only what it shows, without the ids. (It does keep the
+/// ids inside a `<text>` that a `<use>` shows. Those aren't found here: a link that could stay is left
+/// out then.)
 fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
-    let mut todo: Vec<_> = Some(xml.root_element()).filter(budget::is_part).into_iter().collect();
+    // Each with whether it is a `<text>` or inside one.
+    let mut todo: Vec<_> = Some(xml.root_element()).filter(budget::is_part).map(|n| (n, is_text(n))).into_iter().collect();
     std::iter::from_fn(move || {
-        let n = todo.pop()?;
-        if !matches!(budget::svg_name(n), Some("text" | "use")) {
-            todo.extend(n.children().rev().filter(budget::is_part));
+        let (n, in_text) = todo.pop()?;
+        let holds_none = if in_text { "tref" } else { "use" };
+        if budget::svg_name(n) != Some(holds_none) {
+            let kept = n.children().rev().filter(|c| budget::is_part(c) && (!in_text || is_text_part(*c)));
+            todo.extend(kept.map(|c| (c, in_text || is_text(c))));
         }
         Some(n)
     })
+}
+
+fn is_text(n: XNode) -> bool {
+    budget::svg_name(n) == Some("text")
+}
+
+/// Does usvg keep element `n`, which is inside a `<text>`? It reads a `<textPath>` only right in the
+/// `<text>`, and nothing that a `<tref>` holds
+/// (`parse_svg_text_element_impl`, `usvg-0.48.1/src/parser/svgtree/text.rs`).
+fn is_text_part(n: XNode) -> bool {
+    match n.tag_name().name() {
+        "a" | "tspan" | "tref" => true,
+        "textPath" => n.parent().is_some_and(is_text),
+        _ => false,
+    }
 }
 
 /// The id of element `n`: usvg takes an `xml:id` for one too, and the first of several.
@@ -152,13 +170,10 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Leaves out a link of each circle in `xml` that usvg would follow without end. `edits` has the ids
-/// made up for `xml` already. `text_replaced` says that a `<text>` or a `<use>` can still be replaced
-/// ([`super::text::prepare`]). An element before one that loses its id then has the id.
-pub(super) fn open_circles(xml: &roxmltree::Document, edits: &mut Edits, text_replaced: bool) {
-    let loses_id = |n: XNode| edits.makes_up_id(n) || text_replaced && matches!(budget::svg_name(n), Some("text" | "use"));
-    let closing = Links::read(xml, loses_id).closing();
-    for link in closing {
+/// Leaves out a link of each circle in `xml` that usvg would follow without end. `xml` has the ids that
+/// usvg reads: of an element that gets another id later, the one it has now would count.
+pub(super) fn open_circles(xml: &roxmltree::Document, edits: &mut Edits) {
+    for link in Links::read(xml).closing() {
         // An empty `href` still wins over an `xlink:href` beside it, which usvg doesn't read then.
         edits.set_value(link, "");
     }
@@ -172,16 +187,12 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">{body}</svg>"#)
     }
 
-    /// `body` with a link of each circle left out, as in a file (`true`) or an SVG image inside it.
-    fn opened_in(body: &str, text_replaced: bool) -> String {
+    /// `body` with a link of each circle left out.
+    fn opened(body: &str) -> String {
         let svg = svg(body);
         let mut edits = Edits::default();
-        open_circles(&roxmltree::Document::parse(&svg).unwrap(), &mut edits, text_replaced);
+        open_circles(&roxmltree::Document::parse(&svg).unwrap(), &mut edits);
         edits.apply(&svg).into_owned()
-    }
-
-    fn opened(body: &str) -> String {
-        opened_in(body, true)
     }
 
     #[test]
@@ -286,37 +297,30 @@ mod tests {
             "<pattern id='x' href='#y'/>",
             "<rect id='x'/>",
             "<rect q:id='' xml:id='x' xmlns:q='urn:test'/>",
+            "<text id='x'/>",
+            "<use id='x'/>",
+            // What usvg keeps of a `<text>`, with the ids.
+            "<text><tspan id='x'/></text>",
+            "<text><tref xml:id='x'/></text>",
+            "<text><textPath id='x'/></text>",
+            "<text><a><tspan><tspan id='x'/></tspan></a></text>",
         ] {
             let body = format!("<filter id='a' href='#y'/><filter id='x' href='#y'/><filter id='y' href='#x'/>{last}");
-            assert_eq!(opened(&body), svg(&body));
+            assert_eq!(opened(&body), svg(&body), "{last}");
         }
         let body = |x: &str, last: &str| format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}");
-        // These can be replaced before usvg reads the text of a file, but not of an SVG image inside it.
-        for last in ["<text id='x'/>", "<use id='x'/>"] {
-            assert_eq!(opened(&body("#y", last)), svg(&body("", last)));
-            assert_eq!(opened_in(&body("#y", last), false), svg(&body("#y", last)));
-        }
         // An element that usvg skips doesn't have the id at all.
-        let skipped = "<foreignObject id='x'/>";
-        assert_eq!(opened(&body("#y", skipped)), svg(&body("", skipped)));
-    }
-
-    /// An element that gets a made-up id no longer ends the links to the id it had for usvg. One with an
-    /// `xml:id` alone gets none.
-    #[test]
-    fn an_element_given_an_id_loses_the_one_it_had() {
-        for (rect, given, x) in [
-            ("<rect xml:id='x'/>", "<rect xml:id='x'/>", "#y"),
-            ("<rect q:id='' xml:id='x' xmlns:q='urn:test'/>", "<rect id=\"ID\" q:id='' xml:id='x' xmlns:q='urn:test'/>", ""),
-            ("<rect q:id='' id='x' xmlns:q='urn:test'/>", "<rect q:id='' id='ID' xmlns:q='urn:test'/>", ""),
+        for skipped in [
+            "<foreignObject id='x'/>",
+            "<use><rect id='x'/></use>",
+            "<text><rect id='x'/></text>",
+            "<text><g><tspan id='x'/></g></text>",
+            "<text><tspan><textPath id='x'/></tspan></text>",
+            "<text><tref><tspan id='x'/></tref></text>",
+            // An id that another one before it takes the place of, as one that import makes up does.
+            "<rect id='made-up' xml:id='x'/>",
         ] {
-            let body = |x: &str, last: &str| svg(&format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}"));
-            let text = body("#y", rect);
-            let xml = roxmltree::Document::parse(&text).unwrap();
-            let mut edits = Edits::default();
-            let id = edits.id(&text, xml.descendants().find(|n| n.has_tag_name("rect")).unwrap());
-            open_circles(&xml, &mut edits, true);
-            assert_eq!(edits.apply(&text), body(x, &given.replace("ID", &id)), "{rect}");
+            assert_eq!(opened(&body("#y", skipped)), svg(&body("", skipped)), "{skipped}");
         }
     }
 

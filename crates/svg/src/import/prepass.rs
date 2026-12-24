@@ -1,7 +1,7 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, links, roxmltree,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
     server_transform, symbol_units, vector_effect,
 };
 
@@ -108,12 +108,6 @@ impl Edits {
         id
     }
 
-    /// Does element `n` get a made-up id? One with an empty `id` in another namespace can have an id for
-    /// usvg too, which the made-up one takes the place of.
-    pub(super) fn makes_up_id(&self, n: XNode) -> bool {
-        self.ids.contains_key(&n.id())
-    }
-
     /// Set attribute `name` of element `n` (in `svg`) to `value` (XML-escaped already).
     pub(crate) fn set(&mut self, svg: &str, n: XNode, name: &str, value: &str) {
         match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
@@ -211,8 +205,6 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///   style sheet has an attribute selector);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
-/// * a link of each circle of gradient, pattern or filter links that usvg would follow without end
-///   is left out ([`links`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
 /// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
 ///   ([`server_transform`]);
@@ -236,7 +228,6 @@ pub(super) fn prepass<'s>(
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
-    let mut edits = Edits::default();
     if !css_transform
         && !not
         && !server_transforms
@@ -247,9 +238,9 @@ pub(super) fn prepass<'s>(
             .iter()
             .any(|t| markers.contains(t))
     {
-        links::open_circles(xml, &mut edits, true);
-        return Ok((edits.apply(svg), found));
+        return Ok((svg.into(), found));
     }
+    let mut edits = Edits::default();
     let elements = || xml.descendants().filter(|n| n.is_element());
     for a in elements().filter(|n| n.tag_name().name() == "a") {
         if let Some(url) = href(a) {
@@ -336,8 +327,6 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    // After the ids are made up: links to an id an element had before lead elsewhere.
-    links::open_circles(xml, &mut edits, true);
     if attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
