@@ -2170,6 +2170,7 @@ mod tests {
     /// Points `by` past the left and right edges of a centered stroke on the curve of `bp`, `t` along
     /// it, from the profile's width there.
     fn past_edges(bp: &BezPath, st: &StrokeLayer, t: f64, by: f64) -> [Point; 2] {
+        use craft_geom::kurbo::ParamCurveArclen;
         let seg = drawn(bp.elements())[0];
         let u = seg.subsegment(0.0..t).arclen(ARCLEN_ACCURACY) / seg.arclen(ARCLEN_ACCURACY);
         let (l, r) = st.profile.as_ref().unwrap().at(u);
