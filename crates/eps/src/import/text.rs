@@ -716,6 +716,13 @@ impl Interp<'_> {
         self.alloc(256 * std::mem::size_of::<Obj>())?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
+        // Finding the font is counted as laying out type in it is (`set_text_in`), and the encoding
+        // and this dictionary against the memory.
+        self.spend(300)?;
+        self.spend_bytes(text.len())?;
+        // The names in it are copies of the font's.
+        self.alloc((256 * std::mem::size_of::<Obj>() + 1024).saturating_add(text.len().saturating_mul(8)))?;
+        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
     }
 
