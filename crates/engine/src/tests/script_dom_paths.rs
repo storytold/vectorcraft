@@ -2647,6 +2647,23 @@ fn polarity_reverses_every_subpath_of_a_path_with_a_hole() {
     assert_eq!(clockwise(&s), [false, true]);
 }
 
+#[test]
+fn polarity_reverses_one_path_of_a_compound_path() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let (points, other) = (anchor_points(&s, a), anchor_points(&s, b));
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], now = p.polarity;\
+         p.polarity = now == PolarityValues.NEGATIVE ? PolarityValues.POSITIVE : PolarityValues.NEGATIVE; vc.log(p.polarity == now);",
+    );
+    assert_eq!(out, [json!(false)]);
+    let reversed: Vec<Vec<Point>> = points.iter().map(|sp| sp.iter().rev().copied().collect()).collect();
+    assert_eq!(anchor_points(&s, a), reversed);
+    assert_eq!(anchor_points(&s, b), other, "the compound path's other path keeps its direction");
+}
+
 /// The direct selection keeps the points and the segment it had, under their new indexes; a point
 /// read before the change is stale.
 #[test]
