@@ -1072,11 +1072,14 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
-/// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint or a
-/// width, keeps the shape editable with its shadow and its Transform effect.
+/// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a
+/// width or painted art in its brush, keeps the shape editable with its shadow and its Transform effect.
 #[test]
 fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
-    for unpainted in [false, true] {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
+    use vectorcraft_doc::Appearance;
+
+    for silent in ["width", "paint", "no art", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -1086,23 +1089,40 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
         }
         let effects = s
             .edit("Silent brush", |d, _| {
-                let n = d.node_mut(shape).unwrap();
-                let st = n.appearance.stroke_mut().unwrap();
-                if unpainted {
-                    st.paint = Paint::None;
-                } else {
-                    st.width = 0.0;
+                let st = d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap();
+                let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let kind = match silent {
+                    "width" => {
+                        st.width = 0.0;
+                        None
+                    }
+                    "paint" => {
+                        st.paint = Paint::None;
+                        None
+                    }
+                    "no art" => {
+                        let art = vectorcraft_doc::Node::path(NodeId(0), craft_geom::PathData::new(vec![]), black);
+                        Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
+                    }
+                    _ => {
+                        let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 5.0));
+                        let art = vectorcraft_doc::Node::path(NodeId(0), tile, Appearance::default());
+                        Some(BrushKind::Art(ArtBrush { art, ..Default::default() }))
+                    }
+                };
+                if let Some(kind) = kind {
+                    vectorcraft_brush::store(d, &[Brush { name: "3 pt. Round".into(), kind }]);
                 }
-                Ok(n.appearance.effects.clone())
+                Ok(d.node(shape).unwrap().appearance.effects.clone())
             })
             .unwrap();
         assert_eq!(effects.len(), 2);
         let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
         let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
-        assert!(group.appearance.effects.is_empty(), "unpainted {unpainted}: the effects apply once");
-        let [kept] = group.children().unwrap().as_slice() else { panic!("the group holds the shape alone") };
-        assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "unpainted {unpainted}");
-        assert_eq!(kept.appearance.effects, effects, "unpainted {unpainted}");
+        assert!(group.appearance.effects.is_empty(), "{silent}: the effects apply once");
+        let [kept] = group.children().unwrap().as_slice() else { panic!("{silent}: the group holds the shape alone") };
+        assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "{silent}");
+        assert_eq!(kept.appearance.effects, effects, "{silent}");
     }
 }
 

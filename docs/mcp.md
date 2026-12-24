@@ -8478,14 +8478,18 @@ already walks Image Trace. Short agent entry points:
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a raster effect such as Drop Shadow is listed before a
   Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
-  the replacement holds one group per copy, with its effects, its painted paths, its hidden rows as hidden
-  paths and its brush art. When the paths for the hidden rows leave room for fewer copies in the effects
-  budget, the command is refused: delete the hidden rows first. Copies do not carry the effect on a shape with a
-  linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a
-  painted row) or a perspective. A row's own geometry effects stay live on that row's path in each copy, except
-  that a painted row with a Transform effect that has Random on becomes the art it draws. The command is refused when
-  that row's effects cannot be applied in full. When no brushed stroke paints, for want of a paint or a width, no
-  copies are made: the shape stays editable with all its effects. A shape too complex to evaluate is refused
+  the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
+  for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
+  without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
+  budget, the command is refused: delete the hidden rows first. Copies do not carry the effect when Rasterize or an
+  SVG filter is also listed before the Transform effect, or on a shape with a linked opacity mask, a 3D effect,
+  Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a painted row) or a perspective: one
+  set of raster effects then goes around all the copies, as it does for Rasterize or an SVG filter alone. A row's own
+  geometry effects stay live on that row's path in each copy, except that a painted row with a Transform effect that
+  has Random on becomes the art it draws. The command is refused when that row's effects cannot be applied in full.
+  When no brushed stroke draws brush art, for want of a paint, a width or painted art in its brush,
+  no copies are made: a shape with a fill or a stroke without a brush, as above, stays editable with all its effects,
+  and one without either leaves an empty group. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.

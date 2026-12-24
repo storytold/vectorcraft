@@ -1037,8 +1037,9 @@ pub(crate) fn drop_shaper_sources(art: &mut Node) {
     }
 }
 
-/// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group whose own
-/// fills or strokes paint (`paint`) still has its original shapes, whose geometry they paint too.
+/// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group with own
+/// fills or strokes that become art (`paint`) still has its original shapes, whose geometry they
+/// paint too.
 struct PreparedContainer {
     m: Node,
     guides: Vec<Arc<Node>>,
@@ -1048,13 +1049,14 @@ struct PreparedContainer {
 
 /// The existing container pass up to its own rows becoming art. Keep its carried appearance for
 /// rendering, and retain the same Carry for freezing only missing stored placements separately.
-fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContainer> {
+/// `keep` picks the own rows that become art ([`evaluate_container_rows`]).
+fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<PreparedContainer> {
     if !is_container(n) {
         return None;
     }
     let pathfinder = has_pathfinder(n);
     let fx = crate::reshape::geometry_effects(n);
-    let paint = has_own_paint(n);
+    let paint = n.appearance.items.iter().any(keep);
     if !pathfinder && fx.is_empty() && !paint {
         return None;
     }
@@ -1123,7 +1125,7 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t, keep));
     }
-    let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n)?;
+    let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n, keep)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
@@ -1174,10 +1176,11 @@ fn combine_members(doc: Option<&Document>, m: &mut Node) {
 
 /// The exact pre-copy source shared by rendering and stored gradient placement. The compound
 /// shape's operation and every Pathfinder effect of `n`, those listed after `t` too, have combined
-/// its members, as they do before the other effects of a group or layer without copies.
-fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node, Vec<Arc<Node>>, Node) {
+/// its members, as they do before the other effects of a group or layer without copies. The original
+/// shapes of a Shaper group stay in it for the own fills and strokes that `keep` picks to paint.
+fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, Vec<Arc<Node>>, Node) {
     let mut m = n.clone();
-    if !has_own_paint(n) {
+    if !n.appearance.items.iter().any(keep) {
         drop_shaper_sources(&mut m);
     }
     let mut guides = vec![];
@@ -1229,7 +1232,7 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
 /// ([`evaluate_container_rows`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> Node {
-    let (mut m, guides, source) = copied_container_source(doc, n, t);
+    let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
     let mut piece = evaluate_container_rows(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
@@ -1276,13 +1279,13 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
         return None;
     }
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        let (_, _, source) = copied_container_source(Some(doc), n, t);
+        let (_, _, source) = copied_container_source(Some(doc), n, t, paints);
         let pinned = pinned_container_appearance(doc, &source)?;
         let mut out = (*n.appearance).clone();
         out.items = pinned.items;
         return Some(out);
     }
-    let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n)?;
+    let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n, paints)?;
     drop_shaper_sources(&mut m);
     let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
