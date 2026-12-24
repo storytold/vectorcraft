@@ -719,112 +719,232 @@ struct PlateAliases {
 }
 
 impl PlateAliases {
-    /// Name ink `name` after the numbered swatch of `dst` that `fits`, else a free number.
-    fn add(&mut self, dst: &Document, name: &str, fits: impl Fn(&Swatch) -> bool, cmd: &str) -> Result<String> {
-        let existing = dst.swatches_iter().find(|candidate| {
-            numbered_swatch_copy(name, &candidate.name)
-                && !self.incoming.contains(&candidate.name)
-                && !self.names.values().any(|name| *name == candidate.name)
-                && fits(candidate)
-        });
+    /// Name ink `name` after itself with a free number.
+    fn add(&mut self, name: &str, cmd: &str) -> Result<String> {
         let taken = &self.taken;
-        let alias = existing
-            .map(|swatch| swatch.name.clone())
-            .or_else(|| {
-                (2..=taken.len().saturating_add(2)).map(|index| numbered_swatch_name(name, index, true)).find(|candidate| !taken.contains(candidate))
-            })
+        let alias = (2..=taken.len().saturating_add(2))
+            .map(|index| numbered_swatch_name(name, index, true))
+            .find(|candidate| !taken.contains(candidate))
             .ok_or_else(|| super::super::bad(cmd, "could not choose a free name for a placed image plate"))?;
         self.taken.insert(alias.clone());
         self.names.insert(name.to_owned(), alias.clone());
         Ok(alias)
     }
+
+    /// Whether the document's swatch `held` can stand for swatch `name`: it has that name, or is a
+    /// numbered copy of ink `name` that nothing else coming in uses.
+    fn can_share(&self, name: &str, held: &str) -> bool {
+        name == held
+            || (self.inks.contains(name)
+                && numbered_swatch_copy(name, held)
+                && !self.incoming.contains(held)
+                && !self.names.values().any(|alias| alias == held))
+    }
 }
 
-/// The paint a copy of swatch `source` called `name` has in the document, its links renamed or
-/// dropped as `swatches` says. A gradient swatch's paint can name the swatch itself.
-fn relinked_paint(source: &Swatch, name: &str, swatches: &Renames) -> Paint {
+/// The paint a copy of swatch `source` called `name` has in the document. `rename` gives the new
+/// name (`None`: dropped) of each link that changes. A gradient swatch's paint can name the swatch
+/// itself.
+fn relinked_paint(source: &Swatch, name: &str, rename: impl Fn(&str) -> Option<Option<String>>) -> Paint {
     let mut paint = source.paint.clone();
     paint_refs(&mut paint, &mut |r| {
         let Ref::Swatch(link) = r else { return };
         if link.as_ref() == Some(&source.name) {
             *link = Some(name.to_owned());
-        } else if let Some((new, _)) = link.as_deref().and_then(|base| swatches.get(base)) {
-            *link = new.clone();
+        } else if let Some(new) = link.as_deref().and_then(&rename) {
+            *link = new;
         }
     });
     paint
 }
 
-/// Names in `dst` for the swatches the art uses. One that differs from the document's of that name
-/// only in the links that a copy drops or renames (a tint or gradient whose base swatch `dst`
-/// defines differently) is shared. Another one that a raster prints goes by an alias, and the links
-/// to any other are dropped.
+/// The swatch links of `paint` by position, `None` for a color without one.
+fn link_positions(paint: &Paint) -> Vec<Option<String>> {
+    let mut links = match paint {
+        Paint::Gradient(gradient) => vec![gradient.swatch.clone()],
+        _ => vec![],
+    };
+    paint.clone().map_links(&mut |_, link, _| {
+        links.push(link.clone());
+        false
+    });
+    links
+}
+
+fn same_swatch_kind(a: &Swatch, b: &Swatch) -> bool {
+    (a.global, a.spot) == (b.global, b.spot)
+}
+
+type SwatchLinks<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
+/// The swatches whose names in the document are still to be decided.
+struct Undecided<'a> {
+    /// Each one with the other undecided swatches it links to.
+    links: SwatchLinks<'a>,
+    /// The swatches that link to each one.
+    users: SwatchLinks<'a>,
+    /// Those that link to no undecided swatch.
+    ready: BTreeSet<&'a str>,
+}
+
+impl<'a> Undecided<'a> {
+    fn new(waiting: &[(&'a str, &Swatch)]) -> Self {
+        let names: BTreeSet<&'a str> = waiting.iter().map(|(name, _)| *name).collect();
+        let (mut links, mut users) = (SwatchLinks::new(), SwatchLinks::new());
+        for (name, source) in waiting {
+            let positions = link_positions(&source.paint);
+            let bases: BTreeSet<&'a str> =
+                positions.iter().flatten().filter_map(|base| names.get(base.as_str()).copied()).filter(|base| base != name).collect();
+            for base in &bases {
+                users.entry(*base).or_default().insert(*name);
+            }
+            links.insert(*name, bases);
+        }
+        let ready = links.iter().filter(|(_, bases)| bases.is_empty()).map(|(name, _)| *name).collect();
+        Self { links, users, ready }
+    }
+
+    /// The undecided swatches that `start` leads to along `edges`, `start` included.
+    fn reach(&self, start: &'a str, edges: &SwatchLinks<'a>) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::from([start]);
+        let mut open = vec![start];
+        while let Some(name) = open.pop() {
+            for next in edges.get(name).into_iter().flatten() {
+                if self.links.contains_key(next) && seen.insert(*next) {
+                    open.push(*next);
+                }
+            }
+        }
+        seen
+    }
+
+    /// The swatches to decide next: one that links to no undecided swatch, else swatches that link
+    /// to each other and to no other undecided one.
+    fn next_group(&self) -> Option<BTreeSet<&'a str>> {
+        if let Some(name) = self.ready.first() {
+            return Some(BTreeSet::from([*name]));
+        }
+        let mut at = *self.links.keys().next()?;
+        loop {
+            let bases = self.reach(at, &self.links);
+            let users = self.reach(at, &self.users);
+            match bases.difference(&users).next() {
+                Some(base) => at = *base,
+                None => return Some(bases),
+            }
+        }
+    }
+
+    fn decided(&mut self, name: &str) {
+        self.links.remove(name);
+        self.ready.remove(name);
+        for user in self.users.get(name).into_iter().flatten() {
+            if let Some(bases) = self.links.get_mut(user) {
+                bases.remove(name);
+                if bases.is_empty() {
+                    self.ready.insert(*user);
+                }
+            }
+        }
+    }
+}
+
+/// Names for swatch `name` and the undecided swatches it leads to that make `name` the document's
+/// swatch `held`, when `dst` holds what the copy of each would be. The links of `held` give the
+/// names of the swatches that `name` links to, and so on. A link that `held` lacks is to a swatch
+/// that is dropped, which an ink never is.
+fn held_names(
+    dst: &Document,
+    src: &Document,
+    (name, held): (&str, &str),
+    undecided: &Undecided<'_>,
+    swatches: &Renames,
+    plates: &PlateAliases,
+) -> Option<BTreeMap<String, Option<String>>> {
+    let mut found: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut open = vec![(name.to_owned(), Some(held.to_owned()))];
+    while let Some((name, held)) = open.pop() {
+        if let Some(known) = found.get(&name) {
+            if *known != held {
+                return None;
+            }
+            continue;
+        }
+        if let Some(held) = &held {
+            let (source, candidate) = (src.swatch(&name)?, dst.swatch(held)?);
+            if !same_swatch_kind(source, candidate) || !plates.can_share(&name, held) {
+                return None;
+            }
+            for (base, new) in link_positions(&source.paint).into_iter().zip(link_positions(&candidate.paint)) {
+                if let Some(base) = base.filter(|base| *base != name && undecided.links.contains_key(base.as_str())) {
+                    open.push((base, new));
+                }
+            }
+        } else if plates.inks.contains(&name) {
+            return None;
+        }
+        found.insert(name, held);
+    }
+    let rename = |base: &str| found.get(base).cloned().or_else(|| swatches.get(base).map(|(new, _)| new.clone()));
+    let like_copy = |name: &str, held: &str| {
+        src.swatch(name)
+            .zip(dst.swatch(held))
+            .is_some_and(|(source, candidate)| relinked_paint(source, held, rename) == relinked_paint(candidate, held, |_| None))
+    };
+    found.iter().all(|(name, held)| held.as_deref().is_none_or(|held| like_copy(name, held))).then_some(found)
+}
+
+/// Names in `dst` for the swatches the art uses. One that the document holds as its copy would be,
+/// with the links that a copy drops or renames (a tint or gradient whose base swatch `dst` defines
+/// differently), is shared. Another one that a raster prints goes by an alias, and the links to any
+/// other are dropped.
 fn swatch_names(dst: &Document, src: &Document, used: &Used, plates: &mut PlateAliases, cmd: &str) -> Result<Renames> {
-    let same = |a: &Swatch, b: &Swatch| (a.global, a.spot) == (b.global, b.spot);
     let mut swatches = Renames::new();
     let mut waiting = vec![];
-    for name in used.swatches.iter().rev() {
+    for name in &used.swatches {
         let Some(source) = src.swatch(name) else { continue };
         let held = dst.swatch(name);
         let ink = plates.inks.contains(name);
         let occupied = held.is_some() || (ink && (dst.swatch_name_taken(name) || plates.destination.contains(name)));
-        let entry = if held == Some(source) {
-            (Some(name.clone()), false)
-        } else if !occupied {
-            (Some(name.clone()), true)
+        if !occupied {
+            swatches.insert(name.clone(), (Some(name.clone()), true));
+        } else if ink || held.is_some_and(|held| same_swatch_kind(source, held)) {
+            waiting.push((name.as_str(), source));
         } else {
-            if ink || held.is_some_and(|held| same(source, held)) {
-                waiting.push((name, source, held, ink));
-            }
-            (None, false)
-        };
-        swatches.insert(name.clone(), entry);
-    }
-    // A swatch is compared after those it links to. Of swatches that link to each other, the inks
-    // take aliases and the others stay dropped.
-    let mut undecided: BTreeSet<&String> = waiting.iter().map(|(name, ..)| *name).collect();
-    let mut stuck = false;
-    while !waiting.is_empty() {
-        let before = waiting.len();
-        for (name, source, held, ink) in std::mem::take(&mut waiting) {
-            let mut early = false;
-            paint_refs(&mut source.paint.clone(), &mut |r| {
-                let Ref::Swatch(link) = r else { return };
-                early |= link.as_ref().is_some_and(|base| base != name && undecided.contains(base));
-            });
-            if early && !(stuck && ink) {
-                waiting.push((name, source, held, ink));
-                continue;
-            }
-            undecided.remove(name);
-            let fits = |candidate: &Swatch| same(source, candidate) && relinked_paint(source, &candidate.name, &swatches) == candidate.paint;
-            let entry = if held.is_some_and(fits) {
-                (Some(name.clone()), false)
-            } else if ink {
-                let alias = plates.add(dst, name, fits, cmd)?;
-                let copy = dst.swatch(&alias).is_none();
-                (Some(alias), copy)
-            } else {
-                continue;
-            };
-            swatches.insert(name.clone(), entry);
+            swatches.insert(name.clone(), (None, false));
         }
-        if stuck && waiting.len() == before {
-            break;
-        }
-        stuck = waiting.len() == before;
     }
-    // Of swatches that link to each other, one is compared before the names of the others are
-    // known. A swatch that is not what its copy would be with every name known isn't shared.
-    loop {
-        let unlike = used.swatches.iter().rev().find(|name| {
-            let (Some(source), Some((Some(shared), false))) = (src.swatch(name), swatches.get(*name)) else { return false };
-            dst.swatch(shared).is_some_and(|held| held != source && relinked_paint(source, shared, &swatches) != held.paint)
+    // A swatch is compared after those it links to, and swatches that link to each other together.
+    let mut undecided = Undecided::new(&waiting);
+    while let Some(group) = undecided.next_group() {
+        let shared = group.iter().find_map(|name| {
+            let ink = plates.inks.contains(*name);
+            let numbered = dst.swatches_iter().map(|swatch| swatch.name.as_str()).filter(|held| ink && held != name && plates.can_share(name, held));
+            std::iter::once(*name).chain(numbered).find_map(|held| held_names(dst, src, (name, held), &undecided, &swatches, plates))
         });
-        let Some(name) = unlike else { return Ok(swatches) };
-        let entry = if plates.inks.contains(name) { (Some(plates.add(dst, name, |_| false, cmd)?), true) } else { (None, false) };
-        swatches.insert(name.clone(), entry);
+        let mut names = Renames::new();
+        if let Some(shared) = shared {
+            for (name, held) in shared {
+                if let Some(alias) = held.as_ref().filter(|held| **held != name) {
+                    plates.names.insert(name.clone(), alias.clone());
+                }
+                names.insert(name, (held, false));
+            }
+        } else {
+            // Without the others, an ink can still be one that the document holds.
+            names.extend(group.iter().filter(|name| !plates.inks.contains(**name)).map(|name| ((*name).to_owned(), (None, false))));
+            if names.is_empty() {
+                for name in group {
+                    names.insert(name.to_owned(), (Some(plates.add(name, cmd)?), true));
+                }
+            }
+        }
+        for name in names.keys() {
+            undecided.decided(name);
+        }
+        swatches.extend(names);
     }
+    Ok(swatches)
 }
 
 /// Group by plate count and ordered equivalents. Treat both representations of zero alike.
@@ -1000,7 +1120,7 @@ fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &
     let mut plates = PlateAliases { inks, incoming, destination: destination_inks, taken, names: BTreeMap::new() };
     let swatches = swatch_names(dst, src, used, &mut plates, cmd)?;
     for name in unbound {
-        plates.add(dst, &name, |_| false, cmd)?;
+        plates.add(&name, cmd)?;
     }
     let PlateAliases { mut incoming, names: mut aliases, .. } = plates;
     if aliases.is_empty() {
@@ -1317,6 +1437,36 @@ mod linked_swatch_tests {
         }
     }
 
+    /// Art placed with a tint whose base the document defines differently does not take the
+    /// document's equal tint, which links to that other base: it keeps its color without a link.
+    #[test]
+    fn an_equal_tint_of_another_base_is_not_shared() {
+        for (base, shared) in [(RED, true), (Color::BLACK, false)] {
+            let mut target = holding(&[("Ink", Paint::solid(base)), ("Tint", linked("Ink")), ("Fade", gradient("Fade", "Ink"))]);
+            let before = target.swatches.clone();
+            let mut placed = [filled(1, linked("Tint")), filled(2, gradient("Fade", "Ink"))];
+            adopt(&mut target, &file(), &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[0]), &if shared { linked("Tint") } else { Paint::solid(RED) }, "{base:?}");
+            let Paint::Gradient(fade) = fill(&placed[1]) else { panic!("a gradient") };
+            assert_eq!(fade.swatch.is_some(), shared, "{base:?}");
+            assert_eq!(target.swatches, before, "{base:?}");
+        }
+    }
+
+    /// Of two swatches that link to each other, one that joined without its link is shared.
+    #[test]
+    fn placing_again_shares_a_swatch_that_lost_its_link_to_its_own_tint() {
+        let source = holding(&[("Aa", linked("Bb")), ("Bb", linked("Aa"))]);
+        let mut target = holding(&[("Aa", Paint::solid(Color::BLACK))]);
+        for time in 1..=3 {
+            let mut placed = [filled(1, linked("Bb"))];
+            adopt(&mut target, &source, &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[0]), &linked("Bb"), "time {time}");
+            assert_eq!(target.swatch("Bb").map(|w| &w.paint), Some(&Paint::solid(RED)), "time {time}");
+            assert_eq!(target.swatches.len(), 2, "time {time}");
+        }
+    }
+
     /// A swatch is compared with the links it gets once the swatches it links to are settled,
     /// whatever order the art names them in: a `Blend` without a link to the shared `Tint` is
     /// another swatch.
@@ -1533,14 +1683,38 @@ mod separated_image_tests {
         }
     }
 
-    /// Inks that are tints of each other still get names of their own.
+    /// Inks that are tints of each other get names of their own, which placing the file again uses.
+    /// So does an ink that is a tint of them.
     #[test]
     fn raster_inks_that_are_tints_of_each_other_take_aliases() {
-        for (inks, want) in [(&["Aa", "Bb"][..], &["Aa 2", "Bb 2"][..]), (&["Aa"], &["Aa 2"])] {
-            let (source, node) = raster_with_tints(&[("Aa", Some("Bb")), ("Bb", Some("Aa"))], inks);
+        let tints = [("Aa", Some("Bb")), ("Bb", Some("Aa")), ("A tint", Some("Aa"))];
+        for (inks, want, count) in
+            [(&["Aa", "Bb"][..], &["Aa 2", "Bb 2"][..], 5), (&["Aa"], &["Aa 2"], 4), (&["A tint", "Aa", "Bb"], &["A tint 2", "Aa 2", "Bb 2"], 6)]
+        {
+            let (source, node) = raster_with_tints(&tints, inks);
             let mut target = Document::new(10.0, 10.0);
-            target.swatches.extend(["Aa", "Bb"].map(|name| spot(name, Color::BLACK, None)));
-            assert_eq!(place_raster(&mut target, &source, &node), want);
+            target.swatches.extend(["Aa", "Bb", "A tint"].map(|name| spot(name, Color::BLACK, None)));
+            for time in 1..=3 {
+                assert_eq!(place_raster(&mut target, &source, &node), want, "time {time}");
+                assert_eq!((target.swatches.len(), target.images.len()), (count, 1), "{inks:?}, time {time}");
+            }
+        }
+    }
+
+    /// The document's swatch of the ink's name, equal to the one coming in, is another one when it
+    /// links to a base that the document defines differently.
+    #[test]
+    fn a_raster_ink_does_not_use_an_equal_tint_of_another_base() {
+        for (inks, want, link, count) in [(&["Tint"][..], &["Tint 2"][..], None, 3), (&["Tint", "Zinc"], &["Tint 2", "Zinc 2"], Some("Zinc 2"), 4)] {
+            let (source, node) = raster_with_tints(&[("Zinc", None), ("Tint", Some("Zinc"))], inks);
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.extend([spot("Zinc", Color::BLACK, None), source.swatch("Tint").unwrap().clone()]);
+            for time in 1..=3 {
+                assert_eq!(place_raster(&mut target, &source, &node), want, "time {time}");
+                let Paint::Solid { swatch, .. } = &target.swatch("Tint 2").unwrap().paint else { panic!("a solid color") };
+                assert_eq!(swatch.as_deref(), link, "{inks:?}, time {time}");
+                assert_eq!((target.swatches.len(), target.images.len()), (count, 1), "{inks:?}, time {time}");
+            }
         }
     }
 
