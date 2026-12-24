@@ -16,9 +16,10 @@
 //!
 //! In a clip path only the `clip-path` of the shapes, text and `<use>`s directly in it counts. A
 //! marker is never drawn inside itself, so a circle of markers ends after each was drawn once; one
-//! is refused only when they nest too deep together. A pattern, mask, clip path or filter in a
-//! circle with markers is converted again for each of them, so such a circle is refused. A circle
-//! that nothing drawn leads to is never converted, so an SVG with one is read.
+//! is refused only when they nest too deep together, with the circles they lead to and the parts
+//! between. A pattern, mask, clip path or filter in a circle with markers is converted again for
+//! each of them, so such a circle is refused. A circle that nothing drawn leads to is never
+//! converted, so an SVG with one is read.
 //!
 //! An id names the last element that has it, except for a `<use>`, which shows the first
 //! (`budget`). Values follow usvg's own cascade: presentation attributes, then the style sheets'
@@ -50,13 +51,14 @@ use super::{SVG_NS, XNode};
 use crate::MAX_ELEMENT_DEPTH;
 
 /// The properties read of each element, by index.
-const PROPS: [&str; 9] = ["fill", "stroke", "marker-start", "marker-mid", "marker-end", "clip-path", "mask", "filter", "display"];
+const PROPS: [&str; 10] = ["fill", "stroke", "marker-start", "marker-mid", "marker-end", "clip-path", "mask", "filter", "display", "text-decoration"];
 const STROKE: usize = 1;
 const MARKER_MID: usize = 3;
 const CLIP: usize = 5;
 const MASK: usize = 6;
 const FILTER: usize = 7;
 const DISPLAY: usize = 8;
+const DECORATION: usize = 9;
 
 /// The element each property's `url()` has to name, by the property's index.
 const SERVERS: [&str; 8] = ["pattern", "pattern", "marker", "marker", "marker", "clipPath", "mask", "filter"];
@@ -755,12 +757,16 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             }
             *giver = Some((n, copied));
         }
+        // The line under, over or through a span has the paints of the element that asks for it, which
+        // may be a hidden span around it. Whether a span inside is drawn without that line isn't read.
+        let line = |v: &str| v.split(' ').any(|v| matches!(v, "underline" | "overline" | "line-through"));
+        let lined = !inside.is_empty() && (own[DECORATION].inherits || own[DECORATION].value.is_some_and(line));
         next.extend(inside.into_iter().map(|(node, place)| Step { node, place, around, copied: copy }));
         let uses = if clip {
             0
         } else if is_shape(name) {
             INHERITED
-        } else if (place == Place::Text && !hidden) || matches!(name, "text" | "use") {
+        } else if (place == Place::Text && (!hidden || lined)) || matches!(name, "text" | "use") {
             PAINTS
         } else {
             0
@@ -821,23 +827,37 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             }
         }
         let is_marker = |at: usize| self.parts.get(at).is_some_and(|p| svg_name(p.node) == Some("marker"));
+        // How deep the circles of markers, and the parts behind them, nest on the deepest way to each
+        // part. Circles that don't lead to each other don't nest in each other. What is around the
+        // first circle is left to `depth`.
+        let mut around = vec![0; self.parts.len()];
         let groups = circles(&to, &back);
-        let mut nested = 0;
         for circle in &groups {
+            let mut nested = circle.iter().filter_map(|at| around.get(*at)).copied().max().unwrap_or(0);
             if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
                     return None;
                 }
-                continue;
-            }
-            if !circle.iter().all(|at| is_marker(*at)) {
+                if nested > 0 {
+                    nested += self.heights.get(only).copied().unwrap_or(0);
+                }
+            } else if circle.iter().all(|at| is_marker(*at)) {
+                // Markers of a circle nest in one another, each once.
+                nested += circle.iter().filter_map(|at| self.heights.get(*at)).sum::<usize>();
+            } else {
                 return None;
             }
-            // Markers of a circle nest in one another, each once.
-            nested += circle.iter().filter_map(|at| self.heights.get(*at)).sum::<usize>();
+            if nested > MAX_ELEMENT_DEPTH {
+                return None;
+            }
+            for next in circle.iter().filter_map(|at| to.get(*at)).flatten() {
+                if let Some(around) = around.get_mut(*next) {
+                    *around = nested.max(*around);
+                }
+            }
         }
-        (nested <= MAX_ELEMENT_DEPTH).then(|| self.count(&groups, &uses))
+        Some(self.count(&groups, &uses))
     }
 
     /// The conversions of the parts in `groups`, each group after all that lead to it. `uses` holds
@@ -990,7 +1010,8 @@ impl Uses {
 }
 
 /// The groups of parts that lead to each other, among those the first part leads to; a part in no
-/// circle is a group of its own. `to` and `back` hold the parts each part leads to and is led to by.
+/// circle is a group of its own. Each group comes before those it leads to. `to` and `back` hold the
+/// parts each part leads to and is led to by.
 fn circles(to: &[Vec<usize>], back: &[Vec<usize>]) -> Vec<Vec<usize>> {
     // Each part after those it leads to, as far as circles allow.
     let (mut reached, mut order) = (HashSet::new(), vec![]);
@@ -1171,6 +1192,43 @@ mod tests {
         assert!(is_endless(&format!("{patterns}{two}")));
     }
 
+    /// Only circles of markers that lead to each other add up. Each pair here nests four deep: two
+    /// markers with a path each.
+    #[test]
+    fn circles_of_markers_nest_only_along_a_way() {
+        let marker = |id: &str, links: &str| format!("<marker id='{id}' markerWidth='3' markerHeight='3'><path d='M0 0h1' {links}/></marker>");
+        let pairs = MAX_ELEMENT_DEPTH / 4 + 1;
+        // Pairs next to each other, each drawn by a path of its own.
+        let apart: String = (0..pairs)
+            .map(|i| {
+                let (a, b) = (format!("a{i}"), format!("b{i}"));
+                let pair = [marker(&a, &format!("marker-start='url(#{b})'")), marker(&b, &format!("marker-start='url(#{a})'"))].concat();
+                format!("{pair}<path d='M0 0h9' marker-start='url(#{a})'/>")
+            })
+            .collect();
+        assert_read(&apart);
+        // Each pair leads to the next through a marker in no circle, with its path `levels` groups deep.
+        let chain = |pairs: usize, levels: usize| {
+            let (open, close) = ("<g>".repeat(levels), "</g>".repeat(levels));
+            let markers: String = (0..pairs)
+                .map(|i| {
+                    let (a, b, c) = (format!("a{i}"), format!("b{i}"), format!("c{i}"));
+                    let second = format!("marker-start='url(#{a})' marker-end='url(#{c})'");
+                    let between = marker(&c, &format!("marker-start='url(#a{})'", i + 1));
+                    let between = between.replace("<path", &format!("{open}<path")).replace("</marker>", &format!("{close}</marker>"));
+                    [marker(&a, &format!("marker-start='url(#{b})'")), marker(&b, &second), between].concat()
+                })
+                .collect();
+            format!("{markers}<path d='M0 0h9' marker-start='url(#a0)'/>")
+        };
+        // Six levels a pair with the marker behind it.
+        assert!(!is_endless(&chain(MAX_ELEMENT_DEPTH / 6, 0)));
+        assert!(is_endless(&chain(MAX_ELEMENT_DEPTH / 6 + 1, 0)));
+        // The groups between the circles count too.
+        assert!(!is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4 - 6)));
+        assert!(is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4)));
+    }
+
     #[test]
     fn a_circle_that_uses_show_is_endless() {
         let circle = format!("{}{}", pattern("a", "fill='url(#b)'"), pattern("b", "stroke='url(#a)'"));
@@ -1226,6 +1284,12 @@ mod tests {
         // Nor are a hidden span's paints, but for a span inside it without its own.
         assert!(!is_endless(&circle("<text>x<tspan display='none' fill='url(#b)'>y</tspan></text>")));
         assert!(is_endless(&circle("<text>x<tspan display='none' fill='url(#b)'><tspan>y</tspan></tspan></text>")));
+        // The line a hidden span asks for has its paints, also under a span with its own.
+        let lined = |line: &str| circle(&format!("<text>x<tspan display='none' {line} fill='url(#b)'><tspan fill='red'>y</tspan></tspan></text>"));
+        assert!(is_endless(&lined("text-decoration='underline'")));
+        assert!(is_endless(&lined("style='text-decoration:overline line-through'")));
+        assert!(!is_endless(&lined("text-decoration='none'")));
+        assert!(!is_endless(&lined("")));
         // A span takes an id from a pattern before it.
         let circle = format!("{}{}", pattern("a", "fill='url(#b)'"), pattern("b", "stroke='url(#a)'"));
         assert_read(&format!("{circle}<text><tspan id='a'>x</tspan></text>{FILLED}"));
