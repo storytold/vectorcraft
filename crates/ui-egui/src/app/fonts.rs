@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::VectorcraftApp;
 
@@ -19,6 +19,29 @@ impl VectorcraftApp {
         r.retain(|f| !f.eq_ignore_ascii_case(font));
         r.insert(0, font.to_string());
         r.truncate(MAX_RECENT_FONTS);
+    }
+
+    /// After the command `id` ran with `params` and answered `reply`: a font it applied, with a font menu, Compare
+    /// Fonts or Find Font's Change, becomes the newest recent font when some text, or new type, took it.
+    pub(crate) fn note_applied_font(&mut self, id: &str, params: &Value, reply: &Value) {
+        let given = || params.get("font").and_then(Value::as_str).map(str::to_string);
+        let applied = match id {
+            "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" if reply["fontChanged"] == true => given(),
+            // The command reads its family without the spaces around it.
+            "text.keepFont" if reply["fontChanged"] == true => given().map(|font| font.trim().to_string()),
+            // The family the text now carries: any name of it is stored as its own name.
+            "text.replaceFont" if reply["runs"].as_u64().is_some_and(|n| n > 0) => {
+                let to = &params["to"];
+                to["family"].as_str().and_then(|family| {
+                    let style = to["style"].as_str().unwrap_or("Regular");
+                    vectorcraft_text::FontDb::global().stored_family(family, style)
+                })
+            }
+            _ => None,
+        };
+        if let Some(font) = applied {
+            self.note_recent_font(&font);
+        }
     }
 }
 
