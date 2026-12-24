@@ -18702,7 +18702,8 @@ member's own fills and strokes, an image's fills and strokes that no Convert to 
 shape, and characters that draw nothing (spaces and line breaks without an underline or strikethrough) left out, with
 the patterns it uses, which the patterns category lists as Pattern Objects and `objects.patterns` counts; with `selectionOnly`, those in the selection),
 `patternNames` (the patterns those objects use), `gradientObjects` (`[{id, name, gradients, kinds}]`: every object filled or
-stroked with a gradient, by the same rules as `patternObjects`, with the gradients it uses: the name of the gradient
+stroked with a gradient, by the same rules as `patternObjects` and leaving out a gradient whose stops (a freeform
+gradient's points) are all at an opacity of 0, with the gradients it uses: the name of the gradient
 swatch a gradient is linked to, else its kind's name, such as `Linear gradient`, `Radial gradient` or `Freeform gradient`;
 `kinds` gives, for each of `gradients`, the kind (`linear`, `radial`, `conic`, `diamond` or `freeform`) of a gradient
 named by its kind and null for a swatch's name; the gradients category
