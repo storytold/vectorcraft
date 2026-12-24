@@ -46,11 +46,13 @@ use brushes::{
 pub use brushes::{brush_targets, drawn_brush};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
+pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    MAX_EXPAND_NODES, Placement, expand_colored_instance, expand_instances_under, expandable_instances, instance_in_place, natural_size, normalize,
-    place_xf, sampled_instance_stays_linked, set_natural_size, store_symbol, stored_natural_size,
+    DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_instances_under, expandable_instances,
+    instance_in_place, natural_size, normalize, place_xf, sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol,
+    stored_natural_size,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,

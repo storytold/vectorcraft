@@ -4,7 +4,7 @@ use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
-use vectorcraft_doc::Appearance;
+use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -205,6 +205,12 @@ pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
 /// not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The copies Transform effects have made on this thread.
+    pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one
 /// doesn't.
 pub(crate) fn within_reach(r: Rect) -> bool {
@@ -222,7 +228,8 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -239,6 +246,11 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         if anchors > max {
             break;
         }
+        if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
+            break;
+        }
+        #[cfg(test)]
+        COPIES_MADE.with(|n| n.set(n.get() + 1));
         cur = cur.transformed(m);
         if !cur.bounds().is_some_and(within_reach) {
             break;
@@ -392,10 +404,11 @@ fn pinned_reference(p: &Value) -> Option<Point> {
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
 /// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
-/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map.
+/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Two numbers that draw
+/// about the same point ([`reference`]) are one point here too.
 pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
-    let at = |p: &Map<String, Value>| p.get("reference").and_then(Value::as_f64);
-    if id == "distort.transform" && at(new).is_some_and(|at_new| at_new != at(cur).unwrap_or(4.0)) {
+    let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
+    if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {
         if new.get(REFERENCE_MAP) == cur.get(REFERENCE_MAP) {
             new.remove(REFERENCE_MAP);
         }
@@ -412,6 +425,35 @@ pub fn forget_reference_maps(look: &mut Appearance) {
             p.remove(REFERENCE_MAP);
         }
     }
+}
+
+/// Whether a placement gave a Transform effect of `look` a map ([`REFERENCE_MAP`]).
+pub fn has_reference_maps(look: &Appearance) -> bool {
+    let items = look.items.iter().flat_map(|i| i.effects());
+    look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
+}
+
+/// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
+/// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart: the
+/// first the map of the first, and so on, or, when their number changes, each the map of the first
+/// that has one. An effect about another reference point than that one's is left without a map, as
+/// in [`pick_reference`].
+pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
+    fn keep<'a>(was: impl Iterator<Item = &'a Effect>, now: impl Iterator<Item = &'a mut Effect>) {
+        let is_transform = |e: &Effect| e.id == "distort.transform";
+        let was: Vec<_> = was.filter(|e| is_transform(e)).map(|e| (reference(&e.params), e.params.get(REFERENCE_MAP))).collect();
+        let now: Vec<_> = now.filter(|e| is_transform(e)).collect();
+        let same_count = was.len() == now.len();
+        for (i, e) in now.into_iter().enumerate() {
+            let at = reference(&e.params);
+            let of = if same_count { was.get(i).filter(|w| w.0 == at) } else { was.iter().find(|w| w.0 == at && w.1.is_some()) };
+            if let (Some((_, Some(map))), Some(p)) = (of, e.params.as_object_mut()) {
+                p.insert(REFERENCE_MAP.into(), (*map).clone());
+            }
+        }
+    }
+    keep(was.effects.iter(), look.effects.iter_mut());
+    keep(was.items.iter().flat_map(|i| i.effects()), look.items.iter_mut().flat_map(|i| i.effects_mut()));
 }
 
 /// Can a Transform effect read `v` as the map of a placement (`moveMap`, `referenceMap`): four
