@@ -84,7 +84,8 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
     }
 }
 
-/// A clip group in a symbol or a repeat counts only the type it clips by, as one on its own does.
+/// A clip group in a symbol, a repeat or a blend counts only the type it clips by, as one on its own
+/// does.
 #[test]
 fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
     let text = wedge(Point::new(40.0, 100.0), true);
@@ -93,11 +94,42 @@ fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
         let group = Arc::new(clip_group(members));
         d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: group.clone() });
         let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
-        let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![group], 10.0, 10.0)));
-        for (what, n) in [("symbol", &instance), ("repeat", &repeat)] {
+        let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![group.clone()], 10.0, 10.0)));
+        let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![group.clone(), group], spec: Box::default() });
+        for (what, n) in [("symbol", &instance), ("repeat", &repeat), ("blend", &blend)] {
             let reach = type_reach_within(&d.symbol_boxes(), n);
             assert_eq!(reach > 0.0, by_type, "{what}: {reach}");
         }
+    }
+}
+
+/// A symbol instance that gives type in the symbol's art a character stroke counts its spikes only
+/// where the type is not inside a clip: the clipping path of a clip group counts, and the art it
+/// clips does not. Every one counts for Outline view, which draws past the clip.
+#[test]
+fn type_that_an_instance_strokes_counts_only_outside_a_clip() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let text = wedge(Point::new(40.0, 100.0), false);
+    let clipped = Arc::new(clip_group(vec![square(), text.clone()]));
+    let clipping = Arc::new(clip_group(vec![text.clone(), square()]));
+    let nested = Node::group(NodeId(5), vec![square(), clipped.clone()]);
+    let cases = [
+        ("a group", Arc::new(Node::group(NodeId(5), vec![square(), text])), vec![1], true),
+        ("the clipping path", clipping, vec![0], true),
+        ("clipped art", clipped, vec![1], false),
+        ("clipped art in a group", Arc::new(nested), vec![1, 1], false),
+    ];
+    for (what, art, path, counts) in cases {
+        let mut d = Document::new(200.0, 200.0);
+        d.symbols.push(Symbol { dynamic: true, name: "Wedge".into(), art });
+        let mut n = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        let symbols = d.symbol_boxes();
+        assert_eq!(type_reach_within(&symbols, &n), 0.0, "{what}, without the stroke");
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path, stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let reach = type_reach_within(&symbols, &n);
+        assert_eq!(reach > 0.0, counts, "{what}: {reach}");
+        let outline = placed_type_reach(&symbols, &n, |_, _| None);
+        assert!(outline > 0.0, "{what}, in outline: {outline}");
     }
 }
 

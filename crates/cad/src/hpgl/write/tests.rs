@@ -532,6 +532,25 @@ fn clear_gradient() -> vectorcraft_color::GradientPaint {
     g
 }
 
+/// An open path that Document Setup leaves unfilled plots as the path itself, and `plots_nothing`
+/// counts it as drawn. One that has no fill plots nothing, as with the setting off.
+#[test]
+fn an_open_path_left_unfilled_plots_and_counts_as_drawn() {
+    for (fill, nothing) in [(Paint::solid(Color::BLACK), false), (Paint::None, true)] {
+        let mut d = doc_with(|d| {
+            let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+            vec![Node::path(d.alloc_id(), PathData::new(vec![line]), Appearance::basic(fill.clone(), Paint::None, 0.0))]
+        });
+        for on in [false, true] {
+            d.setup.dont_fill_open_paths = on;
+            assert_eq!(text(&plot(&d, &opts(&d))) == "IN;PU;SP0;", nothing, "{fill:?}, setting: {on}");
+            let drawn = d.with_open_fills_hidden();
+            let n = &drawn.layers[0].children().unwrap()[0];
+            assert_eq!(plots_nothing(&drawn, &Default::default(), n), nothing, "{fill:?}, setting: {on}");
+        }
+    }
+}
+
 /// A fill or stroke whose gradient has only stops at 0% opacity plots as one without a paint: it
 /// draws no line, gives no color and closes no open path.
 #[test]
