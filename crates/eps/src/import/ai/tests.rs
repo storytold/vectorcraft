@@ -9772,6 +9772,8 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
     let ends_hidden = format!("u\n{0}1 Xw\n{0}U\n", square(20.0));
     let styled = format!("0 Ae\nu\n{0}U\n{0}1 (Absent) XW\n", square(20.0));
     let text = format!("/ArtLegacyText :\nX=\n0 Xw\n{}{instance}X+\n /AI11TextFrameGroup ,\n;\n", square(40.0));
+    let dictionary = |art: &str| format!("/Unknown :\n{art};\n");
+    let type_frame = format!("/AI11Text :\n{pattern}0 /FreeUndo ,\n0 /FrameIndex ,\n4 /StoryIndex ,\n;\n");
     for (what, member, live) in [
         ("a hidden instance", square(20.0) + &hidden(&instance), true),
         ("a hidden image", square(20.0) + &hidden(&image), true),
@@ -9779,6 +9781,9 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
         ("a hidden group of another plug-in", square(20.0) + &hidden(&format!("u\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", square(40.0))), true),
         ("an instance in a hidden group", square(20.0) + &hidden(&format!("u\n0 Xw\n{}{instance}U\n", square(40.0))), true),
         ("an instance in hidden text that was never updated", square(20.0) + &hidden(&text), true),
+        ("a hidden dictionary with art that isn't read", square(20.0) + &hidden(&dictionary(&square(40.0))), true),
+        ("one with an instance too", square(20.0) + &hidden(&dictionary(&(square(40.0) + &instance))), true),
+        ("hidden type whose frame has a pattern", square(20.0) + &hidden(&type_frame), true),
         ("an instance in a disabled mask", square(20.0) + &mask(1, &instance), true),
         ("an image in a disabled mask", square(20.0) + &mask(1, &image), true),
         ("a pattern in a disabled mask", square(20.0) + &mask(1, &pattern), true),
@@ -9790,9 +9795,13 @@ fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
         ("an image in the enabled mask of a clipped group", clipped(&(ends_hidden.clone() + &mask(0, &image))), false),
         ("a group's enabled mask without art", ends_hidden.clone() + "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n", false),
         // It may be about any object, not only the hidden one before it.
+        ("a dictionary with art after a group that ends with a hidden object", ends_hidden.clone() + &dictionary(&square(40.0)), false),
+        ("one after such a group's state", ends_hidden.clone() + "6 () XW\n" + &dictionary(&square(40.0)), false),
+        ("an operator in a dictionary after a hidden object", ends_hidden.clone() + &dictionary(unknown), false),
         ("an operator after a hidden object", ends_hidden + unknown, false),
         // A compound path shows all its members.
         ("a hidden look in a compound path", format!("*u\n{}*U\n", hidden(&styled)), false),
+        ("such a dictionary in a compound path", format!("*u\n{}{}*U\n", square(20.0), hidden(&dictionary(&square(40.0)))), false),
     ] {
         let own = on_hidden_lines(&format!("0 Ae\nu\n{}{member}U\n", square(0.0)));
         let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));

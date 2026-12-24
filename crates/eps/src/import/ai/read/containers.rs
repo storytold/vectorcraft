@@ -893,6 +893,9 @@ impl<'a> Reader<'a> {
         if !in_block && matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return self.push(V::Obj(Rc::new(*o)));
         }
+        // An art dictionary is about the object before it, whose state can differ from the state here
+        // ([`Self::skip_if`]); any other dictionary with art is an object itself.
+        let of_an_object = o.ty != "ArtDictionary";
         match o.ty.as_str() {
             "ArtDictionary" => {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
@@ -938,10 +941,6 @@ impl<'a> Reader<'a> {
                 {
                     self.partly_read.insert(id);
                 }
-                // The art of such text that is hidden has a state of its own, and is hidden with it.
-                if self.gs.hidden && !self.in_compound() {
-                    self.skipped = skipped;
-                }
             }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
@@ -950,8 +949,18 @@ impl<'a> Reader<'a> {
                 if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
                     self.warn(&format!("{what} was left out"));
                 }
+                // After a group that shows, the state can be that of the group's last member.
+                if self.frames.last().and_then(|f| f.children.last()).is_some_and(|n| n.visible && n.children().is_some()) {
+                    return Ok(());
+                }
             }
-            _ => {}
+            // One without art may be about any object, so what isn't read in it counts, as an operator
+            // the reader doesn't know does ([`Self::note_unknown`]).
+            _ => return Ok(()),
+        }
+        // The art in a hidden object's dictionary has a state of its own, and is hidden with the object.
+        if of_an_object && self.gs.hidden && !self.in_compound() {
+            self.skipped = skipped;
         }
         Ok(())
     }
