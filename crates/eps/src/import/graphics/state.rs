@@ -73,8 +73,8 @@ pub(crate) fn paint_bytes(paint: &Paint) -> usize {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
-    /// What this copy counts for, when it is a graphics state object's ([`GState::to_object`]), or
-    /// its paint when `gsave` saved it.
+    /// What this copy counts for: all of it when it is a graphics state object's
+    /// ([`GState::to_object`]), otherwise its paint ([`GState::set_paint`]).
     pub live: Live,
     /// User space → PostScript's default space.
     pub ctm: Affine,
@@ -135,6 +135,12 @@ impl Default for GState {
 }
 
 impl GState {
+    /// Paint in `paint`, which counts for as long as this state or a copy of it has it.
+    pub fn set_paint(&mut self, paint: Paint) {
+        self.live = Live::new(paint_bytes(&paint));
+        self.paint = paint;
+    }
+
     /// A copy of this state for a graphics state object, counted for as long as the object lives:
     /// a program can keep millions of them in arrays and dictionaries.
     pub fn to_object(&self) -> Obj {
@@ -151,7 +157,7 @@ impl GState {
 
     /// A copy of a graphics state object's state, to draw with.
     pub fn from_object(object: &Self) -> Self {
-        Self { live: Live::default(), ..object.clone() }
+        Self { live: Live::new(paint_bytes(&object.paint)), ..object.clone() }
     }
 }
 

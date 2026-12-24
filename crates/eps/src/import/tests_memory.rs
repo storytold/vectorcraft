@@ -80,12 +80,23 @@ const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1
     << /PatternType 2 /Shading S >> matrix makepattern setpattern";
 
 /// What a program holds counts for its memory however it was made: entries added to a dictionary,
-/// arrays and dictionaries built from operands, the objects themselves when they are empty, and
-/// the gradient a graphics state object or a saved graphics state paints in.
+/// arrays and dictionaries built from operands, the objects themselves when they are empty, the
+/// names in a text that runs again and again, and the gradient a graphics state object or a saved
+/// graphics state paints in.
 #[test]
 fn what_a_program_holds_is_limited() {
     let keep = |n: usize, made: &str| format!("/k {n} array def 0 1 {} {{ k exch {made} put }} for", n - 1);
+    // A text of 60,000 `A`s after a `/`, and as the one name in a procedure.
+    let name = "/s 60001 string def 0 1 60000 { s exch 65 put } for s 0 47 put";
+    let procedure = "/s 60002 string def 0 1 60001 { s exch 65 put } for s 0 123 put s 60001 125 put";
+    // A procedure of 30,000 names of one letter, which take more than their text.
+    let short = "/s 60002 string def 1 2 59999 { s exch (/a) putinterval } for s 0 123 put s 60001 125 put";
     for program in [
+        format!("{name} {}", keep(100, "s 1 60000 getinterval token pop exch pop")),
+        format!("{short} {}", keep(3, "s cvx exec")),
+        format!("{name} {}", keep(100, "s cvx exec")),
+        format!("{name} {}", keep(100, "s token pop exch pop")),
+        format!("{procedure} {}", keep(100, "s cvx exec")),
         "/d 1 dict def 0 1 200000 { d exch 0 put } for".to_string(),
         "0 1 200000 { dup def } for".to_string(),
         keep(4000, "[ 0 1 100 { } for ]"),
@@ -138,6 +149,59 @@ fn the_paints_of_the_art_drawn_are_counted() {
     assert!(!nearly_all(ink, ""));
     for drawing in ["40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat", &patterns] {
         assert!(nearly_all(ink, drawing), "{drawing}");
+    }
+}
+
+/// The gradient the program paints in counts once for as long as it does, however it was set, and
+/// stops counting when another paint replaces it, also after `gsave` and `grestore`.
+#[test]
+fn the_current_paint_counts_until_it_is_replaced() {
+    let held = |then: &str| {
+        let before = live_bytes();
+        let src = format!("{GRADIENT} {then}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{then}");
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    let gray = held("0 setgray");
+    let gradient = held("");
+    assert!(gradient > gray + 100_000, "{gradient} and {gray} bytes");
+    for then in ["gsave grestore", "gsave 0 setgray grestore", "gstate 0 setgray setgstate"] {
+        assert_eq!(held(then), gradient, "{then}");
+    }
+    for then in ["gsave grestore 0 setgray", "gsave 0 setgray grestore 0 setgray", "gstate setgstate 0 setgray"] {
+        assert_eq!(held(then), gray, "{then}");
+    }
+}
+
+/// Type whose characters all move by the same amount is one run with one copy of its paint: the run
+/// it was set in before its tracking was known doesn't count besides it.
+#[test]
+fn a_run_replaced_by_its_tracked_runs_does_not_count() {
+    let taken = |drawing: &str| {
+        let src = format!("{GRADIENT} /Helvetica findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        // The most the program could still ask for.
+        let (mut least, mut most) = (0usize, 1usize << 30);
+        while least < most {
+            let n = least + (most - least).div_ceil(2);
+            let fits = it.alloc(n).is_ok();
+            it.unalloc(n);
+            if fits { least = n } else { most = n - 1 }
+        }
+        it.release();
+        (1 << 30) - least
+    };
+    let none = taken("");
+    let copy = taken("(aa) show") - none;
+    assert!(copy > 100_000, "{copy} bytes");
+    for (drawing, runs) in [("(aa) [9 9] xshow", 1), ("(aa) [9 20] xshow", 2)] {
+        let bytes = taken(drawing) - none;
+        // To the nearest copy: the string and the widths take a few bytes.
+        assert_eq!((bytes + copy / 2) / copy, runs, "{drawing}: {bytes} bytes, {copy} a copy");
     }
 }
 

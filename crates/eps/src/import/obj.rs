@@ -42,6 +42,12 @@ impl Live {
         count_live(bytes);
         Self(bytes)
     }
+
+    /// Count `bytes` more.
+    pub fn grow(&mut self, bytes: usize) {
+        count_live(bytes);
+        self.0 = self.0.saturating_add(bytes);
+    }
 }
 
 impl Clone for Live {
