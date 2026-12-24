@@ -2005,7 +2005,7 @@ fn placed_across(bounds: impl Iterator<Item = craft_geom::Rect>, paint: Paint, p
 /// white, and other colors are an error. A colorized image that shows a preview that isn't
 /// grayscale, such as a missing link's placeholder, takes a solid color as its new colorize paint;
 /// while its paint is one an alpha channel allows, a process color is an error there too.
-fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> std::result::Result<Vec<NodeId>, String> {
+pub(crate) fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> std::result::Result<Vec<NodeId>, String> {
     let mut out = vec![];
     for id in ids {
         let Some(n) = d.node(*id) else { continue };

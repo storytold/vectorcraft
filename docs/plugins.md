@@ -36,7 +36,7 @@ in `crates/engine/src/cmd/plugin.rs`).
 
 ## Using plug-ins
 
-The existing plug-in interface includes dedicated dockable panels, native number sliders, grouped parameter dialogs and tabs, and toolbar icons for plug-in commands (#10981, #13041, #13038, #13095). Additional toolbar tools implemented by plug-ins and saved parameter presets in hosted dialogs remain in open pull requests #13127 and #13413. The command and manifest descriptions below reflect the current implementation.
+The existing plug-in interface includes dedicated dockable panels, native number sliders, grouped parameter dialogs and tabs, toolbar icons for plug-in commands, toolbar tools implemented by plug-ins, and saved parameter presets in hosted dialogs (#10981, #13041, #13038, #13095, #13127, #13413). The command and manifest descriptions below reflect the current implementation.
 
 | Command | Params | What it does |
 |---|---|---|
@@ -167,6 +167,16 @@ that lists its extension reads it with its parameters' defaults. **File › Open
 too (on the web this is how plug-ins get in). A heavy filter asks before it is installed, and runs in the background
 ([below](#heavy-filters)). A plug-in that lists permissions asks for them before it is installed
 ([below](#permissions)).
+
+VectorCraft's parameter dialogs for filters, plug-in commands, generators, importers, exporters and tools can save the
+current values as a named preset. The Preset control also applies, renames and deletes saved presets. Presets are
+stored in local VectorCraft preferences, separately for each plug-in dialog and each plug-in command. The web build
+saves no preferences, so presets made there last until the page is closed or reloaded. After an update, new
+parameters take their defaults and removed parameters are ignored. A preset with incompatible values stays in the open
+Preset list, dimmed. It cannot be applied; right-click it there to rename or delete it. A preset doesn't hold
+[chosen files](#chosen-files-api-level-8), and applying one leaves those chosen in the dialog as they are. A dialog
+whose parameters are all files has no presets. A dialog that already declares a parameter named `preset` uses that
+field for the plug-in.
 
 ### Generators
 
