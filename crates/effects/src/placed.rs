@@ -230,9 +230,10 @@ fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T
 }
 
 /// Applies the geometry effects of the members of `n`
-/// ([`crate::group::members_as_drawn_without_masks`]) and takes the objects they make, opacity masks
+/// ([`crate::group::members_as_drawn_beside_masks`]) and takes the objects they make, opacity masks
 /// included, from `nodes`: `false` when `nodes` refuses them, with only some of the effects applied.
-/// Objects that [`draws`] leaves out with `knockout`, that of `n`, stay as they are.
+/// Objects that [`draws`] leaves out with `knockout`, that of `n`, stay as they are. The masks of the
+/// members are left to [`masks_as_art`], which leaves out those that do not change what shows.
 fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout: Option<bool>) -> bool {
     let mut undrawn = vec![];
     undrawn_members(n, knockout, &mut vec![], &mut undrawn);
@@ -244,8 +245,7 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
             Arc::make_mut(c).visible = false;
         }
     }
-    // [`masks_as_art`] draws the masks of the members that show.
-    let fits = within(nodes, || (crate::group::members_as_drawn_without_masks(Some(doc), n), 0)).is_some();
+    let fits = within(nodes, || (crate::group::members_as_drawn_beside_masks(Some(doc), n), 0)).is_some();
     for (path, was) in aside {
         if let Some(c) = member_at(n, &path) {
             *c = was;

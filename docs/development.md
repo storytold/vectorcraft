@@ -17,7 +17,7 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.100.0
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
 with rustfmt, Clippy and the WebAssembly target.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed
@@ -556,6 +556,12 @@ The lint also fails on a hit of these three rules:
 `points.iter().map(off).fold(0.0, f64::max)` is 0.0 when there are no points, so `assert!(worst < 0.5)` passes when the code under test gives none. The lint also fails on a hit of `empty-maximum`, which reports an `assert!` that puts a number above such a maximum when the start value of the `fold` is already below that number. Assert the entries as well: `assert_eq!(points.len(), 8)` where the number is known, or `assert!(!points.is_empty())`.
 
 The rule follows the maximum through a local and through a function or a closure of the file. It does not report a collection whose entries the test writes out, such as an array or a range. It does not report a test that shows entries either: one where another assertion reads the collection or what it comes from, or that takes an entry with `points[0]` or `points.first().unwrap()`. A second upper bound, an `.all(…)`, `!points.iter().any(…)` and `worst.is_finite()` do not count, because they pass without entries. An assertion inside a function that the test calls is not checked. When the test may have no entries, write `// test-lint: allow empty-maximum <reason>` above the assertion.
+
+### Checks that some path is filled
+
+`assert!(paths(&art).iter().any(|(_, fill, _)| *fill))` passes when the code under test fills the box around the shape, or another path of the page. The lint also fails on a hit of `fill-presence`, which reports an `assert!` of an `.any(…)` that looks only at the fill of each entry: the `fill` or `filled` of a tuple, or whether `x.appearance` has a fill. Check the shape of the filled path as well: compare its bounds or its edges with the expected ones, or check that its fill covers a point inside the shape and leaves out a point outside it.
+
+The rule does not report a list that a `filter` narrows. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
 
 ### Objects a test looks up by id
 

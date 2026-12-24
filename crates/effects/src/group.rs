@@ -1399,13 +1399,14 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     draw_members(doc, n, true);
 }
 
-/// [`members_as_drawn`] that leaves the opacity masks of the members of `n`, and of those of the plain
-/// groups in it, as they are, for a caller that draws the ones that show before any effect around `n`.
-pub(crate) fn members_as_drawn_without_masks(doc: Option<&Document>, n: &mut Node) {
+/// [`members_as_drawn`] that leaves the opacity masks of the members as they are, at every depth of
+/// the groups and layers without effects of their own, for a caller that draws those masks afterwards
+/// ([`crate::draw_mask_art`]).
+pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node) {
     draw_members(doc, n, false);
 }
 
-/// [`members_as_drawn`], or with `masks` off [`members_as_drawn_without_masks`].
+/// [`members_as_drawn`], or with `masks` off [`members_as_drawn_beside_masks`].
 fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
     let frame = if refused() { None } else { DrawnFrame::enter() };
@@ -1454,17 +1455,15 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             continue;
         }
         if masks && has_undrawn_mask(c) {
-            let masked = replaced(c, &|| {
-                let mut masked = (**c).clone();
-                draw_mask(doc, &mut masked);
-                Some(masked)
-            });
+            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, &m.art)));
             // Refused: the members left stay as they are, this one included.
-            let Some(masked) = masked else {
+            let Some(art) = art else {
                 crate::reshape::note_inline_art_left(|| true);
                 return;
             };
-            *c = Arc::new(masked);
+            if let Some(mask) = Arc::make_mut(c).extras_if_any().and_then(|x| x.mask.as_mut()) {
+                mask.art = Arc::new(art);
+            }
         }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
         // effect reshape its 3D art.
@@ -1659,23 +1658,26 @@ fn holds_live(n: &Node) -> bool {
     vectorcraft_doc::live::is_live(n) || n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.visible || i < shapes) && holds_live(c))
 }
 
-/// Replace the art of the linked opacity mask of `n` by the art it draws, type and live objects
-/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The
-/// root of a mask's art draws whether it is shown or hidden, and keeps its visibility.
-fn draw_mask(doc: Option<&Document>, n: &mut Node) {
-    let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return };
-    let visible = mask.art.visible;
-    if !visible {
-        Arc::make_mut(&mut mask.art).visible = true;
-    }
-    let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
-    let mut holder = Node::group(art.id, vec![Arc::new(art)]);
+/// What `art`, the art of a linked opacity mask, draws: type and live objects outlined and
+/// evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The root of a
+/// mask's art draws whether it is shown or hidden, and keeps its visibility.
+fn drawn_mask(doc: Option<&Document>, art: &Node) -> Option<Node> {
+    let mut shown = art.clone();
+    shown.visible = true;
+    let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
+    let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
     members_as_drawn(doc, &mut holder);
-    if let Some([drawn]) = holder.children().map(Vec::as_slice) {
-        mask.art = drawn.clone();
-    }
-    if !visible {
-        Arc::make_mut(&mut mask.art).visible = false;
+    let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
+    drawn.visible = art.visible;
+    Some(drawn)
+}
+
+/// Replace the art of the opacity mask of `n` by the art it draws ([`drawn_mask`]).
+fn draw_mask(doc: Option<&Document>, n: &mut Node) {
+    if let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut())
+        && let Some(art) = drawn_mask(doc, &mask.art)
+    {
+        mask.art = Arc::new(art);
     }
 }
 
