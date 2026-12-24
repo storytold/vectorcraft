@@ -124,6 +124,10 @@ fn tiny_type_enlarged_unevenly_keeps_its_dashes() {
     assert!(count(&tiny) > 1, "the stroke is cut into dashes");
     assert_eq!(count(&tiny), count(&ordinary));
     assert!((area(&tiny) - area(&ordinary)).abs() < 0.5, "{} and {}", area(&tiny), area(&ordinary));
+    // Dashes too fine for text space are a solid ring, as on the canvas.
+    let solid = tiny_type_stroke(1000.0, 4.0, Some(0.0005), StrokeAlign::Center).expect("a solid stroke");
+    let ring = 180.0 + 4.0 * std::f64::consts::PI - 36.0;
+    assert!((area(&solid) - 3.0 * ring).abs() < 0.5, "{}", area(&solid));
 }
 
 #[test]

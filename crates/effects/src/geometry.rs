@@ -666,6 +666,8 @@ pub(crate) fn live_outline_region_enlarged(path: &PathData, rule: FillRule, st: 
     let shown = path.transformed(Affine::scale(scale));
     let mut enlarged = st.clone();
     enlarged.width *= scale;
+    // A pattern too fine at the stroke's own size is drawn solid.
+    enlarged.dash = enlarged.dash.filter(|d| d.pattern.iter().any(|v| *v > stroke::MIN_DASH_ENTRY));
     if let Some(dash) = &mut enlarged.dash {
         dash.scale(scale);
     }
