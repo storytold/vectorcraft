@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    WidthProfile,
 };
 use vectorcraft_effects::{
     addons::halftone::{HALFTONE, Halftone},
@@ -97,6 +98,18 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
+#[test]
+fn art_kept_with_the_fill_of_an_open_path_is_not_used_without_it() {
+    let (mut d, mut n) = doc(30.0, 50.0, json!({"frequency": 12}));
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+    path.subpaths[0].closed = false;
+    let filled = art(&d, &n);
+    assert!(filled.is_some());
+    d.setup.dont_fill_open_paths = true;
+    assert_ne!(art(&d, &n), filled, "the path has no fill to make dots of");
 }
 
 /// The profiled body fails to outline, but the ordinary renderer can still use the arrowhead.
