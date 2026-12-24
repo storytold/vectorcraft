@@ -2476,7 +2476,7 @@ The Swatches panel menu's commands: `swatch.addUsedColors {selection?, global?}`
 Selected Colors, on while art is selected, sends `{selection: true, global: true}`; a run with no new color records no
 undo step; with Global Edit on, the other members keep their colors), `swatch.unused` (a query: the
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
-its ink), `swatch.makeGradient {names, name?}` (creates a linear gradient swatch with evenly spaced stops from two or more solid-colour swatches in order, preserving global/spot links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept; gradient stops linked to the others drop their process
+its ink), `swatch.makeGradient {names, name?}` (creates a linear gradient swatch with evenly spaced stops from two or more distinct, non-reserved solid-colour swatches in order — duplicates are dropped keeping first occurrence and `[None]`/`[Registration]` are rejected — preserving global/spot links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept; gradient stops linked to the others drop their process
 plates), `swatch.ungroup {name}`, `swatch.renameGroup {group, name}` (Color Group Options: renames the group alone
 in one undo step; the name is trimmed, and a name that is empty or that another color group or a swatch has is an
 error; the group's own name records no undo step, and a drag still in progress becomes an undo step of its own first) and
