@@ -2050,8 +2050,15 @@ pub(crate) fn reshape_members(n: &Node, before: &[Effect], shapes: &mut [Profile
         && let Some(b) = union_bounds(shapes)
     {
         let ctx = GeomContext::of(n);
+        // The first of them takes the bounds of all the members, so its reference point is on those.
+        let mut before = before.to_vec();
+        if let Some(e) = before.iter_mut().find(|e| e.visible && is_geometry(&e.id)) {
+            crate::distort::pin_reference(&e.id, &mut e.params, |back| {
+                shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
+            });
+        }
         for s in shapes {
-            s.path = apply_geometry_with(before, &s.path, b, &ctx);
+            s.path = apply_geometry_with(&before, &s.path, b, &ctx);
         }
     }
 }

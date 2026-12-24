@@ -792,7 +792,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
     // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
-    // stored scaled sizes, an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
+    // stored scaled sizes, an SVG filter and its axes, a Warp's map, the style of Crop Marks, a custom
+    // bevel's name and points and the maps a placement gave a Transform effect.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
@@ -801,6 +802,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
+        "moveMap" | "referenceMap" => effect == "distort.transform",
         _ => false,
     };
     let mut unlisted = vec![];
@@ -824,6 +826,9 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("cropMarks", json!({"style": "bogus"}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": 1}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": null}), "`style` must be roman or japanese"),
+        ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
+        ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
+        ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
     ] {
         assert_eq!(refusal("effect.apply", apply(effect, params.clone())), why, "{effect} {params}");
         assert_eq!(refusal("appearance.addEffect", apply(effect, params.clone())), why, "{effect} {params}");
@@ -836,6 +841,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("blur.gaussian", json!({})),
         ("cropMarks", json!({"style": "japanese"})),
         ("cropMarks", json!({})),
+        // What a placement stores can be read and given again.
+        ("distort.transform", json!({"moveMap": [1, 0, 0, 1], "scaleSharesSwapped": true, "referenceMap": [0.8, 0.6, -0.6, 0.8]})),
     ] {
         assert!(check_params("effect.apply", &apply(effect, params.clone())).is_ok(), "{effect} {params}");
     }

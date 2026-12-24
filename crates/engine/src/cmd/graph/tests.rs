@@ -3699,6 +3699,42 @@ fn redefining_a_graphic_style_keeps_an_edited_mark_of_a_linked_series_group() {
     assert!(marks[1..].iter().all(|m| d.node(*m).unwrap().extras().graphic_style == Some(style.id)));
 }
 
+/// Redefine Graphic Style on a linked series group that a placement turned gives its paths the Transform effect of the
+/// style with the group's map of the placement. A path with its own link to the style keeps its own effect without one.
+#[test]
+fn redefining_a_graphic_style_keeps_the_placement_of_a_linked_series_group() {
+    let (mut s, id, _, marks) = column_marks();
+    let (group, _) = series_0_group(&s, id);
+    let (rect, _) = blue_style(&mut s, "Blue", false);
+    s.execute("effect.apply", &json!({"ids": [rect.0], "effect": "distort.transform", "item": null, "params": {"rotate": 30, "reference": 0}}))
+        .unwrap();
+    s.execute("graphicStyle.new", &json!({"id": rect.0, "name": "Turned"})).unwrap();
+    let style = s.doc().unwrap().doc.graphic_style("Turned").unwrap().clone();
+    let map = json!([0.8, 0.6, -0.6, 0.8]);
+    s.edit("Link", |d, _| {
+        let g = d.node_mut(group).unwrap();
+        g.appearance = style.appearance.clone().into();
+        g.appearance.effects[0].params["referenceMap"] = map.clone();
+        g.extras_mut().graphic_style = Some(style.id);
+        let m = d.node_mut(marks[0]).unwrap();
+        m.appearance = style.appearance.clone().into();
+        m.extras_mut().graphic_style = Some(style.id);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.setParams", &json!({"ids": [rect.0], "index": 0, "item": null, "params": {"rotate": 40}})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Turned", "id": rect.0})).unwrap();
+    assert!(series_0_group(&s, id).1, "the group has no rows of its own");
+    let d = &s.doc().unwrap().doc;
+    for (i, mark) in marks.iter().enumerate() {
+        let n = d.node(*mark).unwrap();
+        let found: Vec<_> = n.appearance.effects.iter().map(|e| (e.params["rotate"].as_f64(), e.params.get("referenceMap"))).collect();
+        let kept = (i > 0).then_some(&map);
+        assert_eq!(found, [(Some(40.0), kept)], "path {i} has the new effect and the map of its placement");
+        assert_eq!(n.extras().graphic_style, Some(style.id), "path {i} is linked");
+    }
+}
+
 /// A column graph whose series 0 group is linked to style "Blue" (as a file can hold it) and whose first path directly
 /// inside that group is linked to style "Green" and has its look: the session, the graph, the group, series 0's paths,
 /// and the ids of "Blue" and "Green".

@@ -202,9 +202,14 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
     if !n.visible {
         return;
     }
+    let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
-    if let Some(art) = shape_art_in(doc, n, hook, nodes) {
+    if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
+        if is_instance_art {
+            // The reshaped paths receive the instance's transparency below.
+            art.extras_mut().instance_art = false;
+        }
         let first = out.len();
         leaves(doc, &art, hook, nodes, out);
         // Visible geometry that a Pathfinder or geometry effect removes still takes part.
@@ -220,7 +225,7 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         // whose live-effect plug-in paints its pieces, is drawn inside the object's opacity and
         // blend mode.
         let pieces = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && matches!(art.kind, NodeKind::Group { .. });
-        if crate::needs_outline(n) || pieces {
+        if crate::needs_outline(n) || pieces || is_instance_art {
             for l in out.iter_mut().skip(first) {
                 within(l, n);
             }
@@ -229,6 +234,18 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
     }
     match &n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
+        // The art of a symbol instance is drawn as the instance's art below.
+        NodeKind::Group { .. } if is_instance_art => {
+            let mut art = n.clone();
+            transparency_into_members(&mut art);
+            let first = out.len();
+            for c in art.children().into_iter().flatten() {
+                leaves(doc, c, hook, nodes, out);
+            }
+            for l in out.iter_mut().skip(first) {
+                within(l, n);
+            }
+        }
         // A compound shape takes part as its area, styled like it.
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
@@ -1709,12 +1726,14 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too.
-    let bounds = if source.extras().shaper.is_some() { faces_bounds(&source, &piece) } else { piece.geometric_bounds() };
+    let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(&source, piece) } else { piece.geometric_bounds() };
+    let copying = n.appearance.effects.get(t);
+    let about = measure(&piece).zip(copying.map(|e| crate::reshape::params_on(e, &piece, measure)));
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds);
+    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
     drop_shaper_sources(&mut m);

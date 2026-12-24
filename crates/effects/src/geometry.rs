@@ -510,7 +510,8 @@ pub(crate) fn chain(
         if cur.is_empty() {
             break;
         }
-        let p = merged_params(&e.id, &e.params);
+        let mut p = merged_params(&e.id, &e.params);
+        distort::pin_reference(&e.id, &mut p, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {

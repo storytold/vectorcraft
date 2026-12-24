@@ -10,6 +10,7 @@ mod imageoutline;
 mod loneanchor;
 mod maskart;
 mod painted;
+mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;

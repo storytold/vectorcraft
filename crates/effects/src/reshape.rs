@@ -260,6 +260,22 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     (carried && !excluded).then_some(t)
 }
 
+/// The params of effect `e` ([`merged_params`]) for art `n`, whose reference box `measure` gives.
+/// A Transform effect in art that a placement turned or skewed finds its reference point on the box
+/// of the art turned back ([`crate::distort::pin_reference`]).
+pub(crate) fn params_on(e: &Effect, n: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> serde_json::Value {
+    let mut params = merged_params(&e.id, &e.params);
+    crate::distort::pin_reference(&e.id, &mut params, |back| measure(&transformed(n, back)));
+    params
+}
+
+/// `n` moved by `a` to be measured: its strokes and effects stay as they are.
+fn transformed(n: &Node, a: Affine) -> Node {
+    let mut n = n.clone();
+    n.transform(a, false);
+    n
+}
+
 /// `piece`, the art that the effects of `n` (a group or layer whose own effects split at `t`,
 /// [`copied_container_raster_at`]) before the Transform effect at `t` make of it, with the raster
 /// effects among them as its own, copied by that Transform effect: a group with `n`'s id holding
@@ -270,18 +286,24 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 /// one piece. The copies stop where [`copy_art`]'s do, each with its raster effects. The copies
 /// inside `piece` that an earlier copying Transform effect of `n` made, which carry `n`'s id, have
 /// their raster effects moved, turned, reflected and scaled with each copy in the same way
-/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds. Returns the art
-/// and the raster effects from `t` on, as they ran.
-pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, piece: Node, bounds: Option<Rect>) -> (Node, Vec<Effect>) {
+/// ([`follow_carried`]). The copies are made about the bounds in `about`, the piece's bounds, with
+/// the Transform effect's params for the piece ([`params_on`]). Returns the art and the raster
+/// effects from `t` on, as they ran.
+pub(crate) fn copied_container_art(
+    doc: Option<&Document>,
+    n: &Node,
+    t: usize,
+    piece: Node,
+    about: Option<(Rect, serde_json::Value)>,
+) -> (Node, Vec<Effect>) {
     let rest = n.appearance.effects.get(t..).unwrap_or_default();
     let own = piece.appearance.effects.clone();
     let original = piece.clone();
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     let later: Vec<&Effect> = rest.iter().skip(1).filter(|e| e.visible && is_geometry(&e.id)).collect();
-    if let (Some(e), Some(bounds)) = (rest.first(), bounds) {
+    if let Some((bounds, params)) = about {
         // The raster effects of the copies then follow the Transform effects after `t`.
         let _later = crate::raster::LaterGroups::enter_listed(&later, n.id.0);
-        let params = merged_params(&e.id, &e.params);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let max = Budget::EFFECTS.at_least(art_cost(&art));
         copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
@@ -3376,12 +3398,15 @@ fn copied_raster_art(
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     // Type's effects measure its letters.
     let is_type = matches!(n.kind, NodeKind::Text(_));
-    let letters = if is_type { letter_bounds(&art, Node::geometric_bounds) } else { None };
+    let measure = |art: &Node| {
+        let letters = if is_type { letter_bounds(art, Node::geometric_bounds) } else { None };
+        letters.or_else(|| art.geometric_bounds())
+    };
     let later: Vec<&Effect> = rest.iter().skip(1).filter(|e| e.visible && is_geometry(&e.id)).collect();
-    if let (Some(e), Some(bounds)) = (rest.first(), letters.or_else(|| art.geometric_bounds())) {
+    if let (Some(e), Some(bounds)) = (rest.first(), measure(&art)) {
         // The raster effects of the copies then follow the Transform effects after `t`.
         let _later = crate::raster::LaterGroups::enter_listed(&later, n.id.0);
-        let params = merged_params(&e.id, &e.params);
+        let params = params_on(e, &art, measure);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let options = crate::distort::TransformOptions::of(&params);
         // The raster effects follow the copies below; Scale Strokes & Effects scales the others.
@@ -4259,11 +4284,13 @@ fn reshape_linked_leaves(
     for (i, e) in fx.iter().enumerate() {
         // The raster effects that follow this effect then follow the Transform effects after it.
         let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(fx.get(i + 1..).unwrap_or_default(), seed));
-        let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
-        let bounds = letters.or_else(|| warped.bounds(art));
+        let measure = |art: &Node| {
+            let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
+            letters.or_else(|| warped.bounds(art))
+        };
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
-        let Some(bounds) = bounds else { break };
-        let params = merged_params(&e.id, &e.params);
+        let Some(bounds) = measure(art) else { break };
+        let params = params_on(e, art, measure);
         // Where a live-effect plug-in sits, which it is listed by when it is deferred.
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e)).or_else(|| listed.iter().position(|x| std::ptr::eq(*x, *e)));
         let strict = complete.is_some();
@@ -5083,7 +5110,7 @@ fn copy_scaling(options: crate::distort::TransformOptions) -> vectorcraft_doc::S
 /// [`crate::scale_effect`] for the effects that do not follow a Transform effect as raster effects
 /// do ([`crate::raster::follows`]): Scale Strokes & Effects scales them, and [`follow_art`] moves
 /// the others.
-fn scale_unfollowed(e: &mut Effect, s: f64) {
+pub(crate) fn scale_unfollowed(e: &mut Effect, s: f64) {
     if !crate::raster::follows(&e.id) {
         crate::scale_effect(e, s);
     }
@@ -5796,7 +5823,8 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             return;
         };
         let Some(tb) = g.bounds() else { continue };
-        let params = merged_params(&fx[at].id, &fx[at].params);
+        let mut params = merged_params(&fx[at].id, &fx[at].params);
+        crate::distort::pin_reference(&fx[at].id, &mut params, |back| g.transformed(back).bounds());
         // Where each effect the piece keeps sits among the item's effects.
         let kept: Vec<usize> = (0..at).filter(|&k| !is_geometry(&fx[k].id)).chain(at + 1..fx.len()).collect();
         // A Transform effect after this one that makes copies holds the raster effects before this
@@ -5980,7 +6008,8 @@ fn transform_piece(
         let from = held.min(j);
         let mut holds = false;
         let stage = vectorcraft_plugins::deferred::Stage { object: seed, effect: kept.get(j).copied().unwrap_or(j), item: Some(source) };
-        let at = PieceStage { j, from, outer, seed, bounds, doc, stage };
+        let turned = turned_boxes(p, j);
+        let at = PieceStage { j, from, outer, seed, bounds, turned, doc, stage };
         // Stage `j` on `leaf`, a path `used` counts at `piece_cost` when `share`: whether `used`
         // counts each path it became so, or `None` when it stays as it was.
         let mut on_leaf = |leaf: &mut Node, share: bool| -> Option<Vec<bool>> {
@@ -6220,17 +6249,45 @@ thread_local! {
 /// Where a stage of [`transform_piece`] runs: `j`, the index of its effect among the piece's
 /// effects; `from`, the first of the effects before it whose raster effects follow a Transform
 /// effect; `outer`, how many of the piece's effects a Transform effect before them holds back; the
-/// object's `seed`; the reference box `bounds` of all the piece's paths; the document that painted
-/// pieces' swatches and patterns must be in; and the `stage` a deferred live-effect plug-in is
-/// listed by.
+/// object's `seed`; the reference box `bounds` of all the piece's paths and that box `turned` back
+/// ([`turned_boxes`]); the document that painted pieces' swatches and patterns must be in; and the
+/// `stage` a deferred live-effect plug-in is listed by.
 struct PieceStage<'a> {
     j: usize,
     from: usize,
     outer: usize,
     seed: u64,
     bounds: Rect,
+    turned: Vec<(Affine, Rect)>,
     doc: Option<&'a Document>,
     stage: vectorcraft_plugins::deferred::Stage,
+}
+
+impl PieceStage<'_> {
+    /// `e` with its reference point found on the bounds of the whole piece
+    /// ([`crate::distort::pin_reference`]), as the paths of the piece take it one by one.
+    fn pinned<'e>(&self, e: &'e Effect) -> Cow<'e, Effect> {
+        let Some(map) = crate::distort::reference_map(&e.params) else { return Cow::Borrowed(e) };
+        let mut e = e.clone();
+        crate::distort::pin_reference(&e.id, &mut e.params, |_| self.turned.iter().find(|(m, _)| *m == map).map(|(_, b)| *b));
+        Cow::Owned(e)
+    }
+}
+
+/// Each map that a placement gave the Transform effects at index `j` of the fills and strokes in `p`
+/// ([`crate::distort::reference_map`]), with the bounds of all of `p` turned back by it.
+fn turned_boxes(p: &mut Node, j: usize) -> Vec<(Affine, Rect)> {
+    let mut maps: Vec<Affine> = vec![];
+    for_each_leaf(p, &mut |l| {
+        for e in l.appearance.items.iter().filter_map(|item| item.effects().get(j)).filter(|e| e.visible && e.id == "distort.transform") {
+            if let Some(map) = crate::distort::reference_map(&e.params)
+                && !maps.contains(&map)
+            {
+                maps.push(map);
+            }
+        }
+    });
+    maps.into_iter().filter_map(|map| Some((map, transformed(p, map.inverse()).geometric_bounds()?))).collect()
 }
 
 /// Can stage `j` of [`transform_piece`] run once for all of a path's `items`: there is at most one,
@@ -6265,6 +6322,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     // The effects before this one as they were before it moved the path.
     let was = item.effects().get(at.from..at.j).unwrap_or_default();
     let (path, rule) = leaf_geometry(leaf)?;
+    let e = &*at.pinned(e);
     if let Some(plugin) = painted_plugin(e) {
         let params = merged_params(&e.id, &e.params);
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
@@ -7238,6 +7296,7 @@ mod review11_marks {
             outer: 0,
             seed: 1,
             bounds,
+            turned: vec![],
             doc: None,
             stage: vectorcraft_plugins::deferred::Stage { object: 1, effect: 0, item: Some(0) },
         };
