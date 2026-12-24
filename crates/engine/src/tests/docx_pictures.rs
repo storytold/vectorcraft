@@ -1,4 +1,5 @@
-//! The pictures of a placed Word document (File → Place), as inline graphics of its text.
+//! The pictures and text boxes of a placed Word document (File → Place): inline graphics of its
+//! text, and text after its text.
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
@@ -11,6 +12,8 @@ const RED: [u8; 3] = [220, 30, 30];
 const BLUE: [u8; 3] = [30, 60, 220];
 /// An inline graphic's character.
 const ART: char = '\u{FFFC}';
+/// The warning about a document's text boxes.
+const BOXES: &str = "the Word document's text boxes were placed after its text";
 
 /// The Transitional and Strict forms of the start of each namespace name.
 const TRANSITIONAL: [&str; 3] = [
@@ -28,7 +31,7 @@ const STRICT: [&str; 3] = [
 fn main_part(body: &str) -> String {
     let [w, d, r] = TRANSITIONAL;
     format!(
-        r#"<w:document xmlns:w="{w}" xmlns:wp="{d}wordprocessingDrawing" xmlns:a="{d}main" xmlns:pic="{d}picture" xmlns:r="{r}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
+        r#"<w:document xmlns:w="{w}" xmlns:wp="{d}wordprocessingDrawing" xmlns:a="{d}main" xmlns:pic="{d}picture" xmlns:r="{r}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
     )
 }
 
@@ -68,6 +71,35 @@ fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
     format!(
         r#"<w:drawing><wp:{kind}><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Drawing"/><a:graphic><a:graphicData>{graphic}</a:graphicData></a:graphic></wp:{kind}></w:drawing>"#
     )
+}
+
+/// The DrawingML form `choice` and the VML form `fallback` of a drawing as alternate content.
+fn alternate(choice: &str, fallback: &str) -> String {
+    format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#)
+}
+
+/// A DrawingML group `size` points holding `inside`, whose shapes are placed in units `units`
+/// points wide and high in all, with `turn` on its transform.
+fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
+    let [cx, cy, across, down] = [size.0, size.1, units.0, units.1].map(|v| v * 12_700);
+    format!(
+        r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm {turn}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="0" y="0"/><a:chExt cx="{across}" cy="{down}"/></a:xfrm></wpg:grpSpPr>{inside}</wpg:grpSp>"#
+    )
+}
+
+/// A DrawingML text box holding the paragraphs `inside`.
+fn text_box(inside: &str) -> String {
+    format!("<wps:wsp><wps:txbx><w:txbxContent>{inside}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>")
+}
+
+/// A drawing of a DrawingML text box holding the paragraphs `inside`.
+fn boxed(inside: &str) -> String {
+    frame("anchor", &text_box(inside), (40, 40))
+}
+
+/// A VML text box holding the paragraphs `inside`, with `style` on its shape.
+fn vml_boxed(style: &str, inside: &str) -> String {
+    format!(r#"<w:pict><v:shape style="{style}"><v:textbox><w:txbxContent>{inside}</w:txbxContent></v:textbox></v:shape></w:pict>"#)
 }
 
 /// The picture of the relationship `id` inline in the text, `size` points.
@@ -251,6 +283,42 @@ fn a_drawing_of_several_frames_shows_the_last() {
     assert_size(bounds, (40.0, 20.0));
 }
 
+/// Only the text box in the last frame of a drawing is placed.
+#[test]
+fn a_drawing_of_several_frames_places_the_last_text_box() {
+    let mut s = session();
+    let [first, last] = ["First", "Last"].map(|text| boxed(&paragraph(&words(text))));
+    let both = format!("{}{}", first.trim_end_matches("</w:drawing>"), last.trim_start_matches("<w:drawing>"));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Text"), run(&both)].concat())));
+    assert_eq!(t.plain_text(), "Text\nLast");
+    assert_eq!(warnings, [BOXES]);
+}
+
+/// A right-aligned list marker before a picture ends where the paragraph's first line starts. It is
+/// drawn in the picture's formatting, which has no small caps and is larger than the text's when the
+/// picture is tall.
+#[test]
+fn a_right_aligned_list_marker_ends_at_the_indent_before_a_picture() {
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="88"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="%1."/><w:lvlJc w:val="right"/><w:pPr><w:ind w:left="2160"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        TRANSITIONAL[0]
+    );
+    let image = png(20, 10, RED);
+    for (props, size) in [("<w:smallCaps/>", (40, 20)), (r#"<w:sz w:val="2"/>"#, (30, 150))] {
+        let picture = run(&format!("<w:rPr>{props}</w:rPr>{}", inline("rId1", size)));
+        let list = r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#;
+        let parts = [("word/media/image1.png", image.as_slice()), ("word/numbering.xml", numbering.as_bytes())];
+        let docx = package(&main_part(&paragraph(&[list, picture.as_str()].concat())), &[("rId1", "media/image1.png")], &parts);
+        let (t, warnings) = place(&mut session(), &docx);
+        assert_eq!(warnings, Vec::<String>::new());
+        assert!(t.paragraph_styles()[0].list.is_some(), "{props}: the marker is a list's");
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        // The tab after the marker starts where the marker ends.
+        let end = layout.glyphs[layout.inlines[0].glyph - 1].origin.x;
+        assert!((end - 108.0).abs() < 0.01, "{props}: the marker ends at {end}");
+    }
+}
+
 /// A picture that shows a sliver of its image keeps the rest of it within the canvas: its symbol is
 /// smaller, and the picture has the document's size in the text.
 #[test]
@@ -295,16 +363,11 @@ fn a_photo_is_not_turned_by_its_camera_orientation() {
 fn a_picture_in_alternate_content_is_placed_once() {
     let mut s = session();
     let vml = |id: &str| format!(r#"<w:pict><v:shape style="width:30pt;height:15pt"><v:imagedata r:id="{id}"/></v:shape></w:pict>"#);
-    let alternate = |choice: &str, fallback: &str| {
-        run(&format!(
-            r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#
-        ))
-    };
     let shape = frame("inline", "<wps:wsp><wps:bodyPr/></wps:wsp>", (40, 40));
     let body = [
-        paragraph(&alternate(&inline("rId1", (60, 30)), &vml("rId1"))),
-        paragraph(&alternate(&inline("rIdMissing", (60, 30)), &vml("rId1"))),
-        paragraph(&alternate(&shape, "")),
+        paragraph(&run(&alternate(&inline("rId1", (60, 30)), &vml("rId1")))),
+        paragraph(&run(&alternate(&inline("rIdMissing", (60, 30)), &vml("rId1")))),
+        paragraph(&run(&alternate(&shape, ""))),
         paragraph(&words("End")),
     ]
     .concat();
@@ -398,6 +461,51 @@ fn a_linked_picture_is_left_out() {
     assert_eq!(picture_symbols(&s), 0);
 }
 
+/// A picture whose crop leaves less than a thousandth of its image is left out without a warning,
+/// whether its file is in the package or linked, or it names none. With a larger part left, a linked
+/// one and one that names no file have their warnings.
+#[test]
+fn a_picture_cropped_away_is_left_out_without_a_warning() {
+    let mut s = session();
+    let drawing = |blip: &str, crop: &str| {
+        let fill = format!("<a:blip {blip}/><a:srcRect {crop}/>");
+        frame("inline", &format!("<pic:pic><pic:blipFill>{fill}</pic:blipFill></pic:pic>"), (40, 40))
+    };
+    let vml =
+        |image: &str, crop: &str| format!(r#"<w:pict><v:shape style="width:30pt;height:15pt"><v:imagedata {image} {crop}/></v:shape></w:pict>"#);
+    let mut placed = |pictures: String| {
+        let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/logo.png")];
+        let main = main_part(&paragraph(&[words("Text"), run(&pictures)].concat()));
+        let (t, warnings) = place(&mut s, &package(&main, &rels, &[("word/media/image1.png", &png(20, 10, RED))]));
+        (t.plain_text(), warnings)
+    };
+    // A picture in the package, one whose relationship names a file outside it, and linked ones.
+    let all = |crop: &str, vml_crop: &str| {
+        let drawings = [r#"r:embed="rId1""#, r#"r:embed="rId2""#, r#"r:link="rId2""#].map(|blip| drawing(blip, crop)).concat();
+        let shapes = [r#"r:id="rId2""#, r#"r:href="rId2""#, r#"src="https://example.com/seal.png""#].map(|image| vml(image, vml_crop)).concat();
+        drawings + &shapes
+    };
+    // Pictures that name no image.
+    let unnamed =
+        |crop: &str, vml_crop: &str| [drawing("", crop), drawing(r#"r:embed="""#, crop), vml("", vml_crop), vml(r#"r:id="""#, vml_crop)].concat();
+    // Crops of the whole image, and of all but 0.05% of it.
+    for (crop, vml_crop) in [(r#"l="60000" r="40000""#, r#"croptop="0.5" cropbottom="32768f""#), (r#"l="99950""#, r#"cropleft="0.9995""#)] {
+        let (text, warnings) = placed(all(crop, vml_crop) + &unnamed(crop, vml_crop));
+        assert_eq!((text.as_str(), warnings), ("Text", vec![]), "{crop}");
+    }
+    let (text, warnings) = placed(all(r#"l="60000" r="30000""#, r#"croptop="0.5""#));
+    assert_eq!(warnings, ["5 pictures in the Word document were left out: linked to a file outside the document"]);
+    assert_eq!(text, format!("Text{ART}"));
+    let (text, warnings) = placed(unnamed(r#"l="60000" r="30000""#, r#"croptop="0.5""#));
+    assert_eq!(warnings, ["4 pictures in the Word document were left out: missing from the document or damaged"]);
+    assert_eq!(text, "Text");
+    // The other form of a picture that is cropped away isn't placed in its stead.
+    for blip in [r#"r:link="rId2""#, ""] {
+        let (text, warnings) = placed(alternate(&drawing(blip, r#"t="100%""#), &vml(r#"r:id="rId1""#, "")));
+        assert_eq!((text.as_str(), warnings), ("Text", vec![]), "{blip}");
+    }
+}
+
 /// A picture that can't be read is left out with a warning that says why, and the text is placed.
 #[test]
 fn pictures_that_cant_be_read_are_left_out() {
@@ -447,23 +555,262 @@ fn a_part_that_is_only_named_a_metafile_is_left_out() {
     assert_eq!(picture_symbols(&s), 0);
 }
 
-/// A picture inside a group or a drawing canvas is left out with a warning. A shape without a
-/// picture is left out without one.
+/// The pictures in a group or a drawing canvas are inline graphics where its anchor is, and those
+/// in a text box are in its text. A shape without a picture is left out.
 #[test]
-fn a_picture_in_a_group_is_left_out() {
+fn pictures_in_groups_and_text_boxes_are_placed() {
     let mut s = session();
-    let group = frame("inline", &format!("<wpg:wgp><wps:wsp/>{}</wpg:wgp>", pic("rId1", (20, 10), "", "")), (40, 40));
+    let two = [pic("rId1", (20, 10), "", ""), pic("rId1", (40, 20), "", "")].concat();
+    let group = frame("inline", &format!("<wpg:wgp><wps:wsp/>{two}</wpg:wgp>"), (40, 40));
+    let canvas = frame("anchor", &format!("<wpc:wpc>{}</wpc:wpc>", pic("rId1", (24, 12), "", "")), (90, 90));
     let vml = r#"<w:pict><v:group><v:shape style="width:30pt;height:15pt"><v:imagedata r:id="rId1"/></v:shape></v:group></w:pict>"#;
     let shape = r#"<w:pict><v:rect style="width:30pt;height:15pt"/></w:pict>"#;
     // Each kind of text box with a picture of the other kind in its text.
-    let boxed = |inside: &str| format!("<w:txbxContent>{}</w:txbxContent>", paragraph(&run(inside)));
-    let vml_box = format!("<w:pict><v:shape><v:textbox>{}</v:textbox></v:shape></w:pict>", boxed(&inline("rId1", (20, 10))));
-    let old = r#"<w:pict><v:shape style="width:30pt;height:15pt"><v:imagedata r:id="rId1"/></v:shape></w:pict>"#;
-    let new_box = frame("inline", &format!("<wps:wsp><wps:txbx>{}</wps:txbx></wps:wsp>", boxed(old)), (40, 40));
-    let body = paragraph(&[words("Text"), run(&group), run(vml), run(shape), run(&vml_box), run(&new_box)].concat());
+    let vml_box = vml_boxed("", &paragraph(&run(&inline("rId1", (28, 14)))));
+    let old = r#"<w:pict><v:shape style="width:36pt;height:18pt"><v:imagedata r:id="rId1"/></v:shape></w:pict>"#;
+    let new_box = boxed(&paragraph(&run(old)));
+    let body = paragraph(&[words("Text"), run(&group), run(&canvas), run(vml), run(shape), run(&vml_box), run(&new_box)].concat());
+    let (t, warnings) = place(&mut s, &with_picture(&body));
+    assert_eq!(t.plain_text(), format!("Text{ART}{ART}{ART}{ART}\n{ART}\n{ART}"));
+    assert_eq!(warnings, [BOXES]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 6);
+    for ((bounds, _), size) in art.iter().zip([(20.0, 10.0), (40.0, 20.0), (24.0, 12.0), (30.0, 15.0), (28.0, 14.0), (36.0, 18.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
+/// A picture in a group has the size, turn and flip that the groups around it give it.
+#[test]
+fn a_picture_in_a_group_is_scaled_turned_and_flipped_with_it() {
+    let mut s = session();
+    let picture = |turn: &str| pic("rId1", (60, 20), "", turn);
+    let vml = |outer: &str, inner: &str, shape: &str| {
+        format!(
+            r#"<w:pict><v:group {outer}><v:group {inner}><v:shape style="{shape}"><v:imagedata r:id="rId1"/></v:shape></v:group></v:group></w:pict>"#
+        )
+    };
+    let drawings = [
+        group("", (100, 50), (200, 100), &picture("")),
+        // Each group's scale is over those of the groups in it.
+        group("", (100, 50), (200, 100), &group("", (100, 50), (50, 50), &picture(""))),
+        // A turned picture's width is along the group's height.
+        group("", (100, 100), (200, 100), &picture(r#"rot="5400000""#)),
+        group(r#"rot="5400000""#, (100, 100), (200, 100), &picture("")),
+        group(r#"flipH="1""#, (100, 100), (100, 100), &picture(r#"rot="5400000""#)),
+        // A group with no size of its own, or whose shapes' units aren't known, doesn't scale them.
+        group("", (100, 100), (0, 100), &picture("")),
+    ];
+    let vml = [
+        vml(r#"style="width:100pt;height:50pt" coordsize="2000,500""#, r#"style="width:1000;height:250" coordsize="10,10""#, "width:4;height:2"),
+        // 1000 units each way when it doesn't say.
+        vml(r#"style="width:200pt;height:100pt""#, r#"style="width:500;height:500;rotation:90""#, "width:1000;height:400;flip:x"),
+        // A length with a unit isn't in the group's units.
+        vml(r#"style="width:100pt;height:50pt" coordsize="7,7""#, "", "width:30pt;height:15pt"),
+    ];
+    let runs: Vec<String> = drawings.iter().map(|d| run(&frame("inline", d, (100, 100)))).chain(vml.iter().map(|v| run(v))).collect();
+    let body: String = runs.iter().map(|r| paragraph(r)).collect();
+    let (t, warnings) = place(&mut s, &with_picture(&body));
+    assert_eq!(warnings, Vec::<String>::new());
+    let art = drawn(&t);
+    let sizes = [(30.0, 10.0), (60.0, 10.0), (10.0, 60.0), (20.0, 30.0), (20.0, 60.0), (60.0, 20.0), (20.0, 5.0), (40.0, 50.0), (30.0, 15.0)];
+    assert_eq!(art.len(), sizes.len());
+    for ((bounds, _), size) in art.iter().zip(sizes) {
+        assert_size(*bounds, size);
+    }
+    let names: Vec<String> = shown(&t).iter().map(|n| n.to_string()).collect();
+    let xf = |i: usize| images(&symbol(&s, &names[i]))[0].xf;
+    // Turned clockwise, the image's left side is at the top and its top side at the right.
+    for i in [2, 3] {
+        assert!((xf(i) * craft_geom::Point::new(0.0, 5.0)).y < -1.0, "{i}");
+        assert!((xf(i) * craft_geom::Point::new(10.0, 0.0)).x > 1.0, "{i}");
+    }
+    // The flip of the group is after the turn of the picture in it, so the top side is at the left.
+    assert!((xf(4) * craft_geom::Point::new(0.0, 5.0)).y < -1.0);
+    assert!((xf(4) * craft_geom::Point::new(10.0, 0.0)).x < -1.0);
+    // The turn of the group is after the flip of the picture in it.
+    assert!((xf(7) * craft_geom::Point::new(0.0, 5.0)).y > 1.0);
+    assert!((xf(7) * craft_geom::Point::new(10.0, 0.0)).x > 1.0);
+}
+
+/// The pictures of a group that can't be read are left out with a warning, those of a hidden group
+/// or shape without one, and the others are placed.
+#[test]
+fn linked_and_hidden_pictures_in_a_group_are_left_out() {
+    let mut s = session();
+    let linked = r#"<pic:pic><pic:blipFill><a:blip r:link="rId2"/></pic:blipFill></pic:pic>"#;
+    let good = pic("rId1", (40, 20), "", "");
+    let hidden = good.replace("<pic:pic>", r#"<pic:pic><pic:nvPicPr><pic:cNvPr id="2" name="Seal" hidden="1"/></pic:nvPicPr>"#);
+    let hidden_group = format!(r#"<wpg:grpSp><wpg:cNvPr id="3" name="Group" hidden="true"/>{good}</wpg:grpSp>"#);
+    let first = frame("inline", &format!("<wpg:wgp>{linked}{good}{hidden}{hidden_group}</wpg:wgp>"), (90, 90));
+    let vml = r#"<w:pict><v:group style="visibility:hidden"><v:shape style="width:30pt;height:15pt"><v:imagedata r:id="rId1"/></v:shape></v:group></w:pict>"#;
+    let body = paragraph(&[words("Text"), run(&first), run(vml)].concat());
+    let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/logo.png")];
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &[("word/media/image1.png", &png(20, 10, RED))]));
+    assert_eq!(t.plain_text(), format!("Text{ART}"));
+    assert_eq!(warnings, ["1 picture in the Word document was left out: linked to a file outside the document"]);
+    assert_size(drawn(&t)[0].0, (40.0, 20.0));
+}
+
+/// A text box is in the file in two forms, and is placed once: its paragraphs, with their
+/// formatting, are after the text of the document. The text and the text box are one undo step.
+#[test]
+fn a_text_box_is_placed_after_the_text() {
+    let mut s = session();
+    let inside = [
+        format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr>{}</w:p>"#, run("<w:rPr><w:b/></w:rPr><w:t>Quote</w:t>")),
+        paragraph(&words("its source")),
+        // Blank paragraphs at its end are left out.
+        paragraph(""),
+    ]
+    .concat();
+    let form = alternate(&boxed(&inside), &vml_boxed("width:80pt;height:40pt", &inside));
+    let body = [paragraph(&[words("Be"), run(&form), words("fore")].concat()), paragraph(&words("after")), paragraph("")].concat();
+    let steps = s.doc().unwrap().history.undo.len();
+    let (t, warnings) = place(&mut s, &with_picture(&body));
+    assert_eq!(t.plain_text(), "Before\nafter\nQuote\nits source");
+    assert_eq!(warnings, [BOXES]);
+    let bold: Vec<_> = t.runs.iter().filter(|r| r.style.font_style == "Bold").map(|r| r.text.trim()).collect();
+    assert_eq!(bold, ["Quote"]);
+    let centered: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify == vectorcraft_doc::Justify::Center).collect();
+    assert_eq!(centered, [false, false, true, false]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+}
+
+/// The text boxes are in the order of their anchors, wherever those are: in a paragraph, a table
+/// cell, a group or a drawing canvas. A text box in the text of another comes right after it.
+#[test]
+fn text_boxes_are_in_the_order_of_their_anchors() {
+    let mut s = session();
+    let named = |name: &str| paragraph(&words(name));
+    let outer =
+        paragraph(&[words("A"), run(&boxed(&paragraph(&[words("A1"), run(&boxed(&named("A2")))].concat()))), run(&boxed(&named("A3")))].concat());
+    let both = [text_box(&named("B")), pic("rId1", (20, 10), "", ""), text_box(&named("C"))].concat();
+    let grouped = frame("anchor", &format!("<wpg:wgp>{both}</wpg:wgp>"), (90, 90));
+    let canvas = frame("inline", &format!("<wpc:wpc>{}</wpc:wpc>", group("", (50, 50), (50, 50), &text_box(&named("D")))), (90, 90));
+    let vml = format!(
+        r#"<w:pict><v:shapetype><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shapetype><v:group><v:rect><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect></v:group></w:pict>"#,
+        named("no"),
+        named("E")
+    );
+    let cell = |inside: &str| format!("<w:tc>{}</w:tc>", paragraph(inside));
+    let row = format!("<w:tbl><w:tr>{}{}</w:tr></w:tbl>", cell(&[words("x"), run(&grouped)].concat()), cell(&[run(&canvas), words("y")].concat()));
+    let body = [paragraph(&[run(&boxed(&outer)), words("Text")].concat()), row, paragraph(&run(&vml))].concat();
+    let (t, warnings) = place(&mut s, &with_picture(&body));
+    assert_eq!(t.plain_text(), format!("Text\nx{ART}\ty\nA\nA1\nA2\nA3\nB\nC\nD\nE"));
+    assert_eq!(warnings, [BOXES]);
+}
+
+/// A blank text box places nothing, and neither do the blank paragraphs that only hold anchors when
+/// the document's text is all in its text boxes.
+#[test]
+fn blank_text_boxes_and_blank_text_are_left_out() {
+    let mut s = session();
+    let blank = [paragraph(""), paragraph(&words("  ")), paragraph("")].concat();
+    let body = [paragraph(&words("Text")), paragraph(&run(&boxed(&blank)))].concat();
     let (t, warnings) = place(&mut s, &with_picture(&body));
     assert_eq!(t.plain_text(), "Text");
-    assert_eq!(warnings, ["4 pictures in the Word document were left out: inside a shape, a group or a drawing canvas"]);
+    assert_eq!(warnings, Vec::<String>::new());
+    let anchors = [boxed(&blank), boxed(&paragraph(&words("One"))), boxed(&blank), boxed(&paragraph(&words("Two")))].map(|b| paragraph(&run(&b)));
+    let (t, warnings) = place(&mut s, &with_picture(&anchors.concat()));
+    assert_eq!(t.plain_text(), "One\nTwo");
+    assert_eq!(t.paragraph_styles().len(), 2);
+    assert_eq!(warnings, [BOXES]);
+}
+
+/// Text boxes anchored in hidden or deleted text or in a field's instructions are left out with
+/// it, and so are hidden ones.
+#[test]
+fn hidden_and_deleted_text_boxes_are_left_out() {
+    let mut s = session();
+    let secret = boxed(&paragraph(&words("secret")));
+    let field = |kind: &str| run(&format!(r#"<w:fldChar w:fldCharType="{kind}"/>"#));
+    let hidden = secret.replace(r#"name="Drawing""#, r#"name="Drawing" hidden="1""#);
+    let visible = vml_boxed("width:30pt", &paragraph(&words("secret")));
+    let shape = secret.replace("<wps:wsp>", r#"<wps:wsp><wps:cNvPr id="2" name="Box" hidden="1"/>"#);
+    let body = [
+        words("a"),
+        run(&format!("<w:rPr><w:vanish/></w:rPr>{secret}")),
+        format!("<w:del>{}</w:del>", run(&secret)),
+        field("begin"),
+        run(&secret),
+        field("separate"),
+        words("b"),
+        field("end"),
+        run(&hidden),
+        run(&shape),
+        run(&vml_boxed("width:30pt;visibility:hidden", &paragraph(&words("secret")))),
+        // The other form of a hidden drawing isn't placed in its stead, even when it doesn't say
+        // that it is hidden.
+        run(&alternate(&hidden, &visible)),
+        run(&alternate(&shape, &visible)),
+    ];
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&body.concat())));
+    assert_eq!(t.plain_text(), "ab");
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// Each text box starts a paragraph, whatever the text before it leaves open: a field, a paragraph
+/// with a hidden mark, a line break or a table.
+#[test]
+fn text_boxes_are_read_apart_from_each_other() {
+    let mut s = session();
+    let field = run(r#"<w:fldChar w:fldCharType="begin"/>"#);
+    let joined = |runs: &str| format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{runs}</w:p>");
+    let cell = |inside: &str| format!("<w:tc>{}</w:tc>", paragraph(inside));
+    let table = format!("<w:tbl><w:tr>{}{}</w:tr></w:tbl>", cell(&words("4")), cell(""));
+    let boxes = [
+        paragraph(&[words("1"), field].concat()),
+        joined(&words("2")),
+        joined(&[words("3"), run("<w:br/>")].concat()),
+        table,
+        paragraph(&words("5")),
+    ];
+    let anchors: String = boxes.iter().map(|b| run(&boxed(b))).collect();
+    let (t, _) = place(&mut s, &with_picture(&joined(&[words("Text"), anchors].concat())));
+    assert_eq!(t.plain_text(), "Text\n1\n2\n3\n4\t\n5");
+    assert_eq!(t.paragraph_styles().len(), 6);
+}
+
+/// The most text boxes, paragraphs, runs and text a document may have count those of its text boxes
+/// with those of its text, the blank ones that are left out too.
+#[test]
+fn text_boxes_count_towards_the_limits() {
+    let mut s = session();
+    let boxes = |n: usize| paragraph(&[words("Text"), run(&format!("<w:pict>{}</w:pict>", "<w:txbxContent/>".repeat(n)))].concat());
+    let (t, _) = place(&mut s, &with_picture(&boxes(10_000)));
+    assert_eq!(t.plain_text(), "Text");
+    let mut refused = |body: &str| {
+        let docx = vectorcraft_format::base64_encode(&with_picture(body));
+        s.execute("file.place", &json!({"name": "letter.docx", "dataBase64": docx})).unwrap_err().to_string()
+    };
+    let e = refused(&boxes(10_001));
+    assert!(e.contains("too much text or formatting") && e.contains("10000 text boxes"), "{e}");
+    // More paragraphs than are placed, with no more than half of them in the text or the text box.
+    let half = |end: &str| [paragraph("").repeat(50_001), end.to_string()].concat();
+    let e = refused(&half(&paragraph(&[words("Text"), run(&boxed(&half(&paragraph(&words("Box")))))].concat())));
+    assert!(e.contains("too much text or formatting"), "{e}");
+    // More than is placed of paragraphs, of text and of runs, in two blank text boxes, and of
+    // paragraphs in the blank ends of the text and of a text box with text.
+    let bold = run("<w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t>");
+    let blanks = [half(""), paragraph(&words(&"\u{A0}".repeat(1_100_000))), paragraph(&[bold, words("\u{A0}")].concat().repeat(25_001))];
+    for blank in &blanks {
+        let e = refused(&paragraph(&[words("Text"), run(&boxed(blank)), run(&boxed(blank))].concat()));
+        assert!(e.contains("too much text or formatting"), "{e}");
+    }
+    let ended = [paragraph(&words("Box")), half("")].concat();
+    let e = refused(&[paragraph(&[words("Text"), run(&boxed(&ended))].concat()), half("")].concat());
+    assert!(e.contains("too much text or formatting"), "{e}");
+    // More paragraphs than are placed, with no text before the last text box. The last paragraph of
+    // the blank text and of each blank text box counts too.
+    let blank = [half(""), paragraph("").repeat(49_999)].map(|text| run(&boxed(&text))).concat();
+    let e = refused(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat()));
+    assert!(e.contains("too much text or formatting"), "{e}");
+    // As many as are placed: the blank paragraph of the text, 99,998 in the blank text boxes, and
+    // the last text box's.
+    let blank = [half(""), paragraph("").repeat(49_997)].map(|text| run(&boxed(&text))).concat();
+    let (t, _) = place(&mut s, &with_picture(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat())));
+    assert_eq!(t.plain_text(), "Box");
 }
 
 /// Pictures of one file share its image, and the same picture shown again shares its symbol.
