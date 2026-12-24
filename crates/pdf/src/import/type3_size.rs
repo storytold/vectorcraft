@@ -25,7 +25,7 @@ use crate::import_scan::{FontNames, Scan, hash128};
 /// The most letters and digits read per font.
 const MAX_READ: usize = 64;
 /// The most glyphs read per document. Fonts past it keep the text's size.
-const MAX_READ_IN_ALL: usize = 20_000;
+const MAX_READ_IN_ALL: usize = 50_000;
 /// The most pixels of a bitmap glyph read to find its ink; a larger one counts whole.
 const MAX_GLYPH_PIXELS: u64 = 1 << 20;
 /// Letters this much smaller or larger than the face's are another design (a small x-height, small
@@ -63,7 +63,7 @@ impl Type3Sizes {
     fn measure<'p>(&mut self, scan: &mut Scan<'p>, fonts: &FontNames, xref: &'p XRef, settings: &InterpreterSettings) {
         let mut selected: Vec<_> = std::mem::take(&mut scan.type3_selections)
             .into_iter()
-            .filter(|(key, (select, _))| {
+            .filter(|(key, (select, ..))| {
                 !select.is_empty() && !self.drawn.contains_key(key) && fonts.get(key).is_none_or(|f| f.is_type3 && !f.is_colour)
             })
             .collect();
@@ -76,14 +76,15 @@ impl Type3Sizes {
         let cache = InterpreterCache::new();
         let mut ctx = Context::new(Affine::IDENTITY, Rect::new(0.0, 0.0, 1.0, 1.0), &cache, xref, settings);
         let codes: String = (0..=u8::MAX).map(|code| format!("{code:02X}")).collect();
-        for (key, (mut content, resources)) in selected {
+        for (key, (mut content, resources, count)) in selected {
             if self.read >= MAX_READ_IN_ALL {
                 return;
             }
             content.extend_from_slice(format!(" <{codes}> Tj ET").as_bytes());
             let mut glyphs = Glyphs::default();
             craft::pdf::interpret::interpret(TypedIter::new(&content), &resources, &mut ctx, &mut glyphs);
-            self.read += glyphs.read;
+            // Codes without a glyph procedure cost nothing.
+            self.read += glyphs.read.min(count);
             self.drawn.insert(key, glyphs.drawn);
         }
     }
@@ -101,7 +102,7 @@ impl Type3Sizes {
 
 /// How large the letters in `drawn` are beside `face`'s: the median. 1 when there are none to compare
 /// or when they fit the face at the size the file shows them, by the boxes they draw ([`SAME_EM`])
-/// or by their advances ([`SAME_ADVANCE`]).
+/// or by their advances ([`SAME_ADVANCE`]; the file can leave those out and place each glyph).
 fn scale(drawn: &[Letter], face: &Arc<FontFace>) -> f64 {
     // Letters the face lacks show in a font that has them.
     let other = || FontDb::global().face_covering(drawn.first()?.c);
@@ -110,10 +111,9 @@ fn scale(drawn: &[Letter], face: &Arc<FontFace>) -> f64 {
     let beside = |read: fn(&Letter, &FontFace) -> f64| {
         median(drawn.iter().filter(|l| face.covers(l.c)).map(|l| read(l, face)).filter(|r| r.is_finite() && *r > 0.0).collect())
     };
-    match (beside(ink_beside), beside(advance_beside)) {
-        (Some(ink), Some(advance)) if !SAME_EM.contains(&ink) && !SAME_ADVANCE.contains(&advance) && (ink > 1.0) == (advance > 1.0) => ink,
-        _ => 1.0,
-    }
+    let Some(ink) = beside(ink_beside).filter(|ink| !SAME_EM.contains(ink)) else { return 1.0 };
+    let agrees = |advance: f64| !SAME_ADVANCE.contains(&advance) && (ink > 1.0) == (advance > 1.0);
+    if beside(advance_beside).is_none_or(agrees) { ink } else { 1.0 }
 }
 
 fn median(mut found: Vec<f64>) -> Option<f64> {

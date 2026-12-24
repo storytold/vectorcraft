@@ -612,6 +612,15 @@ fn type3_shadows_and_tall_brackets_keep_the_size_of_their_text() {
     let brackets = String::from_utf8(letters.clone()).unwrap().replace("<0061>", "<0028>").replace("<0062>", "<0029>").into_bytes();
     let sizes = |bytes: &[u8]| texts(&open_as(bytes, TextAs::Text)).iter().map(|t| t.runs[0].style.size.round()).collect::<Vec<_>>();
     assert_eq!(sizes(&letters), [60.0], "letters three times as large");
+    let text = String::from_utf8(letters.clone()).unwrap();
+    let (from, to) = text
+        .split_once("/Widths [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(w, _)| (w, "0 ".repeat(w.len() / 2) + &" ".repeat(w.len() % 2)))
+        .unwrap();
+    let placed = text.replace(&format!("/Widths [{from}]"), &format!("/Widths [{to}]")).into_bytes();
+    let placed = sizes(&placed);
+    assert!(!placed.is_empty() && placed.iter().all(|s| *s == 60.0), "letters without advances: {placed:?}");
     assert_eq!(sizes(&shadow), [20.0], "a shadow");
     for (name, bytes) in [("brackets", &brackets), ("radicals", &radicals)] {
         let sizes = sizes(bytes);
