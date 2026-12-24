@@ -1176,17 +1176,17 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
             children.push(Arc::new(surface));
         }
         // Later geometry acts on the projected art as a whole through container evaluation.
-        remaining = past_effect(&n.appearance.effects, index);
+        remaining = past_effect(&n.appearance.effects, index, n.id.0);
         remaining.retain(|e| !is_revolve(&e.id));
     } else {
         let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&remaining);
+        remaining = crate::without_geometry(&remaining, n.id.0);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too. Each copy keeps its item beside it, which plug-in effects are told they sit
         // on.
         let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
         let mut items: Vec<AppearanceItem> = originals.iter().map(|i| (*i).clone()).collect();
-        crate::raster::follow_paints(&mut items, &n.appearance.effects);
+        crate::raster::follow_paints(&mut items, n);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (original, item) in originals.into_iter().zip(&items) {
@@ -1529,7 +1529,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
         // The first piece of the art is drawn, unlike a Shaper group's first member.
         art.extras_mut().shaper = None;
         art.kind = NodeKind::Group { children: vec![image], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
+        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
         return Some(art);
     }
     if crate::solids::renders_wireframe(fx) {
@@ -1539,7 +1539,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
         let mut art = n.clone();
         art.extras_mut().shaper = None;
         art.kind = NodeKind::Group { children: vec![wire_art(n.id, paths, b, fx, options)?], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
+        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
         return Some(art);
     }
     let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
@@ -1722,7 +1722,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     // One shadow for every member's surface, behind them all.
     let mut children = children;
     children.splice(0..0, group_shadow(n.id, fx, &shapes, b, options, kept).ok()?);
-    let remaining = past_effect(&n.appearance.effects, index);
+    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
     let mut art = n.clone();
     art.extras_mut().shaper = None;
     art.kind = NodeKind::Group { children, clip: false };

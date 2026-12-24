@@ -1692,7 +1692,7 @@ fn raster_coverage(
             _ => true,
         }
     }
-    let fx = vectorcraft_effects::raster_effects(&n.appearance.effects);
+    let fx = vectorcraft_effects::raster_effects_of(&n.appearance.effects, n.id.0);
     stack(&fx, p, budget, &mut |p, budget| {
         if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(children) = n.children()
@@ -1721,7 +1721,7 @@ fn raster_coverage(
             if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() {
                 return false;
             }
-            stack(&vectorcraft_effects::raster_effects(item.effects()), p, budget, &mut |p, _| match item {
+            stack(&vectorcraft_effects::raster_effects_of(item.effects(), n.id.0), p, budget, &mut |p, _| match item {
                 vectorcraft_doc::AppearanceItem::Fill(_) => {
                     let w = bp.winding(p);
                     match rule {
@@ -1825,7 +1825,7 @@ fn raster_margin_walk(
             return walk(cx, &art, p, need_source, measure, evaluate);
         }
         let effects = |e: &[vectorcraft_doc::Effect]| {
-            vectorcraft_effects::raster_effects(e)
+            vectorcraft_effects::raster_effects_of(e, n.id.0)
                 .into_iter()
                 .filter(|fx| {
                     !matches!(fx, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } if *opacity <= 0.0)
