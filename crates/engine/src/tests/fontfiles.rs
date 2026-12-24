@@ -99,6 +99,22 @@ fn missing_fonts_are_listed_symbols_included() {
     assert!(matches!(Session::new().execute("text.missingFonts", &json!({})), Err(EngineError::Disabled(..))));
 }
 
+/// A document uses a font that its type names, also in the art of a symbol, by family and style in any letter case.
+#[test]
+fn a_document_uses_the_fonts_its_type_names() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    text(&mut s, 20.0, "No Such Font Family", "Bold");
+    let id = text(&mut s, 60.0, "Symbol Only Family", "Regular");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("symbol.new", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let uses = |family, styles: &[&str]| fontfiles::uses_font(&s.doc().unwrap().doc, family, styles);
+    assert!(uses("No Such Font Family", &["Bold"]) && uses(" no such font family", &["Regular", "bold"]));
+    assert!(uses("Symbol Only Family", &["Regular"]));
+    assert!(!uses("No Such Font Family", &["Regular"]) && !uses("No Such Font", &["Bold"]) && !uses("No Such Font Family", &[]));
+}
+
 /// A font whose name is longer than 256 bytes is left out of the list, and a search for the fonts
 /// listed finds the other fonts' files.
 #[test]

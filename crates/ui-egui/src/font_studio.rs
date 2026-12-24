@@ -1237,6 +1237,12 @@ impl Studio {
         Ok(())
     }
 
+    /// Whether the drawing holds all settings of the editor, the sample included: Save Settings has nothing to do.
+    fn settings_saved(&self) -> bool {
+        let sample = self.saved.as_ref().map(|saved| saved.get("sample").and_then(serde_json::Value::as_str).unwrap_or_default());
+        self.draft_saved() && sample == Some(self.sample.as_str())
+    }
+
     /// Whether the editor's settings that the exported faces use match the settings saved in the
     /// drawing. The proof sample text is not compared.
     fn draft_saved(&self) -> bool {
@@ -4107,8 +4113,7 @@ mod tests {
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
         panel.click("Update linked metrics");
         panel.frame();
-        panel.click("Save Settings");
-        panel.frame();
+        font_action(&mut panel, "Save Settings");
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
         assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
@@ -4492,7 +4497,7 @@ mod tests {
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        assert!(!panel.shows("Save Settings"));
+        assert!(!panel.shows("More font actions"));
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
         panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.focused("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"));
@@ -4976,22 +4981,21 @@ mod tests {
                 app.session.prefs.interface_language = "en".into();
                 let picker = if browser { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
                 let uid = app.session.active().map(|st| st.uid);
-                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), ..Default::default() });
+                app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), export_format: Some("pdf"), ..Default::default() });
                 let mut panel = Panel::showing(app, show);
                 panel.room(egui::vec2(800., 1600.)).frame();
-                choose_export(&mut panel, "PDF specimen");
                 let recording = panel.app().run(START_RECORDING, json!({}))?;
                 let name = recording["name"].as_str().ok_or("no recording name")?;
                 let ctx = panel.ctx().clone();
                 if !browser {
                     let start = panel.app().session.journal.len();
-                    panel.click("Export");
+                    panel.click("Export PDF");
                     assert_eq!(picker.requests().len(), 1, "PDF Specimen opens a save panel to cancel");
                     picker.cancel();
                     crate::tests::picks::poll(&mut panel.app(), &ctx);
                     assert!(panel.app().session.journal_for_action(start).is_empty(), "canceling the save records no step");
                 }
-                panel.click("Export");
+                panel.click("Export PDF");
                 panel.frame();
                 assert!(!panel.announces(notice), "the size notice waits for the save");
                 let request = picker.requests().pop().ok_or("PDF Specimen asks for no file")?;
@@ -5107,14 +5111,11 @@ mod tests {
             let ctx = panel.ctx().clone();
             open_tab(&mut panel, "Spacing");
             choose_export(&mut panel, "PDF specimen");
-            panel.click("Export");
-            panel.frame();
             assert_eq!(picker.requests().len(), 1, "PDF Specimen asks for a file");
             match later {
                 "settings" => panel.click("Fit margins to visible outlines"),
                 "export" => {
                     choose_export(&mut panel, "TTF font");
-                    panel.click("Export");
                     assert_eq!(picker.requests().len(), 2, "TTF asks for a file while the specimen save waits");
                     picker.cancel();
                 }
@@ -5383,7 +5384,7 @@ mod tests {
         panel.frame();
 
         let fully_visible = |panel: &Panel, text| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect));
-        let export = "Export";
+        let export = "Export PDF";
         let wheel_at = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center_bottom() - egui::vec2(0., 40.);
         assert!(!fully_visible(&panel, export), "the export starts below the visible area");
         panel.scroll_at(wheel_at, -2000.);
@@ -5508,7 +5509,7 @@ mod tests {
         );
 
         // The footer actions stay reachable in the narrowed dialog.
-        for action in ["Save Settings", "Export"] {
+        for action in ["More font actions", "Export TTF"] {
             panel.focus(action);
             for _ in 0..6 {
                 panel.advance(0.1);
@@ -5532,7 +5533,7 @@ mod tests {
         // The first control in the dialog's body.
         panel.focus("Import font outlines");
         assert!(panel.focused("Import font outlines"), "Import font outlines receives focus");
-        for action in ["Save Settings", "Check", "Spacing proof", "Export format", "Export"] {
+        for action in ["More font actions", "Export TTF"] {
             let mut path = Vec::new();
             for _ in 0..200 {
                 panel.key(egui::Key::Tab, egui::Modifiers::NONE);
@@ -5546,7 +5547,6 @@ mod tests {
             assert!(panel.focused(action), "Tab reaches {action}, not {} through {path:#?}", panel.focus_stop());
             assert!(focused_shows_whole(&panel), "{action} fits inside the narrow scroll view");
         }
-        assert!(panel.rect("Export format").top() > panel.rect("Save Settings").top(), "the action row wraps");
 
         // With every section open no row is wider than the dialog, and Tab goes through all the controls without losing
         // the focus.
@@ -5701,12 +5701,12 @@ mod tests {
                 panel.key(egui::Key::Tab, egui::Modifiers::NONE);
                 path.push(panel.focus_name().unwrap_or_else(|| panel.focus_stop()));
                 assert!(focused_shows_whole(&panel), "every control holds the focus and shows whole: {path:#?}");
-                if panel.focused("Export") {
+                if panel.focused("Export TTF") {
                     break;
                 }
             }
-            assert!(panel.focused("Export"), "Tab reaches the last action through {path:#?}");
-            for control in controls.iter().copied().chain(["Sample", "Save Settings", "Check", "Spacing proof", "Export format", "Export"]) {
+            assert!(panel.focused("Export TTF"), "Tab reaches the last action through {path:#?}");
+            for control in controls.iter().copied().chain(["Sample", "More font actions", "Export TTF"]) {
                 assert!(path.iter().any(|stop| stop == control), "Tab stops at {control}: {path:#?}");
             }
             // A slider and its number field share a caption, and two sections have a kerning adjustment field.
@@ -6006,8 +6006,7 @@ mod tests {
         let revision = app.session.active().unwrap().revision;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         assert!(panel.shows("Glyphs with outline issues 2. Outline issues 2."));
         assert!(!panel.painted("Close all paths on this artboard.").is_empty());
         assert!(!panel.painted("The outline extends outside its artboard.").is_empty());
@@ -6033,10 +6032,19 @@ mod tests {
         panel.frame();
     }
 
-    /// Picks `format` from the Export format menu of Create Font.
+    /// Picks `format` from the menu of Export, which saves the font in it.
     pub(super) fn choose_export(panel: &mut crate::tests::panel_harness::Panel, format: &str) {
-        panel.click_role("Export format", craft::ui::contract::Role::COMBO_BOX);
-        panel.click(format);
+        panel.click("Export format");
+        panel.frame();
+        panel.click_menu_item(format);
+        panel.frame();
+    }
+
+    /// Runs `action` from the footer's menu.
+    pub(super) fn font_action(panel: &mut crate::tests::panel_harness::Panel, action: &str) {
+        panel.click("More font actions");
+        panel.frame();
+        panel.click(action);
         panel.frame();
     }
 
@@ -6153,8 +6161,7 @@ mod tests {
                 vec![vectorcraft_engine::font_export::VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("missing".into()) }];
         }
         panel.frame();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         let audit = panel.app().ui.font_studio.as_ref().and_then(|studio| studio.audit.as_ref().map(|(_, audit)| audit.clone()));
         assert!(audit.and_then(|audit| audit.variation_error).is_some_and(|error| error.contains("missing")));
         assert!(!panel.shows("No outline issues found."));
@@ -6166,8 +6173,7 @@ mod tests {
         let mut panel = studio_with_a_clean_glyph();
         panel.take_said();
         for check in ["first", "second"] {
-            panel.click("Check");
-            panel.frame();
+            font_action(&mut panel, "Check");
             assert_eq!(panel.take_said(), ["No outline issues found."], "the {check} check is announced");
         }
         assert!(!panel.is_live("No outline issues found."), "the notice is not a second live region");

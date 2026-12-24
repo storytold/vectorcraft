@@ -28,7 +28,8 @@ const APP: &str = "vectorcraft";
 
 const NO_STORE: &str = "Fonts can't be installed here: there is no font store folder for this user.";
 const NAME_IN_USE: &str = "Another installed font uses this family name. Choose a different family name.";
-const NOT_INSTALLED: &str = "This font is not installed.";
+/// The error of [`OwnFonts::remove`] when the store does not have the font, for one because another app removed it.
+pub const NOT_INSTALLED: &str = "This font is not installed.";
 /// Said after an agent's install of a font that has copies for other programs ([`OwnFonts::copies_are_behind`]).
 pub const COPIES_BEHIND: &str =
     "The font is installed, but other programs still have an earlier copy. Click Update in Create Font yourself to update it.";
@@ -166,6 +167,34 @@ impl OwnFonts {
     pub fn installed(&self, family: &str, style: Style) -> bool {
         let Ok(store) = self.store(Caller::User) else { return false };
         own_family(store, family).ok().flatten().is_some_and(|installed| !files_of(&installed, family, style).is_empty())
+    }
+
+    /// Whether the installed style of the family is `build`, at whatever time either was made. Reads the installed file.
+    pub fn holds(&self, build: &Build) -> bool {
+        let built = build.fingerprint();
+        built.is_some() && self.read(&build.family, build.style).iter().any(|bytes| fingerprint(bytes) == built)
+    }
+
+    /// The names of the styles that the installed `style` of the family gives: its own, and those of the named instances
+    /// of a variable font. Reads the installed file.
+    pub fn styles(&self, family: &str, style: Style) -> Vec<String> {
+        use skrifa::MetadataProvider as _;
+        let mut names = vec![style.label().to_owned()];
+        for bytes in self.read(family, style) {
+            let Ok(font) = skrifa::FontRef::new(&bytes) else { continue };
+            let instances = font.named_instances();
+            let labels = instances.iter().filter_map(|instance| font.localized_strings(instance.subfamily_name_id()).english_or_first());
+            names.extend(labels.map(|label| label.to_string()));
+        }
+        names
+    }
+
+    /// The bytes of the files that hold the installed `style` of the family.
+    fn read(&self, family: &str, style: Style) -> Vec<Vec<u8>> {
+        let Ok(store) = self.store(Caller::User) else { return vec![] };
+        let Ok(Some(installed)) = own_family(store, family) else { return vec![] };
+        let folder = store.dir().join(&installed.dir);
+        files_of(&installed, family, style).iter().filter_map(|name| std::fs::read(folder.join(name)).ok()).collect()
     }
 
     /// Installs `build`, or replaces the installed build of the same family and style. `canceled` is asked right before
@@ -466,4 +495,29 @@ fn take_up_fonts(session: &mut Session, report: &mut Value) -> crate::Result<()>
     let scan = crate::cmd::fonts::rescan(session, &Value::Null)?;
     crate::cmd::fontfiles::include_rescan_result(report, &scan);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use craft_geom::{Rect, Shape as _};
+
+    use super::*;
+    use crate::font_export::Features;
+
+    /// Type can be set in the named instances of an installed variable font, so they are styles it gives too.
+    #[test]
+    fn a_variable_font_gives_its_named_instances() {
+        let rect = |width: f64| (Rect::new(20., 0., width, 650.).to_path(0.1), 600);
+        let mut letters = Letters::from([('A', rect(180.)), ('B', rect(340.))]);
+        let features = Features { weight_masters: "A=B".into(), weight_instances: BTreeMap::from([(900, "Black".into())]), ..Default::default() };
+        features.apply(&mut letters).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("font-install-styles");
+        let fonts = OwnFonts::in_dir(dir.to_path_buf());
+        let build = Build::new(&letters, "Instance Proof", "", Style::Regular, None).unwrap();
+        assert_eq!(fonts.install(Caller::User, &build, &|| false), Ok(Installed::Changed));
+        assert!(fonts.styles("Instance Proof", Style::Regular).contains(&"Black".to_owned()));
+        assert_eq!(fonts.styles("Instance Proof", Style::Bold), ["Bold"], "a style that is not installed");
+    }
 }

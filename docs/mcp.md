@@ -91,7 +91,10 @@ Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser se
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
 The window shows the sample text and its preview above the settings, which are on
 the **Glyphs**, **Spacing**, **Kerning**, **Style**, **Features** and **Info** tabs.
-Below them, **Export format** chooses what **Export** saves.
+Below them, **Export TTF** saves the font. The arrow beside it opens the **Export format**
+menu, which saves another format, and the button names and saves that format from then on.
+The **More font actions** menu, the button with three dots, has **Save Settings**, **Check**,
+**Spacing proof** and **Save spacing CSV**.
 Dragging an edge narrows the dialog to 400 points at the least.
 Use `document.exportFont` to export without opening the editor. For example,
 `{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
@@ -123,7 +126,7 @@ and glyph positions, including spacing between glyphs. The line width ends at
 the rightmost outline or drawn glyph position. Export skips defaults that do not fit
 the sample and fails if no default fits the sample, if any explicit size fails to
 fit the sample, or if the axis comparisons need a size and none of the sample sizes fit them. In
-**Create Font**, choose **PDF specimen** in **Export format** and click **Export**. While an action records,
+**Create Font**, choose **PDF specimen** in **Export format**. While an action records,
 a `document.exportFont` or `document.exportFontSpecimen` call that writes a file
 at `path` is a step of the action; a call that returns `dataBase64`, or that
 fails, is not. While a dialog shows a preview, a call with `path` writes the
@@ -226,11 +229,11 @@ filled area after rounding to font units.
    left-to-right sample. An empty sample uses the mapped
    characters in Unicode order. The editor keeps existing pairs. Remove a pair
    before requesting a new suggestion for it.
-5. Click **Save Settings**, then save the native document to keep the settings
-   with the artwork. In **Export format**, choose **TTF font** for TrueType
+5. Choose **Save Settings** in the **More font actions** menu, then save the native
+   document to keep the settings with the artwork. In **Export format**, choose **TTF font** for TrueType
    outlines, **OTF font** for cubic CFF outlines, **WOFF font** or
    **WOFF2 font** for web fonts, **SVG font** for a legacy SVG font or
-   **UFOZ font source** for an editable UFO 3 archive. Then click **Export**.
+   **UFOZ font source** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance by default.
 
 ### Font metrics
@@ -453,7 +456,7 @@ as the preview. Enter multiple lines to make a proof sheet with up to
 20 lines of up to 80 characters each. Text that runs past the right edge
 of a line is clipped.
 
-Click **Spacing proof** to see the shaped glyphs in visual order in a table below
+Choose **Spacing proof** in the **More font actions** menu to see the shaped glyphs in visual order in a table below
 the settings. Each table row shows the glyph's draw origin, advance before
 and after shaping, and left and right bearings in font units. Monochrome
 glyphs use TrueType metrics, including off-curve points, so their bearings
@@ -487,18 +490,37 @@ file names in `files`.
 
 ### Install the font
 
-On the desktop, click **Install** beside **Export** in **Create Font** to build the font with the checks of an
+On the desktop, click **Install** at the end of **Create Font** to build the font with the checks of an
 export and install it in the font store the Craft apps share. The font is in VectorCraft's font lists at once, and
 in the other apps that read the store. It is a TTF, or an OTF when the drawing keeps CFF bearings from an import.
-**Install** then becomes **Update**, which replaces the installed font with the drawing as it is now.
 
-- **Keep installed font up to date** installs the font again one second after the last change of the settings or
-  the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
+The start of that row shows the status of the installed font, and a screen reader announces each change of it once:
+
+- **Not installed**: **Install** adds the font.
+- **Installing**, **Updating** or **Removing** with the font's name: the job runs. **Cancel** stops an install or an
+  update that has not written the font yet, and the store stays as it was, also while the installed font is kept up
+  to date: the next change is installed again. A removal can't be canceled.
+- **Installed, up to date**: the installed font matches the drawing. **Remove** takes it out of the store.
+- **Changed since install**: **Update** replaces the installed font with the drawing as it is now. Create Font
+  compares the two when it opens and one second after the last change, so taking a change back shows
+  **Installed, up to date** again. Until the comparison ends, the status is **Installed**, and **Update** can be
+  clicked already.
+- **Other programs have an earlier copy**: **Update** brings the copy that other programs use up to date.
+- The cause of a failure: **Try Again** repeats what failed. When the cause is about one glyph, **Show** with the
+  glyph goes to its artboard.
+
+In a narrow window the status is above the buttons.
+
+More about installed fonts:
+
+- **Keep installed font up to date**, in the **More font actions** menu, installs the font again one second after the
+  last change of the settings or the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
   Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
-  that has not written the font yet. The checkbox belongs to one family name and style: after a change of either it is
+  that has not written the font yet. The setting belongs to one family name and style: after a change of either it is
   off. An update replaces only the build that this drawing installed: when another drawing or app has replaced or
-  removed the font since, the checkbox turns off and the store stays as it is.
-- **Remove Installed Font** takes the font out of the store.
+  removed the font since, the setting turns off and the store stays as it is.
+- **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
+  uses it. When type in open documents is set in it, a question names up to ten of those documents first.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
 - A change that a dialog previews is left out until you confirm it.
@@ -657,7 +679,7 @@ WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 
 To package a family in one file, open the drawings of two to four styles, save
 the settings in each one, choose **TTC collection** or **OTC collection** in
-**Export format** and click **Export**.
+**Export format**.
 TTC holds TrueType faces and OTC holds CFF faces, as described in the
 [OpenType font collections](https://learn.microsoft.com/en-us/typography/opentype/spec/otff#font-collections)
 specification. The collection holds every open drawing with the active drawing's family
