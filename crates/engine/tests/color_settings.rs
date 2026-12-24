@@ -2787,6 +2787,51 @@ fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
     }
 }
 
+/// Two linked files with the same pixels, one without a profile and one with a damaged profile that
+/// reading it leaves out, are stored as the same image. Embed Image says that the damaged profile
+/// can't be used, whichever file it reads first, and as many times when they were read ahead.
+#[test]
+fn embedding_files_of_the_same_pixels_reports_the_unusable_profile_of_one() {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-same-pixels");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let document = dir.join("linked.vectorcraft");
+    // Larger than a preview, so that the document saves one.
+    let data = GREEN.repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    let plain = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).unwrap();
+    let damaged = green_tiff_of((300, 20), 72.0, &[7; 200]);
+    let paths = [dir.join("a.tif"), dir.join("b.tif")];
+    for files in [[&plain, &damaged], [&damaged, &plain]] {
+        let write_files = || paths.iter().zip(files).for_each(|(path, bytes)| std::fs::write(path, bytes).unwrap());
+        write_files();
+        let mut s = session();
+        for path in &paths {
+            exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        }
+        assert_eq!(s.doc().unwrap().doc.images.len(), 1, "both files are stored as one image");
+        exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+        for ahead in [false, true] {
+            paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
+            let mut s = session();
+            exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+            write_files();
+            let of = json!({"ids": image_nodes(&s).iter().map(|n| n.id.0).collect::<Vec<_>>()});
+            if ahead {
+                let read = s.prepare_embed(&of).unwrap().read().unwrap();
+                s.hand_in_embed(Some(read));
+            }
+            let r = exec(&mut s, "links.embed", of);
+            assert_eq!(r["embedded"].as_array().unwrap().len(), 2, "ahead: {ahead}");
+            let warnings = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(warnings.len(), 1, "ahead: {ahead}: {warnings:?}");
+            assert!(warnings[0].as_str().unwrap().contains("isn't a profile of RGB colors"), "ahead: {ahead}: {warnings:?}");
+        }
+    }
+}
+
 /// An image read of its file for an embed while its preview shows is converted ahead again once Update
 /// Links stores it: the PNG stored holds whole pixels a meter, so its resolution isn't the file's. What
 /// the document no longer shows is dropped each time.

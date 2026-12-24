@@ -4450,7 +4450,8 @@ pub struct EmbedRead {
     /// The files the links were looked for from ([`EmbedShown::path`] and [`EmbedShown::links_from`]).
     looked_from: (Option<String>, Option<String>),
     /// Each image, by its key, and as the policies take it into the document. An image read from its
-    /// file and the same one stored in the document can differ in resolution or clipping path.
+    /// file and the same one stored in the document can differ in resolution or clipping path, and only
+    /// one of two files with the same pixels can have had a profile left out.
     made: MadeImages,
 }
 
@@ -4571,7 +4572,8 @@ impl EmbedRead {
 
 /// `img` as it is among `made`.
 fn made_of(made: &MadeImages, img: &RasterImage) -> Option<EmbeddedImage> {
-    let own = made.get(&img.key)?.iter().find(|(own, _)| own.ppi == img.ppi && own.clip == img.clip);
+    let same = |own: &RasterImage| own.ppi == img.ppi && own.clip == img.clip && own.icc_left_out == img.icc_left_out;
+    let own = made.get(&img.key)?.iter().find(|(own, _)| same(own));
     own.map(|(_, made)| made.clone())
 }
 
