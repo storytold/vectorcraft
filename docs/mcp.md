@@ -2539,9 +2539,11 @@ While the active tool paints with the proxy's color (the Live Paint Bucket, the 
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
 selection's bounds with the selected objects hidden, as the canvas shows it (locked art, opacity, blend modes and
-images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
+images included; template layers and guides left out, as exports leave them out, also of the fills, strokes and effects
+of the layers around a template sublayer; the artboard's white where nothing
 is drawn). With `color` omitted or null and an active fill or stroke row on a targeted layer, the background is
-read at the layer's center and includes the artwork and rows drawn below that row. This works with no selected
+read at the layer's center, measured without its template sublayers unless it holds nothing else, and includes the
+artwork and rows drawn below that row. This works with no selected
 objects when the layer has artwork with measurable bounds. Contents and the other appearance rows follow their
 drawing order. With an explicit `color`, the sample uses the selected objects. A picked object of a dynamic symbol
 instance hides only itself, and the color is read at its own center.
