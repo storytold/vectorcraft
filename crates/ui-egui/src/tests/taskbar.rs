@@ -2346,6 +2346,28 @@ fn the_task_bar_chips_follow_the_proxies_and_show_swatches_anywhere() {
     assert!(crate::panel_docking::showing(&app.ui, "swatches"), "the Swatches panel shows");
 }
 
+/// With two objects selected whose fills and strokes both differ, the Fill and the Stroke chip each show "?" and the
+/// Stroke chip keeps its ring, whether or not the chips open their color palette.
+#[test]
+fn the_task_bars_mixed_chips_show_a_question_mark_and_the_stroke_keeps_its_ring() {
+    for palettes in [false, true] {
+        let mut app = app();
+        app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": palettes})).unwrap();
+        let shapes = two_shapes(&mut app);
+        for (shape, fill, stroke) in [(shapes[0], "#cc3322", "#2244cc"), (shapes[1], "#ffcc00", "#22cc44")] {
+            app.run("paint.setFill", json!({"ids": [shape], "color": fill})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [shape], "color": stroke})).unwrap();
+        }
+        app.select_tool("selection");
+        select(&mut app, &shapes);
+        on_canvas(&mut app, |rig| {
+            let bar = rig.target(BAR).expect("the bar shows").rect;
+            let painted: Vec<_> = rig.fx.frame_shapes().into_iter().filter(|shape| bar.contains(shape.visual_bounding_rect().center())).collect();
+            super::panel_harness::assert_mixed_fill_and_ring(&painted, &format!("palettes {palettes}"));
+        });
+    }
+}
+
 /// While a Type tool edits type, the Fill chip shows the selected characters' fill, and "?" where
 /// their fills differ.
 #[test]
