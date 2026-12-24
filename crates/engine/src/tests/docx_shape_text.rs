@@ -1,5 +1,5 @@
-//! The text of the shapes in a placed Word document's locked canvases: text after its text, as that of
-//! its other text boxes is.
+//! The text of the shapes and tables in a placed Word document's locked canvases: text after its text, as
+//! that of its other text boxes is.
 
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
@@ -27,6 +27,24 @@ fn canvas(shapes: &str) -> String {
 /// A DrawingML paragraph of the word `text`.
 fn line(text: &str) -> String {
     format!("<a:p><a:r><a:t>{text}</a:t></a:r></a:p>")
+}
+
+/// A cell of a DrawingML table with `attrs` and the text `body`.
+fn cell(attrs: &str, body: &str) -> String {
+    format!("<a:tc {attrs}><a:txBody><a:bodyPr/><a:lstStyle/>{body}</a:txBody><a:tcPr/></a:tc>")
+}
+
+/// A DrawingML table of `rows`, each its cells.
+fn table(rows: &[&str]) -> String {
+    let rows: String = rows.iter().map(|cells| format!(r#"<a:tr h="370840">{cells}</a:tr>"#)).collect();
+    format!(r#"<a:tbl><a:tblPr firstRow="1"/><a:tblGrid><a:gridCol w="914400"/></a:tblGrid>{rows}</a:tbl>"#)
+}
+
+/// The frame of a DrawingML table of `rows` in a locked canvas.
+fn table_frame(rows: &[&str]) -> String {
+    let properties = r#"<a:nvGraphicFramePr><a:cNvPr id="3" name="Table"/><a:cNvGraphicFramePr/></a:nvGraphicFramePr>"#;
+    let uri = format!("{}table", TRANSITIONAL[1]);
+    format!(r#"<a:graphicFrame>{properties}<a:graphic><a:graphicData uri="{uri}">{}</a:graphicData></a:graphic></a:graphicFrame>"#, table(rows))
 }
 
 /// A document of the paragraph content `body`, whose styles give 22 pt type, centered, and whose theme
@@ -233,6 +251,177 @@ fn the_text_of_shapes_counts_towards_the_limits() {
     ];
     for (what, shapes) in past {
         let docx = document(&[words("Text"), canvas(&shapes)].concat());
+        let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(&docx)});
+        let e = session().execute("file.place", &params).unwrap_err().to_string();
+        assert!(e.contains("too much text or formatting"), "{what}: {e}");
+    }
+}
+
+/// Each row of a table is a paragraph with its cells separated by tabs. The runs have their own
+/// formatting, and a row has the paragraph formatting of its last cell. A paragraph of a cell that isn't
+/// its last ends the line. The text and the table's are one undo step.
+#[test]
+fn the_text_of_a_table_in_a_locked_canvas_is_placed() {
+    let mut s = session();
+    let title = r#"<a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="2400" b="1"/><a:t>A</a:t></a:r></a:p>"#;
+    let right = r#"<a:p><a:pPr algn="r"/><a:r><a:t>e</a:t></a:r></a:p>"#;
+    let rows = [[cell("", title), cell("", &line("b"))].concat(), [cell("", &[line("c"), line("d")].concat()), cell("", right)].concat()];
+    let steps = s.doc().unwrap().history.undo.len();
+    let (t, warnings) = place(&mut s, &document(&[words("Text"), canvas(&table_frame(&rows.each_ref().map(String::as_str)))].concat()));
+    assert_eq!(t.plain_text(), "Text\nA\tb\nc\nd\te");
+    assert_eq!(warnings, [BOXES]);
+    let title = style_of(&t, "A");
+    assert_eq!((title.size, title.font_style.as_str()), (24.0, "Bold"));
+    let rest = style_of(&t, "\tb\nc\nd\te");
+    assert_eq!((rest.size, rest.font_style.as_str()), (18.0, "Regular"));
+    let aligned: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
+    assert_eq!(aligned, [Justify::Center, Justify::Left, Justify::Left, Justify::Right]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+}
+
+/// A row has the indents of its last cell's paragraph, unless that paragraph has a bullet, of its own or of
+/// its level.
+#[test]
+fn a_bullet_in_a_cell_does_not_indent_its_row() {
+    let row = |styles: &str, bullet: &str| {
+        let last = format!(r#"{styles}<a:p><a:pPr marL="285750" indent="-127000">{bullet}</a:pPr><a:r><a:t>b</a:t></a:r></a:p>"#);
+        [cell("", &line("a")), format!("<a:tc><a:txBody>{last}</a:txBody></a:tc>")].concat()
+    };
+    let bullet = r#"<a:buChar char="*"/>"#;
+    let level = format!("<a:lstStyle><a:lvl1pPr>{bullet}</a:lvl1pPr></a:lstStyle>");
+    let rows = [row("", bullet), row(&level, ""), row(&level, "<a:buNone/>"), row("", "")];
+    let (t, _) = place(&mut session(), &document(&[words("Text"), canvas(&table_frame(&rows.each_ref().map(String::as_str)))].concat()));
+    assert_eq!(t.plain_text(), "Text\na\tb\na\tb\na\tb\na\tb");
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.first_line_indent)).collect();
+    assert_eq!(indents[1..], [(0.0, 0.0), (0.0, 0.0), (22.5, -10.0), (22.5, -10.0)]);
+}
+
+/// The text of merged cells is that of the first one, and the columns are separated as those of the same
+/// table in WordprocessingML are. A cell that says it is merged where there is none before it keeps its text.
+#[test]
+fn merged_cells_of_a_table_place_the_text_of_the_first_one() {
+    let word = |props: &str, text: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr>{}</w:tc>", paragraph(&words(text)));
+    let below = |props: &str| format!("<w:tc><w:tcPr>{props}<w:vMerge/></w:tcPr><w:p/></w:tc>");
+    let (across, down) = (r#"<w:gridSpan w:val="2"/>"#, r#"<w:vMerge w:val="restart"/>"#);
+    let right = r#"<a:p><a:pPr algn="r"/><a:r><a:t>last</a:t></a:r></a:p>"#;
+    let rows = [
+        // A cell across two columns, then one down two rows.
+        (
+            [cell(r#"gridSpan="2""#, &line("wide")), cell(r#"hMerge="1""#, &line("x")), cell("", &line("c"))],
+            [word(across, "wide"), word("", "c")].concat(),
+        ),
+        (
+            [cell(r#"rowSpan="2""#, &line("tall")), cell(r#"hMerge="0""#, &line("e")), cell("", &line("f"))],
+            [word(down, "tall"), word("", "e"), word("", "f")].concat(),
+        ),
+        (
+            [cell(r#"vMerge="true""#, &line("x")), cell(r#"vMerge="false""#, &line("h")), cell("", &line("i"))],
+            [below(""), word("", "h"), word("", "i")].concat(),
+        ),
+        // A cell across two columns and down two rows, and one down two rows at the end of its row.
+        (
+            [cell(r#"gridSpan="2" rowSpan="2""#, &line("big")), cell(r#"rowSpan="2" hMerge="1""#, &line("x")), cell("", &line("k"))],
+            [word(&[across, down].concat(), "big"), word("", "k")].concat(),
+        ),
+        (
+            [cell(r#"gridSpan="2" vMerge="1""#, &line("x")), cell(r#"hMerge="1" vMerge="1""#, &line("x")), cell(r#"rowSpan="2""#, &line("m"))],
+            [below(across), word(down, "m")].concat(),
+        ),
+        ([cell("", &line("n")), cell("", right), cell(r#"vMerge="1""#, &line("x"))], [word("", "n"), word("", "last"), below("")].concat()),
+        ([cell("", &line("p")), cell("", &line("q")), cell("", &line("r"))], ["p", "q", "r"].map(|text| word("", text)).concat()),
+    ];
+    let word_table: String = rows.iter().map(|(_, cells)| format!("<w:tr>{cells}</w:tr>")).collect();
+    let drawn: Vec<String> = rows.iter().map(|(cells, _)| cells.concat()).collect();
+    let drawn: Vec<&str> = drawn.iter().map(String::as_str).collect();
+    let body = [words("Text"), run(&boxed(&format!("<w:tbl>{word_table}</w:tbl>"))), canvas(&table_frame(&drawn))];
+    let (t, warnings) = place(&mut session(), &document(&body.concat()));
+    let text = "wide\tc\ntall\te\tf\n\th\ti\nbig\tk\n\tm\nn\tlast\t\np\tq\tr";
+    assert_eq!(t.plain_text(), format!("Text\n{text}\n{text}"));
+    assert_eq!(warnings, [BOXES]);
+    // The row whose last cell is merged into the one above it has the formatting of the cell before.
+    let styles = t.paragraph_styles();
+    assert_eq!(styles.len(), 15);
+    assert_eq!([styles[13].justify, styles[14].justify], [Justify::Right, Justify::Left]);
+
+    let first = [cell(r#"hMerge="1" vMerge="1""#, &line("a")), cell(r#"vMerge="1""#, &line("b"))].concat();
+    let (t, _) = place(&mut session(), &document(&[words("Text"), canvas(&table_frame(&[&first]))].concat()));
+    assert_eq!(t.plain_text(), "Text\na\tb");
+}
+
+/// A blank cell, with or without a paragraph, keeps its place in its row, and a row without cells is no
+/// row. A table is no text box when its cells are blank, or when only cells merged into others have text.
+#[test]
+fn blank_cells_of_a_table_keep_their_place() {
+    let first = [cell("", &line("a")), "<a:tc/>".to_string(), cell("", "<a:p/>")].concat();
+    let last = ["<a:tc/><a:tc/>".to_string(), cell("", &line("b"))].concat();
+    let blank = [
+        table_frame(&[]),
+        table_frame(&["", "<a:tc/>"]),
+        table_frame(&[&cell("", r#"<a:p><a:r><a:t> </a:t></a:r></a:p>"#)]),
+        table_frame(&[&cell(r#"rowSpan="2""#, "<a:p/>"), &cell(r#"vMerge="1""#, &line("x"))]),
+    ];
+    let body = [words("Text"), canvas(&blank.concat()), canvas(&table_frame(&[&first, "", &last]))];
+    let (t, warnings) = place(&mut session(), &document(&body.concat()));
+    assert_eq!(t.plain_text(), "Text\na\t\t\n\t\tb");
+    assert_eq!(warnings, [BOXES]);
+    let (t, warnings) = place(&mut session(), &document(&[words("Text"), canvas(&blank.concat())].concat()));
+    assert_eq!(t.plain_text(), "Text");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The text of tables is in the order of the anchors with that of shapes and text boxes, also that of a
+/// table in a group, in a group of another kind and in a drawing of its own. A hidden table and one in
+/// hidden text are left out, and a drawing in two forms is placed once: the first form whose table isn't
+/// blank.
+#[test]
+fn the_text_of_tables_is_in_order_with_the_text_boxes() {
+    let one = |text: &str| table_frame(&[&cell("", &line(text))]);
+    let hidden = one("hidden").replace(r#"name="Table""#, r#"name="Table" hidden="1""#);
+    let vanished = canvas(&one("vanished")).replace("<w:r>", "<w:r><w:rPr><w:vanish/></w:rPr>");
+    let in_group = format!("<a:grpSp><a:grpSpPr/>{}</a:grpSp>", one("3"));
+    let own = |text: &str| table(&[&cell("", &line(text))]);
+    let word_frame = format!(
+        r#"<wpg:graphicFrame><wpg:cNvPr id="4" name="T"/><a:graphic><a:graphicData>{}</a:graphicData></a:graphic></wpg:graphicFrame>"#,
+        own("6")
+    );
+    let word_group = frame("inline", &format!("<wpg:wgp><wpg:grpSpPr/>{word_frame}</wpg:wgp>"), (60, 30));
+    let forms = |rows: &[&str], text: &str| {
+        let choice = canvas(&table_frame(rows)).replace("<w:r>", "").replace("</w:r>", "");
+        let content = paragraph(&words(text));
+        let fallback = format!("<w:pict><v:rect><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:rect></w:pict>");
+        run(&alternate(&choice, &fallback))
+    };
+    let body = [
+        words("Text"),
+        canvas(&[shape(&line("1")), one("2"), hidden, in_group].concat()),
+        vanished,
+        run(&boxed(&paragraph(&words("4")))),
+        run(&frame("inline", &own("5"), (60, 30))),
+        run(&word_group),
+        forms(&[&cell("", &line("choice"))], "unused"),
+        forms(&["<a:tc/>"], "fallback"),
+    ];
+    let (t, warnings) = place(&mut session(), &document(&body.concat()));
+    assert_eq!(t.plain_text(), "Text\n1\n2\n3\n4\n5\n6\nchoice\nfallback");
+    assert_eq!(warnings, [BOXES]);
+}
+
+/// The text of tables counts towards the most text, paragraphs, runs and text boxes a document may have,
+/// and so do its rows and the tabs of its cells.
+#[test]
+fn the_text_of_tables_counts_towards_the_limits() {
+    let bold = r#"<a:p><a:r><a:rPr b="1"/><a:t>b</a:t></a:r></a:p>"#;
+    let end = cell("", &line("end"));
+    let mut rows = vec!["<a:tc/>"; 100_001];
+    rows.push(&end);
+    let past = [
+        ("text boxes", table(&[&cell("", &line("x"))]).repeat(10_001)),
+        ("text", table_frame(&[&cell("", &line(&"x".repeat(2_100_000))).repeat(2)])),
+        ("rows", table_frame(&rows)),
+        ("runs", table_frame(&[&[cell("", bold), cell("", &line("r"))].concat().repeat(50_001)])),
+    ];
+    for (what, tables) in past {
+        let docx = document(&[words("Text"), canvas(&tables)].concat());
         let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(&docx)});
         let e = session().execute("file.place", &params).unwrap_err().to_string();
         assert!(e.contains("too much text or formatting"), "{what}: {e}");

@@ -751,14 +751,30 @@ fn arb_docx_shape_text() -> impl Strategy<Value = String> {
     })
 }
 
-/// Pictures and text boxes in up to four levels of DrawingML or VML groups, locked canvases, embedded
+/// A DrawingML table: up to three rows of up to three cells, blank ones and merged ones among them, their
+/// marks in agreement with each other or not.
+fn arb_docx_shape_table() -> impl Strategy<Value = String> {
+    let merge = prop::sample::select(vec!["", "gridSpan=\"2\"", "rowSpan=\"-9\"", "hMerge=\"1\"", "vMerge=\"true\"", "hMerge=\"1\" vMerge=\"x\""]);
+    let align = prop::sample::select(vec!["ctr", "r", "x"]);
+    let cell = (merge, align, prop::option::of("[a-z \n]{0,4}")).prop_map(|(merge, align, text)| {
+        let body = text.map(|t| format!("<a:txBody><a:p/><a:p><a:pPr algn=\"{align}\"/><a:r><a:t>{t}</a:t></a:r><a:br/></a:p></a:txBody>"));
+        format!("<a:tc {merge}>{}</a:tc>", body.unwrap_or_default())
+    });
+    let row = prop::collection::vec(cell, 0..4).prop_map(|cells| format!("<a:tr>{}</a:tr>", cells.concat()));
+    prop::collection::vec(row, 0..4).prop_map(|rows| {
+        let table = format!("<a:tbl><a:tblPr/>{}</a:tbl>", rows.concat());
+        format!("<a:graphicFrame><a:graphic><a:graphicData>{table}</a:graphicData></a:graphic></a:graphicFrame>")
+    })
+}
+
+/// Pictures, tables and text boxes in up to four levels of DrawingML or VML groups, locked canvases, embedded
 /// objects or text boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
 fn arb_docx_group() -> impl Strategy<Value = String> {
     let leaves = (arb_docx_leaf(), arb_docx_leaf(), arb_docx_leaf());
     let text = leaves.prop_map(|(ppr, rpr, t)| {
         format!("<w:txbxContent><w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>{t}</w:t></w:r></w:p></w:txbxContent>")
     });
-    prop_oneof![arb_docx_picture(), text, arb_docx_shape_text()].prop_recursive(4, 16, 3, |inside| {
+    prop_oneof![arb_docx_picture(), text, arb_docx_shape_text(), arb_docx_shape_table()].prop_recursive(4, 16, 3, |inside| {
         let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
         let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
         let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);

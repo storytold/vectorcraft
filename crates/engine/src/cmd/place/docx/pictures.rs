@@ -24,7 +24,8 @@
 //!   §20.1.4.2.10), which can be a picture too. The theme's fills that are not pictures are left out
 //!   with the shape.
 //! - A locked canvas (`lc:lockedCanvas`, §20.3.2.1) is a group whose pictures are `a:pic` and whose
-//!   text boxes are the DrawingML text of its shapes (`a:txSp`).
+//!   text boxes are the DrawingML text of its shapes (`a:txSp`) and its tables (`a:tbl`). A table that
+//!   another drawing holds is a text box too.
 //! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing that can be
 //!   placed, at the size it has there ([`Drawings::bullet`]).
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
@@ -55,7 +56,7 @@ use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::super::symbols::copied_bytes;
 use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
-use super::shape_text::has_text;
+use super::shape_text::{has_text, table_has_text};
 use super::{Archive, El, Result, Room, attr, fileio, font_name, local, measure, parse, rels_part, resolve, sized_part};
 use crate::cmd::links;
 
@@ -145,7 +146,8 @@ enum Reads {
 pub(super) struct Found<'e> {
     /// The numbers in [`Pictures::pictures`] of its pictures.
     pub(super) pictures: Vec<usize>,
-    /// The contents of its text boxes (`w:txbxContent`, or `a:txBody` in a locked canvas).
+    /// The contents of its text boxes (`w:txbxContent`, or `a:txBody` in a locked canvas), and its
+    /// DrawingML tables (`a:tbl`).
     pub(super) boxes: Vec<&'e El>,
     /// Part of it isn't shown in the document: it is hidden, or a picture cropped away.
     unseen: bool,
@@ -508,6 +510,7 @@ impl<'a> Drawings<'a> {
             "w:txbxContent" => found.boxes.push(n),
             // A shape without text can have a blank one, which says nothing of the drawing's text boxes.
             "a:txSp" => found.boxes.extend(get(n, "a:txBody").filter(|body| has_text(body))),
+            "a:tbl" => found.boxes.extend(Some(n).filter(|table| table_has_text(table))),
             "mc:AlternateContent" => {
                 let forms = n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"));
                 self.first(forms, |d, form, held| d.shapes(form, space, held), found);

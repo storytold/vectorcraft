@@ -39,8 +39,8 @@
 //! - Text boxes (`w:txbxContent`, of a DrawingML or a VML shape, in groups and drawing canvases
 //!   too): their text is placed after the main text, box after box in the order of their anchors,
 //!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
-//!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas
-//!   ([`shape_text`]) is that of a text box too.
+//!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas,
+//!   and that of a DrawingML table ([`shape_text`]), is that of a text box too.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
 //!   boxes, and their automatic marks are text, at the reference and in the note.
 //! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
@@ -891,11 +891,19 @@ impl<'a> Reader<'a> {
         if self.in_line() {
             self.pending = self.pending.or(joined);
         }
+        self.rows(rows, |r, cell| r.block(cell, depth + 1));
+    }
+
+    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs.
+    fn rows<T>(&mut self, rows: Vec<Vec<T>>, read: impl Fn(&mut Self, T)) {
         for row in rows {
             for cell in row {
+                if self.full {
+                    return;
+                }
                 self.flush();
                 self.tables += 1;
-                self.block(cell, depth + 1);
+                read(self, cell);
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
                 let joined = self.joined.take();
@@ -1182,10 +1190,10 @@ impl<'a> Reader<'a> {
         while !self.full
             && let Some(content) = boxes.pop()
         {
-            if content.name == "a:txBody" {
-                self.shape_text(content);
-            } else {
-                self.block(content, 0);
+            match content.name.as_str() {
+                "a:txBody" => self.shape_text(content),
+                "a:tbl" => self.shape_table(content),
+                _ => self.block(content, 0),
             }
             self.boxes_placed |= self.end_story();
             boxes.extend(self.boxes.drain(..).rev());
