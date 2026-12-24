@@ -1616,6 +1616,22 @@ fn white_space_handling() {
     assert_eq!(t[1].plain_text(), " a  b ");
 }
 
+/// The nearest `white-space` or `xml:space` decides, and `white-space` where one element has both.
+#[test]
+fn css_white_space_decides_which_spaces_are_kept() {
+    let d = open(concat!(
+        "<style>.chart text { white-space: pre; }</style>",
+        "<g class=\"chart\"><text y=\"10\">Coef    Est  SE </text></g>",
+        "<text y=\"30\" style=\"white-space: pre;\">    return\n1</text>",
+        "<text y=\"50\"><tspan style=\"white-space:pre-wrap\">  a  b </tspan>  c  </text>",
+        "<text y=\"70\" xml:space=\"preserve\" style=\"white-space:normal\">  d  e  </text>",
+        "<g xml:space=\"preserve\"><text y=\"90\">  f  g</text></g>",
+        "<text y=\"110\" style=\"--spaces:pre;white-space:var(--spaces)\">  h  i</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i"]);
+}
+
 #[test]
 fn placeholder_ids_never_clash_with_the_files() {
     let d = open(r#"<rect id="vectorcraft-text-0" width="5" height="5"/><text y="20">Safe</text>"#);
