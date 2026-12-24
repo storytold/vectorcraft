@@ -1411,7 +1411,7 @@ fn expand_appearance_of_a_group_keeps_an_instance_that_draws_nothing() {
     assert_eq!(places, 1, "the instance");
     assert!(shows(&picture(&s), Point::new(20.0, 70.0)), "the square");
     let ids = r["ids"].as_array().unwrap();
-    assert!(ids.iter().all(|id| doc(&s).node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
+    assert!(!ids.is_empty() && ids.iter().all(|id| doc(&s).node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
 }
 
 /// The Crop Marks around a path without its fill become art, and a blur of the path makes no image.
