@@ -6,7 +6,13 @@ use super::{BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brus
 /// geometry effects, and the shadows and glows of it and its members. Symbol instances are
 /// measured by their art in `doc` ([`Node::visual_bounds_with`]).
 pub fn painted_bounds(doc: &Document, n: &Node) -> Option<Rect> {
-    painted_bounds_with(&doc.symbol_boxes(), n)
+    as_drawn(doc, n, painted_bounds_with)
+}
+
+/// `measure` of `n` as `doc` draws it ([`Document::with_open_fills_hidden`]).
+fn as_drawn<R>(doc: &Document, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> R) -> R {
+    let drawn = doc.with_open_fills_hidden();
+    measure(&drawn.symbol_boxes(), &drawn.with_open_fills_hidden_in(n))
 }
 
 /// [`painted_bounds`] with symbol instances measured by their art in `symbols` (made with
@@ -26,6 +32,15 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
+}
+
+/// [`effect_bounds`] of `n` without any brush art, in live objects, symbol art, placed documents and
+/// under effects too: each brushed stroke is measured by its width. The dots of a Vector Halftone
+/// still count where the brush art they are made from puts them.
+pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    // `symbols` may have kept measures of symbol art with its brush art.
+    let symbols = symbols.unmeasured();
+    brush_fx::without_brush_art(|| effect_bounds(&symbols, n))
 }
 
 /// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
@@ -321,7 +336,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
 /// measures art without effects: what Object › Rasterize makes its image over.
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
-    drawn_bounds_with(&doc.symbol_boxes(), n)
+    as_drawn(doc, n, drawn_bounds_with)
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
@@ -342,7 +357,7 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
 /// Create Clipping Mask to. Object › Rasterize's clipping mask follows it.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
-    fx::drawn_outline(&doc.symbol_boxes(), n)
+    as_drawn(doc, n, fx::drawn_outline)
 }
 
 /// The outlines a drag draws for `nodes` with Real-time Drawing off: one for each object in them,

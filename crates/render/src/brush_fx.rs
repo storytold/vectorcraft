@@ -11,6 +11,7 @@
 //! the art of a symbol or pattern changes, the pieces of brushes and strokes that can show one are
 //! made again.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -55,6 +56,8 @@ fn definitions(doc: &Document) -> impl Iterator<Item = (&str, &Arc<Node>)> {
 pub(crate) struct BrushCache {
     /// The document value the library was parsed from (`None` = defaults).
     src: Option<Option<vectorcraft_brush::serde_json::Value>>,
+    /// Whether the library's open paths draw without their fills ([`Document::hides_open_fills`]).
+    open_fills_hidden: bool,
     /// A hash of the local library and mounted reads, recorded by rasters with brushed strokes
     /// ([`crate::fx::Inputs`]).
     key: u64,
@@ -82,6 +85,7 @@ impl Default for BrushCache {
     fn default() -> Self {
         Self {
             src: None,
+            open_fills_hidden: false,
             key: 0,
             mounted_src: None,
             checked: (0, 0),
@@ -119,12 +123,15 @@ impl BrushCache {
         }
         let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
         let mounted = doc.mounted_brush_identity();
-        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted {
+        let hidden = doc.hides_open_fills();
+        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted && self.open_fills_hidden == hidden {
             return;
         }
         self.src = Some(cur.cloned());
         self.mounted_src = mounted;
+        self.open_fills_hidden = hidden;
         let mut hash = DefaultHasher::new();
+        hidden.hash(&mut hash);
         cur.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default()).hash(&mut hash);
         self.mounted_src.hash(&mut hash);
         self.key = hash.finish();
@@ -166,8 +173,14 @@ impl BrushCache {
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
     /// frame, edited in place.
     pub(crate) fn library_key_now(&mut self, doc: &Document, stamp: u64) -> u64 {
-        self.checked = (u64::MAX, 0);
+        self.forget_document();
         self.library_key(doc, stamp)
+    }
+
+    /// Makes the next lookup check the library again: another document can have the address of the
+    /// one checked last.
+    pub(crate) fn forget_document(&mut self) {
+        self.checked = (u64::MAX, 0);
     }
 }
 
@@ -213,8 +226,11 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
 /// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too.
+/// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() {
+        return 0.0;
+    }
     let own = vectorcraft_brush::reach(n);
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
@@ -224,6 +240,43 @@ pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
         _ => None,
     };
     art.map_or(own, |w| own.max(16.0 * w + 8.0))
+}
+
+thread_local! {
+    /// Set while [`without_brush_art`] measures.
+    static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] and [`art_bounds`] leave out brush art, so each brushed stroke
+/// is measured by its width. [`SymbolBoxes`] keep what they measure: `measure` needs its own.
+pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(true, measure)
+}
+
+/// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
+/// art that is kept for drawing.
+pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(false, make)
+}
+
+fn leaving_brush_art_out<T>(out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BRUSH_ART_LEFT_OUT.set(self.0);
+        }
+    }
+    let _restore = Restore(BRUSH_ART_LEFT_OUT.replace(out));
+    run()
+}
+
+/// The visual bounds of `n` with the art its brushed strokes draw ([`vectorcraft_brush::expand`]).
+/// `None` when it draws none, and while [`without_brush_art`] measures.
+pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if BRUSH_ART_LEFT_OUT.get() || !vectorcraft_brush::has_brush(n) {
+        return None;
+    }
+    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
 }
 
 pub use vectorcraft_brush::instance_art;
@@ -626,9 +679,9 @@ mod tests {
         let mut d = doc_with_line(Some("3 pt. Round"), 1.0);
         let a = render(&mut r, &d);
         let mut lib = vectorcraft_brush::library(&d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
+        let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+        c.size = 20.0;
         vectorcraft_brush::store(&mut d, &lib);
         let b = render(&mut r, &d);
         assert!(!dark(a.pixel(100, 58)) && dark(b.pixel(100, 58)));

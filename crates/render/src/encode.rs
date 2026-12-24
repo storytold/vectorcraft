@@ -21,8 +21,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -160,12 +162,18 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
@@ -262,8 +270,9 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: what a file that writes template layers draws.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
@@ -275,8 +284,25 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
 /// measures it.
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(art_bounds_as_held(doc), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the
+/// brush art and effects an export draws ([`output_bounds`]) when Clip to Artboard is off. The canvas,
+/// `slice.list` and Save for Web share it, so a slice has the same number and rectangle in each.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout_with(|| slice_reach(doc))
+}
+
+/// What the auto slices of [`slice_layout`] hold besides the art by its stroke widths. Strokes met
+/// while measuring count for no export warning: what is written may not show them.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| output_bounds(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
@@ -435,6 +461,8 @@ impl crate::Renderer {
 /// is found, so only whether the result is `None` counts, and the renderer keeps bounds that may lack
 /// brush art.
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {
@@ -892,19 +920,9 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
-/// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
-/// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();

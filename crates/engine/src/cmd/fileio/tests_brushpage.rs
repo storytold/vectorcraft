@@ -86,12 +86,32 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
         assert!(near(b, nib, 0.5), "{format}: {b:?}");
     }
     let web = crate::cmd::webexport::WebSettings { clip_to_artboard: false, ..Default::default() };
-    let (b, _) = crate::cmd::webexport::region(&doc, &web).unwrap();
+    let b = crate::cmd::webexport::render(&doc, &web, false).unwrap().region;
     assert!(near(b, nib, 0.5), "Save for Web: {b:?}");
 
     let png = b64(&s.execute("document.export", &json!({"format": "png", "useArtboards": false})).unwrap());
     let (w, h) = png_size(&png);
     assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
+}
+
+/// With the slices not clipped to the artboards, the tiles of Save for Web cover the brush art that
+/// its image holds, and `slice.list` gives the same rectangles.
+#[test]
+fn auto_slices_hold_the_brush_art_of_the_image() {
+    let (mut s, _, at) = nib_session();
+    s.execute("object.slice.create", &json!({"x": at.x + 45.0, "y": at.y + 45.0, "width": 10, "height": 10})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let list = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+    let side = |v: &Value, key: &str| v[key].as_f64().unwrap();
+    let tiles = list.iter().map(|v| Rect::from_origin_size((side(v, "x"), side(v, "y")), (side(v, "width"), side(v, "height"))));
+    let covered = tiles.reduce(|a, b| a.union(b)).unwrap();
+    assert!(near(covered, NIB + at.to_vec2(), 0.5), "{covered:?}");
+
+    let r = s.execute("document.exportForWeb", &json!({"format": "png24", "slices": "all", "clipToArtboard": false})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), list.len());
+    let pixels: f64 = files.iter().map(|f| png_size(&b64(f))).map(|(w, h)| w * h).sum();
+    assert_eq!(pixels, side(&r, "width") * side(&r, "height"), "every pixel of the image is in one tile");
 }
 
 /// The width and height of the `viewBox` of an SVG file.
@@ -102,7 +122,8 @@ fn view_size(svg: &str) -> (f64, f64) {
 }
 
 /// An SVG of the art's bounds, an SVG of a document without artboards and the SVG of copied objects
-/// are the size of the brush art. A drop shadow's reach counts too.
+/// are the size of the brush art. A drop shadow's reach counts too, except in SVG Tiny, which leaves
+/// the shadow out.
 #[test]
 fn an_svg_of_the_art_holds_its_brush_art() {
     let (mut s, id, _) = nib_session();
@@ -128,6 +149,8 @@ fn an_svg_of_the_art_holds_its_brush_art() {
     doc.node_mut(id).unwrap().appearance.effects.push(shadow);
     let (w, h) = export(&mut s, &bounds_only);
     assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
+    let size = export(&mut s, &json!({"format": "svg", "useArtboards": false, "profile": "tiny12"}));
+    assert!(is_nib(size), "SVG Tiny without the shadow: {size:?}");
 }
 
 /// Hidden art counts toward an SVG of the art's bounds when the file keeps it, and not otherwise.
@@ -144,6 +167,77 @@ fn an_svg_of_the_art_holds_the_hidden_art_it_keeps() {
         let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
         let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
         assert!((w - width).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "hiddenLayers {keep}: {w} × {h}");
+    }
+}
+
+/// With `hiddenLayers`, the page is the size of the result of a Pathfinder effect, shown or hidden:
+/// the file has nothing of a hidden member. Shown, the one here would cut the result of Intersect to
+/// 10 × 10 pt, and Add would take it in, 50 pt to the right. The group has a fill of its own, so it is
+/// measured by that result and not by its members too.
+#[test]
+fn an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member() {
+    for (effect, right) in [("pathfinder.intersect", 0.0), ("pathfinder.add", 150.0)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = |x: f64, side: f64, visible: bool| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let members = vec![square(0.0, 100.0, true), square(0.0, 100.0, true), square(right, 10.0, false)];
+        let mut group = Node::group(doc.alloc_id(), members);
+        group.appearance = look.into();
+        group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        let layer = doc.layers[0].id;
+        let group = doc.insert(Some(layer), 0, group).unwrap();
+        s.add_document(doc, None);
+        for (group_shown, keep) in [(true, false), (true, true), (false, true)] {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().visible = group_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, group shown {group_shown}, hiddenLayers {keep}: {w} × {h}");
+        }
+    }
+}
+
+/// As [`an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member`], for a clipping layer.
+/// Shown, the hidden member 50 pt to the right would be part of the result of Add, and the hidden
+/// clipping path would cut the result of Intersect to 10 × 10 pt.
+#[test]
+fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_member() {
+    // Each member's distance from the left edge, its side and whether it is shown, the clipping path first.
+    let add = [(0.0, 100.0, true), (0.0, 100.0, true), (150.0, 10.0, false)];
+    let intersect = [(0.0, 10.0, false), (0.0, 100.0, true), (0.0, 100.0, true)];
+    for (effect, members) in [("pathfinder.add", add), ("pathfinder.intersect", intersect)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut squares = members.map(|(x, side, visible)| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            n
+        });
+        squares[0].set_clipping_path(true);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let NodeKind::Layer { clip, children, .. } = &mut layer.kind else { panic!("expected a layer") };
+        *clip = true;
+        *children = squares.into_iter().map(Arc::new).collect();
+        layer.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        s.add_document(doc, None);
+        for layer_shown in [true, false] {
+            Arc::make_mut(&mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).layers[0]).visible = layer_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": true})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, layer shown {layer_shown}: {w} × {h}");
+        }
     }
 }
 
@@ -217,7 +311,54 @@ fn object_crops_match_the_crop_of_an_isolated_object() {
     for id in [top, nested_id, member_id, clip_id, hidden_id, layer, group, moved_id] {
         let expected = export_crop(&doc, &[id]);
         assert!(expected.is_some(), "{id:?}");
-        assert_eq!(crops.get(id), expected, "{id:?}");
+        assert_eq!(crops.get(id, false).map(|(crop, _)| crop), expected, "{id:?}");
+    }
+    // The box that picks the artboard of a CSS rule leaves out the brush art.
+    let (crop, art) = crops.get(top, true).unwrap();
+    assert!(crop.width() > 19.0 && art.width() < 2.0, "{crop:?}, {art:?}");
+}
+
+/// The box that picks the artboard of a CSS rule leaves out brush art wherever it is drawn: by the
+/// brushed lines of a blend, by a line that a Transform effect moves and in the art of a symbol.
+#[test]
+fn the_box_that_picks_a_css_rules_artboard_leaves_out_all_brush_art() {
+    let (s, top, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let look = Appearance::clone(&doc.node(top).unwrap().appearance);
+    let line = |doc: &mut Document, x: f64| {
+        Node::path(doc.alloc_id(), shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0)), look.clone())
+    };
+    let blend = |doc: &mut Document| {
+        let children = vec![Arc::new(line(doc, 50.0)), Arc::new(line(doc, 60.0))];
+        Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+    };
+
+    let blended = blend(&mut doc);
+    let mut moved = line(&mut doc, 50.0);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let art = blend(&mut doc);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib Blend".into(), art: Arc::new(art) });
+    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib Blend".into(), xf: craft_geom::Affine::IDENTITY });
+
+    // Each object with a plain square from x 0 to 10. Without brush art they all end at x 60, plus
+    // the reach of a 1 pt stroke, up to 5 pt with its miter limit.
+    let cases = [("a blend", blended), ("a Transform effect", moved), ("a symbol", placed)].map(|(what, n)| {
+        let square = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(at.x, at.y + 40.0, at.x + 10.0, at.y + 60.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(n)]);
+        (what, doc.insert(Some(layer), 0, group).unwrap())
+    });
+    let drawn = doc.without_template_sublayers();
+    let crops = ObjectCrops::new(&doc, &drawn);
+    for (what, id) in cases {
+        let (crop, art) = crops.get(id, true).unwrap();
+        assert!(crop.x1 >= at.x + 69.5, "{what}: the crop holds the 20 pt nib: {crop:?}");
+        assert!(art.x0 == at.x && art.x1 >= at.x + 60.0 && art.x1 <= at.x + 65.5, "{what}: {art:?}");
+        assert!(art.y0 >= at.y + 34.5 && art.y1 <= at.y + 65.5, "{what}: {art:?}");
     }
 }
 

@@ -204,6 +204,12 @@ pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
 /// not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The copies Transform effects have made on this thread.
+    pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one
 /// doesn't.
 pub(crate) fn within_reach(r: Rect) -> bool {
@@ -221,7 +227,8 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -238,6 +245,11 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         if anchors > max {
             break;
         }
+        if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
+            break;
+        }
+        #[cfg(test)]
+        COPIES_MADE.with(|n| n.set(n.get() + 1));
         cur = cur.transformed(m);
         if !cur.bounds().is_some_and(within_reach) {
             break;
@@ -302,6 +314,49 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
         * Affine::scale_non_uniform(scale("scaleH", 0) * reflect("reflectX"), scale("scaleV", 1) * reflect("reflectY"))
         * Affine::translate(-o)
+}
+
+/// How much the visible Transform effects in a list can grow an object, each by its largest copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformGrowth {
+    /// How many times wider its strokes get: the mean scale with Scale Strokes & Effects on.
+    pub strokes: f64,
+    /// How many times longer its paths get in the direction that grows most.
+    pub paths: f64,
+    /// Whether its paths can change direction.
+    pub turned: bool,
+}
+
+/// The [`TransformGrowth`] of `effects`. `seed` is the object's for Random, or `None` when the effects
+/// apply to several objects, each with its own: any share of each value then counts.
+pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) -> TransformGrowth {
+    let most = crate::reshape::MAX_STROKE_SCALE;
+    let transforms = effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    transforms.fold(TransformGrowth { strokes: 1.0, paths: 1.0, turned: false }, |acc, e| {
+        let p = crate::merged_params(&e.id, &e.params);
+        let options = TransformOptions::of(&p);
+        let (strokes, paths, turned) = if seed.is_none() && flag(&p, "random", false) {
+            let axis = |key: &str| (num(&p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0).abs().max(1.0);
+            let (h, v) = (axis("scaleH"), axis("scaleV"));
+            ((h * v).sqrt(), h.max(v), true)
+        } else {
+            let m = transform_affine(Rect::ZERO, &p, seed.unwrap_or_default());
+            let [a, b, c, d, _, _] = m.as_coeffs();
+            let turned = b.abs().max(c.abs()) > 1e-9 || (a.abs() - d.abs()).abs() > 1e-9;
+            // The largest stretch of any direction, which a turn leaves at 1 however often it repeats.
+            let (squares, det) = (a * a + b * b + c * c + d * d, m.determinant());
+            let paths = ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+            (det.abs().sqrt(), paths, turned)
+        };
+        // Each copy applies the map once more to the last, and the object stays.
+        let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
+        let grown = |by: f64| if copies > 0 { by.max(1.0).powi(copies) } else { by };
+        TransformGrowth {
+            strokes: (acc.strokes * if options.strokes { grown(strokes) } else { 1.0 }).min(most),
+            paths: (acc.paths * if options.objects { grown(paths) } else { 1.0 }).min(most),
+            turned: acc.turned || (options.objects && turned),
+        }
+    })
 }
 
 /// Tweak: random displacement of anchors and/or control points.
