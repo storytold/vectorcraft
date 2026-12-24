@@ -1,6 +1,7 @@
 //! Exports whose page or crop is the size of their art hold the brush art of brushed strokes: EPS,
 //! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web and
-//! Export Selection. HP-GL, DXF and DWG measure their pages by plain paths and strokes.
+//! Export Selection. HP-GL, DXF and DWG measure their pages with strokes and effects, without brush
+//! art.
 
 use std::sync::Arc;
 
@@ -239,7 +240,33 @@ fn a_css_picture_has_the_size_of_its_rule() {
     assert_eq!(selection["css"].as_str().unwrap(), css.trim_end());
 }
 
-/// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.
+/// HP-GL, DXF and DWG measure the document or selection where its effects draw it: a line at x 50
+/// with a Transform effect that moves it by 30 pt is measured at x 80.
+#[test]
+fn a_cad_page_holds_what_effects_draw() {
+    let (s, id, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let line = doc.node_mut(id).unwrap();
+    line.appearance.stroke_mut().unwrap().brush = None;
+    line.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true });
+    let mut s = Session::new();
+    s.add_document(doc.clone(), None);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // A 1 pt stroke reaches up to 5 pt past the line with its miter limit.
+    let drawn = |x0: f64, x1: f64| x0 >= at.x + 74.5 && x1 <= at.x + 85.5;
+    for format in ["hpgl", "dxf", "dwg"] {
+        let b = export_art_bounds(&doc, format).unwrap();
+        assert!(drawn(b.x0, b.x1), "{format}: {b:?}");
+        // DWG writing is unavailable in some builds.
+        if format != "dwg" {
+            let r = s.execute("document.exportSelection", &json!({"format": format})).unwrap();
+            let (x, w) = (r["bounds"][0].as_f64().unwrap(), r["bounds"][2].as_f64().unwrap());
+            assert!(drawn(x, x + w), "{format}: {r}");
+        }
+    }
+}
+
+/// HP-GL, DXF and DWG measure a brushed stroke of the document or selection by its width.
 #[test]
 fn a_cad_page_leaves_out_brush_art() {
     let (mut s, _, at) = nib_session();

@@ -529,8 +529,8 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
-/// Whether the page of a format is measured by plain paths and strokes. HP-GL plots the paths;
-/// DXF and DWG use the region to set the drawing's origin and omit objects wholly outside it.
+/// Whether the page of a format is measured with strokes and effects but without brush art. HP-GL
+/// plots the paths of brushed strokes; DXF and DWG use the region to set the drawing's origin.
 pub(super) fn page_uses_paths(format: &str) -> bool {
     matches!(format, "hpgl" | "dxf" | "dwg")
 }
