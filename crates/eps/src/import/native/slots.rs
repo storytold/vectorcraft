@@ -145,10 +145,12 @@ fn slots_in<'a>(
 /// Past the limits on matching the page's type (`pieces` text objects) with the text slots `infos` of
 /// `layers`, the slots of type that looks draw go: their copies' type is matched like any other of
 /// the page's type. They also go when the page's type comes in as outlines (`outlined`), which leaves
-/// them no type to hold.
+/// them no type to hold. The slots of blends' key objects, which none of the page's type goes to, don't
+/// count.
 pub(super) fn limit_look_slots(layers: &mut Vec<Arc<Node>>, infos: &mut Vec<SlotInfo>, pieces: usize, outlined: bool) {
     let looks = infos.iter().filter(|i| i.look.is_some()).count();
-    if looks > 0 && (outlined || looks > MAX_SLOTS || infos.len().saturating_mul(pieces) > MAX_PAIRS) {
+    let matched = infos.iter().filter(|i| !i.key).count();
+    if looks > 0 && (outlined || looks > MAX_SLOTS || matched.saturating_mul(pieces) > MAX_PAIRS) {
         drop_look_type_slots(layers);
         infos.retain(|i| i.look.is_none());
     }
@@ -1049,6 +1051,12 @@ mod tests {
         limit_look_slots(&mut nodes, &mut infos, 10, false);
         assert_eq!(stories(&infos), [(None, true), (None, true), (Some(0), false)]);
         assert_eq!(stories(&collected(&nodes)), stories(&infos));
+        // Slots of blends' key objects beside them don't count towards the limits.
+        let key = |id: u64| SlotInfo { id: NodeId(id), story: Some(1), frame: 0, shown: false, art_path: None, look: None, group: None, key: true };
+        infos.extend((1000..1010).map(key));
+        limit_look_slots(&mut nodes, &mut infos, MAX_PAIRS / 3, false);
+        assert_eq!((infos.len(), infos.iter().filter(|i| i.look.is_some()).count()), (13, 2));
+        infos.retain(|i| !i.key);
         // Three slots and a third of `MAX_PAIRS` pieces of the page's type, and more, are past them.
         let mut past = nodes.clone();
         let mut past_infos = collected(&past);

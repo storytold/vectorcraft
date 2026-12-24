@@ -1,7 +1,7 @@
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule, take_attributes};
-use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
+use super::types::{BlendArt, Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
@@ -1162,7 +1162,7 @@ impl<'a> Reader<'a> {
             && let Some(mut group) = f.children.pop()
         {
             // The type of a blend among the contents stays with them, as the type of its steps.
-            kept_steps = drop_waiting_blends(&mut group, &mut self.typed_blends);
+            kept_steps = drop_waiting_blends(&mut group, &mut self.typed_blends, &mut self.blend_art);
             envelope_text_slots(&group, &mut slots);
             for mut slot in slots {
                 slot.visible = false;
@@ -1170,7 +1170,7 @@ impl<'a> Reader<'a> {
             }
             self.envelope_art = Some(group);
         }
-        for _ in 0..kept_steps {
+        if kept_steps > 0 {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.hidden_ids.remove(&id);
@@ -1210,9 +1210,8 @@ impl<'a> Reader<'a> {
         let before = |end: usize| f.children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
         let Some(drawn) = before(f.children.len()) else { return };
         let Some(at) = before(drawn) else { return };
-        let part_of_blend = |node: &Node| node.children().is_some_and(|c| c.iter().any(|k| roles.contains_key(&k.id)));
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return };
-        if !part_of_blend(edit) {
+        if !self.blend_art.holds_parts(edit, roles) {
             return;
         }
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
@@ -1223,12 +1222,9 @@ impl<'a> Reader<'a> {
             return;
         }
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
-        let mut slots = vec![];
-        envelope_text_slots(edit, &mut slots);
-        envelope_text_slots(steps, &mut slots);
+        let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let mut budget = self.blend_budget;
-        let live =
-            record.filter(|_| slots.is_empty()).and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
+        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);
@@ -1256,8 +1252,9 @@ impl<'a> Reader<'a> {
     /// The blend whose record was just read waits for the text document's type when its key objects
     /// hold text slots ([`crate::import::ai::blend::TypedBlend`]): its own art stays, hidden, before
     /// its drawn steps, and its record is taken. It waits on a layer, outside opacity masks, compound
-    /// paths, wraparound text and dictionaries, when it holds no other blend that waits and no object
-    /// the reader couldn't read, and while no more wait than the limits allow. Whether it waits.
+    /// paths, wraparound text and dictionaries, when it holds no other blend that waits, its key
+    /// objects no type that a look draws and none of its art an object the reader couldn't read, and
+    /// while no more wait than the limits allow. Whether it waits.
     fn wait_for_key_type(&mut self, record: &mut Option<crate::import::ai::blend::Record>) -> bool {
         use crate::import::ai::blend::{MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlend};
         let on_layer = self.frames.iter().all(|f| matches!(f.kind, Kind::Layer(_) | Kind::Group | Kind::Clip))
@@ -1270,15 +1267,14 @@ impl<'a> Reader<'a> {
         let Some(drawn) = before(f.children.len()) else { return false };
         let Some(at) = before(drawn) else { return false };
         // Without art of the blend's own before its steps, the objects there aren't its.
-        let own_art = |n: &Node| n.children().is_some_and(|c| c.iter().any(|k| self.blend_roles.contains_key(&k.id)));
-        if !f.children.get(at).is_some_and(own_art) {
+        if !f.children.get(at).is_some_and(|n| self.blend_art.holds_parts(n, &self.blend_roles)) {
             return false;
         }
         // A blend in this one's art is part of what this one draws: it keeps its drawn steps.
         let mut nested = 0;
         for i in [at, drawn] {
             if let Some(n) = f.children.get_mut(i) {
-                nested += drop_waiting_blends(n, &mut self.typed_blends);
+                nested += drop_waiting_blends(n, &mut self.typed_blends, &mut self.blend_art);
             }
         }
         if nested > 0 {
@@ -1290,13 +1286,18 @@ impl<'a> Reader<'a> {
             return false;
         }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
+        if !self.blend_art.holds_type(edit) {
+            return false;
+        }
+        let mut look_type = false;
+        edit.walk(&mut |n| look_type |= super::is_look_slot(n.name.as_deref()));
         let roles: HashMap<_, _> = edit.children().into_iter().flatten().filter_map(|c| Some((c.id, self.blend_roles.get(&c.id)?.clone()))).collect();
         let mut slots = vec![];
         envelope_text_slots(edit, &mut slots);
         let slots: Vec<NodeId> = slots.into_iter().map(|s| s.id).collect();
         let waiting = self.typed_blends.iter().map(|b| b.slots.len()).sum::<usize>();
-        let waits = !roles.is_empty()
-            && !slots.is_empty()
+        let waits = !look_type
+            && !roles.is_empty()
             && matches!(edit.kind, NodeKind::Group { clip: false, .. })
             && matches!(steps.kind, NodeKind::Group { clip: false, .. })
             && waiting.saturating_add(slots.len()) <= MAX_KEY_SLOTS
@@ -1308,6 +1309,7 @@ impl<'a> Reader<'a> {
             && let Some(own) = f.children.get_mut(at)
         {
             own.visible = false;
+            self.blend_art.waits.insert(drawn, edit);
             self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
             return true;
         }
@@ -1324,7 +1326,16 @@ impl<'a> Reader<'a> {
         if let Some(blend) = self.typed_blends.pop()
             && let Some(f) = self.frames.last_mut()
         {
-            f.children.retain(|n| n.id != blend.edit);
+            self.blend_art.waits.remove(&blend.drawn);
+            // Its own art is right before its drawn steps, but for art left out.
+            let own = |n: &Node| {
+                #[cfg(test)]
+                super::types::note_blend_look();
+                n.id == blend.edit
+            };
+            if let Some(at) = f.children.iter().rposition(own) {
+                f.children.remove(at);
+            }
             self.warn(crate::import::ai::blend::DRAWN);
         }
     }
@@ -1491,26 +1502,25 @@ fn is_type_slot(n: &Node) -> bool {
     slot_of(name).is_some() && !super::is_look_slot(name)
 }
 
-/// The ids of `n` and everything in it, into `ids`.
-fn node_ids(n: &Node, ids: &mut HashSet<NodeId>) {
-    ids.insert(n.id);
-    for c in n.children().into_iter().flatten() {
-        node_ids(c, ids);
+/// The blends in `n` that wait for their type (`waiting`) no longer do and keep their drawn steps:
+/// their own art goes. Returns how many there were.
+fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>, art: &mut BlendArt) -> usize {
+    /// Take the objects `gone` out of `n` and of what is in it, as far down as `holders` go.
+    fn take_out(n: &mut Node, gone: &HashSet<NodeId>, holders: &HashSet<NodeId>) {
+        if !holders.contains(&n.id) {
+            return;
+        }
+        let Some(children) = n.children_mut() else { return };
+        children.retain(|c| !gone.contains(&c.id));
+        for c in children.iter_mut().filter(|c| holders.contains(&c.id)) {
+            take_out(Arc::make_mut(c), gone, holders);
+        }
     }
-}
-
-/// The blends in `n` that wait for their type no longer do and keep their drawn steps: their own
-/// art goes. Returns how many there were.
-fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>) -> usize {
-    if waiting.is_empty() {
-        return 0;
-    }
-    let mut ids = HashSet::new();
-    node_ids(n, &mut ids);
-    let gone: HashSet<NodeId> = waiting.iter().filter(|b| ids.contains(&b.drawn)).map(|b| b.edit).collect();
+    let (mut gone, mut holders) = (HashSet::new(), HashSet::new());
+    art.take_waiting(n, &mut gone, &mut holders);
     if !gone.is_empty() {
         waiting.retain(|b| !gone.contains(&b.edit));
-        crate::import::ai::blend::take_out(n, &gone, &mut HashMap::new());
+        take_out(n, &gone, &holders);
     }
     gone.len()
 }
@@ -1953,6 +1963,24 @@ mod tests {
                 assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
             }
         }
+    }
+
+    /// What was found out about a container is looked up again once a style takes objects out of it, at
+    /// any depth.
+    #[test]
+    fn containers_that_a_style_strips_are_gone_through_again() {
+        let mut slot = Node::group(NodeId(1), vec![]);
+        slot.name = Some(super::super::document::TEXT_SLOT.into());
+        let nested = |slots: Vec<Arc<Node>>| Node::group(NodeId(3), vec![Arc::new(Node::group(NodeId(2), slots))]);
+        let (whole, stripped) = (nested(vec![Arc::new(slot)]), nested(vec![]));
+        let (mut art, mut unread) = (BlendArt::default(), super::super::types::UnreadMarks::default());
+        let roles = HashMap::from([(NodeId(1), ())]);
+        unread.push(NodeId(1), vec![]);
+        let inner = |n: &Node| n.children().and_then(|c| c.first().cloned()).expect("the inner group");
+        assert_eq!((art.holds_type(&whole), art.holds_parts(&inner(&whole), &roles), unread.any_in(&whole)), (true, true, true));
+        art.forget(&stripped);
+        unread.forget(&stripped);
+        assert_eq!((art.holds_type(&stripped), art.holds_parts(&inner(&stripped), &roles), unread.any_in(&stripped)), (false, false, false));
     }
 
     #[test]

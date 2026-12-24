@@ -13028,6 +13028,89 @@ fn unread_objects_in_blends_and_envelopes_are_looked_up_in_their_own_art() {
     }
 }
 
+/// Blends in the drawn steps of others, each level as deep as the next, take as many more looks at
+/// their art for each level however deep they are: none goes through the levels below again. With type
+/// in the keys, where each second level waits for its type and the next drops it, and with type in the
+/// innermost steps alone.
+#[test]
+fn blends_in_the_steps_of_others_are_gone_through_once() {
+    let slot = |story: u32| format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n;\n");
+    let steps = "\n%_9 () XW\nu\n";
+    let in_steps = |body: &str, art: &str| {
+        assert_eq!(body.matches(steps).count(), 1, "{body}");
+        body.replacen(steps, &format!("{steps}{art}"), 1)
+    };
+    let plain = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let (red, blue) = (square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true));
+    let typed = plain.replacen(&red, &commented(&slot(0)), 1).replacen(&blue, &commented(&slot(1)), 1);
+    assert_eq!(typed.matches("/StoryIndex").count(), 2, "{typed}");
+    // An unread object elsewhere, so that the blends' art is looked up for such objects.
+    let unread = format!("u\n{}frobnicate\nU\n", square(0.0, 0.0, 5.0, [0.0; 3], false));
+    let innermost = in_steps(&plain, &slot(0));
+    for (what, level, innermost, waits) in [("type in the keys", &typed, &typed, true), ("type in the innermost steps", &plain, &innermost, false)] {
+        let work = [4, 8, 12].map(|depth| {
+            let body = (1..depth).fold(innermost.clone(), |inner, _| in_steps(level, &inner));
+            assert_eq!(body.matches(" XP\n").count(), depth, "{what}");
+            let before = (read::blend_looks(), read::unread_lookups());
+            let r = read_ok(&layer(&format!("{unread}{body}")));
+            assert!(r.typed_blends.is_empty(), "{what}, {depth} deep");
+            assert!(r.warnings.iter().any(|w| w == super::blend::DRAWN), "{what}, {depth} deep: {:?}", r.warnings);
+            [read::blend_looks() - before.0, read::unread_lookups() - before.1]
+        });
+        for i in 0..2 {
+            let [four, eight, twelve] = work.map(|w| w[i]);
+            assert_eq!(twelve - eight, eight - four, "{what}: {work:?}");
+            assert_eq!(eight > four, i == 0 || waits, "{what}: {work:?}");
+        }
+    }
+}
+
+/// The groups before a run of blends' records are looked at once for the parts of a blend, however many
+/// records follow, and a blend that a style's marker follows is found from the end of its container.
+#[test]
+fn a_blends_own_art_is_looked_for_once_and_from_the_end() {
+    let record = blend_record(&['A', 'B']);
+    let looks = |body: &str| {
+        let before = read::blend_looks();
+        let r = read_ok(&layer(body));
+        assert!(r.typed_blends.is_empty());
+        read::blend_looks() - before
+    };
+    let many: String = (0..40).map(|i| square(f64::from(i), 0.0, 5.0, [0.0; 3], false)).collect();
+    let groups = format!("u\n{many}U\nu\n{}U\n", square(0.0, 0.0, 5.0, [0.0; 3], false));
+    for records in [1, 9] {
+        assert_eq!(looks(&format!("{groups}{}", record.repeat(records))), 40, "{records} records");
+    }
+
+    let slot = |story: u32| format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n;\n");
+    let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &record)
+        .replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot(0)), 1)
+        .replacen(&square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true), &commented(&slot(1)), 1);
+    let hidden: String = body.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let look = format!("0 Ae\nu\n{}U\n9 () XW\n", square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false));
+    let styled = format!("{look}{hidden}1 (Gone style) XW\n");
+    let alone = looks(&styled);
+    assert!(alone > 0);
+    assert_eq!(looks(&format!("{many}{styled}")), alone);
+}
+
+/// A blend with type that a look draws in its key objects doesn't wait for its type, which the text
+/// document has nothing for: its drawn steps stay, with none of its own art.
+#[test]
+fn a_blend_with_type_that_a_look_draws_in_its_keys_keeps_its_steps() {
+    let slot = |look: u32| commented(&format!("/AI11Text :\n{look} /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n"));
+    for look in [false, true] {
+        let key = format!("%_u\n{}{}%_U\n", slot(0), if look { slot(1) } else { String::new() });
+        let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true);
+        let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B'])).replacen(&red, &key, 1);
+        assert_eq!(body.matches("/FreeUndo").count(), 1 + usize::from(look), "{body}");
+        let r = read_ok(&layer(&body));
+        assert_eq!(r.typed_blends.is_empty(), look, "{:?}", r.warnings);
+        assert_eq!(art(&r.doc).len(), if look { 1 } else { 2 });
+        assert_eq!(r.warnings.iter().any(|w| w == super::blend::DRAWN), look, "{:?}", r.warnings);
+    }
+}
+
 /// A blend in an opacity mask's art is written on `%_` lines, its record's hex digits on `%_%`
 /// lines: it comes in live there too.
 #[test]

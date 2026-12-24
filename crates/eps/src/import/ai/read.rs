@@ -186,14 +186,15 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::TYPE_STYLE_UNREAD;
-#[cfg(test)]
-pub(crate) use types::unread_lookups;
 use types::{
-    BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead,
+    UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+#[cfg(test)]
+pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -686,6 +687,8 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
     typed_blends: Vec<super::blend::TypedBlend>,
+    /// What was found out about the groups that blend records were read after.
+    blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
@@ -1041,6 +1044,7 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
+            blend_art: BlendArt::default(),
             envelope_art: None,
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),

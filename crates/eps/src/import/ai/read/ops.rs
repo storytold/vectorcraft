@@ -1026,6 +1026,8 @@ impl<'a> Reader<'a> {
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
+            self.blend_art.forget(look);
+            self.unread.forget(look);
             // The type stays too when the look of an object around it is stripped.
             if is_text {
                 self.kept_type.insert(object.id);

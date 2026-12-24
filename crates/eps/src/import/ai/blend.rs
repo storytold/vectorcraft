@@ -520,8 +520,10 @@ fn step_work(a: &Node, b: &Node) -> usize {
 /// is measured. An object counts as one and more by what is in it ([`OBJECT_WORK`]); in a blend
 /// without type, as one. `None` when it is more than `budget`.
 fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<usize> {
+    // Each drawn step counts as one object at least: past the budget, none is gone through.
+    let least = Some(drawn.len().saturating_mul(2)).filter(|cost| *cost <= budget)?;
     if !keys.iter().chain(drawn).any(|n| holds_type(n)) {
-        return Some(drawn.len().saturating_mul(2)).filter(|cost| *cost <= budget);
+        return Some(least);
     }
     let add = usize::saturating_add;
     let laid = |work: usize| work.max(OBJECT_WORK);

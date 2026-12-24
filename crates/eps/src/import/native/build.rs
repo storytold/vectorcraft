@@ -260,10 +260,14 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
 /// that don't show included, with at least one that shows, and none of them type that a look draws?
-/// The frames and the text document are read into `text` when it doesn't have them yet.
+/// The type of the key objects of blends that wait for it isn't looked at: a blend whose keys don't get
+/// theirs keeps its drawn steps, the page there or not. The frames and the text document are read into
+/// `text` when it doesn't have them yet.
 fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
+    let of_keys = structure.typed_blends.slots();
+    infos.retain(|i| !of_keys.contains(&i.id));
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
@@ -670,7 +674,8 @@ pub(super) fn build_weighing(
     let template = center;
     let mut notes = warnings;
     // The stories' sizes are held to the limit before any is decoded.
-    let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (symbol_text, shown.len()), &mut notes)?;
+    let pieces: usize = shown.iter().map(Vec::len).sum();
+    let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (symbol_text, pieces), &mut notes)?;
     let stories = read.stories(&infos);
     let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
@@ -838,8 +843,11 @@ pub(super) fn build_weighing(
     }
     let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
+    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
+    // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
+    let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
+    notes.extend(ai::bindings_note(skipped + gone));
     if placed_documents(&mut doc, &placed_pages, &placed_eps) {
         *page_inks = true;
         if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
@@ -854,8 +862,9 @@ pub(super) fn build_weighing(
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
+        let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
         let kept = made.iter().filter_map(|(story, frame, id)| {
-            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
             Some((read.own_scale(*story, *frame)?, &**t))
         });
         // The symbols' type is made without the art's scale, which the styles are defined at.
@@ -906,7 +915,8 @@ fn slots_within_limits(
     notes: &mut Vec<String>,
 ) -> Result<ai::TypedBlends, String> {
     let mut too_much_text = |infos: &[SlotInfo]| read.size_of_all(infos).saturating_add(symbol_text) > MAX_TEXT;
-    let too_many = infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS;
+    // Matching the page's type with the text objects stops past this many pairs, key objects counted.
+    let too_many = infos.len().saturating_mul(shown) > MAX_PAIRS;
     let blends = if infos.iter().any(|i| i.key) && (too_many || too_much_text(infos)) {
         settle_typed_blends(blends.left_as_drawn(), doc, &std::collections::HashMap::new(), notes);
         infos.retain(|i| !i.key);
@@ -1088,23 +1098,18 @@ fn to_placed_documents(
 /// variable's kind: type for a text variable, a linked image for an image variable, any object for
 /// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
 /// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
-/// kind bind nothing. The note counts the bindings that weren't made, with `skipped` more that the
-/// reader left out.
-fn bind_variables(
+/// kind bind nothing. Returns how many bindings weren't made, with `skipped` more that the reader left
+/// out, and those that `doc` holds: the objects each binds, and its variable.
+fn bind_variables<'a>(
     doc: &mut Document,
-    bindings: &[ai::BindingRef],
+    bindings: &'a [ai::BindingRef],
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
     redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
-    notes: &mut Vec<String>,
-) {
+) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
     let [text_looks, retyped] = redirected;
     let mut skipped = skipped;
-    if bindings.is_empty() {
-        notes.extend(ai::bindings_note(skipped));
-        return;
-    }
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
@@ -1140,12 +1145,18 @@ fn bind_variables(
             skipped += 1;
         }
     }
-    for (targets, variable) in bound {
+    for (targets, variable) in &bound {
         for id in targets {
-            doc.variables.bind(id, variable);
+            doc.variables.bind(*id, variable);
         }
     }
-    notes.extend(ai::bindings_note(skipped));
+    bound.retain(|b| is_bound(doc, b));
+    (skipped, bound)
+}
+
+/// Does `doc` bind each of these objects to this variable?
+fn is_bound(doc: &Document, (targets, variable): &(Vec<NodeId>, &str)) -> bool {
+    targets.iter().all(|id| doc.variables.bindings.get(id).is_some_and(|names| names.contains(*variable)))
 }
 
 /// The objects of `doc`, text object slots among them, that `bindings` binds to a variable of
@@ -3486,8 +3497,8 @@ mod candidate_tests {
         };
         assert_eq!(held(MAX_TEXT - 30, 20, 1), Ok(vec![1, 2]), "within the limits");
         assert_eq!(held(MAX_TEXT - 29, 20, 1), Ok(vec![2]), "too much text");
-        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2), Ok(vec![1, 2]));
-        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2 + 1), Ok(vec![2]), "too many pieces of the page's type");
+        assert_eq!(held(5, 5, MAX_PAIRS / 2), Ok(vec![1, 2]));
+        assert_eq!(held(5, 5, MAX_PAIRS / 2 + 1), Ok(vec![2]), "too many pieces of the page's type");
         assert_eq!(held(5, MAX_TEXT, 1), Err("it has too much text".to_string()), "its own text");
     }
 
@@ -3923,8 +3934,7 @@ mod candidate_tests {
             bind("v_shown", "locked"),
             bind("v_graph", "path"),
         ];
-        let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()], &mut notes);
+        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
@@ -3933,7 +3943,10 @@ mod candidate_tests {
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
         assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked]));
         assert!(doc.variables.objects_of("v_graph").is_empty());
-        assert_eq!(notes, ai::bindings_note(4 + 3).into_iter().collect::<Vec<_>>());
+        assert_eq!((skipped, held.len()), (4 + 3, 5));
+        // Of the bindings made, one is lost with its object.
+        doc.variables.bindings.remove(&made);
+        assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
     }
 
     /// Area type wrapped around a placed image flows around it at the image's other placement.
@@ -4958,6 +4971,70 @@ mod candidate_tests {
         });
         assert_eq!(texts.len(), 12, "{:?}", once.1);
         assert!(texts.iter().enumerate().all(|(i, t)| *t == format!("Story {i}")), "{texts:?}");
+    }
+
+    /// The editing copy of a 100 × 100 file whose one layer holds point type, "Shown", and a blend whose
+    /// two key objects are type, stories 1 and 2, drawn as two squares. The text document has the first
+    /// `stories` of the three.
+    fn blend_of_type(stories: usize) -> Vec<u8> {
+        use crate::import::tests_native::{Story, layer, native_with_text, square, text_object, unsplit_text_document};
+        let list: [Story<'_>; 3] = ["Shown\r", "One\r", "Two\r"].map(|t| (t, 0, (8170.0, 8180.0), (0.0, 0.0), 0.0));
+        let key = |story: u32, id: char| {
+            let slot: String = text_object(story).lines().map(|l| format!("%_{l}\n")).collect();
+            format!("{slot}%_/ArtDictionary :\n%_({id}) /String (ShapeBlendPathID) ,\n%_(K) /String (ShapeBlendPathType) ,\n%_;\n")
+        };
+        let ids = ['A', 'B'].map(|id| [u32::from(id), 0, 0, 0, 0, 0]).concat();
+        let words = [vec![u32::from_le_bytes(*b"DCBA"), 1, 0, 0, 0, 0, 0, 0, 0, 0, 2], ids].concat();
+        let hex: String = words.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{b:02X}")).collect();
+        let body = format!(
+            "{}%_0 Ae\n%_u\n{}{}%_U\n%_9 () XW\nu\n{}\n{}\nU\n9 () XW\n0 Ae\n(Adobe Path Blends) 1 0 {} XP\n%{hex}\n",
+            text_object(0),
+            key(1, 'A'),
+            key(2, 'B'),
+            square(20, 20),
+            square(40, 20),
+            hex.len() / 2
+        );
+        native_with_text(&layer("Art", true, &body), &unsplit_text_document(&list[..stories])).into_bytes()
+    }
+
+    /// Layers open without the page though the text document has no type for the key objects of a blend:
+    /// the blend keeps its drawn steps and the rest of the type comes in.
+    #[test]
+    fn layers_open_alone_without_the_type_of_a_blends_keys() {
+        let data = blend_of_type(1);
+        let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
+        let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
+            panic!("didn't open without the page")
+        };
+        let (mut texts, mut blends) = (vec![], 0);
+        doc.walk(|n| match &n.kind {
+            NodeKind::Text(t) => texts.push(t.plain_text()),
+            NodeKind::Blend { .. } => blends += 1,
+            _ => {}
+        });
+        assert_eq!((texts, blends), (vec!["Shown".to_string()], 0), "{notes:?}");
+    }
+
+    /// The binding of a key object of a blend that keeps its drawn steps goes with the key, and the note
+    /// on the bindings counts it.
+    #[test]
+    fn a_binding_lost_with_a_blends_key_is_noted() {
+        use vectorcraft_doc::{Variable, Variables};
+        let data = blend_of_type(3);
+        let mut structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+        let key = structure.typed_blends.slots().into_iter().min().expect("a key that is type");
+        structure.xml_ids.insert("key".into(), Some(key));
+        structure.bindings = vec![ai::BindingRef { variable: "Name".into(), target: Some("key".into()) }];
+        structure.doc.variables =
+            Variables { variables: vec![Variable { name: "Name".into(), kind: VariableKind::Text }], ..Default::default() }.into();
+        let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
+            panic!("didn't open without the page")
+        };
+        assert!(doc.variables.bindings.is_empty(), "{:?}", doc.variables);
+        let lost = ai::bindings_note(1).expect("a note");
+        assert_eq!(notes.iter().filter(|n| **n == lost).count(), 1, "{notes:?}");
     }
 
     /// The check and the build of layers that open without the page, 2,000 objects of point type in
