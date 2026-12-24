@@ -41,8 +41,9 @@
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
@@ -847,6 +848,49 @@ impl InstanceCount {
     const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
 }
 
+/// A path whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
+struct RasterStage {
+    /// The path without those Transform effects: what the image is made of.
+    node: Arc<Node>,
+    /// The places of the image.
+    maps: Vec<Affine>,
+}
+
+/// What the places of a Rasterize image share of one node drawn in each of them ([`Drawn::placing`]).
+/// None of it depends on the place. It holds the node, so no other node takes its address.
+struct PlacedNode {
+    node: Arc<Node>,
+    /// Its [`placed_image_group`].
+    group: OnceCell<Option<Arc<Node>>>,
+    /// Its [`Drawn::raster_stage`].
+    stage: OnceCell<Option<Rc<RasterStage>>>,
+    /// Its [`Drawn::drawn_art`].
+    art: OnceCell<Option<Arc<Node>>>,
+    /// Its art with the copies that carry raster effects of their own.
+    copied: OnceCell<Option<Arc<Node>>>,
+    /// [`RasterBounds::page`] of what its own raster stack paints around.
+    page: OnceCell<Option<Rect>>,
+    /// Its [`Drawn::raster_extent`].
+    extent: OnceCell<Option<Rect>>,
+    /// The outline its own raster stack clips to ([`Drawn::raster_clip`]).
+    clip: OnceCell<Option<BezPath>>,
+}
+
+impl PlacedNode {
+    fn of(node: Arc<Node>) -> Self {
+        Self {
+            node,
+            group: OnceCell::new(),
+            stage: OnceCell::new(),
+            art: OnceCell::new(),
+            copied: OnceCell::new(),
+            page: OnceCell::new(),
+            extent: OnceCell::new(),
+            clip: OnceCell::new(),
+        }
+    }
+}
+
 /// One measurement: cached checks for symbol art, and how many more instances can be measured
 /// by their art in the current object.
 /// For [`drawn_art`], both 3D projection and stroke conversion are off.
@@ -862,6 +906,9 @@ struct Drawn<'s, 'd> {
     ran_out: Cell<bool>,
     /// Whether [`Self::raster_extent`] is measuring the art that a symbol instance places.
     in_symbol_art: Cell<bool>,
+    /// What the places of the image being measured share, by the address of the node it is about
+    /// ([`Self::placing`]). Empty outside a placed image.
+    placed: RefCell<HashMap<*const Node, Rc<PlacedNode>>>,
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
@@ -876,6 +923,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             instances: Cell::new(InstanceCount::FULL),
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
+            placed: RefCell::default(),
             three_d: true,
             trim: stroke::trims_inner_lobes(),
         }
@@ -907,6 +955,80 @@ impl<'s, 'd> Drawn<'s, 'd> {
         out
     }
 
+    /// `pass`, which measures `node` in one or more places, with what is made of `node` the same way
+    /// in each place kept until `pass` ends. A `node` made for the places around it is kept as long as
+    /// they are.
+    fn placing<T>(&self, node: &Arc<Node>, pass: impl FnOnce() -> T) -> T {
+        if self.shared(node).is_some() {
+            return pass();
+        }
+        let around = self.placed.take();
+        self.share(node);
+        let out = pass();
+        self.placed.replace(around);
+        out
+    }
+
+    /// Keep what is made of `node`, and of the first member of a group (the path whose image a
+    /// [`placed_image_group`] places), until the measurement of the places ends.
+    fn share(&self, node: &Arc<Node>) {
+        let first = node.children().and_then(|c| c.first());
+        let mut placed = self.placed.borrow_mut();
+        for n in std::iter::once(node).chain(first) {
+            placed.entry(Arc::as_ptr(n)).or_insert_with(|| Rc::new(PlacedNode::of(n.clone())));
+        }
+    }
+
+    /// What the places being measured share of `n`, matched by identity. `None` for a node that is not
+    /// kept.
+    fn shared(&self, n: &Node) -> Option<Rc<PlacedNode>> {
+        #[cfg(test)]
+        if PLACES_ALONE.get() {
+            return None;
+        }
+        self.placed.borrow().get(&std::ptr::from_ref(n)).filter(|p| std::ptr::eq(&*p.node, n)).cloned()
+    }
+
+    /// What `make` makes of `n`, made once for the places that share `n` and kept in `part`. `make`
+    /// gives the same in each place.
+    fn once<T: Clone>(&self, n: &Node, part: fn(&PlacedNode) -> &OnceCell<T>, make: impl FnOnce() -> T) -> T {
+        match self.shared(n) {
+            Some(shared) => part(&shared).get_or_init(make).clone(),
+            None => make(),
+        }
+    }
+
+    /// As [`Self::once`] for art, which is shared as well when `n` is.
+    fn art_once(&self, n: &Node, part: fn(&PlacedNode) -> &OnceCell<Option<Arc<Node>>>, make: impl FnOnce() -> Option<Node>) -> Option<Arc<Node>> {
+        let shared = self.shared(n).is_some();
+        self.once(n, part, || {
+            let art = Arc::new(make()?);
+            if shared {
+                self.share(&art);
+            }
+            Some(art)
+        })
+    }
+
+    /// The [`placed_image_group`] of `n`.
+    fn placed_group(&self, n: &Node) -> Option<Arc<Node>> {
+        self.art_once(
+            n,
+            |p| &p.group,
+            || {
+                let group = placed_image_group(n)?;
+                #[cfg(test)]
+                GROUPS_MADE.set(GROUPS_MADE.get() + 1);
+                Some(group)
+            },
+        )
+    }
+
+    /// The [`Self::drawn_art`] of `n`, for its boxes.
+    fn art_of(&self, n: &Node) -> Option<Arc<Node>> {
+        self.once(n, |p| &p.art, || self.drawn_art(n).map(Arc::new))
+    }
+
     fn charge_instance(&self) -> Option<()> {
         let InstanceCount { left, paid, counted } = self.instances.get();
         let (left, paid) = match paid.checked_sub(1) {
@@ -924,7 +1046,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// See [`visual_bounds`].
     fn visual_bounds(&self, n: &Node) -> Option<Rect> {
-        match self.drawn_art(n) {
+        match self.art_of(n) {
             Some(art) => art.visual_bounds_with(self.symbols),
             None => n.visual_bounds_with(self.symbols),
         }
@@ -959,9 +1081,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return Painted::default();
         }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
-        if leaf && let Some(group) = placed_image_group(n) {
+        if leaf && let Some(group) = self.placed_group(n) {
             let measure = |c: &Node| self.bounds_in(c, a);
-            return self.paint(&group, a, &mut || measure(&group), &measure, true);
+            return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
         }
         let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -974,7 +1096,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
         } else if copies
             && (!matches!(n.kind, NodeKind::SymbolInstance { .. }) || self.charge_instance().is_some())
-            && let Some(art) = reshape(Some(doc), n, self.shown_symbol_art(n).as_deref())
+            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(doc), n, self.shown_symbol_art(n).as_deref()))
         {
             return self.paint(&art, a, &mut || as_they_are(&art), &as_they_are, whole);
         }
@@ -986,10 +1108,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if own.object.is_empty() {
             return content;
         }
-        let clip = self.raster_clip(n, None, &own.object);
+        // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
+        let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, &own.object));
         let on_page = || self.paint_before_stack(n, Affine::IDENTITY, &mut || self.visual_bounds(n), &|c| self.visual_bounds(c), &own, true).bounds;
-        let page = needs_raster_page(&own.object, a, clip.is_some()).then(|| self.apart(on_page)).flatten();
-        let extent = needs_extent(&own.object).then(|| self.apart(|| self.raster_extent(n))).flatten();
+        let page = needs_raster_page(&own.object, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page))).flatten();
+        let extent = needs_extent(&own.object).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)))).flatten();
         let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
         Painted { bounds: spread_stack(&own.object, base, clip, a, doc.raster_ppi()).reach(), raster: true }
@@ -1249,12 +1372,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
         }
-        if let Some(group) = placed_image_group(n) {
+        if let Some(group) = self.placed_group(n) {
             return self.member_extent(&group);
         }
-        if let Some((stage, maps)) = self.raster_stage(n) {
-            let b = self.member_extent(&stage)?;
-            return maps.iter().map(|m| m.transform_rect_bbox(b)).reduce(|x, y| x.union(y));
+        if let Some(stage) = self.raster_stage(n) {
+            let b = self.member_extent(&stage.node)?;
+            return stage.maps.iter().map(|m| m.transform_rect_bbox(b)).reduce(|x, y| x.union(y));
         }
         if self.in_symbol_art.get()
             && let Some(b) = self.leaf_reach(n)
@@ -1325,8 +1448,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(images) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.image_outline(c)) {
             return Some(images);
         }
-        let art = self.drawn_art(n);
-        crate::clip_outline(art.as_ref().unwrap_or(n)).map(|(g, _)| g)
+        let art = self.art_of(n);
+        crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
     }
 
     /// The contours, for measuring, of what raster effects on `n`, a path or compound path, clip to
@@ -1346,30 +1469,30 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let white = |n: &Node| {
             crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
-        if let Some(group) = placed_image_group(n) {
+        if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
         }
-        if let Some((stage, maps)) = self.raster_stage(n) {
-            let (outline, inner) = self.image_places(&stage).or_else(|| Some((crate::clip_outline(&stage)?, vec![Affine::IDENTITY])))?;
-            return Some((outline, crate::nested_places(&maps, &inner)));
+        if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
+            let (outline, inner) = self.image_places(node).or_else(|| Some((crate::clip_outline(node)?, vec![Affine::IDENTITY])))?;
+            return Some((outline, crate::nested_places(maps, &inner)));
         }
         white(n)
     }
 
-    /// The paint of a staged Rasterize in each later Transform placement.
+    /// The paint of a staged Rasterize in each later Transform placement. Each place is measured in its
+    /// own frame, and they share the stage, what is made of it and what it measures on the document's
+    /// grid ([`Self::placing`]).
     fn staged_paint(&self, n: &Node, a: Affine) -> Option<Option<Rect>> {
-        let (stage, maps) = self.raster_stage(n)?;
-        Some(
-            maps.iter()
-                .filter_map(|m| {
-                    #[cfg(test)]
-                    STAGED_PAINTS.set(STAGED_PAINTS.get() + 1);
-                    let frame = a * *m;
-                    let measure = |c: &Node| self.bounds_in(c, frame);
-                    self.paint(&stage, frame, &mut || measure(&stage), &measure, true).bounds
-                })
-                .reduce(|x, y| x.union(y)),
-        )
+        let stage = self.raster_stage(n)?;
+        let RasterStage { node, maps } = &*stage;
+        let place = |m: &Affine| {
+            #[cfg(test)]
+            STAGED_PAINTS.set(STAGED_PAINTS.get() + 1);
+            let frame = a * *m;
+            let measure = |c: &Node| self.bounds_in(c, frame);
+            self.paint(node, frame, &mut || measure(node), &measure, true).bounds
+        };
+        Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
     }
 
     /// A path whose own Rasterize effect is followed by Transform effects that move or copy its
@@ -1377,14 +1500,25 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// image. `None` for any other object, and for one the renderer draws through other art (with a
     /// 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of that
     /// art after its Transform effects.
-    fn raster_stage(&self, n: &Node) -> Option<(Node, Vec<Affine>)> {
+    fn raster_stage(&self, n: &Node) -> Option<Rc<RasterStage>> {
+        self.once(n, |p| &p.stage, || self.make_raster_stage(n).map(Rc::new))
+    }
+
+    /// See [`Self::raster_stage`]. The stage of a node that places share is shared as well.
+    fn make_raster_stage(&self, n: &Node) -> Option<RasterStage> {
         let at = rasterize_stage(&n.appearance.effects, n.id.0)?;
+        #[cfg(test)]
+        STAGES_MADE.set(STAGES_MADE.get() + 1);
         let mut stage = n.clone();
         stage.appearance.effects = staged_effects(&n.appearance.effects, &at, n.id.0);
         if self.projects(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
             return None;
         }
-        if has_transform_art(&stage) && placed_image_group(&stage).is_none() {
+        let stage = Arc::new(stage);
+        if self.shared(n).is_some() {
+            self.share(&stage);
+        }
+        if has_transform_art(&stage) && self.placed_group(&stage).is_none() {
             return None;
         }
         let (path, _) = leaf_geometry(&stage)?;
@@ -1392,7 +1526,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_with(fx, &path, path.bounds().unwrap_or_default(), &ctx);
         let mut maps = stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
-        Some((stage, maps))
+        Some(RasterStage { node: stage, maps })
     }
 
     /// See [`bounds_in`].
@@ -1400,7 +1534,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if a == Affine::IDENTITY {
             return self.visual_bounds(n);
         }
-        match self.drawn_art(n) {
+        match self.art_of(n) {
             Some(art) => art.bounds_in_frame(self.symbols, a, true),
             None => n.bounds_in_frame(self.symbols, a, true),
         }
@@ -1843,6 +1977,12 @@ fn path_art(n: &Node) -> Option<Node> {
 thread_local! {
     /// How many placements of a Rasterize image this thread measured ([`Drawn::staged_paint`]).
     static STAGED_PAINTS: Cell<usize> = const { Cell::new(0) };
+    /// How many groups of placed images this thread made ([`Drawn::placed_group`]).
+    static GROUPS_MADE: Cell<usize> = const { Cell::new(0) };
+    /// How many stages of a Rasterize image this thread made ([`Drawn::raster_stage`]).
+    static STAGES_MADE: Cell<usize> = const { Cell::new(0) };
+    /// Whether each place is measured by itself, with nothing shared ([`Drawn::shared`]).
+    static PLACES_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Tests for measuring trimmed strokes and nested placed images.
@@ -1904,6 +2044,199 @@ mod tests {
             // Moved by `n` pt, with its shadow.
             let moved = n as f64;
             assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(moved, 0.0, moved + 55.0, 55.0)), "{n}: {bounds:?}");
+        }
+    }
+
+    /// What measuring took.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Work {
+        /// The groups of placed images made.
+        groups: usize,
+        /// The stages of Rasterize images made.
+        stages: usize,
+        /// The places measured.
+        places: usize,
+        /// The subpaths that Offset Path was applied to.
+        offsets: usize,
+    }
+
+    /// A document with a square of side 50 pt for each list of `lists`, effect ids with their params,
+    /// the squares 100 pt apart. With `symbol`, each square is the art of a symbol, and an instance at
+    /// the origin is in its place. The ids of the objects.
+    fn squares(lists: &[&[(&str, serde_json::Value)]], symbol: bool) -> (Document, Vec<NodeId>) {
+        use craft_geom::shapes;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let mut doc = Document::new(400.0, 300.0);
+        let layer = doc.layers[0].id;
+        let mut ids = vec![];
+        for (i, effects) in lists.iter().enumerate() {
+            let x = 100.0 * i as f64;
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0));
+            let id = doc.alloc_id();
+            let mut n = Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            if symbol {
+                let name = format!("Square {i}");
+                doc.symbols.push(Symbol { name: name.clone(), art: Arc::new(n), dynamic: false });
+                n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+            }
+            ids.push(n.id);
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        (doc, ids)
+    }
+
+    /// The box of `ids` with Use Preview Bounds and what measuring it took; with `alone`, with each
+    /// place measured by itself. `Err` when an effect was left incomplete.
+    fn preview_work(doc: &Document, ids: &[NodeId], alone: bool) -> (Result<Option<Rect>, crate::IncompleteEffect>, Work) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PLACES_ALONE.set(self.0);
+            }
+        }
+
+        let _restore = Restore(PLACES_ALONE.replace(alone));
+        let counts = || Work {
+            groups: GROUPS_MADE.get(),
+            stages: STAGES_MADE.get(),
+            places: STAGED_PAINTS.get(),
+            offsets: crate::geometry::OFFSET_SUBPATHS.with(Cell::get),
+        };
+        let before = counts();
+        let bounds = crate::try_whole_effects(|| bounds_of(doc, ids, true));
+        let after = counts();
+        let work = Work {
+            groups: after.groups - before.groups,
+            stages: after.stages - before.stages,
+            places: after.places - before.places,
+            offsets: after.offsets - before.offsets,
+        };
+        (bounds, work)
+    }
+
+    /// An Offset Path effect, an image of the art in 11 places, then `last` around them, all of it in
+    /// `copies` more places.
+    fn places_in_places(last: (&'static str, serde_json::Value), copies: u32) -> [(&'static str, serde_json::Value); 5] {
+        use serde_json::json;
+
+        [
+            ("path.offsetPath", json!({"offset": 2})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 2, "copies": 10})),
+            last,
+            ("distort.transform", json!({"moveV": 3, "rotate": 10, "copies": copies})),
+        ]
+    }
+
+    /// The group of placed images, the stages with their places and the geometry of the art are made as
+    /// often for 11 outer places as for 2, for a path in a layer and for one that is the art of a symbol.
+    #[test]
+    fn the_places_of_an_image_share_its_group_its_stage_and_its_geometry() {
+        use serde_json::json;
+
+        let shadow = || ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}));
+        let clip = || ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true}));
+        for (i, last) in [shadow, clip].into_iter().enumerate() {
+            for symbol in [false, true] {
+                let work = |copies| {
+                    let effects = places_in_places(last(), copies);
+                    let (doc, ids) = squares(&[&effects], symbol);
+                    let (bounds, work) = preview_work(&doc, &ids, false);
+                    assert!(matches!(bounds, Ok(Some(_))), "effect {i}, in a symbol: {symbol}: {bounds:?}");
+                    work
+                };
+                let (few, many) = (work(1), work(10));
+                assert!(few.groups > 0 && few.stages > 0 && few.offsets > 0, "effect {i}, in a symbol: {symbol}: {few:?}");
+                assert_eq!(Work { places: few.places, ..many }, few, "effect {i}, in a symbol: {symbol}");
+                assert!(many.places > few.places, "effect {i}, in a symbol: {symbol}: each place is still measured");
+            }
+        }
+    }
+
+    /// Sharing what the places of an image are measured with leaves their box, and whether an effect
+    /// was left incomplete, exactly as measuring each place by itself does.
+    #[test]
+    fn places_that_share_their_measurements_keep_the_bounds() {
+        use serde_json::json;
+
+        let raster = |more: serde_json::Value| {
+            let mut params = json!({"useDocumentResolution": false, "resolution": 72});
+            params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            ("rasterize", params)
+        };
+        let last = [
+            ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 3})),
+            ("stylize.feather", json!({"radius": 4})),
+            raster(json!({"background": "white"})),
+            raster(json!({"background": "transparent"})),
+            raster(json!({"clippingMask": true})),
+        ];
+        let mut lists: Vec<Vec<(&str, serde_json::Value)>> = last.iter().map(|last| places_in_places(last.clone(), 4).to_vec()).collect();
+        // Three levels, the middle one turned.
+        let mut deep = places_in_places(last[2].clone(), 2).to_vec();
+        deep.extend([last[0].clone(), ("distort.transform", json!({"moveH": 7, "scaleH": 120, "copies": 2}))]);
+        lists.push(deep);
+        // The copies carry the shadow before the Transform effect that makes them.
+        lists.push(vec![
+            last[0].clone(),
+            ("distort.transform", json!({"moveH": 60, "copies": 2})),
+            last[2].clone(),
+            ("distort.transform", json!({"moveV": 5, "rotate": 20, "copies": 3})),
+        ]);
+        // The inner copies stop at the reach of 1e9 pt.
+        lists.push(vec![
+            last[2].clone(),
+            ("distort.transform", json!({"moveH": 1.0e7, "copies": 150})),
+            last[0].clone(),
+            ("distort.transform", json!({"moveV": 5, "copies": 2})),
+        ]);
+        for (i, list) in lists.iter().enumerate() {
+            for symbol in [false, true] {
+                let (doc, ids) = squares(&[list], symbol);
+                let (alone, _) = preview_work(&doc, &ids, true);
+                let (together, _) = preview_work(&doc, &ids, false);
+                assert_eq!(together, alone, "list {i}, in a symbol: {symbol}");
+                assert_ne!(together, Ok(None), "list {i}, in a symbol: {symbol}");
+            }
+        }
+    }
+
+    /// The box on the page that an image inside a placed image is made over is measured once for all
+    /// the outer places, so its places are added to the others instead of multiplied by them.
+    #[test]
+    fn the_box_on_the_page_is_measured_once_for_all_the_places() {
+        use serde_json::json;
+
+        let raster = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+        let copies = |key: &str| ("distort.transform", json!({key: 1, "copies": 10}));
+        let (doc, ids) = squares(&[&[raster("white"), copies("moveH"), raster("transparent"), copies("moveV")]], false);
+        let (bounds, work) = preview_work(&doc, &ids, false);
+        // 11 outer places, 11 inner ones in each, and 11 more for the box on the page.
+        assert_eq!(work.places, 11 + 11 * 11 + 11);
+        let (alone, apart) = preview_work(&doc, &ids, true);
+        // The original is not moved, so only the 10 copies need a box on the page.
+        assert_eq!(apart.places, 11 + 11 * 11 + 10 * 11);
+        assert_eq!(bounds, alone);
+    }
+
+    /// Two paths with the same effects each have a group and stages of their own, and each keeps its
+    /// own box.
+    #[test]
+    fn placed_images_of_two_paths_are_not_shared() {
+        use serde_json::json;
+
+        let effects = places_in_places(("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})), 10);
+        for symbol in [false, true] {
+            let (doc, ids) = squares(&[&effects, &effects], symbol);
+            let [a, b] = [0, 1].map(|i| preview_work(&doc, &ids[i..=i], false));
+            let (both, work) = preview_work(&doc, &ids, false);
+            assert_ne!(a.0, b.0, "in a symbol: {symbol}");
+            assert_eq!(both, a.0.and_then(|x| Ok(union_opt(x, b.0?))), "in a symbol: {symbol}");
+            assert_eq!(work.groups, a.1.groups + b.1.groups, "in a symbol: {symbol}");
+            assert_eq!(work.stages, a.1.stages + b.1.stages, "in a symbol: {symbol}");
         }
     }
 
