@@ -69,8 +69,9 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
-/// The most objects with a Transform that makes copies one import draws to check against their drawn
-/// looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]); more keep their drawn looks.
+/// The most objects with a Transform that makes copies that one reading of a file's editing data
+/// draws to check against their drawn looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]);
+/// more keep their drawn looks.
 pub(crate) const MAX_COPY_CHECKS: usize = 256;
 /// The most that those objects and their copies may hold in all, in anchors of the outlines they
 /// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]).
@@ -80,8 +81,8 @@ pub(crate) const MAX_COPIED_PARTS: usize = 1_000_000;
 /// ([`painted_parts`]).
 const OUTLINED_STROKE: usize = 16;
 
-/// What one import may still draw to check Transform's copies: [`MAX_COPY_CHECKS`] and
-/// [`MAX_COPIED_PARTS`] less what it has drawn. The default has nothing left.
+/// What one reading of a file's editing data may still draw to check Transform's copies:
+/// [`MAX_COPY_CHECKS`] and [`MAX_COPIED_PARTS`] less what it has drawn. The default has nothing left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CopyChecks {
     objects: usize,
@@ -89,7 +90,7 @@ pub(crate) struct CopyChecks {
 }
 
 impl CopyChecks {
-    /// All that one import may draw.
+    /// All that one reading may draw.
     pub(crate) const ALL: Self = Self { objects: MAX_COPY_CHECKS, parts: MAX_COPIED_PARTS };
 
     /// Take what drawing `object` with `appearance` needs, its Transform's copies included. Returns
@@ -107,9 +108,11 @@ impl CopyChecks {
     }
 
     /// What is left after drawing `object` with `appearance`, its dash patterns as `list` gives them.
+    /// With no object left, its parts aren't counted.
     fn after(self, object: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> Option<Self> {
+        let objects = self.objects.checked_sub(1)?;
         let parts = painted_parts(object, appearance, list).saturating_mul(copies(appearance).saturating_add(1));
-        Some(Self { objects: self.objects.checked_sub(1)?, parts: self.parts.checked_sub(parts)? })
+        Some(Self { objects, parts: self.parts.checked_sub(parts)? })
     }
 
     /// `self` with `other` added.
@@ -1278,9 +1281,11 @@ pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, varied: Opt
 
 /// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
 /// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
-/// that paints nothing has no copy that must.
+/// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
+/// as the import draws it and as [`CopyChecks::after_written`] counts it.
 pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
     let mut live = object.clone();
+    write_dashes(&mut live);
     if !live.visible {
         show_members(&mut live);
     }
@@ -1295,6 +1300,31 @@ pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
     let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return false };
     let [live, fewer] = [&live, &fewer].map(|n| alone(n, layer, &shared));
     differing(&live, &fewer, region, compare_scale(region)).is_some_and(|(added, ..)| added > 0)
+}
+
+/// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
+/// ([`crate::ai_ops::dash_pattern`]).
+fn write_dashes(n: &mut Node) {
+    let shorter = |i: &AppearanceItem| {
+        let AppearanceItem::Stroke(s) = i else { return None };
+        let list = &s.dash.as_ref()?.pattern;
+        crate::ai_ops::dash_pattern(list).filter(|short| short.len() < list.len()).map(<[f64]>::to_vec)
+    };
+    let lists: Vec<Option<Vec<f64>>> = n.appearance.items.iter().map(shorter).collect();
+    if lists.iter().any(Option::is_some) {
+        let mut appearance = (*n.appearance).clone();
+        for (item, list) in appearance.items.iter_mut().zip(lists) {
+            if let (AppearanceItem::Stroke(s), Some(list)) = (item, list)
+                && let Some(dash) = &mut s.dash
+            {
+                dash.pattern = list;
+            }
+        }
+        n.appearance = appearance.into();
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        write_dashes(Arc::make_mut(c));
+    }
 }
 
 /// Is `e` a visible Transform?
@@ -1572,6 +1602,15 @@ mod tests {
         let mut read = CopyChecks::ALL;
         assert!(read.take(&long, &long.appearance));
         assert!(CopyChecks::ALL.less(read).parts > 60_000);
+        // The object is drawn with the list that was counted, in a group too.
+        let mut group = Node::group(NodeId(5), vec![Arc::new(long.clone())]);
+        write_dashes(&mut group);
+        let member = &group.children().unwrap()[0];
+        let drawn = |n: &Node| n.appearance.stroke().unwrap().dash.as_ref().unwrap().pattern.clone();
+        assert_eq!(drawn(member), [1.0]);
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(member, &member.appearance));
+        assert_eq!(CopyChecks::ALL.after_written(&long), Some(read));
     }
 
     /// The number of copies is read from a whole or a decimal number, as the effect draws it. A

@@ -765,7 +765,7 @@ impl Reader<'_> {
 /// layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks, r.copy_checks) = Default::default();
+    r.make_no_checks();
     r
 }
 

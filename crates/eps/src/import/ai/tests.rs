@@ -10808,6 +10808,22 @@ pub(super) fn copied_once() -> String {
     bent_object(&look, &format!("{}f\n", copied_square(0.0)))
 }
 
+/// Read for its locks alone, an object with copies keeps its drawn look, with the locks of the art
+/// in it.
+#[test]
+fn an_object_with_copies_read_for_its_locks_keeps_its_drawn_look() {
+    let object = copied_once().replacen("0 0 0 0 0 0 1 Xa\n", "0 0 0 0 0 0 1 Xa\n1 A\n", 1).replacen("U\n%_", "0 A\nU\n%_", 1);
+    let body = format!("{}{}", distort_styles("Adobe Transform", &copied(1, 10.0), BLUE_FILL), layer(&object));
+    let locked = |r: &Structure| {
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        (object.appearance.effects.len(), object.children().into_iter().flatten().map(|c| c.locked).collect::<Vec<_>>())
+    };
+    assert_eq!(locked(&read_ok(&body)), (1, vec![]), "the live path");
+    let locks = read_locks(stream(&body).as_bytes(), NameEncoding::default()).expect("the locks");
+    assert_eq!(locked(&locks), (0, vec![true, true]), "its look");
+}
+
 #[test]
 fn twist_and_a_scaling_transform_are_read_only_where_their_outline_is_known() {
     // GUARDS: Twist was read on strokes, and Transform scaling a stroked object, where the outline
