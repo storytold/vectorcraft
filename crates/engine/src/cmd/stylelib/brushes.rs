@@ -253,14 +253,7 @@ impl Brushes {
     /// Add the brushes that came along to those `d` stores. Entries of its list that can't be read
     /// as brushes stay.
     pub(super) fn store(&self, d: &mut Document) {
-        let added = &self.ours[self.had..];
-        if added.is_empty() {
-            return;
-        }
-        match d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) {
-            Some(stored) => stored.extend(added.iter().filter_map(|b| serde_json::to_value(b).ok())),
-            None => brush::store(d, &self.ours),
-        }
+        brush::append(d, &self.ours[self.had..]);
     }
 }
 

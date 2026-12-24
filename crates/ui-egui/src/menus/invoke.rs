@@ -81,6 +81,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     if waits_for_ime(app, id) {
         return;
     }
+    // Type › Font and Type › Size choose for new type with no type selected.
+    let font_or_size = p.as_object().is_some_and(|o| !o.is_empty() && o.keys().all(|k| k == "font" || k == "size"));
+    let id = if id == "text.setStyle" && font_or_size { crate::panels::character::type_row_command(app) } else { id };
     // A command chosen while the tool computes an edit on another thread (a Shape Builder merge)
     // comes after it: the edit is applied first, so the command's dialog, or the app's own dialog
     // (Recolor Artwork), opens on the art as the gesture left it.
