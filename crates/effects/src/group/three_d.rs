@@ -289,10 +289,12 @@ fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
             }
             if state.beside {
                 // Its mask bounds nothing, so it is left as it is.
-                // Past the limit on such art, the objects keep their own effects.
-                let object = if STATE.get().flat < crate::SYMBOL_ART_MAX_NODES { unprojected(doc, n) } else { n.clone() };
-                let flat = STATE.get().flat.saturating_add(object.count_with_masks() as u64);
-                STATE.set(State { flat, ..STATE.get() });
+                // Such art keeps to a limit on its objects: once a member's does not fit, that member and
+                // those after it keep their own effects.
+                let room = crate::SYMBOL_ART_MAX_NODES.saturating_sub(STATE.get().flat);
+                let made = (room > 0).then(|| unprojected(doc, n)).map(|object| (object.count_with_masks() as u64, object));
+                let (used, object) = made.filter(|(nodes, _)| *nodes <= room).unwrap_or_else(|| (u64::MAX, n.clone()));
+                STATE.set(State { flat: STATE.get().flat.saturating_add(used), ..STATE.get() });
                 let mut both = Node::group(n.id, vec![Arc::new(object), Arc::new(art)]);
                 both.extras_mut().measured_by_last = true;
                 *n = both;

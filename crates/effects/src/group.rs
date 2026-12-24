@@ -1257,8 +1257,8 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node) -> Option<(Node
     with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n))
 }
 
-/// [`evaluate_container`] of `n` with the 3D effects that its members still have left on them.
-fn evaluated_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+/// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
+fn evaluated_container(doc: Option<&Document>, n: &Node) -> Option<(Node, crate::Carry)> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t));
     }

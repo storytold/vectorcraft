@@ -294,24 +294,28 @@ fn the_art_for_clicks_copies_a_group_about_the_box_of_its_3d_art() {
     }
 }
 
-/// The flat outlines in the art for clicks keep to one total of objects. Once it is reached, the members after
-/// that keep their own effects past the group's.
+/// The flat outlines in the art for clicks keep to one total of objects. Once it is reached, or a member's
+/// outlines pass it, that member and those after it keep their own effects past the group's.
 #[test]
 fn the_flat_outlines_in_the_art_for_clicks_keep_to_one_total() {
     let d = doc();
-    let moved = effect("distort.transform", serde_json::json!({"moveH": 200}));
-    let members = [2, 3].map(|id| Arc::new(square_with(id, vec![extrude(), moved.clone()])));
-    let group = with_effect(Node::group(NodeId(10), members.to_vec()), scaled(50.0));
+    let group = |copies: u32| {
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 200, "copies": copies}));
+        let members = [2, 3].map(|id| Arc::new(square_with(id, vec![extrude(), moved.clone()])));
+        with_effect(Node::group(NodeId(10), members.to_vec()), scaled(50.0))
+    };
     let symbols = d.symbol_boxes();
     // The ids of the paths that still have their own Transform effect.
-    let keep_theirs = |room: u64| {
-        let art = with_flat_room(room, || crate::preview::drawn_own_art(&symbols, &group)).unwrap();
+    let keep_theirs = |room: u64, copies: u32| {
+        let art = with_flat_room(room, || crate::preview::drawn_own_art(&symbols, &group(copies))).unwrap();
         let mut ids = vec![];
         art.walk(&mut |c| ids.extend(c.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").map(|_| c.id.0)));
         ids
     };
-    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES), Vec::<u64>::new());
-    assert_eq!(keep_theirs(1), vec![3_u64], "the first outline takes the room");
+    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 0), Vec::<u64>::new());
+    assert_eq!(keep_theirs(1, 0), vec![3_u64], "the first outline takes the room");
+    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES, 2), Vec::<u64>::new());
+    assert_eq!(keep_theirs(1, 2), vec![2_u64, 3], "the first member's outline and its copies pass the room");
 }
 
 /// A 3D effect on a symbol instance builds from the outlines of the objects in the symbol, not from the
@@ -463,22 +467,28 @@ fn dropped_3d_art_in_a_dropped_evaluation_counts_once() {
     });
 }
 
-/// A group whose rendered member is hidden, or is in a hidden nested group, shows no faces of it and has no
-/// warning for them.
+/// A rendered member that is hidden, or is in a hidden group, shows no faces, so neither it nor the group
+/// around it has a warning for them.
 #[test]
-fn hidden_rendered_members_give_their_group_no_warning() {
+fn hidden_rendered_members_give_no_warning() {
     let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
-    for (what, shown, member_shown, warning) in
-        [("shown", true, true, Some(crate::rendered::PATHS_ONLY)), ("a hidden group", false, true, None), ("a hidden member", true, false, None)]
-    {
+    for (what, outer_shown, shown, member_shown, warning) in [
+        ("shown", true, true, true, Some(crate::rendered::PATHS_ONLY)),
+        ("a hidden group with the effect", false, true, true, None),
+        ("a hidden group", true, false, true, None),
+        ("a hidden member", true, true, false, None),
+    ] {
         let mut member = square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]);
         member.visible = member_shown;
         let mut nested = Node::group(NodeId(5), vec![Arc::new(member)]);
         nested.visible = shown;
         let mut d = doc();
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10())).unwrap();
+        let mut outer = with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10());
+        outer.visible = outer_shown;
+        d.insert(Some(layer), 0, outer).unwrap();
         assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+        assert_eq!(crate::rendered_warning(&d, d.node(NodeId(3)).unwrap()).as_deref(), warning, "{what}: the member");
     }
 }
 
