@@ -1143,10 +1143,10 @@ fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
 }
 
 /// Two selected objects whose fills and strokes both differ: the Fill and the Stroke each show "?", and the Stroke keeps
-/// its ring, so the two are told apart (#14303). A proxy whose paints agree shows no "?".
+/// its ring, so the two are told apart (#14303). When only the strokes differ, only the Stroke shows "?".
 #[test]
 fn mixed_wells_show_a_question_mark_and_the_stroke_keeps_its_ring() {
-    use crate::tests::panel_harness::{Panel, assert_mixed_fill_and_ring, mixed_marks};
+    use crate::tests::panel_harness::{Panel, assert_mixed_fill_and_ring, assert_only_the_stroke_mixed};
     let selected = |second_fill: &str| {
         let mut app = app();
         let first = app.session.active().unwrap().selection.objects[0].0;
@@ -1159,10 +1159,10 @@ fn mixed_wells_show_a_question_mark_and_the_stroke_keeps_its_ring() {
         app
     };
     let check = |view: &str, draw: fn(&mut VectorcraftApp, &mut Ui)| {
-        let (shapes, _) = Panel::new(selected("#ffcc00"), draw).paint_at(1.0);
-        assert_mixed_fill_and_ring(&shapes, view);
-        let (shapes, _) = Panel::new(selected("#336699"), draw).paint_at(1.0);
-        assert_eq!(mixed_marks(&shapes).len(), 1, "{view}: only the strokes differ");
+        let (both, _) = Panel::new(selected("#ffcc00"), draw).paint_at(1.0);
+        assert_mixed_fill_and_ring(&both, view);
+        let (strokes, _) = Panel::new(selected("#336699"), draw).paint_at(1.0);
+        assert_only_the_stroke_mixed(&strokes, &both, view);
     };
     check("the Tools proxy", crate::panels::proxy);
     check("the Color panel", show);

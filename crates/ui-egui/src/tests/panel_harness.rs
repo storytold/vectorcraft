@@ -68,6 +68,14 @@ pub(crate) fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
     assert!(stroke.expand(1.0).contains_rect(question), "{case}: the \"?\" {question:?} is in the open middle {stroke:?}");
 }
 
+/// Asserts that `shapes` show one "?", the Stroke's: it has the room of the stroke's in `both`, the shapes of the same
+/// wells with a mixed Fill and a mixed Stroke ([`assert_mixed_fill_and_ring`]), and not that of the fill's.
+pub(crate) fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui::Shape], case: &str) {
+    let (marks, both) = (mixed_marks(shapes), mixed_marks(both));
+    let ([(_, room)], [_, (_, stroke)]) = (&marks[..], &both[..]) else { panic!("{case}: one \"?\" beside two: {marks:?}, {both:?}") };
+    assert!((room.height() - stroke.height()).abs() < 0.5, "{case}: the \"?\" is the stroke's, in {stroke:?}: {room:?}");
+}
+
 /// The orange that [`duotone`]'s gradient starts from. Its channels are whole 8-bit values, which a preview's mesh keeps.
 const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
 

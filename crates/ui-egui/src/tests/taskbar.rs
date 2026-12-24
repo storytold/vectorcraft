@@ -2347,14 +2347,16 @@ fn the_task_bar_chips_follow_the_proxies_and_show_swatches_anywhere() {
 }
 
 /// With two objects selected whose fills and strokes both differ, the Fill and the Stroke chip each show "?" and the
-/// Stroke chip keeps its ring, whether or not the chips open their color palette.
+/// Stroke chip keeps its ring, whether or not the chips open their color palette. When only the strokes differ, only the
+/// Stroke chip shows "?".
 #[test]
 fn the_task_bars_mixed_chips_show_a_question_mark_and_the_stroke_keeps_its_ring() {
-    for palettes in [false, true] {
+    use super::panel_harness::{assert_mixed_fill_and_ring, assert_only_the_stroke_mixed};
+    let painted = |palettes: bool, second_fill: &str| -> Vec<_> {
         let mut app = app();
         app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": palettes})).unwrap();
         let shapes = two_shapes(&mut app);
-        for (shape, fill, stroke) in [(shapes[0], "#cc3322", "#2244cc"), (shapes[1], "#ffcc00", "#22cc44")] {
+        for (shape, fill, stroke) in [(shapes[0], "#cc3322", "#2244cc"), (shapes[1], second_fill, "#22cc44")] {
             app.run("paint.setFill", json!({"ids": [shape], "color": fill})).unwrap();
             app.run("paint.setStroke", json!({"ids": [shape], "color": stroke})).unwrap();
         }
@@ -2362,9 +2364,14 @@ fn the_task_bars_mixed_chips_show_a_question_mark_and_the_stroke_keeps_its_ring(
         select(&mut app, &shapes);
         on_canvas(&mut app, |rig| {
             let bar = rig.target(BAR).expect("the bar shows").rect;
-            let painted: Vec<_> = rig.fx.frame_shapes().into_iter().filter(|shape| bar.contains(shape.visual_bounding_rect().center())).collect();
-            super::panel_harness::assert_mixed_fill_and_ring(&painted, &format!("palettes {palettes}"));
-        });
+            rig.fx.frame_shapes().into_iter().filter(|shape| bar.contains(shape.visual_bounding_rect().center())).collect()
+        })
+    };
+    for palettes in [false, true] {
+        let case = format!("palettes {palettes}");
+        let both = painted(palettes, "#ffcc00");
+        assert_mixed_fill_and_ring(&both, &case);
+        assert_only_the_stroke_mixed(&painted(palettes, "#cc3322"), &both, &case);
     }
 }
 
