@@ -527,14 +527,17 @@ fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     art_members(n).iter().take(if n.clips() { 1 } else { usize::MAX })
 }
 
-/// Whether `n` has a visible effect, its own or on a fill or stroke of its own, whose reach can
-/// depend on the size of the art it runs on: a geometry effect, a Radial Blur or an SVG filter.
+/// Whether `n` has a visible effect, its own, on a fill or stroke of its own or on its type path
+/// ([`type_path_with_effects`]), whose reach can depend on the size of the art it runs on: a geometry
+/// effect, a Radial Blur or an SVG filter.
 fn has_proportional_effect(n: &Node) -> bool {
     let proportional = |fx: &[vectorcraft_doc::Effect]| {
         let by_size = |e: &RasterFx| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
         has_geometry(fx) || raster_effects(fx).iter().any(by_size)
     };
-    proportional(&n.appearance.effects) || n.appearance.items.iter().any(|i| proportional(i.effects()))
+    proportional(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| proportional(i.effects()))
+        || type_path_with_effects(n).is_some_and(|path| has_proportional_effect(&path))
 }
 
 /// Whether `n` is an Intertwine group with a visible geometry effect of its own.
@@ -548,10 +551,10 @@ fn is_effected_intertwine(n: &Node) -> bool {
 }
 
 /// Whether `n` is an Intertwine group that draws none of its raster effects outside an envelope: one
-/// without Vector Halftone, a color adjustment, a 3D effect or a Transform effect that makes art of
-/// the group, all of which draw the group with its other effects. Crop Marks draw the group itself.
+/// without Vector Halftone, a color adjustment or a 3D effect, all of which draw the group with its
+/// other effects. Crop Marks draw the group itself.
 fn leaves_out_raster(n: &Node) -> bool {
-    let drawn = |n: &Node| has_transform_art(n) || has_halftone(n) || has_adjustment(n) || has_revolve(n) || has_solid(n);
+    let drawn = |n: &Node| has_halftone(n) || has_adjustment(n) || has_revolve(n) || has_solid(n);
     matches!(n.kind, NodeKind::Intertwine { .. }) && !drawn(n)
 }
 
@@ -1764,11 +1767,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
     /// The renderer grows the box of the art on every side by the farthest reach of the effects in
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
-    /// geometry effects on the instance it finds that reach in the symbol's art, scaled and turned
-    /// whole without 9-slice guides or the instance's paint overrides, and it multiplies the reach
-    /// by the instance's art stroke scale when that is above 1. Art that takes the effects of the
-    /// instance's fill or stroke is grown from the box with those effects, and then by the raster
-    /// effects of that fill or stroke again.
+    /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
+    /// paint overrides and the strokes it scales, scaled and turned whole without 9-slice guides. Art
+    /// that takes the effects of the instance's fill or stroke is grown from the box with those
+    /// effects, and then by the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if self.projects(n) {
@@ -1776,10 +1778,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let rows = has_item_geometry(n) || has_instance_row_raster(n);
         if !rows && geometry_effects(n).is_empty() && n.projection().is_none() {
-            let mut source = self.symbols.measure_art(symbol, |art| Node::clone(art))?;
+            let shown = |art: &Arc<Node>| {
+                vectorcraft_doc::symbol_overrides::art_to_measure(art, &n.extras().symbol_overrides, n.art_stroke_scale()).into_owned()
+            };
+            let mut source = self.symbols.measure_art(symbol, shown)?;
             source.transform(*xf, false);
             let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
-            let reach = reach * n.art_stroke_scale().max(1.0);
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }
         let b = art.visual_bounds_with(self.symbols)?;

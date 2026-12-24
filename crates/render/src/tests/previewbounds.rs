@@ -498,18 +498,27 @@ fn an_intertwine_group_with_crop_marks_is_measured_without_its_shadow() {
     }
 }
 
-/// An envelope makes a 20 pt square 40 pt wide and tall. A zoom Radial Blur of 100 on the square
-/// paints half the diagonal of the bent art past it, about 28 pt, and an image on white around a blend
-/// or a grid of such envelopes has that room.
+/// An envelope makes a 20 pt square, or the frame of area type as large, 40 pt wide and tall. A zoom
+/// Radial Blur of 100 on the square, the frame or the frame's fill paints half the diagonal of the
+/// bent art past it, about 28 pt, and an image on white around a blend or a grid of such envelopes has
+/// that room.
 #[test]
 fn an_image_holds_a_radial_blur_on_art_that_an_envelope_in_a_live_object_enlarges() {
-    for holder in ["blend", "grid"] {
+    let blur = [effect("blur.radial", json!({"method": "zoom", "amount": 100}))];
+    type Member<'a> = &'a dyn Fn(&mut Document, f64) -> Node;
+    let on_square: Member = &member_square(&blur);
+    let on_frame: Member = &member_type(&blur, false);
+    let on_frame_fill: Member = &member_type(&blur, true);
+    let cases =
+        [("blend", "a square", on_square), ("grid", "a square", on_square), ("grid", "a frame", on_frame), ("grid", "a frame's fill", on_frame_fill)];
+    for (holder, blurred_part, blurred) in cases {
+        let what = format!("{holder}, a blur on {blurred_part}");
         let mut d = doc();
         let member = |d: &mut Document, dx: f64| {
-            let blurred = with(square(d, 150.0 + dx, 150.0, 20.0), &[effect("blur.radial", json!({"method": "zoom", "amount": 100}))]);
+            let content = vec![Arc::new(blurred(d, dx))];
             let points = vectorcraft_doc::live::grid_points(Rect::new(150.0 + dx, 150.0, 190.0 + dx, 190.0), 1, 1);
             let envelope = NodeKind::Envelope {
-                content: vec![Arc::new(blurred)],
+                content,
                 kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
                 fidelity: 50.0,
                 editing: false,
@@ -521,9 +530,9 @@ fn an_image_holds_a_radial_blur_on_art_that_an_envelope_in_a_live_object_enlarge
         let live = live_object(&mut d, holder, &member);
         let plain = live.visual_bounds_with(&d.symbol_boxes()).unwrap();
         let outer = with(group(&mut d, vec![live]), &[rasterize(true, false, 0.0)]);
-        let measured = assert_measured_as_painted(d, outer, 1.5, holder);
+        let measured = assert_measured_as_painted(d, outer, 1.5, &what);
         let reach = 20.0 * std::f64::consts::SQRT_2;
-        assert!(near(measured, plain.inflate(reach, reach), 1.5), "{holder}: {measured:?} around {plain:?}");
+        assert!(near(measured, plain.inflate(reach, reach), 1.5), "{what}: {measured:?} around {plain:?}");
     }
 }
 
@@ -663,6 +672,27 @@ fn an_instances_own_changes_to_its_art_change_what_the_effects_in_it_reach() {
     let n = with(instance(&mut d, art, at), &[shadow(60.0, 0.0), copied]);
     let measured = assert_measured_as_painted(d, n, 1e-6, "copied with its shadow");
     assert!(near(measured, Rect::new(100.0, 100.0, 210.0, 270.0), 1e-6), "{measured:?}");
+}
+
+/// A symbol of a 20 pt square with a stroke and the same square with a shadow 30 pt to its right. An
+/// instance that draws a 64 pt stroke at an eighth of its weight shows the shadow 26 pt past the
+/// stroke, and one that draws an 8 pt stroke at twice its weight but takes its paint away shows it
+/// 30 pt past the square. The image has that room on every side of the instance.
+#[test]
+fn an_image_around_an_instance_has_the_room_that_its_own_strokes_leave() {
+    let no_stroke = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(Paint::None), ..Default::default() };
+    for (weight, scale, overrides) in [(64.0, 0.125, vec![]), (8.0, 2.0, vec![no_stroke])] {
+        let mut d = doc();
+        let stroked = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), weight));
+        let shadowed = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(30.0, 0.0)]);
+        let art = group(&mut d, vec![shadowed, stroked]);
+        let mut n = instance(&mut d, art, Affine::translate((120.0, 120.0)));
+        n.scale_art_strokes(scale);
+        n.extras_mut().symbol_overrides = overrides;
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &format!("a stroke of {weight} scaled by {scale}"));
+        assert!(near(measured, Rect::new(90.0, 90.0, 170.0, 170.0), 1e-6), "a stroke of {weight} scaled by {scale}: {measured:?}");
+    }
 }
 
 #[test]
