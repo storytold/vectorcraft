@@ -198,6 +198,8 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
 //!
@@ -244,6 +246,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod held_wait;
 mod link_time;
 mod memo;
 mod message_borrow;
@@ -362,11 +365,12 @@ pub enum Rule {
     DroppedParse,
     MessageBorrow,
     DroppedFrame,
+    HeldWait,
     WrittenId,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 52] = [
+    pub const ALL: [Rule; 53] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -418,6 +422,7 @@ impl Rule {
         Rule::DroppedParse,
         Rule::MessageBorrow,
         Rule::DroppedFrame,
+        Rule::HeldWait,
         Rule::WrittenId,
     ];
 
@@ -474,6 +479,7 @@ impl Rule {
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
             Rule::WrittenId => "written-id",
         }
     }
@@ -586,6 +592,9 @@ impl Rule {
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
@@ -2971,6 +2980,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
     hits.extend(written_id::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
