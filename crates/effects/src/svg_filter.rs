@@ -1157,20 +1157,17 @@ fn options_with(source: Option<Arc<Vec<u8>>>, over: Option<Arc<AtomicBool>>) -> 
 }
 
 /// Filter `xml` (a rebuilt one, [`rebuilt`]) with attributes `set` on its `<filter>` element.
-fn with_attributes(xml: &str, set: &[(&str, f64)]) -> Option<String> {
+fn with_attributes(xml: &str, set: &[(&str, String)]) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;
     let f = filter_element(&doc).ok()?;
     let name_end = f.range().start.checked_sub(head)? + 1 + f.tag_name().name().len();
     let mut edits: Vec<(usize, usize, String)> = vec![];
     for (k, v) in set {
-        if !v.is_finite() {
-            return None;
-        }
         match f.attributes().find(|a| a.name() == *k && a.namespace().is_none()) {
             Some(a) => {
                 let r = a.range_value();
-                edits.push((r.start.checked_sub(head)?, r.end.checked_sub(head)?, format!("{v}")));
+                edits.push((r.start.checked_sub(head)?, r.end.checked_sub(head)?, v.clone()));
             }
             None => edits.push((name_end, name_end, format!(" {k}=\"{v}\""))),
         }
@@ -1181,6 +1178,81 @@ fn with_attributes(xml: &str, set: &[(&str, f64)]) -> Option<String> {
         out = format!("{}{text}{}", out.get(..start)?, out.get(end..)?);
     }
     Some(out)
+}
+
+/// Filter `xml` (a rebuilt one, [`rebuilt`]) with `region`, in user units, as its region; `None`
+/// when `region` isn't finite.
+fn with_user_region(xml: &str, region: Rect) -> Option<String> {
+    let sides = [("x", region.x0), ("y", region.y0), ("width", region.width()), ("height", region.height())];
+    if !sides.iter().all(|(_, v)| v.is_finite()) {
+        return None;
+    }
+    let [x, y, width, height] = sides.map(|(k, v)| (k, v.to_string()));
+    with_attributes(xml, &[("filterUnits", "userSpaceOnUse".to_string()), x, y, width, height])
+}
+
+/// The whole pixels that `region` (filter user space) touches on the canvas that `outer` maps it to.
+/// `None` for a region without a size, and when its sides don't run along the canvas's rows and
+/// columns (a turned view).
+fn whole_pixels(region: Rect, outer: Affine) -> Option<Rect> {
+    let [a, b, c, d, _, _] = outer.as_coeffs().map(f64::abs);
+    let along = (b + c).min(a + d) <= 1e-9 * (a + b + c + d);
+    let r = outer.transform_rect_bbox(region);
+    (along && region.width() > 0.0 && region.height() > 0.0).then(|| Rect::new(r.x0.floor(), r.y0.floor(), r.x1.ceil(), r.y1.ceil()))
+}
+
+/// The region, in filter user space, for which resvg runs a filter on exactly the canvas pixels
+/// `cells` ([`whole_pixels`]). It rounds a region's corner down and its size up, which cuts one
+/// that starts inside a pixel short on its right and bottom; a quarter of a pixel off each side
+/// keeps both from rounding past `cells`.
+fn region_over(cells: Rect, outer: Affine) -> Rect {
+    outer.inverse().transform_rect_bbox(cells.inset(-0.25))
+}
+
+/// Repeat the outermost pixels of `cells`, the pixels of `canvas` that a filter ran on, once around
+/// them: enlarged, its result then keeps its strength up to the region's edges, which cut it.
+fn repeat_edges(canvas: &mut tiny_skia::Pixmap, cells: Rect) {
+    let (w, h) = (canvas.width() as usize, canvas.height() as usize);
+    let (x0, y0) = (cells.x0.max(0.0) as usize, cells.y0.max(0.0) as usize);
+    let (x1, y1) = ((cells.x1.max(0.0) as usize).min(w), (cells.y1.max(0.0) as usize).min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let data = canvas.data_mut();
+    let mut copy = |from: usize, to: usize, count: usize| data.copy_within(from * 4..(from + count) * 4, to * 4);
+    for row in (y0..y1).map(|y| y * w) {
+        if x0 > 0 {
+            copy(row + x0, row + x0 - 1, 1);
+        }
+        if x1 < w {
+            copy(row + x1 - 1, row + x1, 1);
+        }
+    }
+    let (left, right) = (x0.saturating_sub(1), (x1 + 1).min(w));
+    if y0 > 0 {
+        copy(y0 * w + left, (y0 - 1) * w + left, right - left);
+    }
+    if y1 < h {
+        copy((y1 - 1) * w + left, y1 * w + left, right - left);
+    }
+}
+
+/// Does resvg need the object's box and the region of filter `f` as they are, not on the pixels of
+/// a coarser canvas? `true` when a primitive takes a size from the box
+/// (`primitiveUnits="objectBoundingBox"`) or from the region (an `feImage`, an `feTurbulence` that
+/// stitches its tiles, and one with only one of `x` and `width` or of `y` and `height`), and when
+/// usvg reads the region otherwise than [`region_length`] does: a length with a unit in the
+/// object's box, and a value with a space in it.
+fn fitted(f: roxmltree::Node, user: bool) -> bool {
+    let sized_by_region = |n: roxmltree::Node| {
+        let one_of = |at: &str, size: &str| n.has_attribute(at) != n.has_attribute(size);
+        n.tag_name().name() == "feImage" || n.attribute("stitchTiles") == Some("stitch") || one_of("x", "width") || one_of("y", "height")
+    };
+    let read_apart = |v: &str| v.contains(char::is_whitespace) || (!user && v.ends_with(|c: char| c.is_ascii_alphabetic()));
+    f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox")
+        || f.children().any(sized_by_region)
+        || f.attribute("filterUnits").is_some_and(|u| u != u.trim())
+        || ["x", "y", "width", "height"].iter().any(|k| f.attribute(*k).is_some_and(read_apart))
 }
 
 /// Does `g` or a group in it carry a filter?
@@ -1241,7 +1313,7 @@ pub struct SvgFilterFx {
     /// Its region (filter effects region): x, y, width, height.
     region: [Length; 4],
     /// Is the region in user space with a length measured against the object's box? It is then
-    /// written into the filter before it is drawn or written ([`Self::drawn_xml`]).
+    /// written into the filter before it is drawn or written ([`Self::with_region`]).
     measured: bool,
     /// The largest `feMorphology` radius or `kernelUnitLength`, and the largest `stdDeviation`, in
     /// user units.
@@ -1249,6 +1321,8 @@ pub struct SvgFilterFx {
     blur: f64,
     /// `primitiveUnits="objectBoundingBox"`: those lengths are fractions of the object's box.
     box_units: bool,
+    /// Does resvg need the object's box and the region as they are ([`fitted`])?
+    fitted: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
     /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
     /// is drawn over its result at the raster's own pixels.
@@ -1421,9 +1495,10 @@ impl SvgFilterFx {
         };
         let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
+        let fitted = fitted(f, user);
         let scale = num(p, "scale", 1.0).clamp(1e-3, 1e3);
         let under = under_source(f, head);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, under })
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, under })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1452,20 +1527,13 @@ impl SvgFilterFx {
         Rect::new(x0, y0, x0 + len(w, b.width()), y0 + len(h, b.height()))
     }
 
-    /// The filter as it is drawn for an object whose box in its user space is `b`: a region
-    /// measured against the box is written into it in user units.
-    fn drawn_xml(&self, b: Rect) -> Option<String> {
-        self.with_region(&self.xml, b)
-    }
-
     /// Filter `xml` (this one's, in a form) with a region measured against the box `b` written
     /// into it in user units.
     fn with_region(&self, xml: &str, b: Rect) -> Option<String> {
         if !self.measured {
             return Some(xml.to_string());
         }
-        let r = self.region_in(b);
-        with_attributes(xml, &[("x", r.x0), ("y", r.y0), ("width", r.width()), ("height", r.height())])
+        with_user_region(xml, self.region_in(b))
     }
 
     /// The filter as SVG output writes it, in its user space ([`Self::to_doc`]), for an object
@@ -1576,27 +1644,49 @@ impl SvgFilterFx {
             let Some(canvas) = self.turned_canvas(w, h, raster_resolution(space), drawn, space) else { return };
             canvas
         };
-        // The source as an image, its size, and the map from its pixels to filter user space. The
-        // object's box in user space is the image's box there, which resvg measures the region and
-        // a primitive's lengths in the object's box against. In a turned or skewed user space the
-        // source is first drawn onto the canvas's pixels, whose rows and columns run along the user
-        // space's axes, and cut to the pixels it draws there: the image then lies along those axes,
-        // and its box is the box of the art in the user space, not of the raster's box turned into it.
+        // On a canvas other than the raster itself, the source and the region are put on the
+        // canvas's whole pixels here: resvg would move an edge that falls inside a pixel.
+        let placed = back != Affine::IDENTITY && !self.fitted;
+        // The source as an image, its size, the map from its pixels to filter user space, and the
+        // object's box there, which the region and a primitive's lengths in the object's box are
+        // measured against. In the document's axes that is the box of the raster's drawn pixels, also
+        // when the image is their average on the canvas's pixels, whose box can be larger. In a
+        // turned or skewed user space the source is first drawn onto the canvas's pixels, whose
+        // rows and columns run along the user space's axes, and cut to the pixels it draws there:
+        // the image then lies along those axes, and its box is the box of the art in the user space,
+        // not of the raster's box turned into it.
+        let on_grid = |x: usize, y: usize| outer.inverse() * Affine::translate(Vec2::new(x as f64, y as f64));
         let source = if self.axes == Affine::IDENTITY {
             let place = user.inverse() * space.to_doc * Affine::translate(Vec2::new(x0 as f64, y0 as f64));
-            png_of(data, w, x0, y0, x1, y1).map(|png| (png, x1 - x0, y1 - y0, place))
+            let b = place.transform_rect_bbox(Rect::new(0.0, 0.0, (x1 - x0) as f64, (y1 - y0) as f64));
+            if placed {
+                let [across, ..] = back.as_coeffs();
+                cut_to_art(&shrunk(data, w, sw as usize, sh as usize, across), sw as usize, sh as usize)
+                    .map(|(png, cx, cy, iw, ih)| (png, iw, ih, on_grid(cx, cy), b))
+            } else {
+                png_of(data, w, x0, y0, x1, y1).map(|png| (png, x1 - x0, y1 - y0, place, b))
+            }
         } else {
-            on_canvas(data, w, h, sw, sh, outer * user.inverse() * space.to_doc)
-                .map(|(png, cx, cy, iw, ih)| (png, iw, ih, outer.inverse() * Affine::translate(Vec2::new(cx as f64, cy as f64))))
+            on_canvas(data, w, h, sw, sh, outer * user.inverse() * space.to_doc).map(|(png, cx, cy, iw, ih)| {
+                let place = on_grid(cx, cy);
+                (png, iw, ih, place, place.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64)))
+            })
         };
-        let Some((png, iw, ih, place)) = source else { return };
+        let Some((png, iw, ih, place, b)) = source else { return };
         let png = Arc::new(png);
-        let b = place.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64));
+        let region = self.region_in(b);
+        let cells = whole_pixels(region, outer).filter(|_| placed);
+        // The image's box is the canvas's, so a `placed` region is always written out from `b`.
+        let written = cells.map_or(region, |cells| region_over(cells, outer));
+        let in_region = |xml: &str| if placed { with_user_region(xml, written) } else { self.with_region(xml, b) };
+        // An image on the canvas's own pixels is taken pixel for pixel: `outer` and `place` multiply
+        // to a move by whole pixels only up to rounding, and smoothing would soften it.
+        let rendering = if placed { " style=\"image-rendering:optimizeSpeed\"" } else { "" };
         let encoded = base64(&png);
         let tree_of = |xml: Option<String>| -> Option<usvg::Tree> {
             let drawn = with_id(&xml?, DRAWN_ID)?;
             let svg = format!(
-                "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{sw}\" height=\"{sh}\" viewBox=\"0 0 {sw} {sh}\"><defs>{drawn}</defs><g transform=\"{}\"><g filter=\"url(#{DRAWN_ID})\"><image width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" transform=\"{}\" xlink:href=\"data:image/png;base64,{encoded}\"/></g></g></svg>",
+                "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{sw}\" height=\"{sh}\" viewBox=\"0 0 {sw} {sh}\"><defs>{drawn}</defs><g transform=\"{}\"><g filter=\"url(#{DRAWN_ID})\"><image width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\"{rendering} transform=\"{}\" xlink:href=\"data:image/png;base64,{encoded}\"/></g></g></svg>",
                 matrix(outer),
                 iw,
                 ih,
@@ -1617,7 +1707,7 @@ impl SvgFilterFx {
             let (before, rest) = self.xml.split_at_checked(under.cut.start)?;
             let after = rest.get(under.cut.end.checked_sub(under.cut.start)?..)?;
             let xml = format!("{before}{}{after}", under.put);
-            let tree = tree_of(self.with_region(&xml, b))?;
+            let tree = tree_of(in_region(&xml))?;
             let filter = first_filter(tree.root())?;
             if filter.primitives().len() != under.primitives {
                 return None;
@@ -1632,7 +1722,7 @@ impl SvgFilterFx {
                     end,
                     r#"<feComponentTransfer in="SourceAlpha"><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>"#,
                 );
-                let tree = tree_of(self.with_region(&probe, b))?;
+                let tree = tree_of(in_region(&probe))?;
                 if first_filter(tree.root())?.primitives().len() != under.primitives + 1 {
                     return None;
                 }
@@ -1642,23 +1732,32 @@ impl SvgFilterFx {
                 }
                 small.fill(tiny_skia::Color::TRANSPARENT);
             }
-            Some((filter.rect(), under.linear))
+            let r = filter.rect();
+            let resolved = Rect::new(f64::from(r.left()), f64::from(r.top()), f64::from(r.right()), f64::from(r.bottom()));
+            // The region written for the canvas's whole pixels gives way to the filter's own.
+            Some((if placed { region } else { resolved }, under.linear))
         });
         if top.is_none() {
-            let Some(tree) = tree_of(self.drawn_xml(b)) else { return };
+            let Some(tree) = tree_of(in_region(&self.xml)) else { return };
             resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
         }
         let out = if back == Affine::IDENTITY {
             small
         } else {
             let Some(mut full) = tiny_skia::Pixmap::new(w as u32, h as u32) else { return };
+            if let Some(cells) = cells {
+                repeat_edges(&mut small, cells);
+            }
             let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
             let [a, b, c, d, e, f] = back.as_coeffs().map(|v| v as f32);
             full.draw_pixmap(0, 0, small.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
-            if let Some((region, linear)) = top
-                && !source_over(&mut full, data, back * outer, region, linear)
-            {
-                return;
+            // The whole canvas pixels the filter ran on reach past the region: cut them to it.
+            if let Some(cut) = top.map(|(r, _)| r).or(placed.then_some(region)) {
+                let Some(mask) = region_mask(w as u32, h as u32, back * outer, cut) else { return };
+                if let Some((_, linear)) = top {
+                    source_over(&mut full, data, &mask, linear);
+                }
+                full.apply_mask(&mask);
             }
             full
         };
@@ -1760,22 +1859,16 @@ fn clip_region(corners: [Point; 4], w: u32, h: u32) -> Vec<Point> {
     polygon
 }
 
-/// Draw `source`, the object's premultiplied RGBA8 pixels at `full`'s size, over `full` and clip
-/// the result to `region`, which `to_px` maps from filter user space to those pixels. Mix colors
-/// in linear RGB when `linear` (as the filter's last primitive does) and in sRGB otherwise.
-/// `false` when it can't be drawn.
-fn source_over(full: &mut tiny_skia::Pixmap, source: &[u8], to_px: Affine, region: usvg::NonZeroRect, linear: bool) -> bool {
-    let (w, h) = (full.width(), full.height());
-    if full.data().len() != source.len() {
-        return false;
-    }
-    let (x0, y0, x1, y1) = (f64::from(region.left()), f64::from(region.top()), f64::from(region.right()), f64::from(region.bottom()));
-    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| to_px * Point::new(x, y));
+/// How far `region`, which `to_px` maps from filter user space to the pixels of a `w` × `h` raster,
+/// covers each of those pixels. `None` when it can't be measured.
+fn region_mask(w: u32, h: u32, to_px: Affine, region: Rect) -> Option<tiny_skia::Mask> {
+    let corners = [(region.x0, region.y0), (region.x1, region.y0), (region.x1, region.y1), (region.x0, region.y1)];
+    let corners = corners.map(|(x, y)| to_px * Point::new(x, y));
     if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return false;
+        return None;
     }
     let polygon = clip_region(corners, w, h);
-    let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return false };
+    let mut mask = tiny_skia::Mask::new(w, h)?;
     if let Some((first, rest)) = polygon.split_first()
         && rest.len() >= 2
     {
@@ -1789,14 +1882,19 @@ fn source_over(full: &mut tiny_skia::Pixmap, source: &[u8], to_px: Affine, regio
             mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
         }
     }
+    Some(mask)
+}
+
+/// Draw `source`, the object's premultiplied RGBA8 pixels at `full`'s size, over the pixels of
+/// `full` that `mask` covers. Mix colors in linear RGB when `linear` (as the filter's last
+/// primitive does) and in sRGB otherwise.
+fn source_over(full: &mut tiny_skia::Pixmap, source: &[u8], mask: &tiny_skia::Mask, linear: bool) {
     let (top, under) = (source.as_chunks::<4>().0, full.data_mut().as_chunks_mut::<4>().0);
     for ((s, d), m) in top.iter().zip(under.iter_mut()).zip(mask.data()) {
         if s[3] > 0 && *m > 0 {
             *d = over(*s, *d, linear);
         }
     }
-    full.apply_mask(&mask);
-    true
 }
 
 /// Premultiplied RGBA8 `s` over `d` (source over), its colors mixed in linear RGB when `linear`
@@ -1886,8 +1984,65 @@ fn on_canvas(data: &[u8], w: usize, h: usize, cw: u32, ch: u32, to_canvas: Affin
     fine.draw_pixmap(0, 0, raster.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
     let (cw, ch) = (cw as usize, ch as usize);
     let canvas = if m == 1 { fine.take() } else { averaged(fine.data(), cw, m as usize) };
-    let (x0, y0, x1, y1) = drawn_box(&canvas, cw, ch).unwrap_or((0, 0, cw, ch));
-    Some((png_of(&canvas, cw, x0, y0, x1, y1)?, x0, y0, x1 - x0, y1 - y0))
+    cut_to_art(&canvas, cw, ch)
+}
+
+/// The `cw` × `ch` premultiplied RGBA8 pixels of `canvas` cut to the box of those that aren't
+/// transparent (all of them when none is drawn): a PNG of them, the box's corner, and its size.
+fn cut_to_art(canvas: &[u8], cw: usize, ch: usize) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = drawn_box(canvas, cw, ch).unwrap_or((0, 0, cw, ch));
+    Some((png_of(canvas, cw, x0, y0, x1, y1)?, x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The pixels of `data` (premultiplied RGBA8, `w` to a row) on a `cw` × `ch` canvas whose pixels are
+/// `across` of them wide and high (at least 1) and start at the same corner: each is the average of
+/// the area under it, clear past the raster's edges, so art stays in its place wherever its edges
+/// fall in a canvas pixel. Holds the canvas and three rows of it, however large the raster is.
+fn shrunk(data: &[u8], w: usize, cw: usize, ch: usize, across: f64) -> Vec<u8> {
+    // The first canvas pixel that raster pixel `i` lies in, and its shares of that one and the next.
+    let shares = |i: usize, count: usize| {
+        let (from, to) = (i as f64 / across, (i + 1) as f64 / across);
+        let first = (from as usize).min(count.saturating_sub(1));
+        let edge = ((first + 1) as f64).max(from).min(to);
+        (first, [edge - from, to - edge])
+    };
+    let add = |to: &mut [[f64; 4]], at: usize, share: f64, px: [f64; 4]| {
+        if let Some(sum) = to.get_mut(at) {
+            sum.iter_mut().zip(px).for_each(|(s, c)| *s += share * c);
+        }
+    };
+    let columns: Vec<_> = (0..w).map(|x| shares(x, cw)).collect();
+    let clear = || vec![[0.0; 4]; cw];
+    let (mut row, mut now, mut next, mut line) = (0, clear(), clear(), clear());
+    let mut out = Vec::with_capacity(cw * ch * 4);
+    let mut finish = |row: &[[f64; 4]]| out.extend(row.as_flattened().iter().map(|s| (s + 0.5) as u8));
+    for (y, pixels) in data.chunks_exact(w * 4).enumerate() {
+        let (first, [here, below]) = shares(y, ch);
+        while row < first {
+            finish(&now);
+            std::mem::swap(&mut now, &mut next);
+            next.fill([0.0; 4]);
+            row += 1;
+        }
+        line.fill([0.0; 4]);
+        for (px, &(x, [left, right])) in pixels.as_chunks::<4>().0.iter().zip(&columns) {
+            if px[3] > 0 {
+                let px = px.map(f64::from);
+                add(&mut line, x, left, px);
+                add(&mut line, x + 1, right, px);
+            }
+        }
+        for (x, sum) in line.iter().enumerate() {
+            add(&mut now, x, here, *sum);
+            add(&mut next, x, below, *sum);
+        }
+    }
+    finish(&now);
+    if row + 1 < ch {
+        finish(&next);
+    }
+    out.resize(cw * ch * 4, 0);
+    out
 }
 
 /// The most pixels the samples of a canvas take ([`on_canvas`]), as a multiple of the raster's.

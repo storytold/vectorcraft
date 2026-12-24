@@ -346,6 +346,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         folder: folder.map(str::to_string),
         trim_inner_lobes: trims_inner_lobes(),
         colors: cms::active(),
+        document_fonts: s.doc()?.document_fonts(),
     };
     if let Some(slot) = &mut s.mesh_hand_off {
         *slot = Some(export);
@@ -395,6 +396,8 @@ pub struct MeshExport {
     trim_inner_lobes: bool,
     /// The color settings with the document's profiles, as they were then.
     colors: Arc<Cms>,
+    /// The fonts that came with the document, kept when it closes before the files are made.
+    document_fonts: Option<Arc<super::documentfonts::DocumentFonts>>,
 }
 
 impl Session {
@@ -412,6 +415,11 @@ impl Session {
 }
 
 impl MeshExport {
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    pub fn document_fonts(&self) -> Option<Arc<super::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
     /// Make every file, then give each to `writer` by its path in the export folder (by its name
     /// without a folder) → the reply of `assets.export3D`. It makes no folder and does not look at
     /// the files that are there, among them the one the document was read from: `writer` keeps the

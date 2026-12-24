@@ -357,12 +357,8 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
 /// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, they are
 /// one export: the files there that either would replace are asked about at once, before the first
 /// is written.
-fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+pub(super) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
     if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
-        if !io::export::exports_in_background(app) {
-            // A save started before may change the document's file, and journals its step first.
-            crate::background::wait_all(app);
-        }
         let asking = io::ReplaceAsk::new(app, "");
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
         return staged.write(app, asking);
