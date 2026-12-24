@@ -120,7 +120,10 @@ fn follow(effects: &mut [Effect], a: Affine) {
 }
 
 fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
-    let points = |paths: &[PathData]| paths.iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).map(|a| a.p).collect::<Vec<Point>>();
+    // Each anchor's point and the ends of its handles.
+    let points = |paths: &[PathData]| {
+        paths.iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).flat_map(|a| [a.p, a.h_in, a.h_out]).collect::<Vec<Point>>()
+    };
     let (got, want) = (points(got), points(want));
     assert!(!want.is_empty(), "{what}: no art");
     let close = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (*g - *w).hypot() < 1e-6);
@@ -129,12 +132,12 @@ fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
 
 /// In art turned by any angle or skewed, a Transform effect that needs no skew draws what it draws
 /// in the file, placed: about each of its nine reference points, with copies, and after another
-/// Transform effect.
+/// Transform effect. Curves keep their handles.
 #[test]
 fn a_transform_effect_keeps_its_reference_point_in_turned_art() {
-    let file = triangle(10.0);
     let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
-    for (a, params) in turned_transforms() {
+    let files = [("triangle", triangle(10.0)), ("ellipse", shapes::ellipse(Rect::new(10.0, 20.0, 70.0, 50.0)))];
+    for ((what, file), (a, params)) in files.iter().flat_map(|file| turned_transforms().into_iter().map(move |t| (file, t))) {
         for reference in 0..9 {
             let mut copies = with_reference(&params, reference);
             copies["copies"] = json!(2);
@@ -143,11 +146,11 @@ fn a_transform_effect_keeps_its_reference_point_in_turned_art() {
                 vec![transform(copies)],
                 vec![transform(with_reference(&params, 0)), transform(with_reference(&params, reference))],
             ] {
-                let want = draw(&effects, &file).transformed(a);
+                let want = draw(&effects, file).transformed(a);
                 let mut placed = effects.clone();
                 follow(&mut placed, a);
                 let got = draw(&placed, &file.transformed(a));
-                assert_same_paths(&[got], &[want], &format!("{a:?}, {effects:?}"));
+                assert_same_paths(&[got], &[want], &format!("{what}, {a:?}, {effects:?}"));
             }
         }
     }
@@ -243,6 +246,34 @@ fn transform_effects_in_another_order_keep_their_maps() {
         crate::keep_reference_maps(&look(&was), &mut taken);
         let got: Vec<_> = taken.effects.iter().map(|e| e.params.get("referenceMap")).collect();
         assert_eq!(got, want, "{was:?} to {now:?}");
+    }
+}
+
+/// Of effects with the same params, the shown one and the hidden one each keep their own map when the
+/// new look has them the other way round. An effect that is only shown or hidden keeps its map too.
+#[test]
+fn shown_and_hidden_transform_effects_keep_their_own_maps() {
+    let (turned, skewed) = (json!([0.8, 0.6, -0.6, 0.8]), json!([1.0, 0.0, 0.7, 1.0]));
+    // Each effect is its angle, whether it is shown, and its map.
+    let effect = |rotate: i32, visible: bool, map: Option<&Value>| {
+        let mut e = transform(json!({"rotate": rotate, "reference": 0}));
+        if let Some(map) = map {
+            e.params["referenceMap"] = map.clone();
+        }
+        Effect { visible, ..e }
+    };
+    for (was, now, want) in [
+        ([(10, true), (10, false)], [(10, false), (10, true)], [&skewed, &turned]),
+        ([(10, true), (10, false)], [(10, false), (10, false)], [&turned, &skewed]),
+        ([(10, true), (20, true)], [(20, false), (10, false)], [&skewed, &turned]),
+    ] {
+        let maps = [&turned, &skewed];
+        let look = |effects: Vec<Effect>| Appearance { effects, ..Default::default() };
+        let old = look(was.iter().zip(maps).map(|((rotate, visible), map)| effect(*rotate, *visible, Some(map))).collect());
+        let mut taken = look(now.iter().map(|(rotate, visible)| effect(*rotate, *visible, None)).collect());
+        crate::keep_reference_maps(&old, &mut taken);
+        let got: Vec<_> = taken.effects.iter().map(|e| e.params.get("referenceMap")).collect();
+        assert_eq!(got, want.map(Some), "{was:?} to {now:?}");
     }
 }
 

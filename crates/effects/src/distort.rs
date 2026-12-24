@@ -441,10 +441,11 @@ pub fn has_reference_maps(look: &Appearance) -> bool {
 
 /// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
 /// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart. An
-/// effect that `was` has with the same params keeps its own map, wherever it is in `look` now. Of
-/// the changed ones, the first takes the map of the first that is gone, and so on, or, when the
-/// number of effects changes, each the map of the first about its reference point that has one. A
-/// changed effect about another reference point than that one's is left without a map, as in
+/// effect that `was` has with the same params keeps its own map, wherever it is in `look` now; when
+/// `was` has several, one that is shown or hidden alike comes before the others. Of the changed
+/// ones, the first takes the map of the first that is gone, and so on, or, when the number of
+/// effects changes, each the map of the first about its reference point that has one. A changed
+/// effect about another reference point than that one's is left without a map, as in
 /// [`pick_reference`].
 pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
     fn keep<'a>(was: impl Iterator<Item = &'a Effect>, now: impl Iterator<Item = &'a mut Effect>) {
@@ -466,26 +467,30 @@ pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
                 p.values_mut().for_each(alike);
                 map
             });
-            (p, map)
+            ((p, e.visible), map)
         };
         let was: Vec<_> = was.filter(|e| is_transform(e)).map(parts).collect();
         let now: Vec<_> = now.filter(|e| is_transform(e)).map(|e| (parts(e).0, e)).collect();
         let same_count = was.len() == now.len();
-        // The index in `was` of each effect that did not change, in its place or in another.
+        // The index in `was` of each effect that did not change, in its place or in another, then of
+        // each that was only shown or hidden.
         let mut free = vec![true; was.len()];
         let mut same: Vec<Option<usize>> = (0..now.len()).map(|i| was.get(i).filter(|w| w.0 == now[i].0).map(|_| i)).collect();
         for i in same.iter().flatten() {
             free[*i] = false;
         }
-        for (same, (params, _)) in same.iter_mut().zip(&now).filter(|(same, _)| same.is_none()) {
-            *same = (0..was.len()).find(|i| free[*i] && was[*i].0 == *params);
-            if let Some(i) = *same {
-                free[i] = false;
+        for shown_alike in [true, false] {
+            for (same, ((params, visible), _)) in same.iter_mut().zip(&now).filter(|(same, _)| same.is_none()) {
+                let is = |w: &(Value, bool)| w.0 == *params && (!shown_alike || w.1 == *visible);
+                *same = (0..was.len()).find(|i| free[*i] && is(&was[*i].0));
+                if let Some(i) = *same {
+                    free[i] = false;
+                }
             }
         }
         let mut changed = was.iter().zip(free).filter(|(_, free)| *free).map(|(w, _)| w);
-        for ((params, e), same) in now.into_iter().zip(same) {
-            let there = |w: &&(Value, Option<Value>)| reference(&w.0) == reference(&params);
+        for (((params, _), e), same) in now.into_iter().zip(same) {
+            let there = |w: &&((Value, bool), Option<Value>)| reference(&w.0.0) == reference(&params);
             let of = match same {
                 Some(i) => was.get(i),
                 None if same_count => changed.next().filter(there),
