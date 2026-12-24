@@ -1438,12 +1438,15 @@ fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
         crate::background::wait_all(&mut app);
         assert_eq!(sent.lock().unwrap().len(), 2);
         let warning = "linked image output as its preview";
-        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
         assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
         let (status, notes) = app.ui.status_notes.as_ref().unwrap();
         assert_eq!(&app.ui.status, status);
-        assert_eq!(notes, &crate::io::notes_of(&reply));
-        assert!(notes.len() > 1, "{notes:?}");
+        assert!(notes.len() > 1 && notes[0].contains(warning), "{notes:?}");
+        if shared {
+            assert!(reply.get("warnings").is_none(), "the worker composes the job after the reply: {reply}");
+        } else {
+            assert_eq!(notes, &crate::io::notes_of(&reply));
+        }
 
         let refused = app.run("file.print", json!({"printer": "Offline"}));
         if shared {
