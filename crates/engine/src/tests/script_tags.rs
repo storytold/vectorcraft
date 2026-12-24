@@ -256,6 +256,7 @@ fn tags_survive_native_save_and_open_and_hostile_ones_are_trimmed() {
     // The first tag with the repeated id keeps it; the others get new ones.
     assert_eq!(t[0].id, 7);
     let mut ids: Vec<u64> = t.iter().map(|t| t.id).collect();
+    // test-lint: allow all-unguarded ids holds one id for each tag of t, whose length is checked above
     assert!(ids.iter().all(|id| *id < back.peek_next_id()));
     ids.sort_unstable();
     ids.dedup();
@@ -279,6 +280,7 @@ fn a_file_with_a_tag_id_that_is_not_a_whole_number_opens_and_the_tag_gets_a_new_
     let t = crate::cmd::tags::tags_of(back.node(a).unwrap());
     assert_eq!(t.iter().map(|t| (t.name.as_str(), t.value.as_str())).collect::<Vec<_>>(), [("k0", "v"), ("k1", "v"), ("k2", "v")]);
     let mut ids: Vec<u64> = t.iter().map(|t| t.id).collect();
+    // test-lint: allow all-unguarded ids holds one id for each tag of t, and the assertion above lists its three tags
     assert!(ids.iter().all(|id| *id >= 1 && *id < back.peek_next_id()), "{ids:?}");
     ids.sort_unstable();
     ids.dedup();

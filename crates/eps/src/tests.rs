@@ -1835,15 +1835,18 @@ fn freeform_gradients_keep_the_inks_of_cmyk_points_and_mix_in_the_points_model()
     let (cyan, black) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let (page, mid, _) = freeform_mid(cyan, black, 1.0, 4);
     assert!(page.contains("/DeviceCMYK setcolorspace"), "{page}");
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([128, 0, 0, 128]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     // A partly transparent point lays down that share of each ink.
     let (_, mid, warnings) = freeform_mid(cyan, black, 0.5, 4);
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([64, 0, 0, 64]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     assert!(warnings.iter().any(|w| w.contains("partly transparent")), "{warnings:?}");
     // Lab points go out as RGB, mixed first in Lab.
     let (page, mid, _) = freeform_mid(Color::lab(90.0, -60.0, 40.0), Color::lab(30.0, 60.0, -40.0), 1.0, 3);
     assert!(page.contains("/DeviceRGB setcolorspace"), "{page}");
     let want = Color::lab(60.0, 0.0, 0.0).to_rgba8(1.0);
+    // test-lint: allow all-unguarded freeform_mid gives the 3 channels asked for
     assert!(mid.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 6), "{mid:?} vs {want:?}");
 }
 
@@ -3152,6 +3155,8 @@ fn run_length_and_ascii85_round_trip() {
         rl.push(128);
         assert_eq!(unpack(&rl), data);
         let a85 = ps::ascii85(&data);
+        // No data still writes the end marker.
+        assert!(!a85.is_empty());
         assert!(a85.lines().all(|l| !l.starts_with('%') && l.len() <= 80), "{a85}");
         assert_eq!(ps::ascii85_decode(&a85).unwrap(), data);
     }
@@ -3224,6 +3229,7 @@ fn the_native_document_and_thumbnail_come_back() {
         checked_page(&ps);
         assert!(ps.find("%VectorCraft_BeginData: thumbnail").unwrap() < ps.find("%%BeginProlog").unwrap());
         assert!(ps.find("%VectorCraft_BeginData: native").unwrap() > ps.find("%%Trailer").unwrap());
+        // test-lint: allow all-unguarded the sections found above are lines of ps
         assert!(ps.lines().all(|l| l.len() <= 255));
     }
     let plain = export(&d, &opts(&d), None, None).unwrap();
