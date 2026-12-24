@@ -403,7 +403,8 @@ fn take_corner_edit(app: &mut VectorcraftApp, id: GestureId) -> Option<CornerEdi
 
 /// Gesture `id` ended without a commit and its edits stay, as when another field's edit settles it
 /// or its field goes away: the value it set, if it is a corner field's, is one the Corner Tool can
-/// take over, unless an undo or a revert has taken it off the corners.
+/// take over, unless an undo or a revert has taken it off the corners. A radius field cleared by then
+/// has kept the last radius typed on its corners, so the tool takes that one.
 pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) {
     if let Some(edit) = take_corner_edit(app, id)
         && app.session.documents().iter().any(|st| restores(st) == edit.document)
