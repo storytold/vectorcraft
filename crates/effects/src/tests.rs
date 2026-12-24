@@ -447,6 +447,29 @@ fn warped_images_stay_within_the_object_budget() {
         assert_eq!(warp_test_images(&art), (images, k()), "room for {room} objects");
         assert!(images == 2 || left == 0, "{left} of {room} objects left");
     }
+    // An image squashed to no height is not cut, so it takes no room from the image beside it:
+    // undistorted and squashed between two warps, or distorted and squashed after one.
+    for (distorted, after) in [(false, true), (true, false)] {
+        let mut squashed = (*warp_test_image(2)).clone();
+        if distorted {
+            let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+            squashed.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
+        }
+        let mut art = Node::group(NodeId(1), vec![Arc::new(squashed), warp_test_image(3)]);
+        let mut warped = warp(&mut art, 1);
+        if let Some(NodeKind::Image(im)) = art.children_mut().map(|c| &mut Arc::make_mut(&mut c[0]).kind) {
+            im.xf = Affine::scale_non_uniform(1.0, 0.0) * im.xf;
+        }
+        if after {
+            crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
+        }
+        let mut left = cost;
+        let max = art.count() + cost;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, max), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
+        assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:

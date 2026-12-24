@@ -6914,12 +6914,13 @@ impl WarpedImages {
         !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
     }
 
-    /// How many objects the pieces of the images under `n` that this table lists are.
+    /// How many objects the pieces of the images under `n` that this table lists are. An image that
+    /// is not cut ([`image_cut`]) has none.
     fn pieces(&self, n: &Node) -> usize {
         let mut count = 0usize;
         n.walk(&mut |c| {
             if let NodeKind::Image(im) = &c.kind
-                && self.get(&im.key).is_some()
+                && self.get(&im.key).is_some_and(|(_, warps)| image_cut(c, im.xf, warps).is_some())
             {
                 count += 1;
             }
@@ -7008,8 +7009,8 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
 /// ([`warped_map`]). The art keeps to [`crate::distort::MAX_COPY_OBJECTS`] nodes: when the pieces
 /// would pass it, no image is cut and `false` is returned. A limit on the work takes the pieces before
 /// they are made, and no image is cut when it refuses them
-/// ([`vectorcraft_doc::live::reserve_copy_work`]). An image whose placement has no inverse is not cut
-/// either.
+/// ([`vectorcraft_doc::live::reserve_copy_work`]). An image that a placement without an inverse keeps
+/// from being cut ([`image_cut`]) stays whole and takes no room.
 fn cut_warped_images(n: &mut Node, warped: &WarpedImages) -> bool {
     cut_warped_images_within(n, warped, crate::distort::MAX_COPY_OBJECTS)
 }
@@ -7039,15 +7040,10 @@ fn restore_warped_images(n: &mut Node, warped: &WarpedImages, cut: bool) {
         let mut image = (**c).clone();
         let NodeKind::Image(own) = &mut image.kind else { continue };
         own.key = key.clone();
-        // The pieces start from the image as it was placed when it took its first warp.
-        let first = warps.first().map(|(_, at)| ImageObject { xf: *at, ..(**own).clone() });
-        let map = warped_map(warps, own.xf);
-        // A placement with no inverse cannot take a distorted image's corners back.
-        let det = own.xf.determinant();
-        let back = warps.first().filter(|_| det.is_finite() && det != 0.0).map(|(_, at)| *at * own.xf.inverse()).filter(Affine::is_finite);
-        let distorted = image.extras().image_quad.is_some();
-        *c = Arc::new(match (first, map) {
-            (Some(first), Some(map)) if cut && (back.is_some() || !distorted) => {
+        *c = Arc::new(match cut.then(|| image_cut(c, im.xf, warps)).flatten() {
+            Some(ImageCut { at, map, back }) => {
+                // The pieces start from the image as it was placed when it took its first warp.
+                let first = ImageObject { xf: at, ..(**own).clone() };
                 // A distorted image's corners go back to where they stood at its first warp, as
                 // its placement does: the moves since then are in `map`.
                 if let Some(back) = back
@@ -7060,9 +7056,30 @@ fn restore_warped_images(n: &mut Node, warped: &WarpedImages, cut: bool) {
                 let pixelated = image.extras().pixelated;
                 vectorcraft_doc::live::mesh_warp_image(&image, &first, &*map, WARP_IMAGE_CELLS, pixelated, false)
             }
-            _ => image,
+            None => image,
         });
     }
+}
+
+/// How an image that Warp effects bent is cut into pieces.
+struct ImageCut {
+    /// The placement the image had when it took its first warp.
+    at: Affine,
+    /// The map from there through its warps and the moves between and after them ([`warped_map`]).
+    map: Box<dyn Fn(Point) -> Point>,
+    /// What takes its placement now back to `at`. `None` when that placement has no inverse.
+    back: Option<Affine>,
+}
+
+/// How image `n`, placed by `placed`, is cut for the `warps` it took. `None` when it is not cut: a
+/// placement it had at a warp has no inverse, or it is distorted and `placed` has no inverse to take
+/// its corners back.
+fn image_cut(n: &Node, placed: Affine, warps: &[(WarpMap, Affine)]) -> Option<ImageCut> {
+    let at = warps.first()?.1;
+    let map = warped_map(warps, placed)?;
+    let det = placed.determinant();
+    let back = (det.is_finite() && det != 0.0).then(|| at * placed.inverse()).filter(Affine::is_finite);
+    (back.is_some() || n.extras().image_quad.is_none()).then_some(ImageCut { at, map, back })
 }
 
 /// The map that takes a point of an image placed by the first of `warps`' placements to where the
