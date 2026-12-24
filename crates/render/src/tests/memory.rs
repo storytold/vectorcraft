@@ -1573,6 +1573,15 @@ fn draws_as_new(d: &mut Document, before: &RenderOptions, after: &RenderOptions,
     r
 }
 
+/// Gives the calligraphic brush "3 pt. Round" of `d` another size.
+fn resize_round_brush(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+    let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
+}
+
 /// `d` with symbol `Holder` (a group of `members`) shown by one instance at (100, 50).
 fn holder_doc(mut d: Document, members: Vec<Node>) -> Document {
     let holder = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
@@ -2591,13 +2600,7 @@ fn pattern_tiles_draw_edits_to_what_their_art_shows() {
     let brushed = Node::path(d.alloc_id(), craft_geom::shapes::line((2.0, 10.0).into(), (18.0, 10.0).into()), stroke);
     d.patterns.push(tile("Brushed", brushed));
     let painted = filled(&mut d, rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)), pattern_paint("Brushed"), vec![]);
-    edit_draws_as_new(with_art(d, vec![painted]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 12.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![painted]), |d| resize_round_brush(d, 12.0));
 }
 
 /// Raster effects are made again when a symbol shown inside another symbol changes (a group's drop
@@ -2632,13 +2635,7 @@ fn rasters_draw_symbol_brush_and_image_edits() {
     stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     let mut brushed = Node::path(d.alloc_id(), line((20.0, 50.0).into(), (180.0, 50.0).into()), stroke);
     brushed.appearance.effects.push(drop_shadow());
-    edit_draws_as_new(with_art(d, vec![brushed]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![brushed]), |d| resize_round_brush(d, 20.0));
     // A 16 × 16 image drawn 80 × 80, blurred.
     edit_draws_as_new(blurred_image_doc("swapped", 104), |d| {
         d.images.insert("swapped".into(), ImageBlob::new("image/png", png(16, 16, 105)));
