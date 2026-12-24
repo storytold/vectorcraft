@@ -128,6 +128,8 @@ mod liquify;
 mod live;
 mod live_ellipse_anchors;
 mod livecorners;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
@@ -136,6 +138,7 @@ mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
+mod newtype;
 mod objects_on_path;
 mod objexpand;
 mod opacitymask;
