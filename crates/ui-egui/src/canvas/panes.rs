@@ -329,25 +329,30 @@ pub(crate) fn consolidate(app: &mut VectorcraftApp) -> Result<serde_json::Value,
     Ok(json!({"tiled": false, "floating": []}))
 }
 
+/// Forgets the panes of a document area that draws none. Tile ends when the last document closes.
+pub(crate) fn no_panes(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.session.documents().is_empty() {
+        app.ui.tiled = false;
+    }
+    // The floating windows draw their panes from the same pictures.
+    if app.ui.floating.is_empty() {
+        thumbnails(ctx).retain(ctx, |_| false);
+        app.canvas.panes.fits.clear();
+    }
+    app.canvas.panes.last.clear();
+    app.canvas.panes.last_layer = None;
+    app.canvas.panes.last_slots.clear();
+}
+
 /// Draw the document area as panes while Tile is on and more than one window is under the tabs,
 /// outside the Home screen and Presentation Mode. False when it did not: the caller draws the
 /// canvas. The floating windows have no pane.
 pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    if app.session.documents().is_empty() {
-        app.ui.tiled = false;
-    }
     let docked = crate::doc_windows::docked_windows(app);
     let n = docked.len();
     let tiling = app.ui.tiled && n > 1 && app.ui.screen_mode < 3 && !crate::menus::home_showing(app);
     if !tiling {
-        // The floating windows draw their panes from the same pictures.
-        if app.ui.floating.is_empty() {
-            thumbnails(ui.ctx()).retain(ui.ctx(), |_| false);
-            app.canvas.panes.fits.clear();
-        }
-        app.canvas.panes.last.clear();
-        app.canvas.panes.last_layer = None;
-        app.canvas.panes.last_slots.clear();
+        no_panes(app, ui.ctx());
         return false;
     }
     // The current window's pane is the canvas, unless it is a floating one.

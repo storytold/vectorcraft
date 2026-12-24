@@ -886,6 +886,7 @@ impl VectorcraftApp {
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
         self.clear_stale_home();
+        application_frame::float_documents(self, ui);
         if application_frame::see_through(self) && !menus::home_showing(self) {
             application_frame::empty_middle(self, ui);
             return;

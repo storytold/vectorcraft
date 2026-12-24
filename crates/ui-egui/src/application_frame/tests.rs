@@ -188,6 +188,77 @@ fn nothing_is_drawn_between_the_docks_and_the_pointer_goes_through() {
     assert!(covers(&out), "a window again, it has a background");
 }
 
+/// The documents get their windows while Home covers the middle, and Home stays open over them.
+#[test]
+fn documents_get_their_windows_while_home_shows() {
+    let mut window = Window::new(2);
+    window.run("app.home", json!({})).unwrap();
+    window.settle();
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    assert_eq!(window.app.frame_phase(), Phase::Off);
+    assert_eq!(window.floating(), 2);
+    assert!(crate::menus::home_showing(&window.app), "Home stays open");
+}
+
+/// The OS gives each document window the keys as it opens. Under Home they go back to the main window, and a
+/// window that gets them again is one the user chose.
+#[test]
+fn home_keeps_the_keys_when_the_documents_get_their_windows() {
+    let mut window = Window::new(2);
+    let with_keys = std::rc::Rc::new(std::cell::RefCell::new(None::<ViewportId>));
+    let opened = std::cell::RefCell::new(std::collections::HashSet::new());
+    let keys = std::rc::Rc::clone(&with_keys);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        if opened.borrow_mut().insert(id) {
+            *keys.borrow_mut() = Some(id);
+        }
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0));
+        let info = |has| egui::ViewportInfo { inner_rect: Some(rect), outer_rect: Some(rect), focused: Some(has), ..Default::default() };
+        let has = *keys.borrow() == Some(id);
+        let viewports = [(ViewportId::ROOT, info(false)), (id, info(has))].into_iter().collect();
+        let raw = RawInput { viewport_id: id, viewports, screen_rect: Some(rect), focused: has, ..Default::default() };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    window.ctx.set_embed_viewports(false);
+    if !craft::ui::runtime::windows::WindowHost::of(&window.ctx).viewports_available() {
+        return;
+    }
+    window.run("app.home", json!({})).unwrap();
+    window.settle();
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    let mut asked = 0;
+    for _ in 0..8 {
+        let out = window.frame(vec![]);
+        if out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus) {
+            asked += 1;
+            *with_keys.borrow_mut() = None;
+        }
+    }
+    assert_eq!(window.app.document_windows().len(), 2, "each document has an OS window");
+    assert!(asked > 0, "the main window asks for the keys back");
+    assert_eq!(*with_keys.borrow(), None);
+    assert!(crate::menus::home_showing(&window.app), "Home stays open");
+}
+
+/// Tile ends with the last document while the frame is off too, and no pane is known then.
+#[test]
+fn tile_does_not_outlast_the_documents_while_the_frame_is_off() {
+    let mut window = Window::new(2);
+    window.run("window.arrange.tile", json!({})).unwrap();
+    window.settle();
+    assert_eq!(window.app.canvas.panes.last.len(), 2);
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    assert!(window.app.canvas.panes.last.is_empty(), "no document is under the bars");
+    for _ in 0..2 {
+        window.run("file.close", json!({})).unwrap();
+        window.settle();
+    }
+    assert!(!window.app.ui.tiled);
+}
+
 #[test]
 fn a_layer_over_the_open_middle_takes_the_pointer() {
     let hole = Rect::from_min_max(pos2(50.0, 40.0), pos2(800.0, 600.0));
@@ -324,17 +395,17 @@ fn a_documents_window_is_known_until_the_document_closes() {
     let mut window = Window::new(2);
     window.run(FRAME, json!({ "on": false })).unwrap();
     window.settle();
-    let documents: Vec<_> = window.app.ui.floating.iter().map(|w| w.uid).collect();
+    let documents: Vec<_> = window.app.ui.floating.iter().map(|w| w.number).collect();
     assert_eq!(documents.len(), 2);
     window.run("view.presentation", json!({})).unwrap();
     window.settle();
     assert!(window.app.ui.floating.is_empty(), "Presentation Mode shows the document in the main window");
-    assert!(documents.iter().all(|uid| window.app.keeps_document_window(*uid)));
+    assert!(documents.iter().all(|key| window.app.keeps_document_window(*key)));
     window.run("view.presentation", json!({})).unwrap();
     window.settle();
     window.run("file.close", json!({})).unwrap();
     window.settle();
-    assert_eq!(documents.iter().filter(|uid| window.app.keeps_document_window(**uid)).count(), 1);
+    assert_eq!(documents.iter().filter(|key| window.app.keeps_document_window(**key)).count(), 1);
 }
 
 /// The bars stay in front of the documents while an icon column's panel shows in its flyout.
@@ -504,15 +575,17 @@ fn a_view_closed_during_a_full_screen_mode_leaves_the_other_its_window() {
     window.run("window.newWindow", json!({})).unwrap();
     window.settle();
     let place = Rect::from_min_size(pos2(320.0, 210.0), vec2(500.0, 400.0));
-    window.app.ui.floating.iter_mut().find(|w| w.view == 2).expect("the second view floats").place = place;
+    let second = window.app.ui.floating.iter_mut().find(|w| w.view == 2).expect("the second view floats");
+    second.place = place;
+    let number = second.number;
     window.settle();
     window.app.ui.screen_mode = 2;
     window.settle();
     crate::doc_windows::close_window(&mut window.app, (0, 1)).unwrap();
     window.app.ui.screen_mode = 0;
     window.settle();
-    let windows: Vec<_> = window.app.ui.floating.iter().map(|w| (w.view, w.place)).collect();
-    assert_eq!(windows, [(1, place)]);
+    let windows: Vec<_> = window.app.ui.floating.iter().map(|w| (w.view, w.number, w.place)).collect();
+    assert_eq!(windows, [(1, number, place)]);
 }
 
 /// The window draws without its frame before the host moves it, and as a window only once it is back.

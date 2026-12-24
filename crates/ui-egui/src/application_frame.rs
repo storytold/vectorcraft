@@ -51,6 +51,8 @@ pub(crate) struct FrameState {
     floated: Vec<(u64, u32)>,
     /// Those windows while a full-screen mode shows their documents in the main window.
     shelved: Vec<crate::doc_windows::Shelved>,
+    /// The numbers of the windows that opened while Home covers them and have not had the keys yet.
+    under_home: Vec<u32>,
     pointer: PointerArea,
 }
 
@@ -80,9 +82,8 @@ impl PointerArea {
 /// A document's OS window, for the host to find among the app's windows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentOsWindow {
-    /// The document and its view. They keep the key when the window closes and opens again, but the last view
-    /// left of a document gets another number.
-    pub key: (u64, u32),
+    /// Its number among the app's document windows, which it keeps through a full-screen mode.
+    pub key: u32,
     /// Two documents can have the same title.
     pub title: String,
     /// The window's top left corner, in the main window's points.
@@ -198,16 +199,17 @@ impl VectorcraftApp {
         let current = crate::doc_windows::current_key(self);
         let drawn = self.ui.floating.iter().filter(|window| !window.title.is_empty());
         let shown = drawn.map(|window| {
-            let key = (window.uid, window.view);
-            DocumentOsWindow { key, title: window.title.clone(), at: window.place.min, current: current == Some(key) }
+            let current = current == Some((window.uid, window.view));
+            DocumentOsWindow { key: window.number, title: window.title.clone(), at: window.place.min, current }
         });
         shown.collect()
     }
 
-    /// Whether the document `uid` has a window of its own, or gets one back when a full-screen mode ends.
-    pub fn keeps_document_window(&self, uid: u64) -> bool {
+    /// Whether the document window `key` ([`DocumentOsWindow::key`]) is open, or opens again when a full-screen
+    /// mode ends.
+    pub fn keeps_document_window(&self, key: u32) -> bool {
         let shelved = self.frame.shelved.iter().map(|shelved| &shelved.window);
-        self.ui.floating.iter().chain(shelved).any(|window| window.uid == uid)
+        self.ui.floating.iter().chain(shelved).any(|window| window.number == key)
     }
 
     /// Follows the host at the start of the main window's pass: `fullscreen` while the OS shows the
@@ -337,24 +339,50 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Value
     Ok(json!(*shown))
 }
 
-/// The document area while the frame is off: no tabs and no canvas. The documents under the tabs move
-/// into windows of their own once the main window lies over the screen, so they open inside this area.
+/// The document area while the frame is off: no tabs and no canvas.
 pub(crate) fn empty_middle(app: &mut VectorcraftApp, ui: &egui::Ui) {
-    let middle = ui.available_rect_before_wrap();
-    app.canvas.windows.area = Some(middle);
-    app.frame.pointer.hole = Some(middle);
+    app.frame.pointer.hole = Some(ui.available_rect_before_wrap());
     app.canvas.panes.drops = None;
+    crate::canvas::panes::no_panes(app, ui.ctx());
     crate::canvas::end_released_trace_hold(app, ui.ctx());
     if app.session.active().is_none() {
         crate::canvas::release_document_marks(app, ui);
         crate::type_editing::keep_marked_text(app);
     }
-    if app.frame.phase == Phase::Off && !app.ui.presenting() {
-        let shelved = std::mem::take(&mut app.frame.shelved);
-        let back = crate::doc_windows::unshelve(app, shelved);
-        let moved = crate::doc_windows::float_docked(app);
-        app.frame.floated.extend(back.into_iter().chain(moved));
+}
+
+/// Moves the documents under the tabs into windows of their own once the main window lies over the screen, so
+/// that they open inside the room `ui` has between the bars. Home stays open over them.
+pub(crate) fn float_documents(app: &mut VectorcraftApp, ui: &egui::Ui) {
+    if app.frame.phase != Phase::Off || app.ui.presenting() {
+        return;
     }
+    app.canvas.windows.area = Some(ui.available_rect_before_wrap());
+    let home = app.ui.home;
+    let shelved = std::mem::take(&mut app.frame.shelved);
+    let back = crate::doc_windows::unshelve(app, shelved);
+    let moved = crate::doc_windows::float_docked(app);
+    let opened: Vec<_> = back.into_iter().chain(moved).collect();
+    app.ui.home = home;
+    if home_covers(app) {
+        let windows = app.ui.floating.iter().filter(|window| opened.contains(&(window.uid, window.view)));
+        app.frame.under_home.extend(windows.map(|window| window.number));
+    } else {
+        app.frame.under_home.clear();
+    }
+    app.frame.floated.extend(opened);
+}
+
+/// Whether Home covers the document windows, as it does while the frame is off.
+pub(crate) fn home_covers(app: &VectorcraftApp) -> bool {
+    see_through(app) && crate::menus::home_showing(app)
+}
+
+/// Whether document window `number`, which has the keys now, opened under Home and gets them for the first time.
+pub(crate) fn opened_under_home(app: &mut VectorcraftApp, number: u32) -> bool {
+    let known = app.frame.under_home.len();
+    app.frame.under_home.retain(|under| *under != number);
+    app.frame.under_home.len() != known
 }
 
 /// A place under the docks for [`paint_around`]'s fill, while the frame is off.

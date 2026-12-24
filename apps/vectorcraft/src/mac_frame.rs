@@ -56,11 +56,8 @@ pub struct MacFrame {
     places: Rc<RefCell<Places>>,
 }
 
-/// A document and its view ([`DocumentOsWindow::key`]).
-type DocumentKey = (u64, u32);
-
-/// Where [`Shared::place_documents`] left each document's window.
-type Places = HashMap<DocumentKey, DocumentPlace>;
+/// Where [`Shared::place_documents`] left each document's window, by its [`DocumentOsWindow::key`].
+type Places = HashMap<u32, DocumentPlace>;
 
 /// The timer and what it shares with the app, from the pass that asks for the frame to go until the
 /// window is back.
@@ -100,7 +97,9 @@ struct Shared {
 /// A document's window, by its number: a retained window would outlive its document.
 #[derive(Debug)]
 struct Document {
-    key: DocumentKey,
+    /// Its [`DocumentOsWindow::key`].
+    key: u32,
+    /// The OS window's.
     number: isize,
     /// Its frame at the last look: a window that still moves, as during Zoom's animation, is left alone.
     seen: Option<NSRect>,
@@ -173,7 +172,7 @@ impl MacFrame {
         *shared.pointer.borrow_mut() = (app.pointer_area().clone(), f64::from(ctx.zoom_factor()));
         shared.dialog.set(app.frame_gives_way());
         *shared.drawn.borrow_mut() = app.document_windows();
-        self.places.borrow_mut().retain(|(uid, _), _| app.keeps_document_window(*uid));
+        self.places.borrow_mut().retain(|key, _| app.keeps_document_window(*key));
         shared.wanted.set(app.wants_frame_off());
     }
 
@@ -418,13 +417,7 @@ impl Shared {
         let others: Vec<_> = others.map(|window| (window.windowNumber(), window.title().to_string(), from_top(window.frame()).min)).collect();
         let (corner, zoom) = (from_top(self.window.frame()).min, self.pointer.borrow().1 as f32);
         let on_desktop = |at: egui::Pos2| corner + at.to_vec2() * zoom;
-        let renumbered = match_documents(&mut self.documents.borrow_mut(), &self.drawn.borrow(), &others, on_desktop);
-        let mut places = self.places.borrow_mut();
-        for (old, new) in renumbered {
-            if let Some(place) = places.remove(&old) {
-                places.insert(new, place);
-            }
-        }
+        match_documents(&mut self.documents.borrow_mut(), &self.drawn.borrow(), &others, on_desktop);
     }
 
     fn is_document(&self, number: isize) -> bool {
@@ -497,26 +490,14 @@ fn bars_place(standing: &[Standing]) -> (NSWindowLevel, Option<isize>) {
 
 /// Finds the window of each of the documents `drawn` among `windows` (number, title and top left corner), and
 /// drops the closed ones from `found`. A window stays a document's while its title changes. Of two windows with
-/// one title, a document gets the one nearest its place, which `on_desktop` gives. The last view left of a
-/// document keeps its window under another key: gives the old and the new keys of those.
+/// one title, a document gets the one nearest its place, which `on_desktop` gives.
 fn match_documents(
     found: &mut Vec<Document>,
     drawn: &[DocumentOsWindow],
     windows: &[(isize, String, egui::Pos2)],
     on_desktop: impl Fn(egui::Pos2) -> egui::Pos2,
-) -> Vec<(DocumentKey, DocumentKey)> {
+) {
     found.retain(|document| windows.iter().any(|(number, ..)| *number == document.number));
-    let mut renumbered = Vec::new();
-    for document in drawn {
-        if found.iter().any(|known| known.key == document.key) {
-            continue;
-        }
-        let left = |known: &&mut Document| known.key.0 == document.key.0 && !drawn.iter().any(|other| other.key == known.key);
-        if let Some(known) = found.iter_mut().find(left) {
-            renumbered.push((known.key, document.key));
-            known.key = document.key;
-        }
-    }
     for document in drawn {
         if found.iter().any(|known| known.key == document.key) {
             continue;
@@ -527,7 +508,6 @@ fn match_documents(
             found.push(Document { key: document.key, number: *number, seen: None, looks: 0 });
         }
     }
-    renumbered
 }
 
 /// Whether the window with the bars, at `level`, is where [`bars_place`] puts it: right behind that window, with
@@ -680,7 +660,7 @@ mod tests {
         let drawn = |key, title: &str, x| DocumentOsWindow { key, title: title.into(), at: egui::pos2(x, 60.0), current: false };
         let window = |number, title: &str, x| (number, title.to_owned(), egui::pos2(x, 60.0));
         let numbers = |found: &[Document]| found.iter().map(|document| (document.key, document.number)).collect::<Vec<_>>();
-        let (first, second) = ((1, 0), (2, 0));
+        let (first, second) = (1, 2);
         let mut found = Vec::new();
         let mut look = |drawn: &[DocumentOsWindow], windows: &[(isize, String, egui::Pos2)]| {
             match_documents(&mut found, drawn, windows, |at| at);
@@ -698,24 +678,10 @@ mod tests {
     #[test]
     fn a_slow_step_of_an_animation_is_not_the_end_of_it() {
         let frame = |width| NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 400.0));
-        let mut document = Document { key: (1, 1), number: 7, seen: None, looks: 0 };
+        let mut document = Document { key: 1, number: 7, seen: None, looks: 0 };
         for width in [500.0, 500.0, 900.0, 1399.0, 1399.0, 1400.0] {
             assert!(!document.stands_still(frame(width)), "at {width}");
         }
         assert!((0..60).any(|_| document.stands_still(frame(1400.0))));
-    }
-
-    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
-    #[test]
-    fn the_last_view_of_a_document_keeps_its_window_under_its_new_number() {
-        let drawn = |view, title: &str| DocumentOsWindow { key: (4, view), title: title.into(), at: egui::pos2(0.0, 0.0), current: true };
-        let window = |number, title: &str| (number, title.to_owned(), egui::pos2(0.0, 0.0));
-        let mut found = Vec::new();
-        let both = [window(7, "logo:1"), window(5, "logo:2")];
-        assert_eq!(match_documents(&mut found, &[drawn(1, "logo:1"), drawn(2, "logo:2")], &both, |at| at), []);
-        // Its window has the old title until AppKit gets the new one.
-        let moved = match_documents(&mut found, &[drawn(1, "logo")], &both[1..], |at| at);
-        assert_eq!(moved, [((4, 2), (4, 1))]);
-        assert_eq!(found.iter().map(|document| (document.key, document.number)).collect::<Vec<_>>(), [((4, 1), 5)]);
     }
 }

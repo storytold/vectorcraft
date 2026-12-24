@@ -55,7 +55,7 @@ pub struct DocWindow {
     pub place: egui::Rect,
     /// The window's own number ([`Windows::opened`]): a document floated again gets a new window,
     /// which opens where it is asked to, not where its last window was.
-    number: u32,
+    pub(crate) number: u32,
     /// Counts the moves Cascade gives the window after it opened.
     generation: u32,
     /// Its OS window had the keyboard focus in the last frame.
@@ -533,10 +533,14 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.canvas.windows.current = current;
         return;
     }
-    let raise = current.filter(|u| app.canvas.windows.current != Some(*u));
+    // Home covers the document windows while the Application Frame is off: the current one waits until it closes.
+    let covered = crate::application_frame::home_covers(app);
+    let raise = current.filter(|u| !covered && app.canvas.windows.current != Some(*u));
     let ctx = ui.ctx().clone();
     let os_windows = WindowHost::of(&ctx).viewports_available();
-    if restoring && !os_windows && raise.is_some() {
+    if covered {
+        app.canvas.windows.current = None;
+    } else if restoring && !os_windows && raise.is_some() {
         // egui raises every reappearing area in this pass, preserving their old order. Repeat
         // the current window's raise next frame, when the other windows no longer request it.
         ctx.request_repaint();
@@ -626,6 +630,9 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             if !matches!(close, Some((_, crate::chrome::TabClose::All))) {
                 close = Some((win, request));
             }
+        } else if out.focus_gained && !pressed && crate::application_frame::opened_under_home(app, w.number) {
+            // The OS gives a window that opens the keys: Home keeps them.
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         } else if (out.focus_gained || pressed) && !is_current && !app.dialog_has_keys() {
             activate = Some(win);
         }
