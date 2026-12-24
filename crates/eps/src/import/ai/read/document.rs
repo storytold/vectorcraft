@@ -1782,6 +1782,7 @@ impl<'a> Reader<'a> {
                 appearance.scale_strokes(s);
                 appearance.scale_effects(s, vectorcraft_effects::scale_effect);
             }
+            appearance.keep_strokes_in_range();
             let id = u32::try_from(styles.len() + 1).unwrap_or(u32::MAX);
             ids.insert(name.clone(), id);
             let mut style = GraphicStyle { id, ..GraphicStyle::new(name, appearance) };

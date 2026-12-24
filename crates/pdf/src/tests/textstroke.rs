@@ -229,27 +229,72 @@ fn imported_stroked_type_keeps_the_files_dash_pattern() {
 }
 
 /// A path's dashes and phase are kept within the range a character's stroke takes, as those of
-/// type are; a phase too large to read as a finite number strokes it solid.
+/// type are, unless the caller keeps them in range itself; a phase too large to read as a finite
+/// number strokes it solid for both.
 #[test]
 fn imported_paths_keep_dashes_and_phase_in_range() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let short = Some((vec![4.0, 2.0], 1.0));
     let cases = [
-        ("[4 2] 1 d", Some((vec![4.0, 2.0], 1.0))),
+        ("[4 2] 1 d", short.clone(), short),
         // 1000000 from the end of the dash, which is 3000000 into the cut one.
-        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0))),
-        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0)), Some((vec![6_000_000.0, 2.0], 5_000_000.0))),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None, None),
     ];
-    for (settings, want) in cases {
+    for (settings, kept, raw) in cases {
         let content = format!("0 0 0 RG 2 w {settings} 20 100 m 280 100 l S");
         let bytes = pdf(&[PdfPage::new(300.0, 200.0, content.as_str())], None);
-        let mut dashes = vec![];
-        import(&bytes).unwrap().walk(|n| {
-            dashes.extend(n.appearance.items.iter().filter_map(|i| {
-                let AppearanceItem::Stroke(s) = i else { return None };
-                Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
-            }));
-        });
-        assert_eq!(dashes, [want], "{content}");
+        for (strokes_in_range, want) in [(true, kept), (false, raw)] {
+            let opts = ImportOptions { strokes_in_range, ..Default::default() };
+            let mut dashes = vec![];
+            import_with_report(&bytes, &opts).unwrap().document.walk(|n| {
+                dashes.extend(n.appearance.items.iter().filter_map(|i| {
+                    let AppearanceItem::Stroke(s) = i else { return None };
+                    Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
+                }));
+            });
+            assert_eq!(dashes, [want], "{content}, strokes_in_range: {strokes_in_range}");
+        }
+    }
+}
+
+/// A stroke weight a graphics state's `LW` sets comes in within the range a document takes. The
+/// reader takes one too large for a finite number as 0, which comes in as a hairline.
+#[test]
+fn imported_stroke_weights_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (weight, want) in [("3", 3.0), ("90000000", vectorcraft_doc::MAX_COORD), (huge.as_str(), 0.25)] {
+        let resources = format!("/ExtGState << /G << /LW {weight} >> >>");
+        let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, "0 0 0 RG /G gs 20 100 m 280 100 l S") }], None);
+        let mut widths = vec![];
+        import(&bytes).unwrap().walk(|n| widths.extend(n.appearance.stroke().map(|s| s.width)));
+        assert_eq!(widths, [want], "{weight}");
+    }
+}
+
+/// The miter limit of a path and of type comes in within the range the Stroke panel takes, 1 to
+/// 500, whether `M` or a graphics state's `ML` sets it: one too large to read as a finite number
+/// is 500.
+#[test]
+fn imported_miter_limits_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (limit, want) in [("7", 7.0), ("500", 500.0), ("900", 500.0), (huge.as_str(), 500.0), ("0.5", 1.0)] {
+        for set in [format!("{limit} M"), "/G gs".to_string()] {
+            let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ML {limit} >> >>");
+            let content = format!("0 0 0 RG 2 w {set} 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET");
+            let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+            let (mut paths, mut type_limits) = (vec![], vec![]);
+            import(&bytes).unwrap().walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    type_limits.extend(t.runs.iter().map(|r| r.style.stroke_miter_limit));
+                }
+                paths.extend(n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.miter_limit) } else { None }));
+            });
+            assert_eq!(paths, [want], "{limit}, {set}");
+            assert_eq!(type_limits, [want], "{limit}, {set}");
+        }
     }
 }
 

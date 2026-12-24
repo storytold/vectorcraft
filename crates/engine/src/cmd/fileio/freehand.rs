@@ -284,6 +284,7 @@ impl Builder {
         if stroke.dash.len() >= 2 {
             layer.dash = Some(Dash { pattern: stroke.dash.clone(), offset: 0.0, align_corners: false });
         }
+        layer.keep_in_range();
         Some(layer)
     }
 

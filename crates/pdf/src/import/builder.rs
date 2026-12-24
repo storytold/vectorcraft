@@ -6,8 +6,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
-    touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3, same_stroke,
+    stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -89,6 +89,7 @@ impl<'p> Builder<'p> {
             fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
+            strokes_in_range: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
@@ -678,7 +679,7 @@ impl<'p> Builder<'p> {
                 ap.items.push(AppearanceItem::Fill(f));
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale);
+                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale, self.strokes_in_range);
                 st.overprint = run.overprint;
                 ap.items.push(AppearanceItem::Stroke(st));
             }
@@ -1115,7 +1116,7 @@ impl<'p> Builder<'p> {
         if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
+        let mut st = stroke_layer(p, opacity, props, mean_scale(transform), self.strokes_in_range);
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         st.overprint = self.path_overprint();
         let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
@@ -1140,13 +1141,14 @@ impl<'p> Builder<'p> {
                 Pattern::Shading(sp) => {
                     // The ink names outlive the walk's borrow of `self`.
                     let inks = inks.map(<[String]>::to_vec);
+                    let opacity = opacity_in_range(sp.opacity);
                     match self.function_shading(sp, inks.as_deref()) {
-                        Some(paint) => (paint, sp.opacity),
+                        Some(paint) => (paint, opacity),
                         None => match shading_gradient(sp, &mut self.colors, inks.as_deref()) {
-                            Some((g, _)) => (Paint::Gradient(Box::new(g)), sp.opacity),
+                            Some((g, _)) => (Paint::Gradient(Box::new(g)), opacity),
                             None => {
                                 self.warn("shadings that can't be read as a gradient or gradient mesh (such as very large meshes) are imported as a flat grey");
-                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), sp.opacity)
+                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), opacity)
                             }
                         },
                     }
@@ -1156,7 +1158,7 @@ impl<'p> Builder<'p> {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
                         Paint::solid(Color::rgb(0.5, 0.5, 0.5))
                     });
-                    (paint, t.opacity)
+                    (paint, opacity_in_range(t.opacity))
                 }
             },
         }

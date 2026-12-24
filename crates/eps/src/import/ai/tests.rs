@@ -9045,6 +9045,29 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// The strokes of non-native art are kept within the range a document takes at the size the art is
+/// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
+/// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past
+/// the page, which clips it, `scale` times. A weight past the range in the PDF that the scale
+/// brings into it is the PDF's weight scaled.
+#[test]
+fn non_native_arts_strokes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, scale, want) in [(2, 100.0, 2000.0), (50_000, 100.0, max), (8_000_000, 0.25, 2_000_000.0)] {
+        let pdf = tiny_pdf(10.0, &format!("{weight} w 4 4 1 1 re S"));
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n{scale} 0 0 {scale} 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
+            ascii85_comment_lines(&pdf)
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        let mut widths = vec![];
+        s.doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
+        let [width] = widths[..] else { panic!("one stroke: {widths:?}") };
+        assert!((width - want).abs() < 1e-3, "{weight}: {width}");
+    }
+}
+
 /// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
 /// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
 /// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a

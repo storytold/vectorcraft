@@ -978,6 +978,7 @@ impl<'a> Reader<'a> {
                     appearance.scale_strokes(k);
                     appearance.scale_effects(k, vectorcraft_effects::scale_effect);
                 }
+                appearance.keep_strokes_in_range();
                 appearance
             })
         });

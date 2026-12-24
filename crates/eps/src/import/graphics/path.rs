@@ -4,6 +4,7 @@ use super::{
     Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
     Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
 };
+use vectorcraft_doc::miter_limit_in_range;
 
 impl Interp<'_> {
     /// User space → document space.
@@ -247,13 +248,16 @@ impl Interp<'_> {
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
         }
-        let st = self.stroke_layer()?;
+        let mut st = self.stroke_layer()?;
+        st.keep_in_range();
         self.out.stroke(bp, st, &self.g.clips);
         Ok(())
     }
 
     /// The stroke the graphics state draws, in document space. Each entry of the dash pattern it
-    /// copies counts as an operation.
+    /// copies counts as an operation. The weight and dashes are the program's, also past the ranges
+    /// a document takes: `strokepath` makes an outline of them, and [`Self::stroke_path`] keeps
+    /// those of the strokes it draws in range.
     pub(super) fn stroke_layer(&mut self) -> Res<StrokeLayer> {
         self.spend(self.g.dash.len() as u64)?;
         let k = self.scale();
@@ -261,7 +265,7 @@ impl Interp<'_> {
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
         st.cap = self.g.cap;
         st.join = self.g.join;
-        st.miter_limit = self.g.miter.clamp(1.0, 500.0);
+        st.miter_limit = miter_limit_in_range(self.g.miter);
         st.overprint = self.g.overprint;
         let pattern: Vec<f64> = self.g.dash.iter().map(|d| d * k).collect();
         let dash = Dash { pattern, offset: self.g.dash_offset * k, align_corners: false };

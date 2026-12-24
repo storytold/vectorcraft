@@ -238,7 +238,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let target = self.space().transform_rect_bbox(art_box);
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
+        // The strokes are kept in range below, at the size the art is drawn at.
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, strokes_in_range: false, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
@@ -264,6 +265,7 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
+            n.keep_strokes_in_range();
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
         }
@@ -557,6 +559,7 @@ impl<'a> Reader<'a> {
             d
         });
         st.overprint = gs.overprint_stroke;
+        st.keep_in_range();
         st
     }
 

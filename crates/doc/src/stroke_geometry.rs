@@ -51,6 +51,11 @@ pub use width::round_cap_support;
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
 pub const STROKE_OUTLINE_LOBES: &str = "a stroke's trimmed outline was too complex to fill, so its inner lobes may be visible";
 
+/// The widest stroke an importer makes an outline of (document points): from anywhere on the canvas
+/// it covers all of it. The outline's coordinates still resolve the importers' tolerance, a
+/// hundredth of a point; past that, every curve splits into as many pieces as the stroker allows.
+pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
+
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
 

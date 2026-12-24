@@ -2687,13 +2687,22 @@ fn document_scaling() -> Scaling {
 /// A document read in units of `1/k` points drawn at its size: [`scale_document`], and its wrapped
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
-/// layers and its symbols ([`scale_symbols`]).
+/// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
+/// document takes ([`Node::keep_strokes_in_range`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
+    if styles {
+        for g in doc.graphic_styles.iter_mut() {
+            g.appearance.keep_strokes_in_range();
+        }
+    }
     if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
             transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
+    }
+    for layer in &mut doc.layers {
+        Arc::make_mut(layer).keep_strokes_in_range();
     }
     if !own_size {
         scale_symbols(doc, k);
@@ -2718,7 +2727,8 @@ pub(crate) fn scale_symbols(doc: &mut Document, k: f64) {
 
 /// Draw the art of `symbols` `k` times as large, from each symbol's origin, with its strokes,
 /// effects and pattern tiles, as [`scale_document`] draws the layers. An instance in the art keeps
-/// its own scale and turn: it is placed by its transform times `1/k`.
+/// its own scale and turn: it is placed by its transform times `1/k`. The scaled strokes are kept
+/// within the ranges a document takes ([`Node::keep_strokes_in_range`]).
 pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     if !(k.is_finite() && k > 0.0) || k == 1.0 {
         return;
@@ -2728,6 +2738,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
         transform_unlinked_masks(art, a, document_scaling(), false);
+        art.keep_strokes_in_range();
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
@@ -3774,6 +3785,39 @@ mod candidate_tests {
                 let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
                 let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
                 assert_eq!(mask, Some(want), "linked {linked}, own size {own_size}");
+            }
+        }
+    }
+
+    /// Layers, opacity masks, graphic styles and symbols read in the units of a page scaled up to
+    /// points keep their strokes within the range a document takes.
+    #[test]
+    fn scaling_a_read_document_keeps_its_strokes_in_range() {
+        use vectorcraft_color::Paint;
+        let max = vectorcraft_doc::MAX_COORD;
+        let look = |width: f64| {
+            let mut ap = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), width);
+            if let Some(st) = ap.stroke_mut() {
+                st.dash = Some(vectorcraft_doc::Dash { pattern: vec![width, 2.0], offset: 0.0, align_corners: false });
+            }
+            ap
+        };
+        for (width, want) in [(3.0, 30.0), (max / 2.0, max)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |id| Node::path(id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(width));
+            let art = shape(doc.alloc_id());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+            let mut n = shape(doc.alloc_id());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
+            let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+            doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
+            scale_read_document(&mut doc, 10.0, true, false);
+            let n = doc.node(id).unwrap();
+            let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
+            let style = &doc.graphic_style("Wide").unwrap().appearance;
+            for (what, ap) in [("object", &*n.appearance), ("mask", &**mask), ("symbol", &*doc.symbols[0].art.appearance), ("style", style)] {
+                let st = ap.stroke().unwrap();
+                assert_eq!((st.width, &st.dash.as_ref().unwrap().pattern[..]), (want, &[want, 20.0][..]), "{what} {width}");
             }
         }
     }
