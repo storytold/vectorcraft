@@ -3458,17 +3458,22 @@ fn path_of(n: &Node) -> ([f64; 4], vectorcraft_color::Color) {
     ([b.x0, b.y0, b.x1, b.y1], n.appearance.fill().and_then(|f| f.paint.color()).unwrap())
 }
 
-/// Whether mask `m` shows a layer fully at each of `points` (`None` where it shows it in part).
-fn shown_at(s: &Session, m: &vectorcraft_doc::OpacityMask, points: [(i64, i64); 4]) -> [Option<bool>; 4] {
+/// How much mask `m` shows of a layer at each of `points`, of 255: its gray value there, or what it
+/// gives beyond its pixels.
+fn mask_values<const N: usize>(s: &Session, m: &vectorcraft_doc::OpacityMask, points: [(i64, i64); N]) -> [u8; N] {
     let ((left, top), px) = pixels_of(s, &m.art);
     points.map(|(x, y)| {
         let at = (u32::try_from(x - left as i64), u32::try_from(y - top as i64));
-        let v = match at {
+        match at {
             (Ok(x), Ok(y)) if x < px.width() && y < px.height() => px.get_pixel(x, y).0[0],
             _ => u8::from(!m.clip) * 255,
-        };
-        if matches!(v, 0 | 255) { Some(v == 255) } else { None }
+        }
     })
+}
+
+/// Whether mask `m` shows a layer fully at each of `points` (`None` where it shows it in part).
+fn shown_at(s: &Session, m: &vectorcraft_doc::OpacityMask, points: [(i64, i64); 4]) -> [Option<bool>; 4] {
+    mask_values(s, m, points).map(|v| if matches!(v, 0 | 255) { Some(v == 255) } else { None })
 }
 
 /// A solid color fill layer that stores no pixels comes in as the path of its vector mask, filled
@@ -3893,21 +3898,24 @@ fn mask_densities_apply_and_feathers_are_said() {
             l.blocks.push((*b"vmsk", v.to_vec()));
         }
         let (s, r) = open(&file(16, 16, &[l], 8, false, false), json!({}));
-        let m = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap();
-        let px = match m.art.kind {
-            NodeKind::Image(_) => Some(pixels_of(&s, &m.art).1),
-            _ => None,
-        };
-        (px.map(|px| (px.dimensions(), px.get_pixel(3, 3).0[0], px.get_pixel(3, 12).0[0])), r["warnings"].clone())
+        let mask = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap().clone();
+        (s, mask, r["warnings"].clone())
     };
+    // The mask's size, and its values in the half it shows and in the half it hides.
+    let gray = |s: &Session, m: &vectorcraft_doc::OpacityMask| (pixels_of(s, &m.art).1.dimensions(), mask_values(s, m, [(3, 3), (3, 12)]));
     // A density of 100 of 255 hides that much of 255.
-    let softened = Some(((16, 16), 255, 155));
-    assert_eq!(mask_of(vec![1, 100], None), (softened, json!([])), "the layer mask's density");
-    assert_eq!(mask_of(vec![4, 100], Some(&top)), (softened, json!([])), "the vector mask's density");
+    let softened = ((16, 16), [255, 155]);
+    let (s, m, warnings) = mask_of(vec![1, 100], None);
+    assert_eq!((gray(&s, &m), warnings), (softened, json!([])), "the layer mask's density");
+    let (s, m, warnings) = mask_of(vec![4, 100], Some(&top));
+    assert_eq!((gray(&s, &m), warnings), (softened, json!([])), "the vector mask's density");
+    // Without its feather, a mask keeps its hard edges: the layer mask's pixels, the vector mask's path.
     let feather = |bit: u8| [&[bit][..], &2.0f64.to_be_bytes()].concat();
     let said = json!(["the mask feather of 1 layer wasn't applied"]);
-    assert_eq!(mask_of(feather(2), None).1, said);
-    assert_eq!(mask_of(feather(8), Some(&top)).1, said);
+    let (s, m, warnings) = mask_of(feather(2), None);
+    assert_eq!((gray(&s, &m), warnings), (((16, 8), [255, 0]), said.clone()), "the layer mask's feather");
+    let (_, m, warnings) = mask_of(feather(8), Some(&top));
+    assert_eq!((path_of(&m.art).0, m.clip, warnings), ([0.0, 0.0, 16.0, 8.0], true, said), "the vector mask's feather");
 }
 
 /// A mask at a lower density covers its layer's pixels only, and stays unlinked. One of a group
