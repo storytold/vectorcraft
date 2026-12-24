@@ -10634,6 +10634,85 @@ fn paths_and_type_share_the_checks_of_aligned_dashes() {
     assert!(objects.last().unwrap().extras().mask.is_some());
 }
 
+/// `doc` with as many paths with dashes aligned to corners on top as the reader checks.
+fn with_most_dashed(mut doc: Document) -> Document {
+    for i in 0..crate::import::MAX_DASH_CHECKS {
+        let (x, y) = (10.0 + 10.0 * (i % 17) as f64, 5.0 + 5.0 * (i / 17) as f64);
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 14.0, y + 14.0)), dashed_alone(1.5, &[3.0, 2.0]));
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// An opacity mask that is left out because its art passes the object limit gives back the check that a
+/// path in it took: as many paths after it as the reader checks keep their dashes aligned to corners. A
+/// symbol that the mask's art was the first to use is still defined, so a path in the symbol keeps its
+/// check, and the last path after the mask is written as its outlines, with a warning.
+#[test]
+fn a_mask_left_out_gives_back_its_checks_of_aligned_dashes() {
+    let most = crate::import::MAX_DASH_CHECKS;
+    for symbol in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        doc.symbols.clear();
+        let dashed =
+            |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 15.0, 60.0, 45.0)), dashed_alone(3.0, &[6.0, 4.0]));
+        let mut art = vec![dashed(&mut doc)];
+        if symbol {
+            let inner = dashed(&mut doc);
+            let image = masked_image_node(&mut doc, inner);
+            doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(image) });
+            art.push(instance(&mut doc, "Picture", Affine::translate((40.0, 20.0))));
+        }
+        let owner = square(&mut doc, Rect::new(10.0, 10.0, 70.0, 50.0), SKY);
+        let id = owner.id;
+        put(&mut doc, owner);
+        let mut doc = with_most_dashed(doc);
+        // Room for all but the mask, whose last path has more subpaths than that.
+        let room = 2 * crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        let subpaths = (0..room).flat_map(|_| shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths).collect();
+        art.push(Node::path(doc.alloc_id(), PathData { subpaths }, Appearance::basic(solid(Color::WHITE), Paint::None, 0.0)));
+        let art = group(&mut doc, art, false);
+        let owner = doc.node_mut(id).unwrap();
+        *owner = with_mask(owner.clone(), art);
+
+        let out = export_within(&doc, &opts(), room).unwrap();
+        let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+        assert!(warned(writer::OBJECT_LIMIT), "symbol {symbol}: {:?}", out.warnings);
+        assert_eq!(warned(writer::STROKES), symbol, "{:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        assert!(mask_art_in(&back.layers[0]).is_none(), "symbol {symbol}: the mask is left out");
+        assert_eq!(back.symbols.iter().filter(|s| mask_art_in(&s.art).is_some()).count(), usize::from(symbol));
+        assert_eq!(corner_dashed(&back), most, "symbol {symbol}");
+    }
+}
+
+/// A pattern defined for the art style of a frame, whose thread is then written as its outlines, isn't
+/// written, and the check that a path in its tile's opacity mask took is given back: as many paths after
+/// the thread as the reader checks keep their dashes aligned to corners.
+#[test]
+fn a_pattern_taken_back_gives_back_its_checks_of_aligned_dashes() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    let dashed = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 15.0, 60.0, 45.0)), dashed_alone(3.0, &[6.0, 4.0]));
+    let tile = masked_square(&mut doc, dashed);
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 80.0, 60.0),
+        ..vectorcraft_doc::PatternDef::new("Masked", vec![Arc::new(tile)])
+    });
+    // The outlines don't draw the hidden pattern.
+    let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Masked", Affine::IDENTITY)) });
+    doc.node_mut(ids[0]).unwrap().appearance = Appearance { items: vec![hidden], effects: vec![drop_shadow()], ..Appearance::default() }.into();
+    doc.node_mut(ids[1]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))];
+    let doc = with_most_dashed(doc);
+    writer::TILES_WRITTEN.set(0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(writer::TILES_WRITTEN.get(), 1, "the tile is written for the style");
+    assert!(!shown(&out.program).contains("%AI3_BeginPattern: "), "and taken back");
+    let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+    assert!(warned(writer::TYPE) && !warned(writer::STROKES), "{:?}", out.warnings);
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    assert_eq!(corner_dashed(&back), crate::import::MAX_DASH_CHECKS);
+}
+
 /// A side halfway between two counts of periods, whose length moves by less than the file's numbers
 /// are rounded to, opens with the dashes the save drew: the paths stay live.
 #[test]
@@ -19449,36 +19528,6 @@ fn an_envelope_of_type_in_a_symbol_or_a_thread_is_written_as_its_art() {
     assert!(!text.contains("AIDeformOptionsKey"), "{text}");
     let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
     assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
-}
-
-/// An envelope that is written as its art after all, as type in it is written as its outlines (mirrored
-/// type), takes the reader's checks of aligned dashes for that art only: with a path in its opacity
-/// mask's art, as many paths as the checks that are left keep their dashes.
-#[test]
-fn an_envelope_written_as_its_art_gives_back_the_checks_of_aligned_dashes() {
-    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
-    let mut doc = one_swatch_document(400.0, 600.0);
-    let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
-    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
-    t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
-    let mirrored = text_node(&mut doc, t);
-    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
-    content.push(Arc::new(mirrored));
-    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(30.0, 10.0, 170.0, 90.0)), dashed_alone(3.0, &[6.0, 4.0]));
-    put(&mut doc, with_mask(envelope, art));
-    let most = crate::import::MAX_DASH_CHECKS;
-    for i in 1..most {
-        let (x, y) = (10.0 + 22.0 * (i % 17) as f64, 130.0 + 25.0 * (i / 17) as f64);
-        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 14.0, y + 14.0)), dashed_alone(1.5, &[3.0, 2.0]));
-        put(&mut doc, n);
-    }
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    let warned = |what: &str| out.warnings.iter().any(|w| w == what);
-    assert!(warned(writer::ENVELOPES) && !warned(writer::STROKES), "{:?}", out.warnings);
-    crate::import::DASH_CHECKS_MADE.set(0);
-    let (back, _) = crate::ai_alone(&out.program).unwrap();
-    assert_eq!((corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get()), (most, most as u64));
 }
 
 /// A top object with a top side of 50 segments over a bottom side of one is written live with a grid
