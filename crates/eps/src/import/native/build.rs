@@ -917,7 +917,10 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         notes.push(ai::BLEND_DRAWN.to_string());
     }
     if !doc.symbols.is_empty() {
-        doc.limit_depth_noting(notes);
+        let mut limited = vec![];
+        doc.limit_depth_noting(&mut limited);
+        limited.retain(|n| !notes.contains(n));
+        notes.append(&mut limited);
     }
 }
 

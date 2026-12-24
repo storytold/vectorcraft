@@ -13379,6 +13379,11 @@ fn drawn_steps_put_back_are_held_to_the_depth_cap() {
     assert!(s.drawn_steps.put_back(&mut unlimited.layers, 10.0));
     assert!(unlimited.too_deep(None), "the steps are as the file nests them");
 
+    // A document that already has the note for merged groups has it once.
+    let mut noted = vec![vectorcraft_doc::depth::merged_note()];
+    crate::import::native::ready_blends(&mut s.doc.clone(), &mut s.typed_blends, &s.drawn_steps, 10.0, &mut noted);
+    assert_eq!(noted, [vectorcraft_doc::depth::merged_note(), super::blend::DRAWN.to_string()]);
+
     crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, &mut s.warnings);
     assert!(!s.doc.too_deep(None), "{:?}", s.warnings);
     let back = art(&s.doc).into_iter().next().expect("an object");

@@ -30,7 +30,7 @@ mod variables;
 
 #[cfg(test)]
 pub(super) use blends::BLENDS;
-pub(super) use blends::{counted_at_full_size, unbaked_blends};
+pub(super) use blends::{counted_at_full_size, symbols_with_blends, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -403,8 +403,13 @@ pub(super) struct Writer<'a> {
     /// ([`super::canvas_scale`]); 1 on a plain canvas.
     pub(super) canvas_scale: f64,
     /// On a large canvas, the objects whose blends are drawn from the document at its own size
-    /// ([`blends::counted_at_full_size`]).
+    /// ([`blends::counted_at_full_size`]): those of the layers, or of the art that
+    /// [`Self::node_on_canvas`] is writing.
     pub(super) full_size: blends::FullSize,
+    /// The value of [`Self::drawn`] at which [`Self::full_size`]'s objects are written.
+    full_size_drawn: u32,
+    /// On a large canvas, the symbols whose art draws a blend ([`blends::symbols_with_blends`]).
+    pub(super) blend_symbols: HashSet<String>,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
     /// How many blends with type in their key objects were written live, and how many text objects
@@ -534,6 +539,8 @@ impl<'a> Writer<'a> {
             graph_tags: vec![],
             canvas_scale: 1.0,
             full_size: HashMap::new(),
+            full_size_drawn: 0,
+            blend_symbols: HashSet::new(),
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
             has_text_wrap: None,
@@ -978,7 +985,7 @@ impl<'a> Writer<'a> {
                 // The canvas places an instance inside a symbol's art where the outer instance puts
                 // it (9-slice guides, stains and patterns included), and this art doesn't move with it.
                 self.wrote_fixed |= self.in_symbol;
-                let doc = self.doc;
+                let (doc, xf, full) = self.symbol_placement(symbol, *xf);
                 if doc.symbols.iter().any(|s| &s.name == symbol) {
                     self.warn(symbols::SYMBOL_ART);
                 } else {
@@ -992,14 +999,14 @@ impl<'a> Writer<'a> {
                     // Through the symbol's 9-slice guides when it has them, as the canvas draws it;
                     // placing through them needs room for the most objects it can make, and the
                     // objects it makes count.
-                    let map = doc.symbol_slice_map(symbol, *xf);
+                    let map = doc.symbol_slice_map(symbol, xf);
                     let most = map.map_or(stained.count() as u64, |m| m.most_placed(&stained, doc));
                     let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
                         let art = match map {
                             Some(m) => m.place(&stained, doc),
                             None => {
                                 let mut a = stained.clone();
-                                a.transform(*xf, false);
+                                a.transform(xf, false);
                                 a
                             }
                         };
@@ -1012,9 +1019,7 @@ impl<'a> Writer<'a> {
                         art.name = None;
                         self.nest += 1;
                         self.drawn += 1;
-                        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
-                        self.node(&art);
-                        self.expanded_mask_art = expanded_mask_art;
+                        self.placed_symbol_art(art, full);
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
@@ -1063,6 +1068,25 @@ impl<'a> Writer<'a> {
         if let Some(g) = graph {
             self.graph_end(g, start, charged);
         }
+    }
+
+    /// The document that the art of `symbol`, placed by `xf` at the scale of the art being written, is
+    /// taken from and the transform that places it there. True with them for art with blends, placed
+    /// at the document's own size, where its blends make the steps that the canvas draws, and scaled
+    /// when it is written ([`Self::places_at_full_size`]).
+    fn symbol_placement(&self, symbol: &str, xf: Affine) -> (&'a Document, Affine, bool) {
+        if self.places_at_full_size(symbol) { (self.symbol_doc, Affine::scale(self.canvas_scale) * xf, true) } else { (self.doc, xf, false) }
+    }
+
+    /// Write `art`, a symbol's art placed for an instance or an inline graphic, where
+    /// [`Self::symbol_placement`] (`full`: true with it) puts it.
+    fn placed_symbol_art(&mut self, art: Node, full: bool) {
+        if full {
+            return self.node_on_canvas(Arc::new(art));
+        }
+        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
+        self.node(&art);
+        self.expanded_mask_art = expanded_mask_art;
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
@@ -1140,7 +1164,7 @@ impl<'a> Writer<'a> {
             self.drawn += 1;
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
                 if full.is_some() {
-                    self.node(&self.on_canvas(c));
+                    self.node_on_canvas(c.clone());
                 } else {
                     self.node(c);
                 }
@@ -1292,7 +1316,7 @@ impl<'a> Writer<'a> {
     }
 
     fn reduces_mask(&self, mask: &OpacityMask) -> bool {
-        !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+        !mask.linked && self.on_reduced_canvas()
     }
 
     /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
@@ -2024,20 +2048,19 @@ impl<'a> Writer<'a> {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
-                let Some(sym) = doc.symbols.iter().find(|x| x.name == art.symbol) else { continue };
+                let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol));
+                let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
                 if !self.take_symbol(&sym.art) {
                     continue;
                 }
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                art_node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                art_node.transform(xf, true);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
-                let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
-                self.node(&art_node);
-                self.expanded_mask_art = expanded_mask_art;
+                self.placed_symbol_art(art_node, full);
                 self.drawn -= 1;
                 self.nest -= 1;
             }

@@ -19699,6 +19699,176 @@ fn blends_in_other_objects_on_a_large_canvas_keep_their_step_count() {
     }
 }
 
+/// The spacings whose step counts the tests of blends in symbols compare, each with how far apart
+/// its keys are: Smooth Color between colors 4 pt apart and a distance of 25 pt over 400 pt.
+const COUNTED: [(BlendSpacing, f64); 2] = [(BlendSpacing::SmoothColor, 4.0), (BlendSpacing::Distance(25.0), 400.0)];
+
+/// Two 2 pt squares, red and blue, `gap` apart at (2, 2), blended with `spacing`.
+fn blend_across(doc: &mut Document, gap: f64, spacing: BlendSpacing) -> Node {
+    let keys = vec![key_square(doc, 2.0, 2.0, 2.0, Color::rgb(1.0, 0.0, 0.0)), key_square(doc, 2.0 + gap, 2.0, 2.0, Color::rgb(0.0, 0.0, 1.0))];
+    blend_of(doc, keys, BlendSpec { spacing, ..BlendSpec::default() })
+}
+
+/// How many steps and keys `blend` lays out once it is placed by `xf`.
+fn laid_out_by(blend: &Node, xf: Affine) -> usize {
+    let mut placed = blend.clone();
+    placed.transform(xf, false);
+    let NodeKind::Blend { children, spec } = &placed.kind else { panic!("a blend: {placed:?}") };
+    vectorcraft_doc::blend::blend_expand(children, spec).len()
+}
+
+/// On a large canvas, whose symbol instances are written as their art, a blend in a symbol's art is
+/// written with the steps it makes where the instance places it: at its size, scaled, in a symbol
+/// in another's art, in an opacity mask, twice under one id, and within a corner of 9-slice guides,
+/// which keeps its size.
+#[test]
+fn blends_in_symbols_on_a_large_canvas_keep_their_step_count() {
+    let moved = Affine::translate((30.0, 10.0));
+    let scaled = moved * Affine::scale(2.0);
+    for (spacing, gap) in COUNTED {
+        for holder in ["instance", "scaled instance", "symbol in a symbol", "opacity mask", "two of one id", "9-slice corner"] {
+            let what = format!("{spacing:?} in {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            let blend = blend_across(&mut doc, gap, spacing);
+            // The art, the instance's transform, and the paths the art draws.
+            let (art, xf, drawn) = match holder {
+                "instance" => (blend.clone(), moved, laid_out_by(&blend, moved)),
+                "scaled instance" => (blend.clone(), scaled, laid_out_by(&blend, scaled)),
+                "symbol in a symbol" => {
+                    doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(blend.clone()), dynamic: false });
+                    let inner = instance(&mut doc, "Inner", Affine::scale(2.0));
+                    (group(&mut doc, vec![inner], false), moved, laid_out_by(&blend, scaled))
+                }
+                "opacity mask" => {
+                    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+                    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(blend.clone(), true)));
+                    (masked, moved, laid_out_by(&blend, moved) + 1)
+                }
+                "two of one id" => {
+                    let mut other = blend.clone();
+                    other.transform(Affine::translate((0.0, 20.0)), false);
+                    (group(&mut doc, vec![blend.clone(), other], false), moved, 2 * laid_out_by(&blend, moved))
+                }
+                _ => {
+                    // The guides, a quarter in from each edge, leave the blend in the top left cell.
+                    let frame = square(&mut doc, Rect::new(0.0, 0.0, 4.0 * gap + 40.0, 100.0), Color::BLACK);
+                    doc.set_symbol_nine_slice("Blended", Some(vectorcraft_doc::SymbolNineSlice::default()));
+                    let art = group(&mut doc, vec![frame, blend.clone()], false);
+                    (art, moved * Affine::scale_non_uniform(2.0, 1.5), laid_out_by(&blend, moved) + 1)
+                }
+            };
+            doc.symbols.push(Symbol { name: "Blended".into(), art: Arc::new(art), dynamic: false });
+            let n = instance(&mut doc, "Blended", xf);
+            put(&mut doc, n);
+            let back = read_back(&on_large_canvas(doc));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), drawn, "{what}");
+        }
+    }
+}
+
+/// On a large canvas, a blend in the art of an inline graphic is written with the steps it makes on
+/// a plain canvas, where the type with the graphic is written as its outlines too.
+#[test]
+fn blends_in_inline_graphics_on_a_large_canvas_keep_their_step_count() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for (spacing, gap) in COUNTED {
+        let mut doc = Document::new(400.0, 100.0);
+        let blend = blend_across(&mut doc, gap, spacing);
+        let own = laid_out_by(&blend, Affine::IDENTITY);
+        doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(blend), dynamic: false });
+        let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        put(&mut doc, text);
+        let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+        assert!(plain > own, "{spacing:?}: {plain} paths for the letter and {own} steps and keys");
+        let back = read_back(&on_large_canvas(doc));
+        assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{spacing:?}");
+    }
+}
+
+/// On a large canvas, a blend in the art of a placed document, or of an inline graphic of type in it,
+/// is written with the steps it makes on a plain canvas, where the placement is written as its art
+/// too.
+#[test]
+fn blends_in_placed_documents_on_a_large_canvas_keep_their_step_count() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    let frame = Rect::new(0.0, 0.0, 500.0, 100.0);
+    for (i, (spacing, gap)) in COUNTED.into_iter().enumerate() {
+        for inline in [false, true] {
+            let what = format!("{spacing:?}, inline: {inline}");
+            let mut file = Document::new(500.0, 100.0);
+            let blend = blend_across(&mut file, gap, spacing);
+            let own = laid_out_by(&blend, Affine::IDENTITY);
+            let art = if inline {
+                file.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(blend), dynamic: false });
+                let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+                let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+                t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+                Node::new(file.alloc_id(), NodeKind::Text(Box::new(t)))
+            } else {
+                blend
+            };
+            let art = group(&mut file, vec![art], false);
+            let placed = PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new("blend.vectorcraft"),
+                key: format!("ai-editing-large-canvas-blend-{i}-{inline}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: frame.width(),
+                height: frame.height(),
+                xf: Affine::translate((30.0, 0.0)),
+                placement: Default::default(),
+            };
+            let blob = ImageBlob::new("application/json", what.as_bytes().to_vec());
+            prime(&placed, blob.bytes.clone(), (file, art, frame));
+            let mut doc = Document::new(600.0, 100.0);
+            doc.images.insert(placed.key.clone(), blob);
+            let n = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+            put(&mut doc, n);
+            let doc = doc.with_placed_art();
+            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            assert!(plain >= own, "{what}: {plain} paths for {own} steps and keys");
+            let back = read_back(&on_large_canvas(doc.into_owned()));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{what}");
+        }
+    }
+}
+
+/// On a large canvas, a blend in the opacity mask of an object in a blend, or in an envelope written
+/// as its distorted art, is written with the steps it makes on a plain canvas.
+#[test]
+fn blends_in_masks_in_live_objects_on_a_large_canvas_keep_their_step_count() {
+    for spacing in [BlendSpacing::SmoothColor, BlendSpacing::Distance(0.5)] {
+        for holder in ["blend", "envelope"] {
+            let what = format!("{spacing:?} in {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            let blend = small_blend(&mut doc, 20.0, spacing);
+            let own = laid_out_by(&blend, Affine::IDENTITY);
+            let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 60.0, 60.0), Color::BLACK);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(blend, true)));
+            let n = if holder == "blend" {
+                let other = square(&mut doc, Rect::new(110.0, 10.0, 160.0, 60.0), Color::rgb(1.0, 0.0, 0.0));
+                blend_of(&mut doc, vec![Arc::new(masked), Arc::new(other)], BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
+            } else {
+                // A Fidelity that isn't a whole number is written as the art.
+                let (_, kind) = live_envelope_kinds().remove(0);
+                let mut n = envelope_node(&mut doc, kind, 50.5, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+                let NodeKind::Envelope { content, .. } = &mut n.kind else { unreachable_envelope() };
+                *content = vec![Arc::new(masked)];
+                n
+            };
+            put(&mut doc, n);
+            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            assert!(plain > own, "{what}: {plain} paths for {own} steps and keys in the mask");
+            let back = read_back(&on_large_canvas(doc));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{what}");
+        }
+    }
+}
+
 /// On a large canvas too, blends past what the reader lays out in one file (50,000 objects, each
 /// blend counted twice) are written as their steps; the ones before them are live.
 #[test]
