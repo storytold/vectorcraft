@@ -211,7 +211,8 @@ impl Writer<'_> {
     /// envelope's contents only type directly in them is, to text variables (not type in a group
     /// inside them): the reader binds them to the type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
-    /// variables, and the object in it the others ([`Self::bound_id`]).
+    /// variables, and the object in it the others ([`Self::bound_id`]). Type written with an art
+    /// style is bound on the `%_` lines that hold it ([`Self::bound_type`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool, graphed: bool) -> Vec<String> {
         let doc = self.doc;
@@ -220,7 +221,8 @@ impl Writer<'_> {
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
-        if (!in_contents && (self.nest > 0 || self.hidden > 0)) || !doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n)) {
+        let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {

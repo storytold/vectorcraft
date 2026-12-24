@@ -157,7 +157,9 @@
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
-//!   mask, then `1 (style) XW`. The styles are written in a non-printing block after the symbols
+//!   mask, then `1 (style) XW`. Type on the layers with fills, strokes or live effects of its own, or
+//!   linked to a graphic style, is written the same way: its outlines as the drawn look, then its
+//!   text object on `%_` lines. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
@@ -204,7 +206,8 @@
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
 //! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
-//! can't be written as a pattern, an appearance of its own) as its outlines and its inline graphics'
+//! can't be written as a pattern, an opacity mask, an appearance of its own that no art style holds or
+//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
