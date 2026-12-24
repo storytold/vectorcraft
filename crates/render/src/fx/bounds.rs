@@ -1423,8 +1423,11 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, bent: bool, baked: bool
 /// [`member_effects_reach`] of one object, `c`. An object with visible effects is measured with
 /// everything in it ([`cull_bounds`]), so only the outermost ones are. With `bent`, the effects of
 /// the Intertwine groups in `c`, which draw only in an envelope, count too
-/// ([`with_bent_intertwines`], [`bent_art_reach`]).
+/// ([`with_bent_intertwines`], [`bent_art_reach`]). With `baked`, the layers in such an object whose
+/// Preview is off are measured in Preview ([`with_layers_in_preview`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, bent: bool, baked: bool) -> f64 {
+    let shown = if baked && c.appearance.effects.iter().any(|e| e.visible) { with_layers_in_preview(c) } else { None };
+    let c = shown.as_ref().unwrap_or(c);
     match &c.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
         _ if c.appearance.effects.iter().any(|e| e.visible) => {
@@ -1433,6 +1436,29 @@ fn member_reach(symbols: &SymbolBoxes, c: &Node, bent: bool, baked: bool) -> f64
         NodeKind::SymbolInstance { .. } if bent => bent_art_reach(symbols, c, baked),
         _ => member_effects_reach(symbols, c, bent, baked),
     }
+}
+
+/// `n` with Preview on in each layer that has it off, `n` itself or in it at any depth, as an
+/// envelope with Distort Appearance bakes it. `None` when it holds no such layer.
+fn with_layers_in_preview(n: &Node) -> Option<Node> {
+    fn outlined(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Layer { preview: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| outlined(c)))
+    }
+    fn show(n: &mut Node) {
+        if let NodeKind::Layer { preview, .. } = &mut n.kind {
+            *preview = true;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if outlined(c) {
+                show(Arc::make_mut(c));
+            }
+        }
+    }
+    outlined(n).then(|| {
+        let mut n = n.clone();
+        show(&mut n);
+        n
+    })
 }
 
 /// Is `n` an Intertwine group with a visible effect of its own? Only an envelope around the group
@@ -1726,6 +1752,29 @@ mod tests {
             for baked in order {
                 let reach = bent_art_reach(&symbols, &instance, baked);
                 assert_eq!(reach > 199.0, baked, "baked {baked}, measured in the order {order:?}: {reach}");
+            }
+        }
+    }
+
+    /// In Preview, a layer whose Preview is off draws without its own effects. An envelope with
+    /// Distort Appearance bakes them, so it measures the layer with them, also when it is in a group
+    /// that has effects of its own.
+    #[test]
+    fn a_layer_with_effects_and_preview_off_is_measured_with_them_in_a_baked_envelope() {
+        let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let shadow = |x: f64| Effect { id: "stylize.dropShadow".into(), params: json!({"x": x, "y": 0, "blur": 0}), visible: true };
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*preview, *children) = (false, vec![square]);
+        layer.appearance.effects.push(shadow(200.0));
+        let mut group = Node::group(NodeId(3), vec![Arc::new(layer.clone())]);
+        group.appearance.effects.push(shadow(1.0));
+        let doc = Document::new(200.0, 200.0);
+        let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        for (what, member) in [("the layer", &layer), ("a group around it", &group)] {
+            for baked in [false, true] {
+                let reach = member_reach(&doc.symbol_boxes(), member, true, baked);
+                assert_eq!(reach > 199.0, baked, "{what}, baked {baked}: {reach}");
             }
         }
     }
