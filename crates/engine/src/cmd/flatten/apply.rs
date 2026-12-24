@@ -4097,12 +4097,15 @@ mod tests {
         let mut covered = masked.clone();
         expand_see_through(&doc, &mut None, &mut covered);
         let plain = Scratch::new(doc.clone(), Default::default()).plain(&masked);
-        for (what, art) in [("coverage", covered), ("plain art", plain)] {
+        // The square of the clipped placed document has a 1 pt stroke. Coverage keeps it as a stroke,
+        // which geometric bounds leave out, and plain art has its outline.
+        let drawn = Rect::new(55.0, 5.0, 65.0, 15.0);
+        for (what, art, bounds) in [("coverage", covered, drawn), ("plain art", plain, drawn.inflate(0.5, 0.5))] {
             let got = region(&art);
             let near = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
             assert!(near, "{what}: {got:?}, clipped to {want:?}");
             let shown = art.children().unwrap()[1].geometric_bounds();
-            assert_eq!(shown, Some(Rect::new(55.0, 5.0, 65.0, 15.0)), "{what}: the clipped placed document shows its art");
+            assert_eq!(shown, Some(bounds), "{what}: the clipped placed document shows its art");
         }
     }
 
