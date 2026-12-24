@@ -148,6 +148,31 @@ fn a_clip_group_in_an_inline_graphic_counts_its_members_on_the_canvas_only() {
     }
 }
 
+/// An inline graphic of a symbol drawn at a quarter of its art's size keeps the weight of the art's
+/// stroke, which then passes the room the graphic takes. The room for a letter that hangs past the
+/// type area in the art starts past that stroke.
+#[test]
+fn a_letter_past_its_area_in_an_inline_graphic_counts_past_the_stroke_of_the_art() {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    // The area ends 40 pt short of the glyph's tip.
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0, glyphs.y0, glyphs.x1 - 40.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    // Symbol art is 20 pt wide and high at its own size.
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Wedge": [5.0, 5.0] }));
+    let graphic = inline_graphic(&d, "Wedge");
+    let symbols = d.symbol_boxes();
+    let NodeKind::Text(t) = &graphic.kind else { panic!("expected type") };
+    let stroke = symbols.inline_outset(t);
+    assert!(stroke > 1.0, "the stroke passes the room of the graphic: {stroke}");
+    // The visual bounds of the type hold the stroke, and the letter hangs a quarter of 40 pt past it.
+    let reach = type_reach_within(&symbols, &graphic);
+    assert!((9.5..10.5).contains(&reach), "{reach}");
+}
+
 /// A symbol instance that gives type in the symbol's art a character stroke counts its spikes only
 /// where the type is not inside a clip: the clipping path of a clip group counts, and the art it
 /// clips does not. Every one counts for Outline view, which draws past the clip.
