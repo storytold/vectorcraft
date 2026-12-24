@@ -790,9 +790,9 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 
 /// This function flushes the directory containing `path` with `fsync`.
 /// It returns errors from opening or flushing the directory when they come within two seconds.
-/// A directory that has not answered by then is `Ok`, as is every further call for it until it
-/// answers: the files in it are whole, but a power failure or system crash can still undo a rename
-/// or creation that the directory has not stored, and an error that comes later is not reported.
+/// A directory that has not answered by then is `Ok`, as is every further call for it until a flush
+/// of it answers: the files in it are whole, but a power failure or system crash can still undo a
+/// rename or creation that the directory has not stored, and an error that comes later is not reported.
 /// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
@@ -802,6 +802,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
     }
     let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
     // Looked up by its path only, as the write into it just did: opening it is what may not answer.
+    // A relative path is not made absolute here: on macOS, `getcwd` opens the working directory.
     let id = (&std::fs::metadata(&folder)?).into();
     flush_folder(id, move || File::open(&folder))
 }

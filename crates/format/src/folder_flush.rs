@@ -56,6 +56,10 @@ fn silent() -> MutexGuard<'static, Silent> {
 /// or was already closing it when it was given up on, the `open` of the last call is used instead.
 /// Late answers are not reported.
 ///
+/// Calls at the same time can each start a flush and give up on it. The first of those flushes to
+/// answer is enough: once the folder has been flushed again for the calls in between, the next call
+/// starts a flush and waits for it, although another one may still be stuck.
+///
 /// Where `open` gives another folder, one put in place of `folder` since the write, that one is
 /// flushed and this is `Ok`: no path to `folder` is known any more.
 ///
