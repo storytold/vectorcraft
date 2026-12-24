@@ -12688,6 +12688,12 @@ fn style_looks(doc: &Document) -> Vec<String> {
     doc.graphic_styles.iter().map(look).collect()
 }
 
+/// The name of the graphic style of `doc` that `n` is linked to, `None` when it has no link. A link to
+/// a style `doc` doesn't have gives a name no style has here.
+fn linked_style<'a>(doc: &'a Document, n: &Node) -> Option<&'a str> {
+    n.extras().graphic_style.map(|id| doc.graphic_style_by_id(id).map_or("(missing)", |g| g.name.as_str()))
+}
+
 /// Graphic styles with gradient fills come back with their gradients, each at its angle: a linear
 /// one, a radial one, one linked to a gradient swatch, and two in one style with a stroke, item
 /// transparency and an effect.
@@ -12712,13 +12718,36 @@ fn graphic_styles_with_gradient_fills_come_back() {
         effects: vec![drop_shadow()],
         contents_index: None,
     };
-    *doc.graphic_styles = vec![slant, style("Round", round), style("Linked", linked), style("Stack", stack)];
+    // The least and the greatest midpoint the reader keeps.
+    let with_midpoint = |stop: usize, midpoint: f32| {
+        let mut g = fitted_gradient(GradientKind::Linear, 0.0);
+        g.gradient.stops[stop].midpoint = midpoint;
+        Appearance::basic(paint(g), Paint::None, 0.0)
+    };
+    *doc.graphic_styles = vec![
+        slant,
+        style("Round", round),
+        style("Linked", linked),
+        style("Stack", stack),
+        style("Early", with_midpoint(0, 0.13)),
+        style("Late", with_midpoint(0, 0.87)),
+    ];
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
     let p = program(&doc);
     assert!(p.contains(") 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
     assert!(p.contains("0 1 Xd\nBb\n2 (Evening) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
     assert_eq!(style_looks(&read_back(&doc)), style_looks(&doc));
+
+    // The last stop's midpoint has no place on the ramp, so the style is written with any there, also
+    // where the gradient repeats.
+    let mut repeated = with_midpoint(1, 0.05);
+    if let Some(AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. })) = repeated.items.first_mut() {
+        (g.gradient.spread, g.gradient.repeats) = (vectorcraft_color::gradient::GradientSpread::Repeat, 3);
+    }
+    *doc.graphic_styles = vec![style("Last", with_midpoint(1, 0.05)), style("Repeated", repeated)];
+    let names: Vec<String> = read_back(&doc).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    assert_eq!(names, ["Last", "Repeated"]);
 }
 
 /// Graphic styles with pattern fills come back with their patterns, placed as the styles place them,
@@ -12786,6 +12815,9 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
     let (mut perceptual_inks, mut hue_inks) = (inks.clone(), inks.clone());
     perceptual_inks.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
     hue_inks.gradient.method = vectorcraft_color::gradient::GradientMethod::HueClockwise;
+    // The reader moves a midpoint below 13% or above 87%.
+    let (mut early, mut late) = (fitted_gradient(GradientKind::Linear, 0.0), fitted_gradient(GradientKind::Radial, 0.0));
+    (early.gradient.stops[0].midpoint, late.gradient.stops[0].midpoint) = (0.05, 0.88);
     // The gradient on top gives a warning of its own when it is written.
     let mut perceptual = fitted_gradient(GradientKind::Linear, 0.0);
     perceptual.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
@@ -12799,6 +12831,8 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
         ("a gradient that mixes a spot ink with process inks", filled(Paint::Gradient(Box::new(inks)))),
         ("a Perceptual gradient of those inks", filled(Paint::Gradient(Box::new(perceptual_inks)))),
         ("a gradient of those inks around the hue wheel", filled(Paint::Gradient(Box::new(hue_inks)))),
+        ("a gradient with a midpoint at 5%", filled(Paint::Gradient(Box::new(early)))),
+        ("a gradient with a midpoint at 88%", filled(Paint::Gradient(Box::new(late)))),
         ("a pattern the document doesn't have under a gradient", over_missing),
         ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
         ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
@@ -12947,8 +12981,9 @@ fn a_style_written_in_the_place_of_a_pattern_filled_one_keeps_its_links() {
             .collect();
         let expected = [("A", patterned[0]), ("B", patterned[1]), ("C", patterned[2])];
         assert_eq!(styles, expected.map(|(name, p)| (name.to_owned(), p)), "{room}");
-        let links: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| n.extras().graphic_style.is_some()).collect();
-        assert_eq!(links, linked, "{room}");
+        let links: Vec<Option<&str>> = back.layers[0].children().unwrap().iter().map(|n| linked_style(&back, n)).collect();
+        let expected = [("A", linked[0]), ("B", linked[1]), ("C", linked[2])];
+        assert_eq!(links, expected.map(|(name, kept)| kept.then_some(name)), "{room}");
     }
 }
 
@@ -12977,7 +13012,7 @@ fn type_linked_to_a_style_in_the_place_of_a_pattern_filled_one_keeps_its_link() 
     let (back, _) = crate::ai_alone(&out.program).unwrap();
     let got = &back.layers[0].children().unwrap()[0];
     assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
-    assert!(got.extras().graphic_style.is_some(), "{got:?}");
+    assert_eq!(linked_style(&back, got), Some("Twin"), "{got:?}");
 }
 
 /// Of two styles of one name, the first in the panel's order that can be written is, whether the
@@ -13005,7 +13040,8 @@ fn a_pattern_filled_graphic_style_keeps_its_place_among_styles_of_its_name() {
     put(&mut doc, n);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
-    assert!(read_back(&doc).layers[0].children().unwrap()[0].extras().graphic_style.is_some());
+    let back = read_back(&doc);
+    assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), Some("Twin"));
 }
 
 /// The style list holds the first styles in the panel's order that can be written: a pattern-filled
@@ -13042,9 +13078,139 @@ fn a_full_graphic_styles_list_holds_the_first_styles_of_the_panel() {
         let (back, _) = crate::ai_alone(&out.program).unwrap();
         let names: Vec<&str> = back.graphic_styles.iter().map(|g| g.name.as_str()).collect();
         assert_eq!((names.len(), [names[0], names[names.len() - 1]]), (crate::import::MAX_LISTED, ends), "{what}");
-        assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style.is_some(), linked, "{what}");
+        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), linked.then_some(last.as_str()), "{what}");
         assert_eq!(art_looks(&back), art_looks(doc), "{what}");
         assert_eq!(shown(&out.program).contains(&format!("({last})")), what != "not linked", "{what}");
+    }
+}
+
+/// An object linked to a style past those the list holds takes no room for its link from the art:
+/// with room for the objects without links, all of them are written, and the save warns of the link. It
+/// warns of the object limit only when the pattern has no room; a pattern swatch keeps its own.
+#[test]
+fn a_link_to_a_style_past_a_full_list_leaves_no_art_out() {
+    let max = u32::try_from(crate::import::MAX_LISTED).unwrap();
+    let mut doc = Document::new(200.0, 100.0);
+    let grid = dots(&mut doc, "Dots");
+    doc.patterns.push(grid);
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let plain = |id: u32| vectorcraft_doc::GraphicStyle { id, ..vectorcraft_doc::GraphicStyle::new(format!("Style {id}"), filled(black_fill())) };
+    // The solid style takes the place of the one with the pattern when that has no room.
+    let dotted = |paint: Paint| vectorcraft_doc::GraphicStyle::new("Dotted", filled(paint));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    *doc.graphic_styles = [dotted(pattern.clone()), dotted(black_fill())].into_iter().chain((1..=max).map(plain)).collect();
+    for x in [10.0, 60.0] {
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 40.0)), filled(black_fill()));
+        put(&mut doc, n);
+    }
+    for swatched in [false, true] {
+        let mut doc = doc.clone();
+        if swatched {
+            swatches_plus(&mut doc, vec![Swatch { name: "Dots".into(), paint: pattern.clone(), global: false, spot: false }]);
+        }
+        let mut without = doc.clone();
+        without.graphic_styles.remove(0);
+        let room = crate::import::objects_read(&export_ai_editing(&without, &opts()).unwrap().program).unwrap();
+        // The lowest object is written first, so its link would take the room of what comes after it.
+        let lowest = &mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0];
+        Arc::make_mut(lowest).extras_mut().graphic_style = Some(max);
+
+        let out = export_within(&doc, &opts(), room).unwrap();
+        let warned = |w: &str| out.warnings.iter().any(|x| x == w);
+        assert!(warned(writer::PANEL_STYLES) && warned(writer::STYLE_LINKS), "{swatched}: {:?}", out.warnings);
+        assert_eq!(warned(writer::OBJECT_LIMIT), !swatched, "{:?}", out.warnings);
+        assert!(!warned(writer::SWATCHES), "{swatched}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        assert_eq!(art_looks(&back), art_looks(&doc), "{swatched}");
+        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), None, "{swatched}");
+        let names: Vec<&str> = back.graphic_styles.iter().map(|g| g.name.as_str()).collect();
+        let before = format!("Style {}", max - 1);
+        assert_eq!((names.len(), [names[0], names[names.len() - 1]]), (crate::import::MAX_LISTED, ["Dotted", before.as_str()]), "{swatched}");
+    }
+}
+
+/// The data is written again only for names that change what is written: a style written without its
+/// links because it was past the list doesn't call for another save when it then has a place.
+#[test]
+fn the_data_is_written_again_only_for_new_names() {
+    let names = |list: &[&str]| -> std::collections::HashSet<String> { list.iter().map(|n| n.to_string()).collect() };
+    let past = Refused::default().again(false, names(&["Late"]), names(&["Past"])).unwrap();
+    assert_eq!((&past.names, &past.past, past.times), (&names(&[]), &names(&["Past"]), 1));
+    assert!(past.again(true, names(&["Past"]), names(&[])).is_none());
+    assert!(past.again(false, names(&["Late"]), names(&["Past"])).is_none());
+    let late = past.again(true, names(&["Late", "Past"]), names(&[])).unwrap();
+    assert_eq!((&late.names, &late.past, late.times), (&names(&["Late"]), &names(&["Past"]), 2));
+    assert!(late.again(true, names(&["Late"]), names(&[])).is_none());
+    assert!(Refused { times: MAX_LINK_RETRIES, ..Refused::default() }.again(true, names(&["Late"]), names(&[])).is_none());
+}
+
+/// A graphic style whose pattern lacks a symbol's art, left out at
+/// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects of symbol art in all, is left out with a warning and
+/// leaves no definition behind; one whose pattern's symbol still fits is written.
+#[test]
+fn a_graphic_style_whose_pattern_lacks_a_symbols_art_is_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    // Symbols of empty paths, which are counted but written as nothing, and one square.
+    let empty = Arc::new(Node::path(doc.alloc_id(), PathData::new(vec![]), Appearance::default()));
+    for (name, count) in [("Leaf", 4999), ("Many", 2000), ("Few", 1)] {
+        let mut members = vec![empty.clone(); count];
+        members.push(Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 1.0, 1.0), Color::BLACK)));
+        let art = Node::group(doc.alloc_id(), members);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let leaf = Arc::new(instance(&mut doc, "Leaf", Affine::IDENTITY));
+    let trees = Node::group(doc.alloc_id(), vec![leaf; 5000]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Tree".into(), art: Arc::new(trees) });
+    // In art cut to a clipping group the instances are written as their art: 3,198 leaves, which
+    // leave room for 1,801 objects of symbol art.
+    let outline = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+    let clip = group(&mut doc, vec![outline], false);
+    let tree = instance(&mut doc, "Tree", Affine::IDENTITY);
+    let clipped = group(&mut doc, vec![clip, tree], true);
+    put(&mut doc, clipped);
+    for (name, symbol) in [("Cut", "Many"), ("Whole", "Few")] {
+        let mut tile = dots(&mut doc, name);
+        tile.art.push(Arc::new(instance(&mut doc, symbol, Affine::translate((7.0, 7.0)))));
+        doc.patterns.push(tile);
+    }
+    let style = |name: &str| {
+        let paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        vectorcraft_doc::GraphicStyle::new(name, Appearance::basic(paint, Paint::None, 0.0))
+    };
+    *doc.graphic_styles = vec![style("Cut"), style("Whole")];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for w in [writer::PANEL_STYLES, writer::SYMBOL_LIMIT] {
+        assert!(out.warnings.iter().any(|x| x == w), "{w}: {:?}", out.warnings);
+    }
+    let text = shown(&out.program);
+    let written = |name: &str| text.contains(&format!("%AI3_BeginPattern: ({name})"));
+    assert_eq!(["Cut", "Whole"].map(written), [false, true]);
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    let names: Vec<&str> = back.graphic_styles.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["Whole"]);
+}
+
+/// A pattern whose tile has a height of more than 4 decimals, which the file rounds, comes back in a
+/// graphic style and on an object where it was placed, also when it is placed at a large scale.
+#[test]
+fn a_pattern_with_a_tile_height_the_file_rounds_keeps_its_place() {
+    let mut doc = Document::new(200.0, 100.0);
+    let tile = vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.00004), ..dots(&mut doc, "Dots") };
+    doc.patterns.push(tile);
+    let placed = Affine::translate((3.0, 4.0)) * Affine::scale(500.0);
+    let filled = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: placed }, Paint::None, 0.0);
+    *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Dotted", filled.clone())];
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), filled);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let style = back.graphic_style("Dotted").and_then(|g| g.appearance.fill()).unwrap();
+    let object = back.layers[0].children().unwrap()[0].appearance.fill().unwrap();
+    for (what, fill) in [("style", style), ("object", object)] {
+        let Paint::Pattern { xf, .. } = &fill.paint else { panic!("{what}: {fill:?}") };
+        let off = xf.as_coeffs().iter().zip(placed.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{what}: {xf:?}");
     }
 }
 

@@ -173,6 +173,7 @@ struct Charges {
     kept_objects: usize,
     kept_symbol_nodes: u64,
     left_out: usize,
+    symbols_left_out: usize,
     /// The objects written with the graphic style they are linked to, and those of them in the
     /// definitions written.
     links: usize,
@@ -242,6 +243,9 @@ pub(super) struct Writer<'a> {
     undistorted_groups: bool,
     /// How many times art was left out for [`Self::max_objects`].
     left_out: usize,
+    /// How many times a symbol's art, an instance's or an inline graphic's, was left out for
+    /// [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+    symbols_left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -525,6 +529,7 @@ impl<'a> Writer<'a> {
             undistorted: 0,
             undistorted_groups: false,
             left_out: 0,
+            symbols_left_out: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
@@ -606,6 +611,7 @@ impl<'a> Writer<'a> {
             kept_objects: self.definition_objects,
             kept_symbol_nodes: self.definition_symbol_nodes,
             left_out: self.left_out,
+            symbols_left_out: self.symbols_left_out,
             links: self.styles.links_written,
             kept_links: self.definition_links,
             painted: self.painted,
@@ -662,6 +668,7 @@ impl<'a> Writer<'a> {
     fn take_symbol(&mut self, art: &Node) -> bool {
         let total = self.symbol_nodes.saturating_add(art.count() as u64);
         if total > vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.symbols_left_out += 1;
             self.warn(SYMBOL_LIMIT);
             return false;
         }
@@ -1025,6 +1032,7 @@ impl<'a> Writer<'a> {
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
+                        self.symbols_left_out += 1;
                         self.warn(SYMBOL_LIMIT);
                     }
                 }

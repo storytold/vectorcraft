@@ -55,7 +55,7 @@ pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
-pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
+pub(crate) use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;

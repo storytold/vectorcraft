@@ -45,13 +45,14 @@ pub(super) struct GradientDef {
 pub(in crate::ai_editing) const MAX_NAME: usize = 31;
 
 /// A pattern definition written: the document's name for it, the name it is written under
-/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`) and whether the art
-/// uses it.
+/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), whether the art uses
+/// it, and whether it has the art of all its symbols ([`super::SYMBOL_LIMIT`]).
 pub(super) struct PatternOut {
     name: String,
     written: String,
     text: String,
     used: bool,
+    whole: bool,
 }
 
 /// `name` cut to at most `max` bytes, at a character boundary.
@@ -234,6 +235,11 @@ impl PatternDefs {
         self.find(name).is_some_and(|i| i < crate::import::MAX_PATTERNS)
     }
 
+    /// Does pattern `name`'s definition have the art of all its symbols?
+    pub(super) fn is_whole(&self, name: &str) -> bool {
+        self.find(name).and_then(|i| self.list.get(i)).is_some_and(|p| p.whole)
+    }
+
     /// The place of pattern `name`'s definition.
     fn find(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
@@ -308,6 +314,22 @@ fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
 pub(super) fn unplaced_gradient(g: &Gradient) -> Option<Gradient> {
     let held = curve_as_stops(g).unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned();
     writable_gradient(&held).then_some(held)
+}
+
+/// Is each midpoint of `g` between two of its stops one the reader keeps
+/// ([`crate::import::STOP_MIDPOINTS`])? The last stop's has no place on the ramp, nor has that of a
+/// stop at the same place as the next, as where a gradient repeats.
+pub(super) fn midpoints_read(g: &Gradient) -> bool {
+    let (least, most) = crate::import::STOP_MIDPOINTS;
+    // Within the precision a stop holds its midpoint in.
+    let kept = |s: &GradientStop| (least - 1e-6..=most + 1e-6).contains(&f64::from(s.midpoint));
+    sorted_stops(g).windows(2).all(|w| matches!(w, [a, b] if a.offset == b.offset || kept(a)))
+}
+
+/// `tile` as its definition's header holds it: y up, its sides as written.
+pub(super) fn written_tile(tile: Rect) -> Rect {
+    let t = Affine::FLIP_Y.transform_rect_bbox(tile);
+    Rect::new(ps::written(t.x0), ps::written(t.y0), ps::written(t.x1), ps::written(t.y1))
 }
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
@@ -405,9 +427,11 @@ impl Writer<'_> {
 
     /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
     /// written since are taken back with the objects counted for them, the art styles their tiles'
-    /// masks name and the warnings given since, apart from the object limit's when it left art out.
+    /// masks name and the warnings given since, apart from the object limit's and the symbol art
+    /// limit's when they left art out.
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
         let limited = self.left_out_since(mark.charges);
+        let symbols_limited = self.symbols_left_out != mark.charges.symbols_left_out;
         let removed = self.patterns.truncate(mark.patterns);
         // No definition written since `mark` stays: nothing it was charged is kept.
         self.definition_objects = mark.charges.kept_objects;
@@ -423,6 +447,9 @@ impl Writer<'_> {
         self.warnings.truncate(mark.warnings);
         if limited {
             self.warn(OBJECT_LIMIT);
+        }
+        if symbols_limited {
+            self.warn(super::SYMBOL_LIMIT);
         }
     }
 
@@ -855,7 +882,8 @@ impl Writer<'_> {
             return false;
         }
         self.keep_since(before);
-        let tile = Affine::FLIP_Y.transform_rect_bbox(def.tile);
+        let whole = self.symbols_left_out == before.symbols_left_out;
+        let tile = written_tile(def.tile);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
@@ -867,7 +895,7 @@ impl Writer<'_> {
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        self.patterns.push(PatternOut { name: name.to_string(), written, text, used });
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, used, whole });
         true
     }
 
@@ -904,9 +932,10 @@ impl Writer<'_> {
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
     /// (y up, the tile's lower left corner its origin) to the art's. `None` for a pattern the document
-    /// doesn't have, and for a matrix that is flat, or not finite, as it is written.
+    /// doesn't have, and for a matrix that is flat, or not finite, as it is written. The reader takes
+    /// the tile's height from its definition's header, so the height as written places it.
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
-        let h = self.doc.pattern(name)?.tile.height();
+        let h = written_tile(self.doc.pattern(name)?.tile).height();
         let m = self.to_art * xf * Affine::translate((0.0, h)) * Affine::FLIP_Y;
         let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
         // Keep a definition's reference readable after serialization; a singular or rounded-flat
@@ -1061,10 +1090,11 @@ const MAX_TILE_CHECKS: u64 = 20_000;
 /// Do `def`'s tiles make a grid, with its art (something) within the tile, symbol instances and
 /// brushed strokes measured by the art of `doc` they show? Art past the tile would be cut off at
 /// the tile's edge. False too for a tile whose instances and brushed strokes together place more
-/// than [`MAX_TILE_CHECKS`] objects.
+/// than [`MAX_TILE_CHECKS`] objects, and for one that has no width or height as written.
 fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
-    let t = def.tile;
-    let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && t.width() > 0.0 && t.height() > 0.0;
+    let (t, written) = (def.tile, written_tile(def.tile));
+    let sized = |t: Rect| t.width() > 0.0 && t.height() > 0.0;
+    let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && sized(t) && sized(written);
     if !tile_ok || def.tile_type != TileType::Grid {
         return false;
     }
@@ -1266,7 +1296,7 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), used: false });
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), used: false, whole: true });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }

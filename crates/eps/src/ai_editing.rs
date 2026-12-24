@@ -434,12 +434,29 @@ fn export_held(
     Ok(out)
 }
 
-/// The names whose graphic styles with pattern fills are left out ([`export_held_inner`]), and how
-/// many times names were added.
+/// The graphic styles the data is written again without ([`export_held_inner`]): the names whose
+/// styles with pattern fills are left out, the names of the styles past those the list holds, which
+/// objects are written without, and how many times names were added.
 #[derive(Default)]
 struct Refused {
     names: HashSet<String>,
+    past: HashSet<String>,
     times: usize,
+}
+
+impl Refused {
+    /// What to write the data again without, `None` when it isn't written again: the names in `late`
+    /// too when the art is `whole`, those in `past` too when some was left out
+    /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
+    /// objects linked to the styles of those in [`Self::past`] stay without their links.
+    fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
+        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1 };
+        let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
+        added.retain(|name| !names.contains(name) && !self.past.contains(name));
+        let any = !added.is_empty();
+        names.extend(added);
+        (any && self.times < MAX_LINK_RETRIES).then_some(again)
+    }
 }
 
 /// The most times the data is written again for objects' links to graphic styles
@@ -450,8 +467,11 @@ const MAX_LINK_RETRIES: usize = 8;
 /// out for the object limit comes with it, apart from the patterns only graphic styles use. Graphic
 /// styles with pattern fills whose names are in `refused` are left out. When such a style has no
 /// room and a later one of its name that an object is linked to is written in its place, the data is
-/// written again with the name refused, so that the object keeps its link: up to
-/// [`MAX_LINK_RETRIES`] times, and only while the objects written with their links leave no art out.
+/// written again with the name refused, so that the object keeps its link. When art was left out and
+/// objects were written with styles that the list then has no place for, the data is written again
+/// without those links, which the reader drops, so that the art takes their room. Both happen up to
+/// [`MAX_LINK_RETRIES`] times in all, and what is written again is kept only when it leaves no art
+/// out.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
@@ -533,7 +553,7 @@ fn export_held_inner(
     if scale == 1.0 {
         w.styled = styled;
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
-        w.panel_styles(&refused.names);
+        w.panel_styles(&refused.names, &refused.past);
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
@@ -554,14 +574,16 @@ fn export_held_inner(
     w.palette(&mut palette);
     let whole = !w.art_left_out();
     // The panel's styles with pattern fills: their patterns add definitions.
-    let late = w.patterned_panel_styles();
-    if whole && !late.is_empty() && refused.times < MAX_LINK_RETRIES {
-        let refused = Refused { names: refused.names.union(&late).cloned().collect(), times: refused.times + 1 };
-        let (mut out, linked_whole) = export_held_inner(source, o, max_objects, keep_wraps, eps_page, &refused)?;
-        if linked_whole {
-            // Why the styles are left out.
-            if w.warnings.iter().any(|x| x == writer::OBJECT_LIMIT) && !out.warnings.iter().any(|x| x == writer::OBJECT_LIMIT) {
-                out.warnings.push(writer::OBJECT_LIMIT.to_string());
+    let (late, past) = w.patterned_panel_styles();
+    if let Some(refused) = refused.again(whole, late, past) {
+        let (mut out, again_whole) = export_held_inner(source, o, max_objects, keep_wraps, eps_page, &refused)?;
+        if again_whole {
+            // Why the styles refused are left out. Without the links to styles past the list, what is
+            // written again gives its own reasons.
+            for limit in [writer::OBJECT_LIMIT, writer::SYMBOL_LIMIT] {
+                if whole && w.warnings.iter().any(|x| x == limit) && !out.warnings.iter().any(|x| x == limit) {
+                    out.warnings.push(limit.to_string());
+                }
             }
             return Ok((out, true));
         }

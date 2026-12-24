@@ -101,9 +101,9 @@ pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
 pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
     MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
-    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_PATTERNS, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline,
-    envelope_upright, mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object,
-    read_panel_style, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
+    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_PATTERNS, MAX_SYMBOLS, ParsedStyle, STOP_MIDPOINTS, blend_reads, brush_plugin_name, brushes_kept,
+    envelope_outline, envelope_upright, mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command,
+    read_brush_object, read_panel_style, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
