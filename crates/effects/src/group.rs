@@ -1367,6 +1367,18 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds and
 /// making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, true);
+}
+
+/// [`members_as_drawn`] that leaves the opacity masks of the members as they are, at every depth of
+/// the groups and layers without effects of their own, for a caller that draws those masks afterwards
+/// ([`crate::draw_mask_art`]).
+pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, false);
+}
+
+/// [`members_as_drawn`], or with `masks` off [`members_as_drawn_beside_masks`].
+fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
     let frame = if refused() { None } else { DrawnFrame::enter() };
     let Some(_frame) = frame else {
@@ -1404,7 +1416,8 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             crate::reshape::note_inline_art_left(|| true);
             continue;
         }
-        if has_undrawn_mask(c)
+        if masks
+            && has_undrawn_mask(c)
             && let Some(art) = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, &m.art)))
             && let Some(mask) = Arc::make_mut(c).extras_if_any().and_then(|x| x.mask.as_mut())
         {
@@ -1431,7 +1444,7 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
                 }
                 *c = Arc::new(a);
             }
-            None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
+            None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
             None => {}
         }
     }
