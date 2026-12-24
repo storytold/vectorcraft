@@ -418,7 +418,8 @@ fn a_clipping_path_that_an_effect_combines_makes_traps_with_its_clip_group() {
         let made: Vec<Rect> = traps(&s, new[0]).iter().filter_map(|t| t.geometric_bounds()).collect();
         let edges = if grouped { vec![50.0, 80.0] } else { vec![80.0] };
         for edge in edges {
-            assert!(made.iter().any(|b| b.x0 < edge + 0.1 && b.x1 > edge - 0.1), "{name}: no trap at the edge at {edge}: {made:?}");
+            let along = |b: &Rect| b.x0 < edge + 0.1 && b.x1 > edge - 0.1 && b.y0 < 20.1 && b.y1 > 79.9;
+            assert!(made.iter().any(along), "{name}: no trap along the whole edge at {edge}: {made:?}");
         }
     }
 }
