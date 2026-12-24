@@ -1162,7 +1162,8 @@ fn underline_and_strikethrough_print_with_the_jobs_fonts() {
         let img = render_region(&crate::import(&out.bytes).unwrap().document, Rect::new(36.0, 36.0, 236.0, 136.0), 4.0);
         for p in &middles {
             let got = img.over_white((p.x * 4.0) as u32, (p.y * 4.0) as u32);
-            assert!(got.iter().all(|&c| c < 64), "{fonts:?}: a bar's middle is black: {got:?}");
+            let lightest = got.into_iter().max().unwrap();
+            assert!(lightest < 64, "{fonts:?}: a bar's middle is black: {got:?}");
         }
     }
 }
