@@ -1,22 +1,24 @@
-//! FreeHand drawings (`.fh*`, and FreeHand templates `.ft*`): pages, layers and paths from
-//! `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is never written back.
+//! FreeHand drawings (`.fh*`, and FreeHand templates `.ft*`): pages, layers, paths, text and
+//! placed images from `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is
+//! never written back.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use kurbo::{BezPath, Point, Rect, Vec2};
+use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
-use super::load::err;
+use super::load::{err, raster_image};
 use crate::Result;
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
-    let mut b = Builder { doc: Document::new(612.0, 792.0), warnings: Vec::new(), layer: 0 };
+    let mut b = Builder { doc: Document::new(612.0, 792.0), warnings: Vec::new(), layer: 0, images: HashMap::new() };
     b.document(&drawn);
     b.doc.limit_depth_noting(&mut b.warnings);
     let mut warnings: Vec<String> = drawn.warnings.iter().map(|w| format!("FreeHand: {w}.")).collect();
@@ -28,6 +30,9 @@ struct Builder {
     doc: Document,
     warnings: Vec<String>,
     layer: u8,
+    /// Stored images by the address of their file's bytes, which the drawing keeps alive: the key
+    /// and the size in pixels, or `None` when the file could not be read.
+    images: HashMap<usize, Option<(String, u32, u32)>>,
 }
 
 impl Builder {
@@ -103,7 +108,39 @@ impl Builder {
             Item::Compound(path) => Some(self.compound(path)),
             Item::Path(path) => Some(self.path_node(path, false, true)),
             Item::Text(text) => self.text(text),
+            Item::Image(image) => self.image(image),
         }
+    }
+
+    /// A placed image, embedded. Instances of one image file share the stored image, which is
+    /// decoded once.
+    fn image(&mut self, image: &fh::Image) -> Option<Arc<Node>> {
+        let file = image.file.as_ptr() as usize;
+        let stored = match self.images.get(&file) {
+            Some(stored) => stored.clone(),
+            None => {
+                let stored = raster_image(&image.file).ok().map(|r| {
+                    self.doc.images.entry(r.key.clone()).or_insert(r.blob);
+                    (r.key, r.width, r.height)
+                });
+                self.images.insert(file, stored.clone());
+                stored
+            }
+        };
+        let Some((key, width, height)) = stored else {
+            self.warn("a placed image in a format that could not be read was left out");
+            return None;
+        };
+        // The pixel grid fills the parallelogram the file places the picture in.
+        let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+        let xf = Affine::new([image.right[0] / w, image.right[1] / w, image.down[0] / h, image.down[1] / h, image.origin[0], image.origin[1]]);
+        let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
+        if !corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
+            self.warn("a placed image outside the drawing area was left out");
+            return None;
+        }
+        let object = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
+        Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
     fn path_node(&mut self, path: &FhPath, clipping: bool, painted: bool) -> Arc<Node> {
@@ -185,7 +222,7 @@ impl Builder {
         let first = text.runs.first()?;
         let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
         let [a, b, c, d] = text.axes;
-        obj.xf = kurbo::Affine::new([a, b, c, d, text.x, text.y]);
+        obj.xf = Affine::new([a, b, c, d, text.x, text.y]);
         obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
         if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
             obj.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, text.width, text.height)) };
@@ -264,7 +301,7 @@ mod tests {
     fn imported_artboards_and_the_next_new_board_have_distinct_ids() {
         let page = fh::Page { x: 0.0, y: 0.0, width: 100.0, height: 80.0 };
         let drawing = fh::Document { pages: vec![page; 4], layers: vec![], warnings: vec![] };
-        let mut builder = Builder { doc: Document::new(100.0, 80.0), warnings: vec![], layer: 0 };
+        let mut builder = Builder { doc: Document::new(100.0, 80.0), warnings: vec![], layer: 0, images: HashMap::new() };
         builder.document(&drawing);
         let mut ids: std::collections::HashSet<_> = builder.doc.artboards.iter().map(|board| board.id).collect();
         assert_eq!(ids.len(), drawing.pages.len());
