@@ -1182,8 +1182,9 @@ fn only_text(filled: &Filled) -> Option<NodeId> {
     }
 }
 
-/// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
-pub(crate) const MAX_WRAP_WORK: usize = 2_000_000;
+/// Most work on the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]): the
+/// anchors copied into them, and finding where the members of clipping paths overlap.
+pub(crate) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// [`relayout_wrapped`], or an error when the wrap shapes would hold more than [`MAX_WRAP_WORK`]
 /// anchors.

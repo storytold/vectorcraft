@@ -1543,16 +1543,16 @@ impl<'a> Writer<'a> {
     /// variables, text wrap options and opacity mask), when it has one, on an unpainted path (a
     /// compound path for several subpaths), uncut, locked and hidden as `first` is. The path is the
     /// outline area type wraps around when `first` has text wrap options, or a group of a path for
-    /// each member of that outline when it has several ([`vectorcraft_doc::text::wrap_members`]), so
-    /// where two members overlap no hole is left for type; else, and without the options when that
-    /// outline is empty, `first`'s clipping outline, or the rectangle of its bounds when it has
-    /// none. Nothing is written without such a path, or without room for the path or the whole group
-    /// ([`Self::take_objects`]), or when the dictionary would be empty (an opacity mask left out with
-    /// nothing else in it).
-    fn object_carrier(&mut self, first: &Node) {
+    /// each member of that outline when it has several
+    /// ([`vectorcraft_doc::text::clipping_wrap_members`]), so where two members overlap no hole is
+    /// left for type; else, and without the options when that outline is empty, `first`'s clipping
+    /// outline, or the rectangle of its bounds when it has none. Nothing is written without such a
+    /// path, or without room for the path or the whole group ([`Self::take_objects`]), or when the
+    /// dictionary would be empty (an opacity mask left out with nothing else in it).
+    fn object_carrier(&mut self, first: &Arc<Node>) {
         let points = |p: &PathData| p.subpaths.iter().any(|sp| !sp.anchors.is_empty());
         let wrap = first.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look);
-        let mut members = wrap.map(|_| vectorcraft_doc::text::wrap_members(first)).unwrap_or_default();
+        let mut members = wrap.map(|_| vectorcraft_doc::text::clipping_wrap_members(first)).unwrap_or_default();
         members.retain(points);
         let wrapped = !members.is_empty();
         let named = first.name.as_deref().is_some_and(|s| !s.is_empty());
