@@ -17343,7 +17343,8 @@ file's contents as the object was made from them, stored in the document or read
 the file again. When those can't be had, because the file is missing or changed since, `links.embed` returns no error:
 the object stays linked and its id is in `missing`, so check `missing`. Object › Expand returns an error. A native save with
 `version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
-preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
+preview when the file can't be read. The symbols, patterns and images that the art uses are saved under names that
+start with `placed:`, and later saves of the opened file keep them, in every version. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 `parent`, a shown, unlocked layer or group, puts the art on top of that layer's or group's contents in every drawing
 mode. A Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
