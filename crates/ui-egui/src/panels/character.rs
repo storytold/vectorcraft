@@ -1,6 +1,7 @@
 //! Character panel: font family / style, size, leading, kerning, tracking, vertical and horizontal
 //! scale, baseline shift, character rotation, the anti-aliasing method and the All Caps, Small Caps,
-//! Superscript, Subscript, Underline and Strikethrough toggles and the Language menu.
+//! Superscript, Subscript, Underline and Strikethrough toggles and the Language menu. With no type
+//! selected they set the type made next ([`sets_new_type`]).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -19,21 +20,26 @@ use craft::text::ui::character::{
     FontHeightReference as HeightReference, FontPickerSource, Kerning, Leading, SIZE_PRESETS, keys,
 };
 use craft::text::ui::type_options::TextAntiAlias;
+use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Lazy, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft::ui::display::Divider;
-use craft::ui::layout_components::Row;
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field as FormField;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
+use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::runtime::focus::{self, FocusTarget};
-use craft::ui::text::{NumberField, NumberPick};
+use craft::ui::style::TypeRole;
+use craft::ui::text::{NumberField, NumberPick, TextField};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, Selection, SymbolPart, TextKind};
+use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_tools::{Mods, ToolKey};
@@ -43,6 +49,7 @@ use super::Live;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
 use crate::font_menu;
+use crate::panels::{pstate, set_pstate};
 
 /// The stored character style: the selected range's (or the caret's) while the Type
 /// tool edits text, else the first selected text object's first run (including groups). With it, the paragraph
@@ -66,6 +73,43 @@ fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
+/// Whether the character settings chosen now are for the type the Type tools make next
+/// (`text.newTypeStyle`): a document is open, the Type tool edits no text, and no type object is
+/// selected, alone or in a group. Other selected objects do not matter, except an object of a
+/// symbol instance's art.
+pub(crate) fn sets_new_type(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.symbol_part.is_none() && story_frames(st).is_empty())
+        && text_editing(app).is_none()
+        && text_editing_shown(app).is_none()
+}
+
+/// The character style the Character and OpenType panels show: [`text_style`]'s, else with no type
+/// selected the one new type gets ([`sets_new_type`]), as it was before a font menu's hover preview.
+pub(crate) fn char_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    text_style(app).map(|(style, _)| style).or_else(|| new_type_style(app))
+}
+
+/// The style new type gets, while [`sets_new_type`].
+fn new_type_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let st = app.session.active().filter(|_| sets_new_type(app))?;
+    let hovered = st.interaction.as_ref().filter(|_| font_menu::owns_preview(app));
+    app.session.new_type_char_style(hovered.map_or(&st.new_type_attrs, |it| &it.new_type_attrs))
+}
+
+/// Chooses the character settings `p` for new type.
+fn set_new_type(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, String> {
+    if let Some(params) = p.as_object_mut() {
+        // Dynamic Text's Line Gap belongs to a frame, which new type does not have yet.
+        params.remove("keepLineGap");
+    }
+    app.run("text.newTypeStyle", p)
+}
+
+/// The command a font or size row of the Type menu runs: on the selected type, or for new type.
+pub(crate) fn type_row_command(app: &VectorcraftApp) -> &'static str {
+    if sets_new_type(app) { "text.newTypeStyle" } else { "text.setStyle" }
+}
+
 fn character_field_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorcraft_doc::Document {
     state.interaction.as_ref().filter(|_| font_menu::owns_preview(app)).map_or(&state.doc, |preview| &preview.doc)
 }
@@ -76,7 +120,7 @@ fn field_range_doc<'a>(app: &VectorcraftApp, state: &'a DocState) -> &'a vectorc
     if font_menu::owns_preview(app) { character_field_doc(app, state) } else { edited_doc(state) }
 }
 
-/// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
+/// The character style [`font_menu::font_fields`] shows: [`char_style`]'s, or, during a wheel run over them, the
 /// style the selected characters have in the notch's preview, which can move them on to the next frame of their
 /// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
 /// The preview supplies the family and style readout throughout the wheel run.
@@ -90,7 +134,7 @@ pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
         let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
         Some(vectorcraft_text::edit::insertion_style(&text.runs, a, b))
     };
-    preview().or_else(|| text_style(app).map(|(style, _)| style))
+    preview().or_else(|| char_style(app))
 }
 
 /// The first selected text descendant, shared by Character and Paragraph controls.
@@ -157,14 +201,23 @@ pub(crate) fn shared_text_flag(app: &VectorcraftApp, f: impl Fn(&vectorcraft_doc
 
 /// `f` of the character styles the panels act on: the runs the Type tool's selection covers (the
 /// caret's style at a caret), else every run of every frame of the selected stories
-/// ([`selected_stories`]). `None` (a blank field) where they differ, or with no type.
+/// ([`selected_stories`]), else the style new type gets ([`sets_new_type`]). `None` (a blank field)
+/// where they differ, or without a document.
 pub(crate) fn shared<T: PartialEq>(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> T) -> Option<T> {
     shared_styles(app, |_, _, style, _| Some(f(style)))
 }
 
-/// The fonts (family and style) of the character styles the panels act on ([`shared`]), each
-/// once, in the order the runs come.
+/// [`shared`] of the selected or edited type only: `None` with no type.
+pub(crate) fn shared_in_type<T: PartialEq>(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> T) -> Option<T> {
+    if sets_new_type(app) { None } else { shared(app, f) }
+}
+
+/// The fonts (family and style) of the character styles of the selected or edited type
+/// ([`shared`]), each once, in the order the runs come. Empty with no type.
 pub(crate) fn selected_fonts(app: &VectorcraftApp) -> Vec<(String, String)> {
+    if sets_new_type(app) {
+        return Vec::new();
+    }
     let fonts = std::cell::RefCell::new(Vec::<(String, String)>::new());
     shared_styles(app, |_, _, style, _| {
         let mut fonts = fonts.borrow_mut();
@@ -230,7 +283,8 @@ fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
 
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
-/// covers, else of every run of every frame of the selected stories.
+/// covers, else of every run of every frame of the selected stories, else once with the style new
+/// type gets ([`sets_new_type`]), on empty point type.
 pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
@@ -275,6 +329,9 @@ pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_do
                 }
             }
         }
+    } else if let Some(style) = new_type_style(app) {
+        let t = TextObject::point(Point::ZERO, "", style);
+        f(&t, t.para_at(0), &t.first_style(), false);
     } else {
         for t in story_frames(st).iter().filter_map(|id| text(*id)) {
             each_paragraph_run(t, None, |para, style, inline| f(t, para, style, inline));
@@ -352,7 +409,8 @@ pub(crate) fn format(app: &mut VectorcraftApp, p: Value) {
 
 /// [`format`] that returns the command's result: `text.setRangeStyle` on the range the Type tool
 /// has selected (the whole text when nothing is selected) while it edits text, else
-/// `text.setFormat` on the selected stories ([`selected_stories`]).
+/// `text.setFormat` on the selected stories ([`selected_stories`]), or `text.newTypeStyle` with no
+/// type selected.
 pub(crate) fn run_format(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
     let editing = text_editing_kept(app)?;
     run_format_after_typing(app, p, editing)
@@ -360,6 +418,9 @@ pub(crate) fn run_format(app: &mut VectorcraftApp, p: Value) -> Result<Value, St
 
 fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Option<(NodeId, usize, usize)>) -> Result<Value, String> {
     let Some((id, a, b)) = editing else {
+        if sets_new_type(app) {
+            return set_new_type(app, p);
+        }
         target_selected_stories(app, &mut p);
         return app.run("text.setFormat", p);
     };
@@ -379,11 +440,16 @@ pub(crate) enum FormatTarget {
     Objects(Vec<NodeId>, Option<SymbolPart>),
     Story(Vec<NodeId>),
     Range(NodeId, usize, usize),
+    /// The type made next, with no type selected ([`sets_new_type`]).
+    NewType,
 }
 
 fn format_target(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) -> FormatTarget {
     if let Some((id, start, end)) = editing {
         return text_story(app).map_or(FormatTarget::Range(id, start, end), FormatTarget::Story);
+    }
+    if sets_new_type(app) {
+        return FormatTarget::NewType;
     }
     let mut ids = selected_stories(app);
     ids.sort_unstable_by_key(|id| id.0);
@@ -400,7 +466,7 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node
 /// id can name another object), as [`crate::panels::SelectionTarget`] counts them, and the
 /// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
-/// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
+/// the selected stories, else new type. With `caret` set, a caret keeps its offset, since the Character panel's
 /// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
@@ -451,10 +517,11 @@ fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<()
 /// The command and parameters that set the character attributes `p` on `target`, as
 /// [`run_format_after_typing`] sends them for the same text: `text.setFormat` on the selected
 /// stories, else `text.setRangeStyle` on every frame of the story or on the range the Type tool
-/// selects (all of the text at a caret). A settings dialog previews and keeps them with
+/// selects (all of the text at a caret), or `text.newTypeStyle` for new type. A settings dialog previews and keeps them with
 /// [`crate::dialogs::preview::LivePreview`].
 pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static str, Value) {
     match target {
+        FormatTarget::NewType => ("text.newTypeStyle", p),
         FormatTarget::Objects(ids, part) => {
             if part.is_none() && !ids.is_empty() {
                 p["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
@@ -479,15 +546,15 @@ pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static s
     }
 }
 
-/// The Tate-chu-yoko Settings Up/Down and Left/Right the characters the panels act on share, in
-/// document points; `None` where they differ, or with no type.
+/// The Tate-chu-yoko Settings Up/Down and Left/Right the characters the panels act on share
+/// ([`shared`]), in document points; `None` where they differ, or without a document.
 pub(crate) fn shared_tcy_offsets(app: &VectorcraftApp) -> (Option<f64>, Option<f64>) {
     (shared_effective(app, |s| s.tcy_up_down), shared_effective(app, |s| s.tcy_left_right))
 }
 
-/// The Warichu Settings the characters the panels act on share: Lines, Line Gap (document
+/// The Warichu Settings the characters the panels act on share ([`shared`]): Lines, Line Gap (document
 /// points), Scale (percent), Alignment and the Line Breaking Options (characters before and after a
-/// break); `None` for each that differs, or with no type.
+/// break); `None` for each that differs, or without a document.
 pub(crate) struct SharedWarichu {
     pub lines: Option<u8>,
     pub gap: Option<f64>,
@@ -510,11 +577,15 @@ pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
 
 /// Apply character attributes: to the selected range while the Type tool edits text (the whole
 /// object when nothing is selected), else to every frame of the selected stories
-/// ([`selected_stories`]).
+/// ([`selected_stories`]), or to new type with no type selected.
 fn char_cmd(app: &mut VectorcraftApp, cmd: &str, mut p: Value) {
     if text_editing(app).is_none() && text_editing_shown(app).is_some() && !app.text_preview {
         // The Type tool's range is not in one frame of the text the preview runs on.
         app.status(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        return;
+    }
+    if sets_new_type(app) {
+        set_new_type(app, p).ok();
         return;
     }
     if text_editing(app).is_none() && !(app.text_preview && text_editing_shown(app).is_some()) {
@@ -654,24 +725,25 @@ fn pick_face<'a>(styles: &'a [String], bold: bool, italic: bool, like: &str) -> 
 }
 
 /// Type › Bold and Type › Italic (Cmd+Shift+B / Cmd+Shift+I while the Type tool edits text, as in
-/// page layout apps): the family's own Bold or Italic face for the text the panels act on, or back
+/// page layout apps): the family's own Bold or Italic face for the text the panels act on (for new
+/// type with no type selected), or back
 /// to its regular weight (upright) when it already is bold (italic). No fake bold or slant: a family
 /// without that face is left as it is, and the message says so (#724).
 pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value, String> {
     // A face missing from the text on show leaves the field's preview open for cancellation.
     if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
-        toggled_face(text_style_in(app, st, &st.doc), face)?;
+        toggled_face(text_style_in(app, st, &st.doc).map(|(style, _)| style).or_else(|| new_type_style(app)), face)?;
     }
     // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
-    let name = toggled_face(text_style(app), face)?;
+    let name = toggled_face(char_style(app), face)?;
     style(app, json!({ "style": name }));
     Ok(json!({ "style": name }))
 }
 
 /// The face [`toggle_face`] sets on text of `style`, or the message when the family has none.
-fn toggled_face(style: Option<(CharStyle, vectorcraft_doc::ParaStyle)>, face: Face) -> Result<String, String> {
-    let (s, _) = style.ok_or("select some type first")?;
+fn toggled_face(style: Option<CharStyle>, face: Face) -> Result<String, String> {
+    let s = style.ok_or("select some type first")?;
     let styles = vectorcraft_text::FontDb::global().styles(&s.font_family);
     let (bold, _, italic, _) = face_of(&s.font_style);
     let (want_bold, want_italic) = match face {
@@ -727,8 +799,8 @@ impl Field {
 /// `type.highlightTracking`: show the Character panel if it is hidden (a shown one is activated,
 /// so its floating window comes forward), and give `field` the keyboard focus when the panel next
 /// draws it, a number field with its value selected (typing replaces it, Enter applies it).
-/// Without selected type or text the Type tool edits, the panel shows, nothing takes the focus and
-/// the command fails. → `{field}`.
+/// With no type selected the field sets new type. Without a document the panel shows, nothing takes
+/// the focus and the command fails. → `{field}`.
 pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value, String> {
     // `window.panel` would hide a floating panel in front of its window, or an open flyout.
     if crate::panel_docking::visible(app, "character") {
@@ -736,7 +808,7 @@ pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value,
     } else {
         crate::panel_docking::reveal_panel(app, "character")?;
     }
-    if text_style(app).is_none() {
+    if char_style(app).is_none() {
         app.character_focus = None;
         return Err("select some type first".into());
     }
@@ -749,7 +821,7 @@ pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value,
 pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String> {
     // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
-    text_style(app).ok_or("select some type first")?;
+    char_style(app).ok_or("select some type first")?;
     let on = shared(app, |s| s.underline) != Some(true);
     run_format(app, json!({"underline": on}))?;
     Ok(json!(on))
@@ -757,7 +829,8 @@ pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String
 
 /// `type.superscript` (Cmd+Shift+=) and `type.subscript` (Cmd+Alt+Shift+=): what the Superscript
 /// or Subscript button does, on the text the panels act on. Returns the position the text now
-/// has: `"normal"` only when every character had `position`, else `position`.
+/// has: `"normal"` only when every character had `position`, else `position`. It needs type: with
+/// none selected its keys zoom, and the panel's buttons set the position of new type.
 pub(crate) fn toggle_position(app: &mut VectorcraftApp, position: &str) -> Result<Value, String> {
     // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
@@ -1492,6 +1565,9 @@ pub(crate) fn axes_cmd(app: &mut VectorcraftApp, axes: Value) {
             }
             run_on_text(app, "text.setRangeStyle", q).ok();
         }
+        Ok(None) if sets_new_type(app) => {
+            set_new_type(app, json!({ "fontAxes": axes })).ok();
+        }
         Ok(None) => {
             let mut p = json!({ "fontAxes": axes });
             target_selected_stories(app, &mut p);
@@ -1568,7 +1644,7 @@ fn unit_scale(unit: DocUnit) -> f64 {
 
 /// The axes and named instances of the current face when it has a visible axis.
 pub(crate) fn face_axes(app: &VectorcraftApp) -> Option<(Vec<FontAxis>, Vec<NamedInstance>)> {
-    let (s, _) = text_style(app)?;
+    let s = char_style(app)?;
     let face = vectorcraft_text::FontDb::global().face_version(&s.font_family, &s.font_style, s.font_version.as_deref())?;
     let axes = craft::font_manager::axes::read_axes(face.file_data(), face.face_index());
     if axes.iter().all(|a| a.hidden) {
@@ -1647,8 +1723,9 @@ fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
     let language =
         shared(app, |s| s.language.clone()).map(|l| char_language_name(l.as_deref()).map_or_else(|| l.unwrap_or_default(), str::to_string));
     let mut values = CharacterValues::default();
-    // The font shows as the type takes it: the insertion style while editing, else the first selected text's first run.
-    let font = text_style(app).map(|(s, _)| (s.font_family, s.font_style));
+    // The font shows as the type takes it: the insertion style while editing, else the first selected text's first run,
+    // else new type's.
+    let font = char_style(app).map(|s| (s.font_family, s.font_style));
     values.family = font.as_ref().map(|(family, _)| family.clone());
     values.style = font.map(|(_, style)| style);
     values.size = single(shared_effective(app, |s| s.size));
@@ -1679,7 +1756,8 @@ fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
 }
 
 /// The row groups the panel shows. Hide Options leaves out everything below the metrics; Show East
-/// Asian and Indic Options add their rows.
+/// Asian and Indic Options add their rows. The anti-aliasing method is a type object's, so its row
+/// is left out while the panel sets new type.
 fn rows(app: &VectorcraftApp) -> CharacterRows {
     let shown = !app.ui.character_hide_options;
     let prefs = &app.session.prefs;
@@ -1690,7 +1768,7 @@ fn rows(app: &VectorcraftApp) -> CharacterRows {
         .with(CharacterRows::SCALES, shown)
         .with(CharacterRows::BASELINE, shown)
         .with(CharacterRows::ROTATION, shown)
-        .with(CharacterRows::ANTI_ALIAS, shown)
+        .with(CharacterRows::ANTI_ALIAS, shown && !sets_new_type(app))
         .with(CharacterRows::SUPERSCRIPT, shown)
         .with(CharacterRows::STYLE_TOGGLES, shown)
         .with(CharacterRows::FONT_HEIGHT, app.ui.character_font_height)
@@ -1782,8 +1860,8 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
     apply_text_event(app, &event, apply);
 }
 
-/// The controls over the selected type, with the row groups `rows`: the Character panel shows
-/// [`rows`], Properties a shorter set. Nothing shows without type.
+/// The controls over the selected type, or over new type with none selected, with the row groups
+/// `rows`: the Character panel shows [`rows`], Properties a shorter set. Nothing shows without a document.
 pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows) {
     let values = values(app);
     controls_showing(app, ui, rows, values);
@@ -1791,7 +1869,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
 
 /// [`controls`] showing `values`, which the caller read with [`values`] or [`shown_values`] from `app` as it is.
 pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows, values: CharacterValues) {
-    let Some((current, _)) = text_style(app) else { return };
+    let Some(current) = char_style(app) else { return };
     let styles = vectorcraft_text::FontDb::global().styles(&current.font_family);
     let face = face_axes(app);
     let languages: Option<Vec<(String, String)>> =
@@ -1854,18 +1932,25 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     }
 }
 
-/// Whether the panel has a text context, including a text-editing caret or text in selected groups.
+/// Whether the panel has type to set: a text-editing caret, selected type (in groups too), or the
+/// type made next.
 pub(crate) fn has_text(app: &VectorcraftApp) -> bool {
-    text_style(app).is_some()
+    char_style(app).is_some()
 }
 
-/// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
+/// Whether [`show`] draws only the empty state: there is no type to set and the Snap to Glyph options are hidden.
 pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
     !has_text(app) && !app.ui.snap_to_glyph_options
 }
 
-/// The Character panel: the controls over the selected type (an empty state without any), then the
-/// Snap to Glyph options while they are shown, which need no type.
+/// Whether the Ruby section is shown: on with the East Asian options under Show East Asian Options
+/// and off under Hide Options, as the East Asian rows are.
+fn ruby_visible(app: &VectorcraftApp) -> bool {
+    !app.ui.character_hide_options && app.session.prefs.show_east_asian_options
+}
+
+/// The Character panel: the controls over the selected type or over new type (an empty state without
+/// a document), then the Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !has_text(app) {
         app.character_focus = None;
@@ -1875,6 +1960,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The Highlight commands' request is a signal the framework resolves once the field exists.
         if let Some(field) = super::take_request(ui, &mut app.character_focus) {
             focus::request(ui.ctx(), FocusTarget::Doc(field.key()));
+        }
+        // Ruby (ふりがな): the reading over the selected characters, its placement and options.
+        if ruby_visible(app) {
+            ruby_section(app, ui);
         }
     }
     if app.ui.snap_to_glyph_options {
@@ -2284,11 +2373,11 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     }
 }
 
-/// The Control bar's type controls while type is selected or edited: the Character link (the
-/// Character panel in a popover), the font family and style menus and the Font Size field. The
-/// bar's own elision trims them, so they always show: it returns `true`.
+/// The Control bar's type controls, for type that is selected or edited, or for new type: the
+/// Character link (the Character panel in a popover), the font family and style menus and the Font
+/// Size field. The bar's own elision trims them, so they always show: it returns `true`.
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    if text_style(app).is_none() {
+    if char_style(app).is_none() {
         return true;
     }
     Divider::vertical().show(ui);
@@ -2437,7 +2526,9 @@ fn digits_items(app: &VectorcraftApp, has: bool) -> Vec<Item> {
 /// The panel menu's rows with their labels and states: the one list [`menu_rows`] shows and
 /// [`menu_states`] describes.
 fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
-    let has = text_style(app).is_some();
+    let has = char_style(app).is_some();
+    // Superscript and Subscript are commands of selected type, and Fractional Widths is a type object's.
+    let typed = has && !sets_new_type(app);
     let prefs = &app.session.prefs;
     // A check item is checked when every character the panel acts on has it; choosing it with a
     // mixed selection turns it on.
@@ -2448,7 +2539,7 @@ fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
         row("ui.character.show", json!({"option": option}), if shown { hide } else { show }, CommandState::new())
     };
     let position = shared_position(app);
-    let place = |id: &str, label: &str, p: &str| row(id, Value::Null, label, CommandState::new().enabled(has).checked(position == p));
+    let place = |id: &str, label: &str, p: &str| row(id, Value::Null, label, CommandState::new().enabled(typed).checked(position == p));
     let mut items = vec![
         option("options", !app.ui.character_hide_options, tl!("Hide Options"), tl!("Show Options")),
         option("snapToGlyph", app.ui.snap_to_glyph_options, tl!("Hide Snap to Glyph Options"), tl!("Show Snap to Glyph Options")),
@@ -2488,7 +2579,7 @@ fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
     let system = app.session.active().is_some_and(|st| st.doc.setup.system_layout);
     items.extend([
         toggle("noBreak", tl!("No Break"), has),
-        row("type.fractionalWidths", Value::Null, tl!("Fractional Widths"), CommandState::new().enabled(has).checked(fractional_widths_on(app))),
+        row("type.fractionalWidths", Value::Null, tl!("Fractional Widths"), CommandState::new().enabled(typed).checked(fractional_widths_on(app))),
         // System Layout is whole-point spacing for every text object in the document: a document is enough.
         row("type.systemLayout", Value::Null, tl!("System Layout"), CommandState::new().enabled(open).checked(system)),
         Item::Separator,
@@ -2621,10 +2712,12 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
 /// (Block) on keeps its frame's Line Gap. Keep typing and the active text-field edit before grouping the
-/// reset. Inside an undo group that is already open, the reset is part of that group's step.
+/// reset. Inside an undo group that is already open, the reset is part of that group's step. With no
+/// type selected, new type takes the character settings, and there is no undo step.
 fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
     text_editing_kept(app)?;
-    let open = app.session.active().is_some_and(|st| st.undo_group.is_some());
+    let new_type = sets_new_type(app);
+    let open = new_type || app.session.active().is_some_and(|st| st.undo_group.is_some());
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
     }
@@ -2645,13 +2738,396 @@ fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
             "fontHeightReference": d.font_height_reference
         }),
     );
-    set_anti_alias(app, TypeAntiAlias::Sharp);
+    if !new_type {
+        set_anti_alias(app, TypeAntiAlias::Sharp);
+    }
     // Closes the active document's undo group only, so an undo group open in another document
     // stays open.
     if !open && let Some(st) = app.session.active_mut() {
         st.undo_group = None;
     }
     Ok(())
+}
+
+// ---------- Ruby (ふりがな, phonetic guide) ----------
+
+/// The Ruby section's fields, kept between frames; `synced` is the selection and ruby they were
+/// read from, so they reload when either changes.
+#[derive(Clone, Debug, PartialEq)]
+struct RubyFields {
+    reading: String,
+    /// "above" or "below" (right/left of the column in vertical type).
+    position: String,
+    /// "start", "center" or "end".
+    align: String,
+    /// Percentage of the base text's size, 1–100.
+    size: f64,
+    overhang: bool,
+    synced: String,
+}
+
+impl Default for RubyFields {
+    fn default() -> Self {
+        Self { reading: String::new(), position: "above".into(), align: "center".into(), size: 50.0, overhang: true, synced: String::new() }
+    }
+}
+
+impl RubyFields {
+    /// The fields of `span`, or the defaults (no reading, above, centred, half size, overhanging).
+    fn from_span(span: Option<&RubySpan>) -> Self {
+        let mut f = Self::default();
+        if let Some(r) = span {
+            f.reading.clone_from(&r.text);
+            f.position = ruby_position_id(r.position).into();
+            f.align = ruby_align_id(r.align).into();
+            f.size = r.safe_size_percent();
+            f.overhang = r.overhang;
+        }
+        f
+    }
+}
+
+/// Every type node of the selection: each selected object and, below a group, its type objects —
+/// in selection order, and a selected type object itself counts ([`ruby_target`] and
+/// [`ruby_blocked`] both read the selection through this, so they agree on how many there are).
+fn ruby_nodes(app: &VectorcraftApp) -> Vec<(NodeId, TextKind)> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let mut out = Vec::new();
+    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        node.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((n.id, t.kind.clone()));
+            }
+        });
+    }
+    out
+}
+
+/// The text the Ruby section acts on: the Type tool's selected characters when it edits a range,
+/// else the selected type's whole text. None when the selection is not exactly one text object
+/// ([`ruby_blocked`] tells the section why: several type objects, or type on a path), so a Ruby
+/// action never runs on only the first of several objects. On type on a path the section offers
+/// no Apply (ruby is not drawn there); the command itself does not refuse it.
+fn ruby_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    if let Some((id, a, b)) = text_editing(app) {
+        return (b > a).then_some((id, a, b));
+    }
+    let texts = ruby_nodes(app);
+    if texts.len() != 1 {
+        return None;
+    }
+    let st = app.session.active()?;
+    let id = texts[0].0;
+    let NodeKind::Text(t) = &st.doc.node(id)?.kind else { return None };
+    let len = t.plain_text().len();
+    (len > 0).then_some((id, 0, len))
+}
+
+/// Why the Ruby section cannot act on the current selection: more than one type object is
+/// selected, or the type is on a path (ruby is drawn only for point and area type). None when
+/// [`ruby_target`] names one text object, or when there is no type at all.
+fn ruby_blocked(app: &VectorcraftApp) -> Option<RubyBlocked> {
+    if let Some((id, a, b)) = text_editing(app)
+        && b > a
+    {
+        // The edited range is in one text: its kind decides, whatever else is selected.
+        let on_path = app
+            .session
+            .active()
+            .and_then(|st| st.doc.node(id))
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
+        return on_path.then_some(RubyBlocked::OnPath);
+    }
+    let texts = ruby_nodes(app);
+    if texts.len() > 1 {
+        return Some(RubyBlocked::Many);
+    }
+    let on_path = texts.iter().any(|(_, kind)| matches!(kind, TextKind::OnPath { .. }));
+    (texts.len() == 1 && on_path).then_some(RubyBlocked::OnPath)
+}
+
+/// Why the Ruby section cannot act on the current selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RubyBlocked {
+    /// More than one type object is selected (with the Type tool, only one text is edited).
+    Many,
+    /// Type on a path: the ruby is not drawn there.
+    OnPath,
+}
+
+/// The ruby over `a..b` of `t`: the first span touching the range.
+fn ruby_in(t: &TextObject, a: usize, b: usize) -> Option<&RubySpan> {
+    t.ruby_in(a, b).next()
+}
+
+/// `position` as `type.ruby` takes it.
+fn ruby_position_id(position: RubyPosition) -> &'static str {
+    match position {
+        RubyPosition::Above => "above",
+        RubyPosition::Below => "below",
+    }
+}
+
+/// `align` as `type.ruby` takes it.
+fn ruby_align_id(align: RubyAlign) -> &'static str {
+    match align {
+        RubyAlign::Center => "center",
+        RubyAlign::Start => "start",
+        RubyAlign::End => "end",
+    }
+}
+
+/// One option the section changes on its own, without the reading: `type.ruby`'s `optionsOnly`
+/// sets it on every reading under the selection and leaves their readings and ranges alone.
+#[derive(Clone, Copy)]
+enum RubyOption {
+    Position(&'static str),
+    Align(&'static str),
+    Size(f64),
+    Overhang(bool),
+}
+
+/// The selection and ruby the section's fields were built from, for the document `uid` at revert
+/// count `reverts`. Node ids are only unique within a document (and a reverted document restarts
+/// its ids), so two documents or two versions of one can share id, range and ruby: the key names
+/// the document and its revert count too, so a draft reading never moves to another one.
+fn ruby_sync_key(uid: u64, reverts: u64, id: NodeId, a: usize, b: usize, span: Option<&RubySpan>) -> String {
+    let ruby = span.map_or_else(String::new, |r| format!("{}|{:?}|{:?}|{}|{}", r.text, r.position, r.align, r.size_percent, r.overhang));
+    format!("{uid}:{reverts}:{}:{a}:{b}:{ruby}", id.0)
+}
+
+/// The `type.ruby` params of the section: set the reading over `a..b`, or `remove` it.
+fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> Value {
+    let mut p = json!({"id": id.0, "start": a, "end": b});
+    if remove {
+        p["remove"] = json!(true);
+        return p;
+    }
+    p["text"] = json!(f.reading.trim());
+    p["position"] = json!(f.position);
+    p["align"] = json!(f.align);
+    p["size"] = json!(f.size);
+    p["overhang"] = json!(f.overhang);
+    p
+}
+
+/// The `type.ruby` params of an option edit: the one option changed and `optionsOnly`, so every
+/// reading under `a..b` takes it without a reading being replaced or merged into another.
+fn ruby_option_params(id: NodeId, a: usize, b: usize, option: RubyOption) -> Value {
+    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true});
+    match option {
+        RubyOption::Position(value) => p["position"] = json!(value),
+        RubyOption::Align(value) => p["align"] = json!(value),
+        RubyOption::Size(value) => p["size"] = json!(value),
+        RubyOption::Overhang(value) => p["overhang"] = json!(value),
+    }
+    p
+}
+
+/// A dim secondary label, as the section's applied mark draws: theme `text.muted` through `Text`.
+fn dim_label(ui: &mut Ui, text: &str) {
+    Text::new(text.to_owned()).shade(Shade::Muted).show(ui);
+}
+
+/// A row of the Ruby section: `label` (the catalog word, without its colon) names the row and its
+/// control, and the control sits in the field's slot beside it. The colon is added to the word so
+/// the catalog keeps the word it already has (`Reading`, `Position`, `Align`, `Size`).
+fn ruby_row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
+    let name = format!("{label}:");
+    FormField::new(name.clone()).show(ui, |ui, _| body(ui, &name));
+}
+
+/// The Ruby section's controls of one frame: whether Apply and Remove are enabled, the option the
+/// frame raised, and whether an action button already fired (so the framework's second pass of the
+/// body leaves it alone).
+struct RubyButtons {
+    /// Apply is enabled: there is a reading to write.
+    reading: bool,
+    /// Remove is enabled: there is a ruby under the selection to take off.
+    remove: bool,
+    option: Option<RubyOption>,
+    /// Apply or Remove fired this frame.
+    apply: bool,
+    remove_fired: bool,
+    taken: bool,
+}
+
+/// Draw the Ruby section: the reading over the selected characters, its position, alignment, size
+/// and overhang, with Apply and Remove. Every action goes through `type.ruby` in one undo step; the
+/// fields follow the selection and the first ruby under it. An option edit sets that option on
+/// every reading under the selection, each keeping its reading and its range (`optionsOnly`); Apply
+/// replaces the ruby over the selection with the reading and options shown. With more than one
+/// type object selected (`ruby_blocked`) the section only says so, since an action would reach the
+/// first object alone. On type on a path it offers no action but Remove.
+fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if ruby_blocked(app) == Some(RubyBlocked::Many) {
+        ui.add_space(4.0);
+        Divider::horizontal().show(ui);
+        Stack::new().show(ui, |ui, _| {
+            Text::new(tl!("Ruby")).role(TypeRole::BodyStrong).show(ui);
+            dim_label(ui, tl!("Select a single text object to edit its ruby."));
+        });
+        return;
+    }
+    let Some((id, a, b)) = ruby_target(app) else { return };
+    // Type on a path draws no ruby, so only Remove stays available: it takes off a reading the
+    // file may carry there.
+    let blocked = ruby_blocked(app);
+    // The readings the selection touches, as they are before this frame's edit: their first one
+    // fills the fields, and an option edit goes to every one of them. Cloned, since the commands
+    // below take the app mutably.
+    let under: Vec<RubySpan> = app.session.active().and_then(|st| st.doc.node(id)).map_or_else(Vec::new, |n| match &n.kind {
+        NodeKind::Text(t) => t.ruby_in(a, b).cloned().collect(),
+        _ => Vec::new(),
+    });
+    let span = under.first().cloned();
+    // The document's identity, so a draft reading does not follow a same-numbered node in another
+    // document or after a Revert.
+    let (uid, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));
+    let key = ruby_sync_key(uid, reverts, id, a, b, span.as_ref());
+    let mut f = pstate::<RubyFields>(ui.ctx(), "ruby-fields");
+    if f.synced != key {
+        f = RubyFields::from_span(span.as_ref());
+        f.synced.clone_from(&key);
+    }
+    let blocked_action = blocked.is_some();
+    // The selected characters the fields stand for: a value typed and not yet committed there is kept
+    // while they stay selected, and dropped when the selection moves to other text or a range.
+    let target = character_target(app, false);
+    let mut buttons = RubyButtons {
+        reading: !f.reading.trim().is_empty() && !blocked_action,
+        remove: span.is_some() && blocked != Some(RubyBlocked::Many),
+        option: None,
+        apply: false,
+        remove_fired: false,
+        taken: false,
+    };
+    ui.add_space(4.0);
+    Divider::horizontal().show(ui);
+    Stack::new().show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            Text::new(tl!("Ruby")).role(TypeRole::BodyStrong).show(ui);
+            if span.is_some() && blocked != Some(RubyBlocked::OnPath) {
+                dim_label(ui, tl!("applied"));
+            }
+        });
+        if blocked == Some(RubyBlocked::OnPath) {
+            dim_label(ui, tl!("Ruby is not drawn on type on a path."));
+        }
+        // On type on a path nothing is applied, so the fields are disabled and show no offer.
+        ruby_row(ui, tl!("Reading"), |ui, name| {
+            let field = TextField::new(name.to_owned(), Bind::bound(&mut f.reading)).placeholder(tl!("Reading")).enabled(!blocked_action);
+            field.edit_target(&target).show(ui);
+        });
+        // Options and reading are edited normally; below, a blocked section sends nothing but Remove.
+
+        ruby_row(ui, tl!("Position"), |ui, name| {
+            // A Select, not an editable ComboBox: only the stored values can be picked.
+            let options = [Entry::new("above".to_string(), tl!("Above")), Entry::new("below".to_string(), tl!("Below"))];
+            let pick = Select::new(name.to_owned(), Bind::given(f.position.clone()), &options).enabled(!blocked_action).show(ui);
+            let picked = pick.events.committed().cloned().filter(|value| *value != f.position);
+            if let Some(value) = picked {
+                // Every reading under the selection takes it; a selection without one takes it
+                // when Apply writes the reading.
+                if under.iter().any(|r| ruby_position_id(r.position) != value) {
+                    // One of the two stored values: `Select` offers nothing else.
+                    let option = match value.as_str() {
+                        "below" => RubyOption::Position("below"),
+                        _ => RubyOption::Position("above"),
+                    };
+                    buttons.option = Some(option);
+                }
+                f.position = value;
+            }
+        });
+        ruby_row(ui, tl!("Align"), |ui, name| {
+            let options = [
+                Entry::new("start".to_string(), tl!("Start")),
+                Entry::new("center".to_string(), tl!("Center")),
+                Entry::new("end".to_string(), tl!("End")),
+            ];
+            let pick = Select::new(name.to_owned(), Bind::given(f.align.clone()), &options).enabled(!blocked_action).show(ui);
+            let picked = pick.events.committed().cloned().filter(|value| *value != f.align);
+            if let Some(value) = picked {
+                if under.iter().any(|r| ruby_align_id(r.align) != value) {
+                    let option = match value.as_str() {
+                        "start" => RubyOption::Align("start"),
+                        "end" => RubyOption::Align("end"),
+                        _ => RubyOption::Align("center"),
+                    };
+                    buttons.option = Some(option);
+                }
+                f.align = value;
+            }
+        });
+        ruby_row(ui, tl!("Size"), |ui, name| {
+            let out = NumberField::new(name.to_owned(), Bind::given(Some(f.size)))
+                .range(1.0..=100.0)
+                .step(1.0)
+                .unit("%")
+                .enabled(!blocked_action)
+                .edit_target(&target)
+                .show(ui);
+            // Scrubbing sets the value as it goes and commits at the release; typed, it commits on
+            // Enter or focus loss. The committed size then goes to every reading under the
+            // selection, unless they all have it.
+            if let Some(size) = out.events.committed().copied().flatten() {
+                f.size = size;
+                if under.iter().any(|r| r.safe_size_percent() != f.size) {
+                    buttons.option = Some(RubyOption::Size(f.size));
+                }
+            }
+            let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
+            if let Some(&on) = on.events.committed() {
+                f.overhang = on;
+                if under.iter().any(|r| r.overhang != on) {
+                    buttons.option = Some(RubyOption::Overhang(on));
+                }
+            }
+        });
+        Row::new().show(ui, |ui, _| {
+            if buttons.taken {
+                return;
+            }
+            let a = Button::new(tl!("Apply")).enabled(buttons.reading).show(ui);
+            let r = Button::new(tl!("Remove")).enabled(buttons.remove).show(ui);
+            if a.clicked() {
+                buttons.apply = true;
+                buttons.taken = true;
+            } else if r.clicked() {
+                buttons.remove_fired = true;
+                buttons.taken = true;
+            }
+        });
+    });
+    // Apply replaces the ruby over the selection with the reading and options shown; Remove takes
+    // the ruby off it; an option edit sends only that option (`optionsOnly`), so the readings under
+    // the selection keep their readings and ranges instead of collapsing into one.
+    let params = if buttons.remove_fired {
+        Some(ruby_params(id, a, b, &f, true))
+    } else if buttons.apply {
+        Some(ruby_params(id, a, b, &f, false))
+    } else if blocked_action {
+        None
+    } else {
+        buttons.option.map(|option| ruby_option_params(id, a, b, option))
+    };
+    if let Some(params) = params {
+        // A typing session is its own undo step; the ruby command is the next one.
+        end_typing(app);
+        app.run("type.ruby", params).ok();
+        // An option edit changes no reading and no range, so the fields need no reload: the values
+        // they show are the ruby's now, and a reading typed but not applied yet stays in its field.
+        if buttons.option.is_some() && !buttons.apply && !buttons.remove_fired {
+            let (uid, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));
+            let first = app.session.active().and_then(|st| st.doc.node(id)).and_then(|n| match &n.kind {
+                NodeKind::Text(t) => ruby_in(t, a, b).cloned(),
+                _ => None,
+            });
+            f.synced = ruby_sync_key(uid, reverts, id, a, b, first.as_ref());
+        }
+    }
+    set_pstate(ui.ctx(), "ruby-fields", f);
 }
 
 #[cfg(test)]
