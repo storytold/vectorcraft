@@ -723,6 +723,28 @@ fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide(
     assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
 }
 
+/// A fill or stroke whose pattern is missing is mid-gray on a composite page and is left out of a
+/// plate, where gray is the plate's own ink. The art around it is drawn on both.
+#[test]
+fn a_missing_pattern_puts_no_ink_on_a_plate() {
+    let missing = || Paint::Pattern { pattern: "gone".into(), xf: Affine::IDENTITY };
+    for (fill, stroke) in [(missing(), Paint::None), (Paint::None, missing())] {
+        let d = doc_with(|d| {
+            let below = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Paint::solid(Color::rgb(0.25, 0.25, 0.25)), Paint::None, 0.0);
+            vec![below, path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        for plate in [false, true] {
+            let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+            assert!(out.body.contains("0.25 0.25 0.25 rg"), "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("0.5 g\n"), !plate, "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("rectfill"), !plate, "{plate}: {}", out.body);
+            let left_out = out.warnings.iter().any(|w| w == crate::scene::MISSING_PATTERN_OFF_PLATE);
+            let gray = out.warnings.iter().any(|w| w.contains("mid-grey"));
+            assert_eq!((left_out, gray), (plate, !plate), "{:?}", out.warnings);
+        }
+    }
+}
+
 /// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
 /// tiles, not as a stroke.
 #[test]

@@ -586,11 +586,16 @@ impl Drop for TileFrame {
 
 /// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
 /// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
-/// band pixels.
+/// band pixels. `false`, with no paint set, when it paints nothing: a pattern without art, or a
+/// missing one on a separation's plate, where gray is the plate's own ink and the printed plate
+/// leaves it out.
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
     let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
+        if f.brush_plate.is_some() {
+            return false;
+        }
         ctx.set_paint(missing());
         return true;
     };

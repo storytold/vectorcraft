@@ -1168,10 +1168,11 @@ impl Exporter<'_> {
     /// inks ([`Self::perceptual_spot`]), a conic gradient that can't be a sweep shading (in
     /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops), a diamond gradient
     /// (four linear gradients, [`Self::diamond`]), or a linear or radial gradient that repeats or
-    /// reflects (its stops repeated over the area, [`Self::padded`])?
+    /// reflects (its stops repeated over the area, [`Self::padded`])? A missing pattern is one on a
+    /// separation's plate, where [`Self::area`] draws nothing for it: its gray would be plate ink.
     pub(super) fn area_paint(&self, p: &Paint, fill: bool) -> bool {
         match p {
-            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).is_some(),
+            Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
                 let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
@@ -1238,8 +1239,9 @@ impl Exporter<'_> {
         }
     }
 
-    /// [`Self::area`] of pattern `name` placed by `at`. Pattern art may be painted with patterns
-    /// itself, so this is part of the walk that [`Self::measured_children`] describes.
+    /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
+    /// Pattern art may be painted with patterns itself, so this is part of the walk that
+    /// [`Self::measured_children`] describes.
     #[inline(never)]
     fn pattern_area(
         &mut self,
@@ -1250,18 +1252,20 @@ impl Exporter<'_> {
         area: Rect,
         page: Rect,
     ) {
+        let doc = self.doc;
+        let Some(def) = doc.pattern(name) else {
+            self.warn("fills and strokes with a missing pattern are left out of plates");
+            return;
+        };
         if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
-        let doc = self.doc;
-        if let Some(def) = doc.pattern(name) {
-            self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
-            let tagging = std::mem::take(&mut self.tagging);
-            self.tile_instances(s, def, at, area);
-            self.tagging = tagging;
-            self.tagging.spell_out();
-        }
+        self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+        let tagging = std::mem::take(&mut self.tagging);
+        self.tile_instances(s, def, at, area);
+        self.tagging = tagging;
+        self.tagging.spell_out();
         for _ in 0..pushes {
             s.pop();
         }
