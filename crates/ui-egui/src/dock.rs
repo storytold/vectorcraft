@@ -192,6 +192,10 @@ fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
 /// applies its picks in the pass it receives them, and a memoized view runs in every pass the pointer or the focus engages it.
 fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
     let listed = MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties") {
+        crate::font_library::follow_menu(app, ui.ctx());
+    }
     #[cfg(test)]
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]

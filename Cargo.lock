@@ -1208,6 +1208,7 @@ dependencies = [
  "craft-font-cmap",
  "craft-font-instructions",
  "craft-font-manager",
+ "craft-font-marks",
  "craft-font-store",
  "craft-host",
  "craft-i18n",
@@ -1743,6 +1744,18 @@ dependencies = [
  "log",
  "serde",
  "skrifa 0.47.0",
+]
+
+[[package]]
+name = "craft-font-marks"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=0b7026e9672bbad2d3af5b10591b78fe47958862#0b7026e9672bbad2d3af5b10591b78fe47958862"
+dependencies = [
+ "craft-font-catalog",
+ "craft-settings",
+ "serde",
+ "skrifa 0.47.0",
+ "xxhash-rust",
 ]
 
 [[package]]
