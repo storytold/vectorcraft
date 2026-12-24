@@ -812,6 +812,102 @@ fn editing_a_dynamic_symbol_keeps_the_instances_changes_to_the_objects_still_the
     assert!(s.doc().unwrap().doc.node(inst).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
 }
 
+/// The stored art of the symbol "Box".
+fn box_art(s: &Session) -> std::sync::Arc<Node> {
+    s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").expect("the symbol").art.clone()
+}
+
+/// Puts the edited symbol's one object on a new sublayer of the editing layer → (the object, the
+/// sublayer).
+fn art_on_a_sublayer(s: &mut Session) -> (NodeId, NodeId) {
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().expect("editing a symbol").layer;
+    let art = layer_art(s)[0];
+    let sub = id(&run(s, "layer.newSublayer", json!({"parent": layer.0})));
+    s.edit("Move to Sublayer", |d, _| {
+        let object = d.remove(art)?;
+        d.insert(Some(sub), usize::MAX, (*object).clone())?;
+        Ok(())
+    })
+    .unwrap();
+    (art, sub)
+}
+
+fn holds_a_ruler_guide(n: &Node) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_ruler_guide());
+    found
+}
+
+/// A ruler guide on a sublayer of the editing layer is not the symbol's art, as one directly on the
+/// layer is not: adding it is no edit of the symbol, the symbol never holds it, and it stays in the
+/// document once when the mode ends and when the symbol is edited again.
+#[test]
+fn a_ruler_guide_on_a_sublayer_of_the_editing_layer_is_not_the_symbols_art() {
+    let (mut s, first, _) = two_instances();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (art, sub) = art_on_a_sublayer(&mut s);
+    let stored = box_art(&s);
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    assert!(std::sync::Arc::ptr_eq(&stored, &box_art(&s)), "adding a guide leaves the symbol's art alone");
+
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+    let moved = box_art(&s);
+    assert!(!std::sync::Arc::ptr_eq(&stored, &moved), "the move is an edit of the symbol");
+    assert!(!holds_a_ruler_guide(&moved), "the symbol's art is stored without the guide");
+    let guides = |s: &Session| s.doc().unwrap().doc.ruler_guides();
+    assert_eq!(guides(&s).iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sub)], "the guide stays on the sublayer");
+
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert_eq!(guides(&s).len(), 1, "the guide stays in the document");
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    assert_eq!(guides(&s).len(), 1, "editing the symbol again brings no second guide");
+    // Now the symbol has the sublayer from the start.
+    let sub = layer_art(&s)[0];
+    run(&mut s, "guide.add", json!({"vertical": false, "pos": 60, "layer": sub.0}));
+    assert!(!s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().changed, "a guide on that sublayer is no edit of the symbol");
+}
+
+/// Leaving without an edit of the symbol's art keeps a ruler guide added to a sublayer of the
+/// editing layer in the undo group that entered the mode.
+#[test]
+fn leaving_after_a_group_that_entered_and_added_a_guide_keeps_the_guide() {
+    let (mut s, first, _) = two_instances();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    art_on_a_sublayer(&mut s);
+    run(&mut s, "symbol.exitEditing", json!({}));
+
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let sub = layer_art(&s)[0];
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    run(&mut s, "edit.undoGroup.end", json!({}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert_eq!(st.doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>(), [120.0], "the guide stays in the document");
+}
+
+/// The editing layer of a pixel-aligned symbol takes the snapped art back and keeps the ruler
+/// guides on its sublayers.
+#[test]
+fn snapped_symbol_art_keeps_the_ruler_guides_on_the_sublayers_shown() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let instance = id(&run(&mut s, "symbol.new", json!({"name": "Box", "alignToPixelGrid": true})));
+    run(&mut s, "symbol.edit", json!({"id": instance.0}));
+    let (art, sub) = art_on_a_sublayer(&mut s);
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120, "layer": sub.0}));
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "object.move", json!({"dx": 3.4, "dy": 0}));
+    let at = bounds(&s, art);
+    assert!(close(at, Rect::new(103.0, 50.0, 183.0, 90.0)), "the layer shows the snapped art: {at:?}");
+    assert_eq!(s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sub)], "the guide stays on the sublayer");
+    assert!(!holds_a_ruler_guide(&box_art(&s)), "the symbol's art is stored without the guide");
+}
+
 /// An instance of the edited dynamic symbol inside another symbol's art keeps its appearance
 /// changes on the same objects when the edit reorders them, and drops the change to an object the
 /// edit deleted.

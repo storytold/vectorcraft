@@ -487,6 +487,15 @@ impl Document {
         id
     }
 
+    /// The art on `layer`, the temporary layer of opacity-mask, symbol or pattern editing: its
+    /// objects without the ruler guides on it and on its sublayers. `None` when no layer has that
+    /// id. Only the sublayers that hold a guide are copied.
+    pub fn edit_layer_art(&self, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+        let mut layer = self.node(layer).filter(|n| n.is_layer())?.clone();
+        layer.strip_ruler_guides();
+        layer.children().cloned()
+    }
+
     /// Remove node `id`, the temporary layer of opacity-mask, symbol or pattern editing, keeping the
     /// ruler guides on it and on its sublayers: they go to the top of the top visible, unlocked
     /// layer left ([`Self::default_layer`]), or of a new "Layer 1" when no layer is left, where a

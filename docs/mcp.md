@@ -8301,7 +8301,8 @@ already walks Image Trace. Short agent entry points:
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
-  app passes; every instance follows each edit and stays linked; while another symbol is edited, that edit ends first,
+  app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
+  part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
   (leaves the mode; without an edit it adds no undo step), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
