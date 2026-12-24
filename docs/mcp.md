@@ -1554,7 +1554,8 @@ change nothing. They refuse a null `id` too, and an omitted `id` keeps the defau
 `path` keys of `appearance.transfer`, `appearance.copyFrom`, `layer.move`, the `livePaint.*` commands and
 `text.createInPath`) refuse a value that is not a non-negative integer with "`id` must be a whole number", naming the
 key, and report a key left out or null as missing. The optional `group` of `livePaint.fill` and `parent` of
-`text.create`, `symbol.place` and `file.place` are refused the same way when given; left out, they keep their defaults. In `node.move`,
+`text.create`, `text.createInPath`, `symbol.place`, `file.place`, `shape.rectangle`, `shape.ellipse`, `shape.polygon`,
+`shape.star` and `path.create` are refused the same way when given; left out, they keep their defaults. In `node.move`,
 an omitted or null `parent` moves the node to the top level. `livePaint.info` reads `id` when
 `group` is left out or null, and reports a missing group only when both are left out. A command that needs a number
 (`x` of `shape.rectangle`, `pos` of `guide.add`, `index`, `x` and `y` of the `object.mesh.*` and
@@ -5125,12 +5126,13 @@ through `$`:
   says they are not available yet.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
-  index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
-  since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
-  named Group, and
+  index 0 puts it directly above the clipping path), as one undo step named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
-  A Shaper group is refused as `parent` and changes nothing, since its contents are made from the source art it holds
-  at the bottom.
+  Refused as `parent`, with nothing changed, are the groups that make what they show from a source of their own or
+  place their members themselves: a Shaper group, a Live Paint group, a compound shape, an Image Trace object, a
+  dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one of them or inside
+  a graph. A group whose art is on a locked artboard is refused as a locked one is. The `parent` of
+  `text.create`, `text.createInPath`, `symbol.place`, `file.place`, `shape.rectangle`, `shape.ellipse`, `shape.polygon`, `shape.star` and `path.create` refuses the same groups.
   An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
   Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
@@ -5525,19 +5527,26 @@ through `$`:
   new path goes on that editing layer, and the call throws and makes no path when that layer is locked or hidden.
   The call also throws and makes no path when the document has layers and every one is locked or hidden.
   These creation commands take `onLayer: layerId` to draw normally on that layer and
-  record this placement for replay. A null `onLayer` draws normally on the active layer. A layer's and a group's `pathItems`
+  record this placement for replay. A null `onLayer` draws normally on the active layer. They also take `parent`, the
+  id of a shown, unlocked layer or group, instead of `onLayer`: the new path goes on top of that layer's or group's
+  contents in every drawing mode, whatever is isolated or being edited. `parent` with `onLayer` is an error, and so is
+  a `parent` that takes no new art, as `object.newGroup` above describes. A layer's and a group's `pathItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/, https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/)
   have the same members, and their `parent` is that layer or group. Their `add()` and shape creators put the new path
-  on top of that layer's or group's contents, with the current layer left as it was: the path is made with the
-  container's layer as the current one (`layer.setCurrent`) and, for a group, moved into it with `node.move`, in the
-  run's one undo step. VectorCraft's own rules: a layer's or group's `pathItems` list the paths directly in it,
-  topmost first, leaving out paths in its groups, compound paths and sublayers; a layer or group that is hidden or
-  locked, or that is in a hidden or locked layer or group, throws `Cannot add a path to a hidden or locked layer or
-  group` and no path is made. A Live Paint group's `pathItems`, `groupItems` and `compoundPathItems` throw
+  on top of that layer's or group's contents, with the current layer left as it was: the creation command makes the
+  path there with `parent`, so an isolated group, or the layer of an opacity mask, pattern or symbol being edited, does
+  not get the path first. A path made by a compound path's `pathItems`, or by a group's while an artboard is locked, is
+  made on the layer that holds the compound path or group and moved in with `node.move`, in the run's one undo step.
+  VectorCraft's own rules: a layer's or group's `pathItems` list the paths directly in it, topmost first, leaving out
+  paths in its groups, compound paths and sublayers; a layer or group that is hidden or locked, or that is in a
+  hidden or locked layer or group, throws `Cannot add a path to a hidden or locked layer or group` and no path is made.
+  A Live Paint group's `pathItems`, `groupItems` and `compoundPathItems` throw
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
-  error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
-  members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
+  error above instead. The other groups that `object.newGroup` refuses as `parent` throw an error that names
+  the kind of group from the same methods, and nothing is made. A `PathItem`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item members
+  `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
   500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
@@ -5721,8 +5730,12 @@ through `$`:
   them: they list the type objects directly in the layer or group, topmost first, and their `add()`, `pointText`,
   `areaText` and `pathText` put the new type on top of the layer's or group's contents, whatever the current layer.
   Point type goes there with `text.create`'s `parent`, which takes a shown, unlocked layer or group and ignores the
-  drawing mode, and area type and type on a path go there with `node.move`, in the same undo step. A hidden or
-  locked layer or group throws an error and changes nothing. `removeAll()` deletes every type object the collection
+  drawing mode, and area type and type on a path go there with `text.createInPath`'s `parent`, which takes the path out
+  of its place and puts the type on top of that layer's or group's contents, as one undo step. `parent` refuses a
+  hidden or locked path, the clipping path of a clip group or clipping layer, and a path whose leaving would put an
+  image first in an ordinary group named `Image Trace`; without `parent` the type takes the path's place. A hidden or
+  locked layer or group throws an error and changes nothing, and so does a group that `object.newGroup` refuses as
+  `parent`. `removeAll()` deletes every type object the collection
   lists with `edit.clear` in one step; when one is hidden or locked, in a hidden or locked layer or group, or on a
   locked artboard (`cannot delete objects on a locked artboard`), it throws an error and deletes nothing. A text edit,
   `createOutline()` or a conversion of such a type object, and `areaText` or `pathText` given such a path, throw

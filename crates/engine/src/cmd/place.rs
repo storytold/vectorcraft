@@ -1226,7 +1226,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
     if replace && (template || at.is_some() || rect.is_some()) {
         return Err(bad(PLACE, "replace keeps the replaced object's place and transform: drop template, at and rect"));
     }
-    if super::create::placed_parent(s, p, PLACE)?.is_some() && (replace || template) {
+    if super::create::art_parent(s, p, PLACE)?.is_some() && (replace || template) {
         return Err(bad(PLACE, "replace and template choose where the art goes: drop parent"));
     }
     let corners = [at, rect.map(|r| r.origin()), rect.map(|r| Point::new(r.x1, r.y1))];
@@ -1352,7 +1352,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained)) {
         return Err(bad(PLACE, "placed art lies outside the canvas"));
     }
-    let named = super::create::placed_parent(s, p, PLACE)?;
+    let named = super::create::art_parent(s, p, PLACE)?;
     let parent = named.or_else(|| st.insertion_parent());
     let below = st.current_layer().or_else(|| parent.and_then(|p| st.doc.layer_of(p)));
     let link = loaded.link.take().filter(|_| bool_or(p, "link", true));
@@ -1409,7 +1409,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None => (parent, usize::MAX),
         };
         let id = d.insert(into, index, node)?;
-        // `parent` is no tracing before the art goes in (`placed_parent`); an image first in an
+        // `parent` is no tracing before the art goes in (`art_parent`); an image first in an
         // ordinary group named as one makes it one.
         if named.and_then(|g| d.node(g)).is_some_and(super::is_trace_group) {
             return Err(bad(PLACE, "Only Image Trace can make a tracing: rename the group or put other art in it first"));

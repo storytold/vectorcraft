@@ -7693,6 +7693,27 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// A path of a Live Paint group that `text.createInPath` turns into type in a layer leaves the group,
+/// which makes its faces again from the path left.
+#[test]
+fn type_made_in_a_layer_from_a_live_paint_path_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let n = node(&s, g);
+    let src: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    // The group that holds the paths is hidden, and a hidden path is refused.
+    s.execute("layer.setProps", &json!({"id": sources(&n).unwrap().id.0, "visible": true})).unwrap();
+    let params = json!({"path": src[0].0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = NodeId(s.execute("text.createInPath", &params).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(made), Some(layer));
+    let n = node(&s, g);
+    let left: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(left, src[1..]);
+    assert_eq!(faces(&n).len(), 1, "one rectangle left");
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]

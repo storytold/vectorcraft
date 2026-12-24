@@ -51,6 +51,25 @@ fn node(s: &Session, id: NodeId) -> crate::doc::Node {
     s.active().unwrap().doc.node(id).unwrap().clone()
 }
 
+/// A group on a locked artboard takes the paths a script makes in it, reversed ones and ones with no
+/// paint included, one after another in one undo step.
+#[test]
+fn a_group_on_a_locked_artboard_takes_new_paths() {
+    let (mut s, _, _) = doc();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.layers[0].groupItems.add(), out = [];\
+         var a = g.pathItems.polygon(60, 60, 20, 5, true); out.push(g.pageItems[0] === a);\
+         var b = g.pathItems.rectangle(90, 10, 20, 20); out.push(g.pageItems[0] === b);\
+         d.defaultFilled = false; d.defaultStroked = false;\
+         var c = g.pathItems.add(); out.push(g.pageItems[0] === c); vc.log(out); vc.log(g.pathItems.length); vc.log(c.stroked);",
+    );
+    assert_eq!(out, [json!([true, true, true]), json!(3), json!(false)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {

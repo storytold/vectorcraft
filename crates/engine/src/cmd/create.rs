@@ -12,19 +12,26 @@ use super::{
 };
 use crate::EngineError;
 
+/// Runs drawing command `cmd` with the new art going on the layer `onLayer` names, or on top of the
+/// contents of the layer or group `parent` names ([`art_parent`]), in the Normal drawing mode and
+/// whatever is isolated or being edited. Without either key the command draws as it does by itself.
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    let named = art_parent(s, p, cmd)?;
     // A null `onLayer` draws normally on the active layer, as the params text says.
     let parent = match p.get("onLayer") {
-        None => return run(s),
+        Some(_) if named.is_some() => return Err(bad(cmd, "give `parent` or `onLayer`, not both")),
+        None if named.is_none() => return run(s),
+        None => named,
         Some(Value::Null) => None,
-        Some(_) => object_param(p, "onLayer", cmd)?,
+        Some(_) => {
+            let layer = object_param(p, "onLayer", cmd)?;
+            let d = &s.doc()?.doc;
+            if !layer.is_some_and(|id| d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))) {
+                return Err(bad(cmd, "onLayer must name an editable layer"));
+            }
+            layer
+        }
     };
-    let d = &s.doc()?.doc;
-    if let Some(id) = parent
-        && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
-    {
-        return Err(bad(cmd, "onLayer must name an editable layer"));
-    }
     let mode = std::mem::replace(&mut s.draw_mode, crate::DrawMode::Normal);
     let isolation = std::mem::replace(&mut s.doc_mut()?.isolation, parent);
     let result = run(s);
@@ -96,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -105,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; a count other than 4 follows `live`), live?: bool (default: true with 4 anchors, else prefs keepEllipseAnchorsLive, off by default; true draws a live ellipse, whose pie angles object.setLiveShape changes, false a plain path), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; a count other than 4 follows `live`), live?: bool (default: true with 4 anchors, else prefs keepEllipseAnchorsLive, off by default; true draws a live ellipse, whose pie angles object.setLiveShape changes, false a plain path), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             ellipse
         ),
@@ -114,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polygon
         ),
@@ -123,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -231,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), closed?: bool, d?: SVG path data} → {id}",
             has_doc,
             path_create
         ),
@@ -249,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -1183,10 +1190,18 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     add_look(s, "Pen", path_kind(path, None), look, None)
 }
 
-/// The shown, unlocked layer or group that command `cmd`'s `parent` names, if it names one.
-fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+/// The layer or group that command `cmd`'s `parent` names for its new art, if it names one; it must
+/// take new art ([`check_art_parent`]).
+pub(super) fn art_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     let Some(parent) = object_param(p, "parent", cmd)? else { return Ok(None) };
-    let d = &s.doc()?.doc;
+    check_art_parent(&s.doc()?.doc, parent, cmd)?;
+    Ok(Some(parent))
+}
+
+/// The parameter error of command `cmd` when `parent` does not take new art. It takes some when it is
+/// a layer or group that is editable ([`Document::is_editable`]) and that [`refuses_art`] doesn't
+/// name.
+pub(super) fn check_art_parent(d: &Document, parent: NodeId, cmd: &str) -> Result<()> {
     let Some(n) = d.node(parent) else { return Err(bad(cmd, format!("no layer or group {}", parent.0))) };
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
         return Err(bad(cmd, format!("{} is not a layer or group", parent.0)));
@@ -1194,24 +1209,22 @@ fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     if !d.is_editable(parent) {
         return Err(bad(cmd, "the layer or group is hidden or locked"));
     }
-    Ok(Some(parent))
+    refuses_art(d, parent).map_or(Ok(()), |why| Err(bad(cmd, why)))
 }
 
-/// The layer or group that command `cmd`'s `parent` names for a placed file or symbol instance, as
-/// [`parent_param`] gives it. Refused are the objects that make what they show from a source of their
-/// own (a graph, a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a
-/// flare and a plug-in's generated art), an Objects on Path group, which would move the object along
-/// its path, and every group inside one.
-pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
-    let Some(parent) = parent_param(s, p, cmd)? else { return Ok(None) };
-    let d = &s.doc()?.doc;
+/// Why the layer or group `parent` takes no new art, whether or not it is editable; `None` when it
+/// takes some. Refused are the objects that make what they show from a source of their own (a graph,
+/// a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a flare and a
+/// plug-in's generated art), an Objects on Path group, which would move the object along its path,
+/// and every group inside one.
+pub(crate) fn refuses_art(d: &Document, parent: NodeId) -> Option<String> {
     for n in d.ancestry(parent).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
         let what = if n.extras().graph.is_some() {
             "a graph, which draws its art from its data"
         } else if n.extras().shaper.is_some() {
             "a Shaper group, whose contents are made from its source art"
         } else if vectorcraft_tools::builder::is_live_paint(n) {
-            "a Live Paint group, which takes paths only"
+            "a Live Paint group, which takes paths with Live Paint › Merge"
         } else if n.is_compound_shape() {
             "a compound shape, which draws the shapes of its members only"
         } else if super::is_trace_group(n) {
@@ -1228,9 +1241,9 @@ pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<
             continue;
         };
         let inside = if n.id == parent { "is" } else { "is inside" };
-        return Err(bad(cmd, format!("{} {inside} {what}", parent.0)));
+        return Some(format!("{} {inside} {what}", parent.0));
     }
-    Ok(Some(parent))
+    None
 }
 
 /// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
@@ -1271,7 +1284,7 @@ fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_d
 }
 
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
-    let parent = parent_param(s, p, "text.create")?;
+    let parent = art_parent(s, p, "text.create")?;
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;

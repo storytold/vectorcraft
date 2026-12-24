@@ -602,8 +602,9 @@ fn symbol_place_with_a_parent_ignores_draw_behind() {
 }
 
 /// A locked or hidden layer, a group in one, a Live Paint group, a deleted group and a symbol of
-/// another document make no instance, and the document stays as it was. `symbol.place` refuses as
-/// `parent` each kind of group that makes its art from a source of its own.
+/// another document make no instance, and the document stays as it was. Every command that makes one
+/// object with a `parent` refuses as `parent` each kind of group that makes its art from a source of
+/// its own, and changes nothing.
 #[test]
 fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
     let (mut s, _) = doc();
@@ -637,8 +638,7 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
     let e = failure(&mut s, "var d = app.activeDocument; d.groupItems[0].symbolItems.add(d.symbols[0]);");
     assert!(e.contains("Live Paint group"), "{e}");
     assert_eq!(resources(&s), before);
-    // `symbol.place` refuses as its `parent` a group that makes its art from a source of its own,
-    // and a group inside one.
+    // The groups that make their art from a source of their own, and groups inside them.
     let paint = s.active().unwrap().doc.layers[0].children().unwrap().last().unwrap().id.0;
     let (a, b) = (rect(&mut s, 200.0, 20.0, 30.0, 40.0), rect(&mut s, 220.0, 20.0, 30.0, 40.0));
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
@@ -672,7 +672,8 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
     let disc = vectorcraft_format::base64_encode(&disc.encode_png());
     let image = s.execute("file.place", &json!({"name": "disc.png", "dataBase64": disc})).unwrap()["ids"][0].clone();
     let tracing = s.execute("imageTrace.make", &json!({"id": image})).unwrap()["id"].as_u64().unwrap();
-    let before = resources(&s);
+    let free = rect(&mut s, 350.0, 250.0, 20.0, 20.0);
+    let (before, steps) = (resources(&s), undo_steps(&s));
     for (parent, says) in [
         (tracing, "is an Image Trace object"),
         (dimension, "is a dimension"),
@@ -685,9 +686,23 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
         (member, "is inside a compound shape"),
         (series, "is inside a graph"),
     ] {
-        let e = s.execute("symbol.place", &json!({"parent": parent})).unwrap_err().to_string();
-        assert!(e.contains(says), "{says}: {e}");
-        assert_eq!(resources(&s), before, "{says}");
+        for (cmd, params) in [
+            ("symbol.place", json!({"parent": parent})),
+            ("object.newGroup", json!({"parent": parent})),
+            ("text.create", json!({"x": 5, "y": 5, "text": "a", "parent": parent})),
+            ("text.createInPath", json!({"path": free.0, "mode": "area", "parent": parent})),
+            ("text.createInPath", json!({"path": free.0, "mode": "onPath", "parent": parent})),
+            ("shape.rectangle", json!({"x": 0, "y": 0, "width": 9, "height": 9, "parent": parent})),
+            ("shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9, "parent": parent})),
+            ("shape.polygon", json!({"cx": 9, "cy": 9, "radius": 5, "parent": parent})),
+            ("shape.star", json!({"cx": 9, "cy": 9, "radius1": 5, "parent": parent})),
+            ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z", "parent": parent})),
+        ] {
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains(says), "{cmd}, {says}: {e}");
+            assert_eq!(resources(&s), before, "{cmd}, {says}");
+            assert_eq!(undo_steps(&s), steps, "{cmd}, {says}");
+        }
     }
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let before = resources(&s);

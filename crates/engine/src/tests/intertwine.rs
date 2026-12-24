@@ -669,6 +669,23 @@ fn layer_move_keeps_a_lone_members_group_with_its_own_opacity() {
     assert_eq!(kids(&s, g), [a, b]);
 }
 
+/// A member path that `text.createInPath` turns into type in a layer leaves its Intertwine group, and
+/// the group left with one member is taken apart, as when the path is moved out.
+#[test]
+fn type_made_in_a_layer_from_a_member_path_cleans_up_membership() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    let layer = parent(&s, g).unwrap();
+    let params = json!({"path": b.0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = id_of(&s.execute("text.createInPath", &params).unwrap());
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    assert_eq!(kids(&s, layer), [a, made]);
+    assert!(!has_areas(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+}
+
 #[test]
 fn node_move_and_send_to_current_layer_clean_up_membership() {
     let mut s = session();

@@ -15,7 +15,8 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included. A layer's or group's `pathItems` list the paths directly in
 //!   it, topmost first, and make their paths on top of its contents; a layer or group that is hidden
-//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`].
+//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`], and a
+//!   group that takes no new art ([`refuses_art`]) throws, with nothing made.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
@@ -75,7 +76,8 @@ use super::{
     point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::appearance_owner;
-use crate::{DocState, NodeId, NodeKind};
+use crate::cmd::create::refuses_art;
+use crate::{DocState, Document, NodeId, NodeKind};
 
 /// The error of a point whose index is past the end of its path, or that was read before the run
 /// removed or replaced points of its path.
@@ -469,10 +471,14 @@ fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
     st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
 }
 
-/// Runs a path creation command with its layer placement recorded.
-fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+/// Runs the path creation command `id` in `doc` with its place recorded: `parent` names the layer or
+/// group `into`, and without one `onLayer` names [`new_path_layer`].
+fn drawing_in(h: &super::Host, doc: Doc, into: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
     let mut params = params.clone();
-    params["onLayer"] = json!(parent.map(|p| p.0));
+    match into {
+        Some(parent) => params["parent"] = json!(parent.0),
+        None => params["onLayer"] = json!(with_doc(h, doc, |_, st| new_path_layer(st)).map(|p| p.0)),
+    }
     super::command_value(h, id, &params)
 }
 
@@ -934,40 +940,61 @@ pub(super) fn is_live_paint_group(st: &DocState, id: NodeId) -> bool {
     st.doc.node(id).is_some_and(vectorcraft_tools::builder::is_live_paint)
 }
 
-/// Runs `make`, which makes a path in `doc` on top of the current layer and gives its id, with the
-/// selection and the current layer kept. With a layer or group `container`, the container's layer
-/// is the current one while `make` runs (`layer.setCurrent`, not an undo step), and a path made
-/// outside the container then moves on top of its contents in the same step; a container that is
-/// hidden or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`]
-/// before anything is made, and a Live Paint group throws [`LIVE_PAINT_CONTAINER`]. → the new path.
+/// Whether a path for `container` is drawn on its layer and then moved into it. A compound path takes
+/// no new object from a creation command, and a group's contents on a locked artboard take no edit,
+/// so a path drawn in one could not be reversed or given its paint.
+fn drawn_beside(d: &Document, container: NodeId) -> bool {
+    match d.node(container).map(|n| &n.kind) {
+        Some(NodeKind::Compound { .. }) => true,
+        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked),
+        _ => false,
+    }
+}
+
+/// Runs `make`, which makes a path in `doc` on top of the layer or group it is given, or of the
+/// current layer when it is given none ([`drawing_in`]), and gives its id, with the selection and
+/// the current layer kept. The path ends up on top of `container`'s contents: `make` is given
+/// `container`, or its layer when the path moves in after it is made ([`drawn_beside`]), in the same
+/// step. A container that is hidden or locked, or that is in a hidden or locked layer or group,
+/// throws [`CONTAINER_LOCKED`] before anything is made, a Live Paint group throws
+/// [`LIVE_PAINT_CONTAINER`], and any other group that takes no new art throws the reason
+/// ([`refuses_art`]). → the new path.
 fn make_in(
     h: &super::Host,
     doc: Doc,
     container: Option<NodeId>,
-    make: impl FnOnce(&super::Host) -> std::result::Result<NodeId, HostError>,
+    make: impl FnOnce(&super::Host, Option<NodeId>) -> std::result::Result<NodeId, HostError>,
 ) -> Answer {
+    let (mut into, mut move_to) = (container, None);
     if let Some(c) = container {
-        let (open, live) = with_doc(h, doc, |_, st| (editable(&st.doc, c), is_live_paint_group(st, c)));
+        let (open, live, refused, layer) = with_doc(h, doc, |_, st| {
+            let d = &st.doc;
+            let is_compound = d.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
+            let refused = if is_compound { None } else { refuses_art(d, c) };
+            (editable(d, c), is_live_paint_group(st, c), refused, drawn_beside(d, c).then(|| d.layer_containing(c)))
+        });
         if !open {
             return Err(HostError::Error(CONTAINER_LOCKED.into()));
         }
         if live {
             return Err(HostError::Error(LIVE_PAINT_CONTAINER.into()));
         }
+        if let Some(why) = refused {
+            return Err(HostError::Error(why));
+        }
+        if let Some(layer) = layer {
+            (into, move_to) = (layer, Some(c));
+        }
     }
-    let made = match container {
-        // Making a path can take more than one command (a stroke, a reversal): a failure of a later
-        // one undoes the path too.
-        None => super::atomically(h, |h| on_doc(h, doc.uid, true, make))?,
-        Some(c) => super::atomically(h, |h| {
-            let id = on_doc(h, doc.uid, true, |h| {
-                command(h, "layer.setCurrent", &json!({"id": c.0, "keepRows": true}))?;
-                make(h)
-            })?;
+    // Making a path can take more than one command (a stroke, a reversal, a move): a failure of a
+    // later one undoes the path too.
+    let made = super::atomically(h, |h| {
+        let id = on_doc(h, doc.uid, true, |h| make(h, into))?;
+        if let Some(c) = move_to {
             super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-            Ok(id)
-        })?,
-    };
+        }
+        Ok(id)
+    })?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
     Ok(super::item_ref(h, st, made))
@@ -980,9 +1007,8 @@ fn make_in(
 /// is put back.
 fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value, reversed: bool) -> Answer {
     keeping_paint(h, || {
-        make_in(h, doc, container, |h| {
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, id, params)?)?;
+        make_in(h, doc, container, |h, into| {
+            let id = made_id(&drawing_in(h, doc, into, id, params)?)?;
             if reversed {
                 command(h, "path.reverse", &json!({"ids": [id.0]}))?;
             }
@@ -1134,19 +1160,18 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
 /// When new art has no fill and no stroke, the black stroke `path.create` gives an open path is set
 /// back to none in the same step, and new art keeps the paint it had before.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
-    let (doc, into) = items_scope(h, a)?;
+    let (doc, container) = items_scope(h, a)?;
     // New art's paint is read with the document active, since activating a document can load its
     // selection's appearance into new art. Selecting the new path loads its temporary stroke into
     // new art, and putting the selection back does not undo that, so new art's paint from before
     // the path is put back.
     keeping_paint(h, || {
-        make_in(h, doc, into, |h| {
+        make_in(h, doc, container, |h, into| {
             let unpainted = {
                 let ap = h.session.borrow().new_art();
                 ap.fill_paint().is_none() && ap.stroke_paint().is_none()
             };
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
+            let id = made_id(&drawing_in(h, doc, into, "path.create", &json!({"d": ""}))?)?;
             if unpainted {
                 command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
             }

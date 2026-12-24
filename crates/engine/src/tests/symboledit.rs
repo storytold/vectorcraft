@@ -566,6 +566,65 @@ fn an_instance_goes_on_a_named_layer_while_its_symbol_is_edited() {
     assert_eq!((format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s)), (symbols, art));
 }
 
+/// While a symbol is edited, a shape command with `parent` puts its path on top of the layer it
+/// names, and the symbol's art and the editing layer stay as they were.
+#[test]
+fn a_shape_goes_on_a_named_layer_while_a_symbol_is_edited() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let isolation = s.doc().unwrap().isolation;
+    for (cmd, params) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": home.0})),
+        ("shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": home.0})),
+        ("shape.polygon", json!({"cx": 30, "cy": 30, "radius": 10, "parent": home.0})),
+        ("shape.star", json!({"cx": 30, "cy": 30, "radius1": 10, "parent": home.0})),
+        ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z", "parent": home.0})),
+    ] {
+        let steps = s.doc().unwrap().history.undo.len();
+        let made = id(&run(&mut s, cmd, params));
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.node(home).unwrap().children().unwrap().last().map(|n| n.id), Some(made), "{cmd}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{cmd}");
+        assert_eq!(st.isolation, isolation, "{cmd}");
+        assert_eq!((format!("{:?}", st.doc.symbols), layer_art(&s)), (symbols.clone(), art.clone()), "{cmd}");
+    }
+}
+
+/// While a symbol is edited, the paths and the type a script makes in another layer, or in a group
+/// there, are made in it, and the symbol's art stays as it was. The editing layer is locked, so art
+/// made on it first would be refused.
+#[test]
+fn a_script_makes_art_in_another_container_while_the_editing_layer_is_locked() {
+    let (mut s, first, _) = two_instances();
+    let home = s.doc().unwrap().doc.layer_containing(first).unwrap();
+    run(&mut s, "layer.setProps", json!({"id": home.0, "name": "Home"}));
+    let group = id(&run(&mut s, "object.newGroup", json!({"parent": home.0})));
+    run(&mut s, "object.setProps", json!({"ids": [group.0], "name": "G"}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().layer;
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "locked": true}));
+    let (symbols, art) = (format!("{:?}", s.doc().unwrap().doc.symbols), layer_art(&s));
+    let steps = s.doc().unwrap().history.undo.len();
+    let script = "var d = app.activeDocument, L = d.layers.getByName('Home'), G = d.groupItems.getByName('G'), out = [];\
+                  function made(c, o) { out.push(c.pageItems[0] === o); return o; }\
+                  var cs = [L, G];\
+                  for (var i = 0; i < cs.length; i++) { var c = cs[i];\
+                  made(c, c.pathItems.add()); made(c, c.pathItems.rectangle(90, 10, 20, 20));\
+                  made(c, c.pathItems.roundedRectangle(90, 10, 20, 20, 5, 5)); made(c, c.pathItems.ellipse(90, 10, 20, 20));\
+                  made(c, c.pathItems.polygon(30, 30, 10, 6)); made(c, c.pathItems.star(30, 30, 10, 5, 5));\
+                  made(c, c.textFrames.areaText(c.pathItems.rectangle(200, 10, 80, 60)));\
+                  made(c, c.textFrames.pathText(c.pathItems.rectangle(200, 100, 80, 60))); }\
+                  vc.log(out.length); vc.log(out.join()); vc.log([G.pathItems.length, G.textFrames.length]);";
+    let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+    assert_eq!(out["log"], json!([16, vec!["true"; 16].join(","), [6, 2]]));
+    // `layer_art` reads the editing layer, so the symbol is still being edited.
+    let st = s.doc().unwrap();
+    assert_eq!((format!("{:?}", st.doc.symbols), layer_art(&s)), (symbols, art));
+    assert_eq!(st.history.undo.len(), steps + 1);
+}
+
 #[test]
 fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_step() {
     let (mut s, first, second) = two_instances();
