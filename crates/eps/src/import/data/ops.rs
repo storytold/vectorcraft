@@ -548,22 +548,37 @@ impl Interp<'_> {
     /// filter decompresses, it is run alone; when it can't hold what it decompresses, it measures
     /// its data instead. Unfiltered data is read past by its `n` bytes. A failure that read
     /// nothing leaves the data where it was; one after a filter read its data leaves the file
-    /// past it, with nothing more to read.
-    fn skip_data(&mut self, src: &Source, n: usize) {
+    /// past it, with nothing more to read. An error in a data procedure, or its `stop`, `exit` or
+    /// `quit`, is the image's, as it is when the data is read.
+    fn skip_data(&mut self, sources: &[Source], n: usize) -> Res {
+        // The files first: the image decodes their filters before it calls a procedure.
+        for src in sources {
+            if let Source::File(f) = src {
+                self.skip_file(f, n);
+            }
+        }
         // A procedure (`{ currentfile buf readhexstring pop }`) reads the data itself: it is
         // called, and what it gives dropped, until it has given the image's `n` bytes or ends.
-        if let Source::Proc(p) = src {
-            let mut given = 0usize;
-            while given < n {
-                let Ok(len) = self.call(p.clone()).and_then(|()| self.pop_str()).map(|s| s.len()) else { return };
-                if len == 0 {
-                    return;
-                }
-                given = given.saturating_add(len);
+        // Several are called in turn, as when the data is read ([`Self::read_sources`]).
+        let procs = sources.iter().filter_map(|src| if let Source::Proc(p) = src { Some((p, n)) } else { None });
+        let mut procs: Vec<(&Obj, usize)> = procs.collect();
+        while !procs.is_empty() {
+            for (p, left) in &mut procs {
+                *left = match self.call(p.clone()).and_then(|()| self.pop_str()).map(|s| s.len()) {
+                    // What the procedure reads is too large to hold: the import goes on without
+                    // the image, as for a file's data.
+                    Ok(0) | Err(PsError::Limit(_)) => 0,
+                    Ok(len) => left.saturating_sub(len),
+                    Err(e) => return Err(e),
+                };
             }
-            return;
+            procs.retain(|(_, left)| *left > 0);
         }
-        let Source::File(f) = src else { return };
+        Ok(())
+    }
+
+    /// [`Self::skip_data`] for the data of file `f`.
+    fn skip_file(&mut self, f: &Rc<RefCell<Stream>>, n: usize) {
         let (chain, from) = match &mut *f.borrow_mut() {
             Stream::Pending { chain, from } => (chain.clone(), from.clone()),
             // The data unfiltered: its `n` bytes are read past, as reading them would.
@@ -714,15 +729,13 @@ impl Interp<'_> {
     }
 
     /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
-    fn leave_out(&mut self, s: &Spec) -> Option<Pixels> {
+    fn leave_out(&mut self, s: &Spec) -> Res<Option<Pixels>> {
         self.out.warn(TOO_LARGE);
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
         let per_source = if s.sources.len() > 1 { 1 } else { n };
         let bytes = (s.w.saturating_mul(per_source).saturating_mul(usize::from(s.bpc))).div_ceil(8).saturating_mul(s.h);
-        for src in &s.sources {
-            self.skip_data(src, bytes);
-        }
-        None
+        self.skip_data(&s.sources, bytes)?;
+        Ok(None)
     }
 
     /// The bytes a data procedure gives, called until it gives an empty string or `n` bytes.
@@ -735,6 +748,18 @@ impl Interp<'_> {
         let mut v = self.read_sources(std::slice::from_ref(src), n, n)?.pop().unwrap_or_default();
         v.resize(n, 0);
         Ok(v)
+    }
+
+    /// [`Self::source_bytes`] in a buffer of the image reader's own, counted while it is held: the
+    /// caller stops counting its `n` bytes when it is done with them. They don't count when the
+    /// read fails.
+    fn held_bytes(&mut self, src: &Source, n: usize) -> Res<Vec<u8>> {
+        self.alloc(n)?;
+        let read = self.source_bytes(src, n);
+        if read.is_err() {
+            self.unalloc(n);
+        }
+        read
     }
 
     /// Up to `n` bytes from each of `sources`, read in turn as an image reads several data sources
@@ -774,6 +799,9 @@ impl Interp<'_> {
                 o.extend_from_slice(chunk.get(..chunk.len().min(n - o.len())).unwrap_or_default());
                 drop(chunk);
                 self.unalloc(copied);
+                // A procedure can stop a read after giving most of its data: the copying is
+                // charged, so a loop of such reads runs out of the budget.
+                self.spend_bytes(copied)?;
             }
         }
         Ok(out)
@@ -874,16 +902,12 @@ impl Interp<'_> {
             let src = image.sources.first().cloned().ok_or(PsError::Ps("undefined", "DataSource".into()))?;
             let (pixels, samples) = if interleave == 2.0 {
                 let (mrow, drow) = (stencil.row_bytes(1), image.row_bytes(n));
-                let (masks, samples) = (mrow.saturating_mul(stencil.h), drow.saturating_mul(image.h));
-                let total = masks.saturating_add(samples);
-                if self.leave_out_interleaved(&image, &src, samples, total)? {
+                charged = (mrow.saturating_mul(stencil.h), drow.saturating_mul(image.h));
+                let total = charged.0.saturating_add(charged.1);
+                if self.leave_out_interleaved(&image, &stencil, &src, charged.1, total)? {
                     return Ok(None);
                 }
-                // What is read: an image past the pixel cap is reduced from the samples read.
-                let read = total.min(max_data());
-                self.alloc(read)?;
-                let raw = self.source_bytes(&src, read)?;
-                charged = (masks.min(read), samples.min(read));
+                let raw = self.held_bytes(&src, total)?;
                 self.split(raw, charged, |raw| by_rows(raw, (mrow, stencil.h), (drow, image.h)))?
             } else {
                 // Each sample: the mask's value, then the colour's, as many bits each.
@@ -891,14 +915,11 @@ impl Interp<'_> {
                 (stencil.w, stencil.h) = (image.w, image.h);
                 let row = (image.w * (n + 1) * usize::from(image.bpc)).div_ceil(8);
                 let total = row.saturating_mul(image.h);
-                let (masks, samples) = (stencil.row_bytes(1).saturating_mul(image.h), image.row_bytes(n).saturating_mul(image.h));
-                if self.leave_out_interleaved(&image, &src, samples, total)? {
+                charged = (stencil.row_bytes(1).saturating_mul(image.h), image.row_bytes(n).saturating_mul(image.h));
+                if self.leave_out_interleaved(&image, &stencil, &src, charged.1, total)? {
                     return Ok(None);
                 }
-                let read = total.min(max_data());
-                self.alloc(read)?;
-                let raw = self.source_bytes(&src, read)?;
-                charged = (masks, samples);
+                let raw = self.held_bytes(&src, total)?;
                 self.split(raw, charged, |raw| by_samples(raw, image.w, image.h, n, image.bpc))?
             };
             stencil.sources = vec![Source::Str(pixels)];
@@ -908,11 +929,8 @@ impl Interp<'_> {
         self.unalloc(charged.1);
         let decoded = match decoded {
             Ok(Some(img)) => self.decode_image(stencil).map(|m| Some((img, m))),
-            Ok(None) => {
-                // The mask's own data (`InterleaveType` 3) is skipped with the image's.
-                let _ = self.leave_out(&stencil);
-                Ok(None)
-            }
+            // The mask's own data (`InterleaveType` 3) is skipped with the image's.
+            Ok(None) => self.leave_out(&stencil).map(|_| None),
             Err(e) => Err(e),
         };
         self.unalloc(charged.0);
@@ -933,22 +951,22 @@ impl Interp<'_> {
     }
 
     /// Whether `image`, whose data `src` interleaves with its mask's, is left out before any of it
-    /// is read: its own `samples` bytes are more than the reader holds, which
-    /// [`Self::decode_image`] would refuse once they were split. An image over the pixel cap is
-    /// left out, the `total` bytes of its data and the mask's skipped; within the cap the read
-    /// stops with the limit. A bit depth no image has is refused here too, before its size counts.
-    fn leave_out_interleaved(&mut self, image: &Spec, src: &Source, samples: usize, total: usize) -> Res<bool> {
-        if !DEPTHS.contains(&image.bpc) {
+    /// is read: the `total` bytes of its samples and the mask's (`stencil`) are more than the reader
+    /// holds. Its data is skipped then. When its own `samples` alone are more, and it is within the
+    /// pixel cap, the read stops with the limit instead, as [`Self::decode_image`] stops for an
+    /// image without a mask. A bit depth no image has is refused here too, before its size counts.
+    fn leave_out_interleaved(&mut self, image: &Spec, stencil: &Spec, src: &Source, samples: usize, total: usize) -> Res<bool> {
+        if [image, stencil].iter().any(|s| !DEPTHS.contains(&s.bpc)) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
-        if samples <= max_data() {
+        if total <= max_data() {
             return Ok(false);
         }
-        if reduction(image.w, image.h) == 1 {
+        if samples > max_data() && reduction(image.w, image.h) == 1 {
             return Err(PsError::Limit("decoded data is too large"));
         }
         self.out.warn(TOO_LARGE);
-        self.skip_data(src, total);
+        self.skip_data(std::slice::from_ref(src), total)?;
         Ok(true)
     }
 
@@ -1063,7 +1081,7 @@ impl Interp<'_> {
         // are decoded: its whole data can be more than the reader holds.
         let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step) } else { Ok(None) } {
             Ok(rows) => rows,
-            Err(PsError::Limit(_)) => return Ok(self.leave_out(&s)),
+            Err(PsError::Limit(_)) => return self.leave_out(&s),
             Err(e) => return Err(e),
         };
         for src in s.sources.iter().filter(|_| streamed.is_none()) {
@@ -1072,7 +1090,7 @@ impl Interp<'_> {
             if let Source::File(f) = src
                 && !self.decode_source(f, step > 1)?
             {
-                return Ok(self.leave_out(&s));
+                return self.leave_out(&s);
             }
         }
         // A decoded JPEG gives 8-bit gray, RGB or CMYK samples whatever the color space says.
@@ -1114,7 +1132,7 @@ impl Interp<'_> {
                 // is refused).
                 let Some(plane) = row.checked_mul(s.h).filter(|p| *p <= max_data()) else {
                     if step > 1 {
-                        return Ok(self.leave_out(&s));
+                        return self.leave_out(&s);
                     }
                     return Err(PsError::Limit("decoded data is too large"));
                 };
