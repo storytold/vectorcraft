@@ -26344,8 +26344,8 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   no others are hidden, also when only hidden pixels are left. The mask keeps its settings.
 - When the image's own pixels are replaced later (Update Link, Relink, or a linked file read again when the document
   opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK pixels, missing
-  pixels, every pixel would be hidden, or the image is grayscale and colorized with a process color and the mask would
-  hide some of its pixels), the mask keeps its settings and hides nothing.
+  pixels, an image too large to change, every pixel would be hidden, or the image is grayscale and colorized with a
+  process color and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
   and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
   its own as well. They are used only when the
@@ -26353,9 +26353,11 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   recolor: choose the colors again when they do. An image with hidden pixels stays RGB when the new colors are CMYK,
   because a CMYK image can't be masked, and Convert to CMY and Convert to CMYK leave such an image as it is. A mask
   on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB.
-- Crop Image and a recolor make the mask again from its settings, which can hide other pixels, in two cases: when the
-  saved masked pixels are missing or can't be read, and when the image's file has an EXIF orientation, because earlier
-  versions turned the pixels of such a mask.
+- A crop that makes new pixels, and a recolor that changes the image's pixels, make the mask again from its settings,
+  which can hide other pixels, in two cases: when the saved masked pixels are missing or can't be read, and when the
+  image's file has an EXIF orientation, because earlier versions turned the pixels of such a mask. A trim that removes
+  nothing and a recolor that changes no pixel leave the mask as it is, and a mask that hides nothing stays that way
+  (unless the image was CMYK, as above).
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image
   shows its preview (embed or relink it first), an image would need more than the decode allowance, or the mask would
   hide every pixel of an image.
