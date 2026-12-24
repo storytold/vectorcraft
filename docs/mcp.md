@@ -1932,7 +1932,8 @@ weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, 
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
 `paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
-selected, and without `item` they edit the topmost row of the kind. An id that has no type path is refused.
+selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one. An
+id that has no type path is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.

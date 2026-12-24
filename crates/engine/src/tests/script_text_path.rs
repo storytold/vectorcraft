@@ -449,6 +449,8 @@ fn type_paths_aims_paint_commands_by_id() {
         ("stroke.set", json!({"weight": 1})),
         ("object.setOverprint", json!({"stroke": false})),
     ] {
+        let doc = crate::cmd::find_command(cmd).unwrap().params;
+        assert!(crate::cmd::params::takes_key(doc, "typePaths"), "{cmd} names the key among its params: {doc}");
         params["typePaths"] = json!(true);
         s.execute("select.none", &json!({})).unwrap();
         let e = s.execute(cmd, &params).unwrap_err().to_string();
