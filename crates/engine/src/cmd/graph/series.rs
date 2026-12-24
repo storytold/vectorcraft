@@ -1881,11 +1881,9 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
     let mut style = first_now.clone();
     (style.fill, style.stroke) = (unplaced(&style.fill), unplaced(&style.stroke));
     // Character strokes are drawn in text space, scaled by the type's transform.
-    if let Some(k) = vectorcraft_doc::Scaling::factor(now.xf).filter(|k| k.is_finite() && *k > 1e-12) {
-        let mut st = style.stroke_layer();
-        crate::inspect::scale_layer(&mut st, k);
-        style.set_stroke_layer(&st);
-    }
+    let mut st = style.stroke_layer();
+    crate::inspect::scale_layer(&mut st, crate::inspect::char_stroke_scale(now));
+    style.set_stroke_layer(&st);
     Some((style, changed))
 }
 
