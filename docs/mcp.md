@@ -1682,12 +1682,15 @@ Raster export options that offer an output color model use that model for the ba
 color settings; the color, its swatch link and the undo history stay as they are until a value is edited. The picked
 mode shows this color, and what Invert and Complement make of it, until the selection changes, also when the same
 objects are selected again afterwards. Another object of the same symbol instance or Objects on Path group is another
-selection, and so is the type path of the same type object. A batch counts as one command: it ends the mode only when
-it leaves another selection. A gradient stop, a freeform point or the other proxy of the same selection shows in the
-picked mode too when it has this color. With objects selected, a color set another way shows in its own color model, in
-the mode picked last when that mode has this model (`hsb` and `websafe` have the RGB one). With nothing selected, the
-color for new art shows in the mode picked last, whatever its model. In both cases a tint of a global or spot swatch
-shows the Tint row instead (`shown` is `tint`) until a mode is picked for it.
+selection, and so is the type path of the same type object. A `command.batch` counts as one command: it ends the mode
+only when it leaves another selection. Each step of the `command_batch` tool is a command of its own, also with
+`atomic`, so a step that leaves another selection ends the mode although a later step selects the same objects again.
+An event of a `ui.pointer` request that leaves another selection ends it in the same way. A gradient stop, a freeform
+point or the other proxy of the same selection shows in the picked mode too when it has this color. With objects
+selected, a color set another way shows in its own color model, in the mode picked last when that mode has this model
+(`hsb` and `websafe` have the RGB one). With nothing selected, the color for new art shows in the mode picked last,
+whatever its model. In both cases a tint of a global or spot swatch shows the Tint row instead (`shown` is `tint`)
+until a mode is picked for it.
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.

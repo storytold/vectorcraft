@@ -1412,6 +1412,25 @@ fn pointer_replies_name_the_key_object() {
     assert_eq!(click(&mut app), Some(Value::Null), "a click on the key again lets it go");
 }
 
+/// One `ui.pointer` request that clicks off the selected object and then on it again ends the Color panel's picked mode,
+/// as two requests do. A click on the object alone keeps the selection and the mode.
+#[test]
+fn a_pointer_request_that_leaves_and_restores_the_selection_ends_the_picked_color_mode() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    let click = |at: f64| [json!({"kind": "down", "x": at, "y": at}), json!({"kind": "up", "x": at, "y": at})];
+    for (events, shown) in [(click(30.0).to_vec(), "cmyk"), ([click(150.0), click(30.0)].concat(), "rgb")] {
+        let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(id)]);
+        assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], shown, "{events:?}");
+    }
+}
+
 /// A Shape Builder click on a large selection merges on another thread: the frames go on, and
 /// the `ui.pointer` reply comes once the merge is applied, with the selection after it.
 #[cfg(not(target_arch = "wasm32"))]

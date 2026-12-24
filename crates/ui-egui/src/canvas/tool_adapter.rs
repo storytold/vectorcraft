@@ -1358,7 +1358,8 @@ fn pressed_with(app: &mut VectorcraftApp, index: Option<usize>, pos: Point, tool
 
 /// Act on what a tool event asked the UI for (dialogs, tool switches), or show its error. When an edit the tool
 /// committed or ran no longer fits in the action being recorded, the edit stays and the status bar names the limit
-/// ([`crate::panels::actions::after_journaled_edit`]).
+/// ([`crate::panels::actions::after_journaled_edit`]). An event that left another selection ends the Color panel's
+/// picked mode, also when a later event of the same `ui.pointer` request selects the objects again.
 pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Vec<vectorcraft_engine::UiRequest>>) {
     match r {
         Ok(reqs) => {
@@ -1401,6 +1402,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
         }
         Err(e) => app.status(e.to_string()),
     }
+    crate::panels::color::forget_passed_view(app);
 }
 
 /// Show and select `panel` where it is (`window.panel.activate`): a panel already on show stays on show, and a dock

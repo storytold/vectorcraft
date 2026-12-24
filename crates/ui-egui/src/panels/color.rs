@@ -792,8 +792,9 @@ impl MemoProps for ModeView {
 }
 
 /// Drop a [`ModeView`] once the selection is another one, so its color shows in its own model, or as a tint, when it is
-/// selected again. A changed color keeps it: undoing the change shows the same sliders. Runs in each window pass and
-/// after each command, so a selection left and made again between two passes counts as another one.
+/// selected again. A changed color keeps it: undoing the change shows the same sliders. Runs in each window pass, after
+/// each command and after each tool event ([`crate::canvas::apply_requests`]), so a selection left and made again
+/// between two passes counts as another one.
 pub(crate) fn forget_passed_view(app: &mut VectorcraftApp) {
     if app.ui.color_mode_view.as_ref().is_some_and(|view| !view.same_selection(app)) {
         app.ui.color_mode_view = None;
