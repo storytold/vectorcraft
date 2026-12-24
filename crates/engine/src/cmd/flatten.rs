@@ -43,7 +43,7 @@ use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{leaves, node_path, separate, shape_node, try_outline_strokes_with_retry};
+use super::pathops::{leaves, node_path, separate, shape_node, stroke_brush, try_outline_strokes_with_retry};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;
@@ -55,12 +55,15 @@ mod presets;
 mod report;
 mod underlap;
 
-pub(crate) use analysis::{Clips, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type};
+pub(crate) use analysis::{
+    Clips, LiveClipWork, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type,
+};
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text};
 pub(crate) use apply::{
-    OutputNotes, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
-    has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale, symbol_art_shows_transparency,
+    OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
+    flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,
+    symbol_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{flatten_document, flatten_expanded};
