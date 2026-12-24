@@ -166,8 +166,18 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
+    member_leaves_in(doc, n, hook, &SymbolNodes::default())
+}
+
+/// [`member_leaves`], where the shapes that the Pathfinder effects of a compound shape leave have only
+/// the compound shape's own fills and strokes, without the stroke that Outline gives them.
+pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
+    member_leaves_in(doc, n, hook, &SymbolNodes::own_paint())
+}
+
+fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Vec<Node> {
     let mut out = vec![];
-    leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
+    leaves(doc, n, hook, nodes, &mut out);
     out.retain(|l| !is_empty_operand(l));
     out
 }
@@ -417,15 +427,17 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 /// as the contents slot says: the canvas paints the compound shape's result with them. An unplaced
 /// gradient is placed across all the shapes when there are several. With a fill that paints, the
 /// open outlines that Outline leaves are closed ([`close_outlines`]), so that they take part filled.
-fn paint_members(m: &mut Node) {
-    fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], filled: bool) {
+/// With `own_only`, the shapes lose the paint of their own.
+fn paint_members(m: &mut Node, own_only: bool) {
+    fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], (filled, own_only): (bool, bool)) {
         for c in n.children_mut().into_iter().flatten().map(Arc::make_mut) {
             if is_container(c) {
-                paint(c, below, above, filled);
+                paint(c, below, above, (filled, own_only));
                 continue;
             }
             let own = std::mem::take(&mut c.appearance.items);
-            c.appearance.items = below.iter().cloned().chain(own.into_iter().filter(paints)).chain(above.iter().cloned()).collect();
+            let own = own.into_iter().filter(|i| !own_only && paints(i));
+            c.appearance.items = below.iter().cloned().chain(own).chain(above.iter().cloned()).collect();
             if filled {
                 close_outlines(c);
             }
@@ -442,7 +454,7 @@ fn paint_members(m: &mut Node) {
         own.pin_gradients(b);
     }
     let (below, above) = own.split_contents();
-    paint(m, below, above, top_painting_fill(&own).is_some());
+    paint(m, below, above, (top_painting_fill(&own).is_some(), own_only));
 }
 
 /// Close the open subpaths of `n`, a path or a compound path ([`close_outline`]). A Transform effect
@@ -641,7 +653,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             }
         }
         if n.is_compound_shape() {
-            paint_members(&mut m);
+            paint_members(&mut m, nodes.takes_own_paint());
         }
         return Some(m);
     }

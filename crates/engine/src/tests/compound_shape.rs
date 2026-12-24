@@ -254,6 +254,32 @@ fn a_compound_shape_takes_the_paint_of_a_member_shape_with_a_pathfinder_effect()
     assert_eq!(outer, back);
 }
 
+/// A compound shape with an Outline effect in the art of a symbol instance also gives its own fills
+/// and strokes, without the stroke of the outlines. One that Crop leaves nothing of gives none there,
+/// nor in an envelope.
+#[test]
+fn a_compound_shape_takes_the_own_paint_of_a_shape_in_a_symbol() {
+    for (effect, wrap, emptied) in [
+        ("pathfinder.outline", "symbol.new", false),
+        ("pathfinder.crop", "symbol.new", true),
+        ("pathfinder.crop", "object.envelope.makeWithMesh", true),
+    ] {
+        let (mut s, _, _) = two_squares();
+        let inner = make(&mut s, "add");
+        let e = vectorcraft_doc::Effect { id: effect.into(), params: json!({}), visible: true };
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().appearance.effects.push(e);
+        let own = node(&s, inner).appearance.items.clone();
+        run(&mut s, wrap, json!({}));
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        let back = square(&mut s, 200.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, group.0]}));
+        let outer = make(&mut s, "add");
+        let want = if emptied { node(&s, back).appearance.items.clone() } else { own };
+        assert_eq!(node(&s, outer).appearance.items, want, "{effect} inside {wrap}");
+    }
+}
+
 /// The area compound shape `id` draws, symbol instances among its members as their symbols' art.
 fn drawn(s: &Session, id: NodeId) -> f64 {
     let d = &s.doc().unwrap().doc;

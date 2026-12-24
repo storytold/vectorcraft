@@ -11814,7 +11814,8 @@ compound shape takes part without area. When the members of the compound shape a
 they take part with their own shapes and paint instead, with Crop too. When only the effect on the area is past them,
 the area takes part as it is, with the compound shape's fills and strokes. A hidden Pathfinder effect, or a Trap effect,
 does not change how the group, layer or compound shape takes part: a compound shape with only those takes part as its
-area, whose holes stay open.
+area, whose holes stay open. Crop takes each shape of a member as a shape of its own and crops to the front one alone:
+one square of a compound shape of two squares apart with Divide, and both squares of it without an effect.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}

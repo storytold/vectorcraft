@@ -1840,10 +1840,23 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 
 /// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
 /// that hold several instances of others multiply at each level, which the depth limit does not stop.
+/// The second field says that the evaluation gives the shapes of a compound shape its own fills and
+/// strokes alone ([`SymbolNodes::own_paint`]).
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
+pub(crate) struct SymbolNodes(std::cell::Cell<u64>, bool);
 
 impl SymbolNodes {
+    /// The budget of an evaluation in which the shapes that a compound shape's Pathfinder effects leave
+    /// have only the compound shape's own fills and strokes, without the stroke of Outline.
+    pub(crate) fn own_paint() -> Self {
+        SymbolNodes(std::cell::Cell::default(), true)
+    }
+
+    /// Is this the budget of an evaluation that [`SymbolNodes::own_paint`] describes?
+    pub(crate) fn takes_own_paint(&self) -> bool {
+        self.1
+    }
+
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
         self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));

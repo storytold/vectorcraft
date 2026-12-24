@@ -2907,6 +2907,23 @@ fn a_nested_compound_shape_its_effect_leaves_nothing_of_takes_part_without_area(
     }
 }
 
+/// Crop crops to the front shape alone: the whole area of a compound shape of two squares apart, and
+/// one of the two squares that its own Divide effect leaves, as with the squares of a group.
+#[test]
+fn crop_takes_each_shape_a_nested_compound_shapes_effect_leaves_as_its_own() {
+    let bar = || Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(-5.0, 2.0, 35.0, 4.0)), black()));
+    let mut shape = Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    shape.extras_mut().compound_shape = true;
+    let divided = with_effect(shape.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    let mut group = divided.clone();
+    group.extras_mut().compound_shape = false;
+    for (front, want, width) in [(shape, 40.0, 30.0), (divided, 20.0, 10.0), (group, 20.0, 10.0)] {
+        let (got, bounds) = combined(vec![bar(), Arc::new(front)], "pathfinder.crop");
+        assert!((got - want).abs() < 0.01, "{got}, not {want}");
+        assert!((bounds.unwrap().width() - width).abs() < 0.01, "{bounds:?}");
+    }
+}
+
 /// A compound shape's Pathfinder effect runs before its geometry effects, and its opacity and blend
 /// mode apply once to each shape the effect leaves.
 #[test]
