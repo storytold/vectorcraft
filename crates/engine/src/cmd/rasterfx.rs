@@ -1203,7 +1203,10 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
         if below_only(&group) {
             return staged(out, &group, report);
         }
-        return staged_whole(out, n, report);
+        // What changes the art of the group, such as a blur, changes all its images together.
+        let mut v = n.clone();
+        strip_raster(&mut v, false);
+        return staged_image(out, n, v, report);
     }
     if let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
         let mut v = n.clone();
@@ -1213,25 +1216,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
             v.kind = NodeKind::Group { children: vec![], clip: false };
             return Some(v);
         }
-        let undecoded = vectorcraft_render::decode_failures();
-        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
-        report.record_lost(n, undecoded);
-        // The placements share one image: its resolution is the first one's.
-        let first = match &image.kind {
-            NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
-            _ => &image,
-        };
-        report.record(n, first);
-        vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
-            if let NodeKind::Image(im) = &n.kind
-                && let Some(blob) = out.image_blob(im)
-            {
-                report.staged_images.push(blob.clone());
-            }
-        });
-        let mut m = replace_with_image(v, image);
-        staged_mask(out, &mut m, report);
-        return Some(m);
+        return staged_image(out, n, v, report);
     }
     let mut m = n.clone();
     let mut changed = staged_mask(out, &mut m, report);
@@ -1245,21 +1230,25 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     changed.then_some(m)
 }
 
-/// `n`, an object with an [`effects::placed_image_group`], as one image of all it draws: what
-/// changes the art of the group, such as a blur, changes all the placements of the image in it.
-/// `None` when the image cannot be made.
-fn staged_whole(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+/// `v`, `n` without its raster effects, with the image of `n`, or the group of images its
+/// placements make, in place of its art. `None` when the image cannot be made.
+fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenReport) -> Option<Node> {
     let undecoded = vectorcraft_render::decode_failures();
     let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
     report.record_lost(n, undecoded);
-    report.record(n, &image);
-    if let NodeKind::Image(im) = &image.kind
-        && let Some(blob) = out.image_blob(im)
-    {
-        report.staged_images.push(blob.clone());
-    }
-    let mut v = n.clone();
-    strip_raster(&mut v, false);
+    // The placements share one image: its resolution is the first one's.
+    let first = match &image.kind {
+        NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
+        _ => &image,
+    };
+    report.record(n, first);
+    vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
+        if let NodeKind::Image(im) = &n.kind
+            && let Some(blob) = out.image_blob(im)
+        {
+            report.staged_images.push(blob.clone());
+        }
+    });
     let mut m = replace_with_image(v, image);
     staged_mask(out, &mut m, report);
     Some(m)
