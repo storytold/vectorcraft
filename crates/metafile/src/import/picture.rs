@@ -54,6 +54,8 @@ use crate::{Imported, Kind};
 const MAX_PATTERNS: usize = 1000;
 /// Most pixels of brush tiles read into patterns in one file, tiles that share a pattern included.
 const MAX_TILE_PIXELS: usize = 1 << 24;
+/// Most positions a fill may give a pattern: `PatternDef::offsets_covering` gives none past them.
+const MAX_POSITIONS: f64 = 250_000.0;
 /// Most colors of a tile whose pixels keep hard edges: a hatch or a bitmap of a few colors. One of
 /// more colors, such as a photo, is smoothed as images are, and so is a gradient or a texture
 /// sampled over the shape it fills, whatever its colors.
@@ -255,12 +257,16 @@ impl Mapper {
         Some(Arc::new(Clip { id: self.next_clip, region: Some((path, rule)) }))
     }
 
-    /// `path` of a clip with its boxes held to within [`LIMIT`]: a clip to the outside of a shape
-    /// has a rectangle around the whole drawing, however far that reaches. None, with a warning,
-    /// for a clip that reaches too far otherwise or that lies past the limit as a whole.
+    /// `path` of a clip with its boxes held near when it reaches past [`LIMIT`]. One around the
+    /// whole picture, as a clip to the outside of a shape has, is held to the limit on every side.
+    /// Another is held to the picture's longer side: a clipping group is measured by its clip, and
+    /// one that reached the limit on one side would move the middle of pasted art far away. None,
+    /// with a warning, for a clip that still reaches too far or that lies out there as a whole.
     fn within_limit(&mut self, mut path: BezPath) -> Option<BezPath> {
-        if !sane(path.bounding_box()) {
-            craft_metafile::pull_in_boxes(&mut path, LIMIT);
+        let b = path.bounding_box();
+        if !sane(b) {
+            let hold = if b.contains_rect(self.frame) { LIMIT } else { self.frame.width().max(self.frame.height()) };
+            craft_metafile::pull_in_boxes(&mut path, hold);
             let held = path.bounding_box();
             if !sane(held) || held.width() <= 0.0 || held.height() <= 0.0 {
                 self.warn(FAR_AWAY);
@@ -428,8 +434,14 @@ impl Mapper {
             Item::Pattern { segs, even_odd, tile, region, clips } => {
                 self.flush();
                 let Some(chain) = self.chain(region, &clips) else { return };
-                let Some(fill) = self.tile_fill(&tile) else { return };
+                let Some(mut fill) = self.tile_fill(&tile) else { return };
                 let bp = self.path(&segs);
+                if self.too_dense(&fill, bp.bounding_box())
+                    && let Some(flat) = average(&tile.rgba).and_then(solid)
+                {
+                    fill = flat;
+                    self.warn(PATTERNS);
+                }
                 if let Some(n) = self.path_node(bp, Some(fill), None, even_odd) {
                     self.push(chain, n);
                 }
@@ -483,6 +495,14 @@ impl Mapper {
         });
         self.fills.insert(Arc::as_ptr(tile), (Arc::downgrade(tile), fill.clone()));
         fill
+    }
+
+    /// Does filling `area` with `fill` take more than [`MAX_POSITIONS`] of its pattern's tile, as an
+    /// 8 × 8 hatch of a 600 dpi device does on a page?
+    fn too_dense(&self, fill: &FillLayer, area: Rect) -> bool {
+        let Paint::Pattern { pattern, .. } = &fill.paint else { return false };
+        // The positions around the area count too.
+        self.doc.pattern(pattern).is_some_and(|def| (area.width() / def.width() + 8.0) * (area.height() / def.height() + 8.0) > MAX_POSITIONS)
     }
 
     /// A pattern paint that repeats `tile` as the file places it. None past the limits, and for a
@@ -1270,7 +1290,7 @@ mod tests {
                     let areas = chain.iter().filter_map(|c| c.region.as_ref());
                     areas.map(|(area, _)| area.bounding_box()).collect::<Vec<_>>()
                 });
-                let want = kept.then(|| vec![Rect::new(50.0, 0.0, LIMIT, 100.0)]);
+                let want = kept.then(|| vec![Rect::new(50.0, 0.0, 100.0, 100.0)]);
                 assert_eq!(boxes, want, "{what} from {left}");
                 assert_eq!(m.warnings.iter().any(|w| w == FAR_AWAY), !kept, "{what} from {left}: {:?}", m.warnings);
             }
@@ -1297,6 +1317,30 @@ mod tests {
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
         // A clear tile paints nothing.
         assert!(m.tile_fill(&tile(&[[0; 4]; 4], 2, [0.0, 0.0])).is_none());
+    }
+
+    /// A pattern gives a fill no tiles past the positions it may have, so a shape that needs more
+    /// is filled with the tile's average color. A smaller shape keeps the pattern.
+    #[test]
+    fn a_shape_that_needs_too_many_tiles_fills_with_their_average_color() {
+        // Tiles of 0.96 points: 525,938 of them cover a page of 612 × 792 points.
+        let mut small = tile(&[RED, BLUE, BLUE, RED], 2, [0.0, 0.0]);
+        Arc::make_mut(&mut small).cell = [0.48, 0.48];
+        for (w, h, kept) in [(612.0, 792.0, false), (306.0, 396.0, true)] {
+            let mut m = Mapper::new(612.0, 792.0, (1.0, 1.0));
+            let segs = vec![Seg::Move(0.0, 0.0), Seg::Line(w, 0.0), Seg::Line(w, h), Seg::Line(0.0, h), Seg::Close];
+            m.item(Item::Pattern { segs, even_odd: false, tile: small.clone(), region: None, clips: vec![] });
+            let [(_, n)] = &m.out[..] else { panic!("one shape: {}", m.out.len()) };
+            let area = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            match n.appearance.fill_paint() {
+                Paint::Pattern { pattern, xf } => {
+                    let tiles = m.doc.pattern(&pattern).unwrap().instances_in(xf, area).len();
+                    assert!(kept && tiles > 0, "{w}: {tiles} tiles");
+                }
+                paint => assert!(!kept && paint.color().map(|c| c.to_rgba8(1.0)) == Some([128, 0, 128, 255]), "{w}: {paint:?}"),
+            }
+            assert_eq!(m.warnings.iter().any(|w| w == PATTERNS), !kept, "{w}: {:?}", m.warnings);
+        }
     }
 
     #[test]

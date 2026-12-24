@@ -18979,8 +18979,8 @@ draws with EMF+ records is read from them. Hatched, pattern, texture and gradien
 `Pattern 1`, `Pattern 2` and so on: its art is one image, the brush's tile, repeating from where the file starts it, and
 brushes with the same tile at the same size share a pattern. A tile of one color is a solid fill. One file makes at most
 1,000 patterns from at most 16,777,216 pixels of tiles; a brush past that, or whose tile is too small or too far away for
-a pattern, fills with its average color, with one warning. Clip regions and clip paths combine in every mode the formats
-have. Records VectorCraft doesn't read are skipped with one warning.
+a pattern, fills with its average color, with one warning. So does a shape that takes more than 250,000 tiles.
+Clip regions and clip paths combine in every mode the formats have. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.
 Each of these adds one warning, with a count: images and pattern brushes whose bitmap can't be read, which are left
 out; clips that can't be applied as the file sets them; and raster operations that can't be played, such as the ones
