@@ -1005,22 +1005,23 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 } else if let Some((ri, bi)) = locate(&t.runs, b) {
                     t.splice_paras(b, b, "\n");
-                    // Never inside an inline graphic's run: at the end of the run before it, or a
-                    // run of its own.
-                    match t.runs.get(ri) {
-                        Some(r) if r.inline.is_some() => match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
-                            Some(prev) if prev.inline.is_none() => prev.text.push('\n'),
-                            _ => {
-                                let style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
-                                t.runs.insert(ri, TextRun::new("\n", style));
-                            }
-                        },
+                    // Before a run's first character the break ends the run before, so that character
+                    // stays first and keeps its glyph choice. Never inside an inline graphic's run:
+                    // at the end of the run before it, or a run of its own.
+                    let inline = t.runs.get(ri).is_some_and(|r| r.inline.is_some());
+                    match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
+                        Some(prev) if bi == 0 && prev.inline.is_none() => prev.text.push('\n'),
+                        _ if inline => {
+                            let style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
+                            t.runs.insert(ri, TextRun::new("\n", style));
+                        }
                         _ => t.runs[ri].text.insert(bi, '\n'),
                     }
                 }
                 // A word hyphenated there keeps its hyphen, before the break, as text.
                 if lay.hyphenated_at(b) {
                     vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
+                    vectorcraft_text::edit::clear_hyphen_aki(&mut t.runs, b);
                     t.ruby_after_replace(b, b, 1);
                 }
             }
