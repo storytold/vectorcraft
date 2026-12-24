@@ -944,9 +944,17 @@ impl Rasterized {
     }
 }
 
+/// The bounds of what each of `nodes` draws in the image Object › Rasterize makes of them, which
+/// leaves out guides and template layers ([`vectorcraft_render::rasterize_bounds`]). When the nodes
+/// hold nothing else, the guides and template layers are measured, and the image is blank.
+fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> Vec<Rect> {
+    let drawn: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::rasterize_bounds(doc, n)).collect();
+    if drawn.is_empty() { nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect() } else { drawn }
+}
+
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
 /// `cmd`, each defaulting to `doc`'s raster effects settings: over the bounds of what the art draws
-/// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
+/// ([`rasterize_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
 /// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
@@ -998,9 +1006,7 @@ pub(crate) fn rasterize_art(
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
-        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
-    });
+    let each = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);

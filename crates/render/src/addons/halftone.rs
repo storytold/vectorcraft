@@ -277,9 +277,12 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
 }
 
 /// The painted bounds that `object`, an object without its Vector Halftone effect, is sampled over:
-/// [`read`] samples it as an export draws it, so it is measured that way on screen too.
+/// [`read`] samples it as an export draws it, so it is measured that way on screen too. The guides
+/// and template layers in it count in every view: the cells of the dots are laid out over the same
+/// area whether or not the view hides them.
 pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     let _export = crate::placed_document::LayerMode::EXPORT.enter();
+    let _all = crate::view_items::ViewItems::measure_all();
     crate::drawn_bounds(doc, object)
 }
 

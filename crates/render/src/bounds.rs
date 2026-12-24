@@ -312,9 +312,15 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects: what Object › Rasterize makes its image over.
+/// measures art without effects.
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     drawn_bounds_with(&doc.symbol_boxes(), n)
+}
+
+/// [`drawn_bounds`] of `n` without the template layers and the paths made into guides in it, which an
+/// export leaves out: what Object › Rasterize makes its image over. `None` when `n` holds nothing else.
+pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
+    fx::painted_reach_without(&doc.symbol_boxes(), n, crate::view_items::ViewItems::EXPORT)
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with

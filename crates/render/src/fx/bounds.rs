@@ -4,6 +4,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
 };
+use crate::view_items::ViewItems;
 use vectorcraft_doc::symbol_overrides::{changed_parts, dynamic_art};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
@@ -423,6 +424,37 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_ran(symbols, n, None, None)
 }
 
+/// [`drawn_bounds`] of `n` without the view `items` in it, which the frame that draws it leaves out.
+/// `None` also when `n` draws nothing else.
+pub(crate) fn drawn_bounds_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
+    measured_without(symbols, n, items, drawn_bounds)
+}
+
+/// [`painted_reach`] of `n` without the view `items` in it, `None` also when `n` draws nothing else.
+pub(crate) fn painted_reach_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
+    measured_without(symbols, n, items, painted_reach)
+}
+
+/// [`three_d_art_bounds`] of `art` without the view `items` in it.
+pub(crate) fn three_d_art_bounds_without(symbols: &SymbolBoxes, art: &Node, items: ViewItems) -> Option<Rect> {
+    measured_without(symbols, art, items, three_d_art_bounds)
+}
+
+/// `n` measured with `measure`, without the view `items` that it holds.
+fn measured_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, measure: fn(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    if !holds_view_items(symbols, n, items) {
+        return measure(symbols, n);
+    }
+    let _measuring = items.measure_without();
+    // `symbols` keeps the reaches of symbol art with its guides and template layers.
+    measure(&symbols.document().symbol_boxes(), n)
+}
+
+/// Is `n`, or does it or the symbol art in it hold, one of the view `items`?
+pub(crate) fn holds_view_items(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> bool {
+    items.templates && node_holds(symbols, "template layer", n, Node::is_template) || items.guides && node_holds(symbols, "guide", n, Node::is_guide)
+}
+
 /// [`drawn_bounds`], with `ran`, [`ran`] of `n`, when the caller has it. `piece` is `Some` for a
 /// piece of a live object or of symbol art ([`piece_bounds`]): type in it is measured by its
 /// letters as well ([`own_drawn_box`]), and in an envelope the type in the art of its symbol
@@ -430,7 +462,7 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// measured by the art they are made from ([`halftoned_bounds`]).
 fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: Option<TypeArt>) -> Option<Rect> {
     if let Some(b) = halftoned_bounds(symbols, n, piece) {
-        return Some(b);
+        return b;
     }
     // A 3D effect's art holds its fills' and strokes' raster effects, measured with it.
     if let Some(b) = three_d_bounds(symbols, n) {
@@ -466,21 +498,34 @@ fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
 }
 
 /// [`drawn_bounds_ran`] of `n` as an export draws it, when `n` has a Vector Halftone that makes dots and
-/// holds a layer whose Preview is off, in a frame that shows such a layer in outline: the dots are made
-/// from the art an export draws ([`crate::addons::halftone::source_bounds`]). `None` for any other
-/// object, and when the halftone would take too many cells, so that `n` draws without it.
-fn halftoned_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
+/// holds a layer whose Preview is off, in a frame that shows such a layer in outline, or holds a guide
+/// or a template layer: the dots are made from the art an export draws
+/// ([`crate::addons::halftone::source_bounds`]), without guides and template layers. `Some(None)` when
+/// that leaves nothing to make dots from. `None` for any other object, and when the halftone would take
+/// too many cells, so that `n` draws without it.
+fn halftoned_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Option<Rect>> {
+    measured_as_dots(symbols, n, |symbols| drawn_bounds_ran(symbols, n, None, piece))
+}
+
+/// What `measure` returns for `n` as an export draws it, when [`halftoned_bounds`] measures `n` that way.
+fn measured_as_dots(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> Option<Rect>) -> Option<Option<Rect>> {
     use crate::placed_document::LayerMode;
-    let on_screen = LayerMode::now().is_some_and(|m| m.options && !m.outline);
-    if !on_screen || !effects::addons::halftone::has_halftone(n) || !holds_outlined_layer(symbols, n) {
+    let mode = LayerMode::now().filter(|m| !m.outline)?;
+    if !effects::addons::halftone::has_halftone(n) {
+        return None;
+    }
+    let outlined = || mode.options && holds_outlined_layer(symbols, n);
+    let undrawn = || ViewItems::now() != Some(ViewItems::EXPORT) && holds_view_items(symbols, n, ViewItems::EXPORT);
+    if !outlined() && !undrawn() {
         return None;
     }
     let doc = symbols.document();
     let halftone = effects::addons::halftone::Halftone::of(n)?;
     halftone.plan(crate::addons::halftone::source_bounds(doc, &effects::addons::halftone::split(n).0)?)?;
     let _export = LayerMode::EXPORT.enter();
+    let _items = ViewItems::EXPORT.measure_without();
     // `symbols` keeps the reaches of symbol art as the screen draws it.
-    drawn_bounds_ran(&doc.symbol_boxes(), n, None, piece)
+    Some(measure(&doc.symbol_boxes()))
 }
 
 /// The bounds of what `item`, a fill or stroke of the path or compound path `n`, paints: the path
@@ -551,6 +596,14 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
         });
         return b;
     }
+    let type_art = piece.unwrap_or(TypeArt::Live).within(n);
+    let shown = |c: &Node| {
+        let b = piece_bounds(symbols, &piece_as_drawn(n, c), type_art);
+        if draws_clips_whole(symbols, c) { craft_geom::union_opt(b, painted_reach(symbols, c)) } else { b }
+    };
+    if let Some(b) = pieces_without_view_items(symbols, n, &shown) {
+        return b;
+    }
     let b = shape_bounds(symbols, n, piece);
     // The object that places a piece measures the clips in it.
     let b = if piece.is_none() { craft_geom::union_opt(b, live_art_past_clips(symbols, n)) } else { b };
@@ -561,6 +614,52 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
     let b = craft_geom::union_opt(b, brushed)?;
     let pad = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { crate::brush_fx::pad(symbols, n) } else { 0.0 };
     Some(b.inflate(pad, pad))
+}
+
+/// The box of the pieces that live object or symbol instance `n` draws, as its geometry effects reshape
+/// them, when it holds a view item that the measurement on this thread leaves out
+/// ([`ViewItems::measure_without`]): its own box holds that item too. `measure` measures each piece.
+/// `None` when `n` is any other object, when a clip bounds its pieces, and when the measurement has no
+/// room left for them ([`ViewItems::charge`]).
+fn pieces_without_view_items(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Option<Rect>> {
+    let items = ViewItems::now()?;
+    let doc = symbols.document();
+    let united = |pieces: &mut dyn Iterator<Item = &Node>| pieces.filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
+    // The pieces of `n` as its geometry effects reshape it, `Err` when it has none.
+    let reshaped = |symbol_art: Option<&Node>| -> Result<Option<Option<Rect>>, ()> {
+        let art = effects::reshape(Some(doc), n, symbol_art).ok_or(())?;
+        if art.clips() && !draws_in_outline() || !ViewItems::charge(art.count() as u64) {
+            return Ok(None);
+        }
+        Ok(Some(united(&mut art.children().into_iter().flatten().map(|c| &**c))))
+    };
+    match &n.kind {
+        // The symbol art is measured inside `measure_art`, which stops at a symbol that holds itself.
+        NodeKind::SymbolInstance { symbol, xf } if holds_view_items(symbols, n, items) => effects::measuring_effects(|| {
+            symbols.measure_art(symbol, |source| {
+                if !ViewItems::charge(source.count() as u64) {
+                    return None;
+                }
+                let art = dynamic_art(source, n);
+                reshaped(Some(&art)).unwrap_or_else(|()| {
+                    let placed = doc.place_symbol_art(symbol, &art, *xf)?;
+                    Some(united(&mut std::iter::once(&placed)))
+                })
+            })?
+        }),
+        NodeKind::SymbolInstance { .. } => None,
+        _ if vectorcraft_doc::live::is_live(n) && holds_view_items(symbols, n, items) => effects::measuring_effects(|| {
+            if is_clipped_repeater(n) && !draws_in_outline() || !ViewItems::charge(n.count() as u64) {
+                return None;
+            }
+            reshaped(None).unwrap_or_else(|()| {
+                let pieces = effects::expand_live(Some(doc), n);
+                let count: u64 = pieces.iter().map(|c| c.count() as u64).sum();
+                ViewItems::charge(count).then(|| united(&mut pieces.iter()))
+            })
+        }),
+        _ => None,
+    }
 }
 
 /// The box of the pieces that live object `n` draws, as its geometry effects reshape them, when a clip
@@ -592,6 +691,9 @@ fn outlined_layer_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>
 /// layers whole, past any clip, without the effects that outline leaves out. A template layer in it
 /// stays in Preview and is measured by its [`painted_reach`].
 fn outline_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if ViewItems::leave_out(n) {
+        return None;
+    }
     let _preview = crate::placed_document::enter_layer(n);
     if !draws_in_outline() {
         return painted_reach(symbols, n);
@@ -600,7 +702,11 @@ fn outline_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, outline_bounds(symbols, c)))
         }
-        _ => unspiked_bounds(symbols, n),
+        _ => {
+            let plain = super::predicates::plain_in_outline(n);
+            pieces_without_view_items(symbols, plain.as_ref().unwrap_or(n), &|c| outline_bounds(symbols, c))
+                .unwrap_or_else(|| unspiked_bounds(symbols, n))
+        }
     }
 }
 
@@ -807,7 +913,7 @@ fn instance_piece_bounds(symbols: &SymbolBoxes, art: &Node, drawn: bool) -> Opti
 
 /// [`instance_piece_bounds`] of `art`, `depth` instances deep, with `budget` objects left to measure.
 fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u64, drawn: bool) -> Option<Rect> {
-    if !art.visible {
+    if !art.visible || ViewItems::leave_out(art) {
         return None;
     }
     match &art.kind {
@@ -851,7 +957,11 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// no art of its object effects ([`has_object_fx`]) draws none of its effects: an envelope around it
 /// draws them on the plain group it makes of it ([`with_bent_intertwines`]). On screen, a layer whose
 /// Preview is off, other than a piece, is measured by the outlines it draws ([`outlined_layer_bounds`]).
+/// `None` for a view item that the measurement on this thread leaves out ([`ViewItems::leave_out`]).
 fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
+    if ViewItems::leave_out(n) {
+        return None;
+    }
     if piece.is_none()
         && let Some(b) = outlined_layer_bounds(symbols, n)
     {
@@ -1003,8 +1113,12 @@ pub(crate) fn brushed_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rec
 
 /// [`cull_bounds_in`] of `c`, a member of a group or layer; with `brush`, grown by the room its
 /// brushed strokes leave for brush art, as [`crate::brush_fx::cull_bounds`] measures it. A hidden
-/// member is measured as [`measuring_left_out`] measures it.
+/// member is measured as [`measuring_left_out`] measures it. `None` for a view item that the
+/// measurement on this thread leaves out ([`ViewItems::leave_out`]).
 fn member_cull_bounds(symbols: &SymbolBoxes, c: &Node, after_reshape: bool, brush: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
+    if ViewItems::leave_out(c) {
+        return None;
+    }
     measuring_left_out(c, || measured_member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work))
 }
 
@@ -1107,13 +1221,24 @@ fn measured_cull_bounds_in(
     // The art that a group's or layer's crop marks or Vector Halftone draw holds its members. The
     // caller leaves the room for an object's own brushed strokes.
     let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results, work);
+    // Crop marks, a halftone and 3D art are made around or from the object, not from its pieces.
+    let framed = || effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n);
+    if work.drawn
+        && ViewItems::now().is_some()
+        && !framed()
+        && let Some(b) = pieces_without_view_items(symbols, n, &member)
+    {
+        return b.map(|b| with_own_raster_reach(symbols, n, b));
+    }
     match &n.kind {
         // The object and its crop marks.
         _ if effects::has_crop_marks(n) => effects::crop_marks_art(n).and_then(|art| held(&art)),
         // The object Vector Halftone samples, and as far as its dots reach past it.
         _ if effects::addons::halftone::has_halftone(n) => {
             let reach = effects::addons::halftone::reach(n);
-            held(&effects::addons::halftone::split(n).0).map(|b| b.inflate(reach, reach))
+            let art = effects::addons::halftone::split(n).0;
+            let dots = work.drawn.then(|| measured_as_dots(symbols, n, |symbols| unspiked_bounds(symbols, &art))).flatten();
+            dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach))
         }
         // A 3D effect's art, as the renderer draws it, and the raster effects' reach: the solid of
         // type or of a group's members reaches past the letters or members the arms below measure.
@@ -1525,6 +1650,7 @@ fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
 pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
     fn pieces(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match &n.kind {
+            _ if ViewItems::leave_out(n) => None,
             NodeKind::Group { children, clip: false } if !has_object_fx(n) => {
                 children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c)))
             }
@@ -2491,6 +2617,9 @@ fn with_bent_intertwines<'a>(symbols: &SymbolBoxes, n: &'a Node, bent: bool) -> 
 /// its effects ([`with_bent_intertwines`]). Art that paints past its measured box
 /// ([`paints_past_measure`]) is measured with the room it needs ([`unspiked_bounds`]).
 fn piece_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
+    if ViewItems::leave_out(n) {
+        return None;
+    }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return painted_reach(symbols, n);
     }
@@ -2819,6 +2948,141 @@ mod tests {
             let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
             let b = drawn_bounds(&symbols, &group).unwrap();
             assert!((b.x1 - right).abs() < 0.01, "at {frequency} lines per inch it ends at {}, not {right}", b.x1);
+        }
+    }
+
+    /// A path made into a guide and a template layer, both at x 500 to 550, each with the view items that
+    /// leave it out alone.
+    fn far_view_items() -> [(&'static str, Node, ViewItems); 2] {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let far = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(500.0, 0.0, 550.0, 50.0)), look.clone());
+        let mut path = far(60);
+        let NodeKind::Path { guide, .. } = &mut path.kind else { panic!("a path") };
+        *guide = true;
+        let mut layer = Node::layer(NodeId(61), "Template", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*template, *children) = (true, vec![Arc::new(far(62))]);
+        [("guide", path, ViewItems { templates: false, guides: true }), ("template layer", layer, ViewItems { templates: true, guides: false })]
+    }
+
+    /// The box of a Rasterize image ends at the 50 points wide square beside a guide or a template layer
+    /// that the view hides, in a group, a layer drawn in outline and clipped to that square, a live object
+    /// and a symbol instance, and holds the item that the view shows. Boxes measured before with the item
+    /// do not change it.
+    #[test]
+    fn a_guide_or_template_layer_left_out_of_the_view_is_left_out_of_the_rasterize_box() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = || Arc::new(Node::path(NodeId(63), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone()));
+        for (what, item, hidden) in far_view_items() {
+            let other = ViewItems { templates: hidden.guides, guides: hidden.templates };
+            let held = Node::group(NodeId(64), vec![square(), Arc::new(item.clone())]);
+            let mut outlined = Node::layer(NodeId(65), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { children, clip, preview, .. } = &mut outlined.kind else { panic!("a layer") };
+            *children = vec![square(), Arc::new(item)];
+            (*clip, *preview) = (true, false);
+            let mut doc = Document::new(600.0, 200.0);
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Held".into(), dynamic: false, art: Arc::new(held.clone()) });
+            let instance = Node::new(NodeId(66), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+            let mut moved = instance.clone();
+            moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0, "moveV": 5}), visible: true });
+            // A repeat lays its copies out over the item too, whether or not the view shows it.
+            let live = live_holders(&held).into_iter().filter(|(name, _)| *name != "repeat");
+            let holders = [("group", held.clone()), ("outlined layer", outlined), ("instance", instance), ("moved instance", moved)];
+            let symbols = doc.symbol_boxes();
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            for (name, n) in holders.into_iter().chain(live) {
+                let n = Node::group(NodeId(67), vec![Arc::new(n)]);
+                let right = |b: Option<Rect>| b.unwrap().x1;
+                assert!(right(drawn_bounds(&symbols, &n)) > 549.0, "{what} in {name}: every item shown");
+                assert!(right(drawn_bounds_without(&symbols, &n, other)) > 549.0, "{what} in {name}: the other kind hidden");
+                let b = right(drawn_bounds_without(&symbols, &n, hidden));
+                assert!((b - 50.0).abs() < 0.5, "{what} in {name}: ends at {b}, not at the square");
+                assert!(right(drawn_bounds(&symbols, &n)) > 549.0, "{what} in {name}: every item shown again");
+            }
+        }
+    }
+
+    /// A Rasterize box has nothing to hold in an object whose only art is a guide or a template layer that
+    /// the view hides.
+    #[test]
+    fn an_object_with_nothing_but_hidden_view_items_has_no_rasterize_box() {
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (what, item, hidden) in far_view_items() {
+            let group = Node::group(NodeId(64), vec![Arc::new(item)]);
+            assert_eq!(drawn_bounds_without(&symbols, &group, hidden), None, "{what}");
+            assert!(drawn_bounds(&symbols, &group).is_some(), "{what} shown");
+        }
+    }
+
+    /// The dots of a Vector Halftone are made from the art an export draws, so on screen the box of a
+    /// halftoned group ends at its 100 points wide square, whether or not the view shows the guide or the
+    /// template layer in it.
+    #[test]
+    fn a_halftoned_group_is_measured_without_its_guides_and_template_layers() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (what, item, hidden) in far_view_items() {
+            let wide = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look.clone());
+            let mut dots = Node::group(NodeId(69), vec![Arc::new(wide), Arc::new(item)]);
+            let params = json!({"frequency": 20});
+            dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params, visible: true });
+            let group = Node::group(NodeId(70), vec![Arc::new(dots)]);
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            for (view, b) in [("shown", drawn_bounds(&symbols, &group)), ("hidden", drawn_bounds_without(&symbols, &group, hidden))] {
+                let b = b.unwrap();
+                assert!((b.x1 - 100.0).abs() < 0.01, "{what} {view}: it ends at {}, not 100", b.x1);
+            }
+        }
+    }
+
+    /// A Vector Halftone over nothing but a guide or a template layer makes no dots, so it adds nothing to
+    /// the box of a group that also holds a 50 points wide square, whether or not the view shows the item.
+    #[test]
+    fn a_halftone_of_view_items_alone_adds_nothing_to_the_rasterize_box() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (what, item, hidden) in far_view_items() {
+            let square = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone());
+            let mut dots = Node::group(NodeId(69), vec![Arc::new(item)]);
+            dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params: json!({}), visible: true });
+            let group = Node::group(NodeId(70), vec![Arc::new(square), Arc::new(dots)]);
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            for (view, b) in [("shown", drawn_bounds(&symbols, &group)), ("hidden", drawn_bounds_without(&symbols, &group, hidden))] {
+                let b = b.unwrap();
+                assert!((b.x1 - 50.0).abs() < 0.01, "{what} {view}: it ends at {}, not 50", b.x1);
+            }
+        }
+    }
+
+    /// Symbol art with halftone dots that are not clipped is measured with the room the dots need. An
+    /// instance beside them, whose art holds a guide or a template layer at x 500 that the view hides,
+    /// still counts by what it draws: the box ends near the 100 points wide dots.
+    #[test]
+    fn an_instance_beside_unclipped_dots_in_symbol_art_is_measured_without_hidden_view_items() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = |id, side: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, 50.0)), look.clone()));
+        let instance = |id, name: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY }));
+        for (what, item, hidden) in far_view_items() {
+            let mut dots = Node::group(NodeId(71), vec![square(72, 100.0)]);
+            let params = json!({"frequency": 20, "clip": false});
+            dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params, visible: true });
+            let mut doc = Document::new(600.0, 200.0);
+            for (name, art) in [
+                ("Inner", Node::group(NodeId(73), vec![square(74, 50.0), Arc::new(item)])),
+                ("Outer", Node::group(NodeId(75), vec![Arc::new(dots), instance(76, "Inner")])),
+            ] {
+                doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+            }
+            let symbols = doc.symbol_boxes();
+            let group = Node::group(NodeId(77), vec![instance(78, "Outer")]);
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            let shown = drawn_bounds(&symbols, &group).unwrap();
+            assert!(shown.x1 > 549.0, "{what} shown: {shown:?} holds the item");
+            let b = drawn_bounds_without(&symbols, &group, hidden).unwrap();
+            assert!(b.x1 >= 99.99 && b.x1 < 150.0, "{what} hidden: it ends at {}, not near the dots", b.x1);
         }
     }
 

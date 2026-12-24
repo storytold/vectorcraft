@@ -806,6 +806,52 @@ fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
     }
 }
 
+/// The white image of a Rasterize effect ends at what the frame draws: with View › Hide Guides, View ›
+/// Hide Template or an export, the guide or the template layer in the object does not make it wider,
+/// whether the object is a group or an instance of a symbol that holds the group. An object that holds
+/// nothing else draws no image. The same renderer draws every view of a document.
+#[test]
+fn a_rasterize_image_leaves_out_the_guides_and_template_layers_its_view_hides() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 100.0)), black.clone());
+    let mut guide = square(730, 500.0);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut template = Node::layer(NodeId(731), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind else { panic!("a layer") };
+    (*is_template, *children) = (true, vec![Arc::new(square(732, 500.0))]);
+    let plain = RenderOptions { background: None, ..Default::default() };
+    let no_guides = RenderOptions { hide_guides: true, ..plain.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..plain.clone() };
+    let export = RenderOptions { skip_templates: true, ..plain.clone() };
+    for (what, item, hidden, other) in [("guide", guide, &no_guides, &no_templates), ("template", template, &no_templates, &no_guides)] {
+        let group = Node::group(NodeId(733), vec![Arc::new(square(734, 0.0)), Arc::new(item.clone())]);
+        let instance = Node::new(NodeId(735), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+        let alone = Node::group(NodeId(736), vec![Arc::new(item)]);
+        for (name, mut holder) in [("group", group.clone()), ("instance", instance), ("alone", alone)] {
+            holder.appearance.effects.push(fx("rasterize", json!({"background": "white"})));
+            let mut d = doc_with(Document::new(800.0, 100.0), holder);
+            d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(group.clone()) });
+            let mut renderer = Renderer::new();
+            for (view, opts, wide) in [("shown", &plain, true), ("hidden", hidden, false), ("other hidden", other, true), ("export", &export, false)]
+            {
+                let drawn = renderer.render(&d, 800, 100, Affine::IDENTITY, opts);
+                // Between the square and the item there is only the image, and in the item alone too.
+                let x = if name == "alone" { 525 } else { 300 };
+                assert_eq!(drawn.pixel(x, 50)[3] > 0, wide, "{what}, {name}, {view}: the image at x {x}");
+                assert_eq!(drawn.pixel(25, 50)[3] > 0, name != "alone", "{what}, {name}, {view}: the square");
+            }
+            // The export measured the image last: the same view again uses that box, and the view that
+            // hides the item alone measures its own.
+            let measured = renderer.shown_measured;
+            renderer.render(&d, 800, 100, Affine::translate((-3.0, 0.0)), &export);
+            assert_eq!(renderer.shown_measured, measured, "{what}, {name}: the box is kept from frame to frame");
+            renderer.render(&d, 800, 100, Affine::IDENTITY, hidden);
+            assert_eq!(renderer.shown_measured, measured + 1, "{what}, {name}: another view measures its box");
+        }
+    }
+}
+
 /// An envelope with Distort Appearance bakes the effects in the art of the symbol instances in it:
 /// Outline view draws the art of an instance in a clip group where its Transform effect moves it,
 /// past the clip, in a view of it alone too. The instance is 300 points from the clip's left side
