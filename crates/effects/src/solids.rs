@@ -52,6 +52,8 @@ pub(crate) mod material;
 pub use material::MATERIAL;
 mod material_textures;
 
+pub(crate) mod environment;
+
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
 pub const ROTATE: &str = "threeD.rotate";
@@ -189,6 +191,7 @@ pub fn view_options(p: &Value) -> View {
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
         material: material::read(p),
+        environment: environment::read(p),
     }
 }
 
@@ -425,6 +428,7 @@ fn validate_solid_params(id: &str, p: &Value) -> Result<(), String> {
     }
     crate::lighting::validate(p)?;
     shadow::validate(p)?;
+    environment::validate(p)?;
     graphics::validate(id, p)?;
     wireframe::validate_render(id, p)?;
     material::validate(id, p)?;

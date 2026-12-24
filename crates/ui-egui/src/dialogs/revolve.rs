@@ -588,6 +588,11 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
         shaded(lighting_presets_row(effect)),
         shaded(light_editor(data, place, false)),
         shaded(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0))),
+        shaded(rows.choice(effect, "environment", tl!("Environment")).tooltip(tl!(
+            "The surroundings the surface reflects, scaled by Ambient Light. A rendered image shows Studio as even light without reflections."
+        ))),
+        shaded(rows.degrees("environmentRotation", tl!("Environment Rotation"), (-180.0, 180.0), 1)),
+        shaded(rows.percent("environmentIntensity", tl!("Environment Intensity"), (0.0, 200.0))),
         shaded(rows.flag("shadow", tl!("Shadows"))),
     ];
     if fields.bool("shadow").unwrap_or(false) || fields.is_mixed("shadow") {
