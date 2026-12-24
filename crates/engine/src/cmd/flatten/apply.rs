@@ -707,6 +707,8 @@ impl Kept {
     /// place first.
     fn note_linked(&mut self, d: &Document, n: &Node, o: &FlattenOptions, at: At, (shown, repeat): (bool, Option<NodeId>), files: &mut Files) {
         let holds = match &n.kind {
+            // Its file was read when the flattening was planned, and can't be read any more.
+            NodeKind::PlacedDocument(_) if files.stays(n.id) => Holds { unread: 1, ..Holds::default() },
             NodeKind::PlacedDocument(p) if files.opens(at.file, n.id, &p.key) => files.placed_within(d, p, at.file),
             NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.instance(d, n, symbol, at.file),
             _ => return,

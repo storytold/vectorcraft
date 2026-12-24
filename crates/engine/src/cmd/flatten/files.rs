@@ -91,14 +91,15 @@ impl Files {
         file.and_then(|f| self.opened.get(&f)).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether symbol instance `id` could not be replaced.
+    /// Whether placed document or symbol instance `id` could not be replaced.
     pub(super) fn stays(&self, id: NodeId) -> bool {
         self.stay.contains(&id)
     }
 
-    /// What the file `p` of `d` shows holds.
+    /// What the file `p` of `d` shows holds: nothing when `p` or the file's art has no width or no
+    /// height, which draws nothing.
     pub(super) fn placed(&mut self, d: &Document, p: &PlacedDocument) -> Holds {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH || p.art_xf(p.natural()).is_none() {
             return Holds::default();
         }
         let at = (p.key.clone(), p.link.path.clone(), self.depth);
@@ -107,6 +108,7 @@ impl Files {
         }
         let mut h = Holds::default();
         match d.read_placed_file(p) {
+            Some(read) if p.art_xf(read.frame).is_none() => {}
             Some(read) => {
                 self.depth += 1;
                 self.art(&read.doc, &read.art, (true, false), &mut HashMap::new(), &mut h);
@@ -247,7 +249,8 @@ impl Files {
         }
     }
 
-    /// Replace placed document `id` of `d`, in the art of the opened `file` if any, by its art.
+    /// Replace placed document `id` of `d`, in the art of the opened `file` if any, by its art. One
+    /// that stays takes nothing off the limit.
     pub(super) fn open(&mut self, d: &mut Document, id: NodeId, file: Option<NodeId>) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
         let Some(NodeKind::PlacedDocument(p)) = d.node(id).map(|n| n.kind.clone()) else { return Ok(()) };
@@ -258,8 +261,9 @@ impl Files {
         let boxed = is_measured(d, id);
         // The box that the art gets counts too.
         let made = read.art.count_with_masks() as u64 + if boxed { box_nodes(&p, &read) } else { 0 };
-        self.left = self.left.checked_sub(made).ok_or_else(too_many)?;
+        let left = self.left.checked_sub(made).ok_or_else(too_many)?;
         if expand_read(d, id, &read, boxed, C)? {
+            self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
             self.opened.insert(id, within);
@@ -269,10 +273,14 @@ impl Files {
         Ok(())
     }
 
-    /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws.
+    /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws. One that stays
+    /// takes nothing off the limit.
     pub(super) fn open_symbol(&mut self, d: &mut Document, id: NodeId) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        if !expand_drawn_instance(d, id, &mut self.left)?.ok_or_else(too_many)? {
+        let mut left = self.left;
+        if expand_drawn_instance(d, id, &mut left)?.ok_or_else(too_many)? {
+            self.left = left;
+        } else {
             self.stay.insert(id);
         }
         Ok(())
@@ -354,6 +362,8 @@ mod tests {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Effect, Symbol};
 
+    use super::super::FlattenOptions;
+    use super::super::apply::{apply, plan};
     use super::*;
     use crate::tests_links::{Folder, session, write};
 
@@ -434,6 +444,59 @@ mod tests {
             assert!(files.open(&mut d, id, None).unwrap_err().to_string().contains("too many objects"), "{case}");
             assert!(d == before, "{case}: a refused file changes nothing");
         }
+    }
+
+    /// A document with a linked file `path` that holds one stroked rectangle, and the link's id.
+    fn linked_frame(path: &str, title: &str) -> (Document, NodeId) {
+        let mut file = Document::new(100.0, 50.0);
+        file.title = title.into();
+        let look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 4.0);
+        let n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look);
+        file.insert(Some(file.layers[0].id), 0, n).unwrap();
+        write(path, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        let id = s.execute("file.place", &json!({"path": path, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        (Document::clone(&s.doc().unwrap().doc), NodeId(id))
+    }
+
+    /// A file that is read when the flattening is planned and can't be read when it is applied
+    /// leaves its placed document linked, and the count of those that stay has it.
+    #[test]
+    fn a_file_lost_after_planning_stays_linked_and_counts() {
+        let dir = Folder::new("flatten-files-lost");
+        let (mut d, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-lost");
+        let o = FlattenOptions { strokes_to_outlines: true, ..Default::default() };
+        let plan = plan(&d, &[id], &o, true, None).unwrap();
+        assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
+        d.images.clear();
+        let mut unread = 0;
+        apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut unread).unwrap();
+        assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+        assert_eq!(unread, 1);
+    }
+
+    /// A placed document without a height draws nothing: nothing in its file is outlined, and it
+    /// takes nothing off the limit.
+    #[test]
+    fn a_placed_document_without_a_size_holds_nothing_and_does_not_count_toward_the_limit() {
+        let dir = Folder::new("flatten-files-flat");
+        let (mut d, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-flat");
+        let link = |d: &Document| match &d.node(id).unwrap().kind {
+            NodeKind::PlacedDocument(p) => p.clone(),
+            _ => panic!("a placed document"),
+        };
+        let mut files = Files::new();
+        assert!(files.placed(&d, &link(&d)).strokes);
+        if let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind {
+            p.height = 0.0;
+        }
+        assert_eq!(files.placed(&d, &link(&d)), Holds::default());
+
+        let before = d.clone();
+        files.left = 100;
+        files.open(&mut d, id, None).unwrap();
+        assert!(d == before && files.stays(id), "it stays linked");
+        assert_eq!(files.left, 100);
     }
 
     /// The art drawn for a symbol instance with an effect on its fill holds the copies of a Repeat
