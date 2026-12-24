@@ -1,6 +1,6 @@
 //! PICT pictures through the commands: `document.open` by extension or by content, File › Place as
-//! one group clipped to the picture's frame, the dialogs' filters and the format list, and files
-//! that aren't pictures, or a PICT export, refused with a message.
+//! one group clipped to the picture's frame, `document.export` of one artboard or each, the dialogs'
+//! filters and the format list, and files that aren't pictures refused with a message.
 
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
@@ -21,6 +21,35 @@ fn picture() -> Vec<u8> {
     b.extend([0; 20]);
     b.extend(words(&[0x1A, -1, 0, 0, 0x31, 10, 20, 50, 80, 0x20, 70, 10, 70, 190, 0xFF]));
     b
+}
+
+#[test]
+fn a_wrapped_drawing_wins_only_while_readable() {
+    // The first Macintosh chunk contains a complete PICT. The second holds the drawing.
+    for version in 8..=11 {
+        let mut bytes = picture();
+        let size = u32::try_from(bytes.len() - 9).unwrap();
+        bytes[..5].copy_from_slice(&[0x1c, 0, 1, 0x80, 4]);
+        bytes[5..9].copy_from_slice(&size.to_be_bytes());
+        let drawing = vectorcraft_freehand::synth::demo_at(version);
+        bytes.extend([0x1c, 8, 10, 0x80, 4]);
+        bytes.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+        let start = bytes.len();
+        bytes.extend(drawing);
+        assert!(vectorcraft_metafile::is_pict(&bytes));
+        assert_eq!(load("drawing.pct", &bytes).unwrap().format.id, "freehand");
+
+        // Keep the dictionary and record list intact. Damage only the first record
+        // (its length in FH8, the zlib header in later versions).
+        bytes[start + 12..start + 16].fill(0xff);
+        assert!(vectorcraft_freehand::read(&bytes, vectorcraft_freehand::Limits::default()).is_err());
+        let mut s = Session::new();
+        let p = json!({"name": "picture.fh11", "dataBase64": b64(&bytes)});
+        for cmd in ["document.open", "file.place.info", "file.place"] {
+            let result = s.execute(cmd, &p).unwrap();
+            assert_eq!(result["format"], "pict", "{cmd} after FH{version}");
+        }
+    }
 }
 
 #[test]
@@ -83,8 +112,47 @@ fn files_that_are_not_pictures_are_refused() {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     png.extend(&picture()[8..]);
     assert!(detect("x.png", &png).is_none_or(|f| f.id != "pict"));
-    let e = s.execute("document.export", &json!({"format": "pict"})).expect_err("refused").to_string();
-    assert!(e.contains("PICT files can be opened but not written"), "{e}");
+}
+
+fn data(r: &serde_json::Value) -> Vec<u8> {
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().expect("dataBase64")).unwrap()
+}
+
+#[test]
+fn document_export_writes_a_picture_that_opens_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second + 50.0, "y": 5, "width": 20, "height": 10})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "pict"})).unwrap();
+    assert_eq!((r["format"].as_str(), &r["warnings"]), (Some("pict"), &json!([])), "{r}");
+    let bytes = data(&r);
+    assert_eq!(detect("x.bin", &bytes).map(|f| f.id), Some("pict"));
+    assert_eq!(writable_format(None, Some("x/logo.pct")).unwrap().id, "pict");
+    // The first artboard: its red rectangle, in place.
+    let mut back = Session::new();
+    back.execute("document.open", &json!({"name": "logo.pct", "dataBase64": b64(&bytes)})).unwrap();
+    let doc = &back.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect.size(), (100.0, 100.0).into());
+    let mut paths = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Path { .. } = n.kind {
+            paths.push(n.clone());
+        }
+    });
+    assert_eq!(paths.len(), 1);
+    let b = paths[0].geometric_bounds().unwrap();
+    let want = craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0);
+    assert!([b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().all(|d| d.abs() < 0.07), "{b:?}");
+    assert_eq!(paths[0].appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_rgba8(1.0)), Some([255, 0, 0, 255]));
+    // Use Artboards: one picture each.
+    let r = s.execute("document.export", &json!({"format": "pict", "useArtboards": true})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[1]["name"].as_str().unwrap().ends_with("-Artboard-2.pct"), "{files:?}");
 }
 
 #[test]
@@ -98,7 +166,6 @@ fn the_dialogs_and_the_format_list_name_pict() {
     assert!(open_filters().any(|f| f == filter) && place_filters().any(|f| f == filter));
     let r = Session::new().execute("document.formats", &json!({})).unwrap();
     let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "pict").unwrap().clone();
-    assert_eq!((f["read"].as_bool(), f["write"].as_bool(), f["raster"].as_bool()), (Some(true), Some(false), Some(false)), "{f}");
+    assert_eq!((f["read"].as_bool(), f["write"].as_bool(), f["raster"].as_bool()), (Some(true), Some(true), Some(false)), "{f}");
     assert_eq!(f["mime"], "image/x-pict");
-    assert!(writable_format(None, Some("x/logo.pct")).is_err());
 }

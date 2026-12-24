@@ -21,9 +21,10 @@ use objc2_core_text::CTFontManagerCopyAvailableFontURLs;
 /// The most fonts read from the list (a system has a few thousand faces).
 const MAX_FONTS: usize = 1 << 16;
 
-/// Have the font scans read the font files CoreText lists.
+/// Have the font scans read the font files CoreText lists, in place of asking the font service for
+/// CoreText's fonts a second time.
 pub fn install() {
-    vectorcraft_text::set_platform_font_files(font_files);
+    vectorcraft_text::set_platform_font_files_complete(font_files);
 }
 
 /// The files of the fonts available to the app as CoreText lists them now (fonts registered since
@@ -52,6 +53,7 @@ mod tests {
     use objc2_core_text::{CTFontManagerRegisterFontsForURL, CTFontManagerScope, CTFontManagerUnregisterFontsForURL};
 
     /// CoreText lists the installed fonts, by their files' full paths.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn coretext_lists_the_installed_font_files() {
         let files = super::font_files();
@@ -61,6 +63,7 @@ mod tests {
 
     /// A font registered with CoreText from another folder, as apps and font managers register
     /// fonts, is listed while it is registered.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn fonts_registered_from_other_folders_are_listed() {
         let dir = tempfile::Builder::new().prefix("vectorcraft-mac-fonts-").tempdir().unwrap();

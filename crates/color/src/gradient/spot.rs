@@ -1,0 +1,181 @@
+//! Gradients between two spot inks: the stops that show the inks printed over each other.
+
+use std::collections::HashMap;
+
+use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
+use crate::Color;
+
+/// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
+/// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops, or twice
+/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each.
+const SPOT_MIX_DEPTH: u32 = 6;
+
+/// What two spot inks and their process plates overlap in ([`Gradient::with_spot_mixes`]).
+#[derive(Clone, Copy)]
+pub enum SpotMix<'a> {
+    /// In CMYK when both stops are CMYK or gray, otherwise in display RGB.
+    Color,
+    /// In CMYK, using the ink amounts (0..1) for each color. The separation function returns
+    /// existing CMYK amounts unchanged. When stops are added to a gradient with RGB or Lab stops,
+    /// every stop in the result is CMYK and unlinked.
+    Inks(&'a dyn Fn(&Color) -> [f32; 4]),
+    /// In display RGB, using the proof color of the interpolated CMYK plate amounts. A stop
+    /// without plates contributes zero process ink and uses the proof's paper color.
+    Proof(&'a dyn Fn([f32; 4]) -> [f32; 3]),
+}
+
+/// What the spot ink alone lets through at the stop's tint. Where the process plates block all
+/// light, the fallback uses the ink tinted in display RGB for proof mixes and in its own model otherwise.
+fn spot_layer(color: [f32; 4], plates: [f32; 4], ink: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|i| if plates[i] > 0.0 { color[i] / plates[i] } else { ink[i] })
+}
+
+/// The CMYK amounts of a CMYK or gray color; `None` for the other models.
+fn process(c: &Color) -> Option<[f32; 4]> {
+    match *c {
+        Color::Cmyk { c, m, y, k } => Some([c, m, y, k]),
+        Color::Gray { k } => Some([0.0, 0.0, 0.0, k]),
+        Color::Rgb { .. } | Color::Lab { .. } => None,
+    }
+}
+
+/// The share of light a display color lets through in red, green and blue.
+fn light([r, g, b]: [f32; 3]) -> [f32; 4] {
+    [r, g, b, 1.0]
+}
+
+/// What `amounts` of cyan, magenta, yellow and black leave of paper.
+fn left(amounts: [f32; 4]) -> [f32; 4] {
+    amounts.map(|v| 1.0 - v)
+}
+
+/// Are neighboring stops `a` and `b` linked to different swatches, with room between them?
+fn two_links(a: &GradientStop, b: &GradientStop) -> bool {
+    a.offset < b.offset && a.swatch.is_some() && b.swatch.is_some() && a.swatch != b.swatch
+}
+
+/// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
+/// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]). Empty when the mix is a
+/// straight line or no offset lies between the two stops.
+fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, Color), mix: SpotMix) -> Vec<GradientStop> {
+    let in_cmyk = match mix {
+        SpotMix::Color => process(&a.color).is_some() && process(&b.color).is_some(),
+        SpotMix::Inks(_) => true,
+        SpotMix::Proof(_) => false,
+    };
+    let has_plates = a.plates.is_some() || b.plates.is_some();
+    let plate_light = |amounts: [f32; 4]| {
+        let [c, m, y, k] = amounts;
+        match mix {
+            SpotMix::Proof(shown) => light(shown(amounts)),
+            _ if in_cmyk => left(amounts),
+            _ if has_plates => light(Color::cmyk(c, m, y, k).to_rgb()),
+            _ => [1.0; 4],
+        }
+    };
+    let color_light = |c: &Color| {
+        if in_cmyk {
+            left(match mix {
+                SpotMix::Inks(inks) => inks(c),
+                _ => process(c).unwrap_or_else(|| c.to_cmyk()),
+            })
+        } else {
+            light(c.to_rgb())
+        }
+    };
+    let tinted_light = |ink: Color, tint: f32| match mix {
+        SpotMix::Proof(_) => light(ink.to_rgb().map(|s| 1.0 - tint.clamp(0.0, 1.0) * (1.0 - s))),
+        _ => color_light(&ink.tinted(tint)),
+    };
+    let (plates_a, plates_b) = (a.plates.unwrap_or_default(), b.plates.unwrap_or_default());
+    let from = spot_layer(color_light(&a.color), plate_light(plates_a), tinted_light(ink_a, a.tint));
+    let to = spot_layer(color_light(&b.color), plate_light(plates_b), tinted_light(ink_b, b.tint));
+    let color = |v: f32| {
+        let plates = plate_light(std::array::from_fn(|i| plates_a[i] + (plates_b[i] - plates_a[i]) * v));
+        let [r, g, b, w] = std::array::from_fn(|i| {
+            let out = 1.0 - (1.0 - from[i]) * (1.0 - v);
+            let into = 1.0 - (1.0 - to[i]) * v;
+            (plates[i] * out * into).clamp(0.0, 1.0)
+        });
+        if in_cmyk { Color::cmyk(1.0 - r, 1.0 - g, 1.0 - b, 1.0 - w) } else { Color::from_display_rgb([r, g, b]) }
+    };
+    // The mix is followed as it shows and, in CMYK, in its inks, which ink planes draw.
+    let at = |v: f32| {
+        let c = color(v);
+        let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
+        [r, g, b, cyan, magenta, yellow, black]
+    };
+    let mixes = curve_mixes(&at, SPOT_MIX_DEPTH);
+    if let [half] = mixes[..] {
+        let (start, middle, end) = (at(0.0), at(half), at(1.0));
+        if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
+            return Vec::new();
+        }
+    }
+    curve_stops(a, b, mixes)
+        .into_iter()
+        .map(|(t, v, _)| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(t, color(v)) })
+        .collect()
+}
+
+impl Gradient {
+    /// Can the gradient mix two spot inks: is it a Classic gradient other than Freeform, with
+    /// neighboring stops linked to different swatches?
+    pub fn links_two_inks(&self) -> bool {
+        self.kind != GradientKind::Freeform && self.method.is_classic() && self.stops.windows(2).any(|w| two_links(&w[0], &w[1]))
+    }
+
+    /// The gradient with stops added between neighboring stops linked to two different spot inks,
+    /// which show the first ink at its falling tint printed over by the second at its rising tint,
+    /// as a DeviceN shading of the two prints them. `spot_ink` gives the color of the spot ink a
+    /// swatch's name is, in full, and `None` for any other swatch; it is called at most once for each name.
+    ///
+    /// In each channel, the light both let through is the product of what each lets through: for
+    /// amounts `a` and `b` of one process ink in the two spot colors,
+    /// `1 - (1 - a(1 - v))(1 - bv)` at mix position `v`. `mix` tells whether the channels are
+    /// CMYK's or display RGB's. The process plates interpolate in CMYK amounts, with missing
+    /// plates contributing zero ink. The two spots overlap on those mixed plates, converted to
+    /// display RGB when needed. Each spot layer comes from its stop's color and process plates.
+    ///
+    /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
+    /// between them within half a color level, with at most 63 between two stops (126 between
+    /// stops within a few thousand float steps of each other). With
+    /// [`SpotMix::Inks`], the result mixes as ink planes draw it ([`Self::in_inks`]). If the
+    /// gradient has RGB or Lab stops, every stop in the result is CMYK and unlinked.
+    ///
+    /// Returns `None` when nothing is added. Stops are added only to Classic gradients other than
+    /// Freeform, with two different spot inks side by side whose overlap forms a nonlinear mix.
+    /// Freeform gradients draw from their color points, including automatic points from the stops.
+    pub fn with_spot_mixes(&self, spot_ink: impl Fn(&str) -> Option<Color>, mix: SpotMix) -> Option<Gradient> {
+        if !self.links_two_inks() {
+            return None;
+        }
+        // Looking a name up can search all the document's swatches, and stops share names.
+        let mut inks: HashMap<&str, Option<Color>> = HashMap::new();
+        let mut stops = Vec::with_capacity(self.stops.len());
+        for (i, a) in self.stops.iter().enumerate() {
+            let mut added = Vec::new();
+            if let Some(b) = self.stops.get(i + 1).filter(|b| two_links(a, b))
+                && let [Some(ink_a), Some(ink_b)] =
+                    [a, b].map(|s| s.swatch.as_deref().and_then(|name| *inks.entry(name).or_insert_with(|| spot_ink(name))))
+            {
+                added = between_inks((a, ink_a), (b, ink_b), mix);
+            }
+            let mut a = a.clone();
+            if !added.is_empty() {
+                // The added stops are placed through the midpoint.
+                a.midpoint = 0.5;
+            }
+            stops.push(a);
+            stops.extend(added);
+        }
+        if stops.len() == self.stops.len() {
+            return None;
+        }
+        let mixed = Gradient { stops, ..self.clone() };
+        Some(match mix {
+            SpotMix::Inks(inks) => mixed.in_inks(inks).unwrap_or(mixed),
+            SpotMix::Color | SpotMix::Proof(_) => mixed,
+        })
+    }
+}

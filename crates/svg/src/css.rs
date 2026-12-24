@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -26,28 +26,7 @@ pub(crate) fn declarations<'a>(props: impl IntoIterator<Item = &'a (&'static str
 
 /// A CSS string.
 pub(crate) fn css_string(s: &str) -> String {
-    quoted(s, '"')
-}
-
-/// `s` as a CSS string in `quote`s. A backslash and the quote are escaped, and so are line breaks
-/// and other control characters (a newline would end the string and let the rest be rules) and
-/// `<` and `>` (which could end a `<style>` element), as hex escapes.
-fn quoted(s: &str, quote: char) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() || matches!(c, '<' | '>') => out.push_str(&format!("\\{:x} ", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    craft_svg::simple_css::quote_css_string(s, '"')
 }
 
 pub(crate) fn blend_css(b: BlendMode) -> &'static str {
@@ -69,6 +48,30 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
         BlendMode::Color => "color",
         BlendMode::Luminosity => "luminosity",
     }
+}
+
+/// `image-rendering` for an image whose pixels stay hard at any scale, each value for the viewers
+/// that know it, the last one a viewer supports winning: `optimizeSpeed` (SVG 1.1's own value,
+/// which resvg draws with nearest sampling), `pixelated` (CSS Images 3, which Chromium had before
+/// `crisp-edges`), then `crisp-edges`. `crisp-edges` last: at a scale that isn't a whole number, a
+/// viewer may smooth a `pixelated` image after scaling it up by a whole number, which adds partly
+/// covered pixels. The CSS values go in a style ([`hard_pixels_in_style`]). SVG Tiny 1.2 has
+/// `optimizeSpeed` alone.
+pub(crate) fn hard_pixels(tiny: bool) -> Props {
+    let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
+    if !tiny {
+        p.push(("image-rendering", "pixelated".to_string()));
+        p.push(("image-rendering", "crisp-edges".to_string()));
+    }
+    p
+}
+
+/// Whether `(k, v)` of `props` is one of [`hard_pixels`]' CSS values, which viewers ignore as an
+/// attribute: `crisp-edges`, and `pixelated` before it. A `pixelated` alone (the node's Pixelated
+/// setting) stays an attribute.
+pub(crate) fn hard_pixels_in_style(props: &[(&'static str, String)], (k, v): &(&'static str, String)) -> bool {
+    let hard = props.iter().any(|(k, v)| *k == "image-rendering" && v == "crisp-edges");
+    *k == "image-rendering" && (v == "crisp-edges" || (hard && v == "pixelated"))
 }
 
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written
@@ -108,13 +111,15 @@ pub(crate) fn font_stretch(st: &CharStyle) -> Option<f64> {
 
 /// The generic family to list after `family`, with its leading comma, so a viewer without the font draws
 /// the kind of face it was (the font's class, as the font menu's filters know it) rather than its default
-/// serif. Nothing when `family` is a generic family itself.
-fn generic_fallback(family: &str) -> &'static str {
+/// serif. Nothing when `family` is a generic family itself. `own` is the installed font's name when
+/// `family` is another spelling of it, which a composite font of that name does not change.
+fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     const GENERIC: [&str; 5] = ["serif", "sans-serif", "monospace", "cursive", "fantasy"];
     if GENERIC.iter().any(|g| family.trim().eq_ignore_ascii_case(g)) {
         return "";
     }
-    match vectorcraft_text::FontDb::global().family_traits(family).class {
+    let db = vectorcraft_text::FontDb::global();
+    match own.map_or_else(|| db.family_traits(family), |own| db.installed_family_traits(own)).class {
         vectorcraft_text::FontClass::Serif => ", serif",
         vectorcraft_text::FontClass::Monospaced => ", monospace",
         vectorcraft_text::FontClass::Script => ", cursive",
@@ -131,10 +136,21 @@ pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     // A quoted family escapes `\`, `'` and line breaks, which would otherwise end the string early.
     // Only a plain identifier (no leading digit) can be written bare; anything else is quoted.
-    let bare = st.font_family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
-        && st.font_family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
-    let fam = if !bare { quoted(&st.font_family, '\'') } else { st.font_family.clone() };
-    p.push(("font-family", format!("{fam}{}", generic_fallback(&st.font_family))));
+    let written = |family: &str| {
+        let bare = family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
+            && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+        if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
+    };
+    // A viewer compares a family's name as written: another spelling of an installed font's name is
+    // followed by the font's own.
+    let own = vectorcraft_text::FontDb::global().respelled_family(&st.font_family);
+    let mut families = written(&st.font_family);
+    if let Some(own) = &own {
+        families.push_str(", ");
+        families.push_str(&written(own));
+    }
+    families.push_str(generic_fallback(&st.font_family, own.as_deref()));
+    p.push(("font-family", families));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
     let (weight, italic) = font_descriptor(st);
     match weight {
@@ -547,7 +563,7 @@ impl Rules<'_> {
                 Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
-                    None => art.unsupported("a freeform gradient"),
+                    None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
                 },
                 Paint::Pattern { .. } => art.unsupported("a pattern"),
                 Paint::None => {}
@@ -560,8 +576,11 @@ impl Rules<'_> {
 
     /// A stroke as a border: weight, style (dashed; dotted for round dots) and colour.
     fn border(&mut self, s: &StrokeLayer, bounds: Rect, art: &mut Art) {
-        // Aligned strokes still draw as borders; arrowheads, profiles, brushes and fitted dashes don't.
-        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, ..s.clone() }) {
+        // Aligned strokes still draw as borders, and evenly spaced round dots as `dotted`;
+        // arrowheads, profiles, brushes and fitted dashes don't.
+        let dots = s.dash.as_ref().is_some_and(|d| d.is_dashed() && s.cap == LineCap::Round && !d.align_corners && even_dots(&d.pattern));
+        let dash = if dots { None } else { s.dash.clone() };
+        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, dash, ..s.clone() }) {
             art.unsupported("arrowheads, width profiles, brushes or dashes fitted to corners");
         }
         let style = match &s.dash {
@@ -574,10 +593,15 @@ impl Rules<'_> {
             Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
+                    // A border image takes the place of the border's style
+                    // (https://www.w3.org/TR/css-backgrounds-3/#border-images).
+                    if style != "solid" {
+                        art.unsupported("dashes or dots on a gradient border");
+                    }
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
-                None => art.unsupported("a freeform gradient"),
+                None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
             },
             Paint::Pattern { .. } => art.unsupported("a pattern"),
             Paint::None => {}
@@ -585,7 +609,7 @@ impl Rules<'_> {
     }
 
     /// A linear, radial, conic or diamond gradient over `b` at `opacity`, with the stops SVG export
-    /// writes (midpoints as stops of their own). `None` for freeform gradients.
+    /// writes (midpoints as stops of their own). `None` for freeform and contour gradients.
     fn gradient(&mut self, g: &GradientPaint, b: Rect, opacity: f32) -> Option<String> {
         let geom = g.resolve(b);
         // A linear, radial or diamond gradient that repeats or reflects: a repeating gradient of
@@ -630,7 +654,7 @@ impl Rules<'_> {
                 let (dir, angle) = if length > 1e-9 {
                     (v / length, v.x.atan2(-v.y).to_degrees().rem_euclid(360.0))
                 } else {
-                    (vectorcraft_geom::Vec2::new(1.0, 0.0), 90.0)
+                    (craft_geom::Vec2::new(1.0, 0.0), 90.0)
                 };
                 let line = (b.width() * dir.x).abs() + (b.height() * dir.y).abs();
                 let from = (geom.start - b.center()).dot(dir);
@@ -691,7 +715,7 @@ impl Rules<'_> {
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
-            GradientKind::Freeform => None,
+            GradientKind::Freeform | GradientKind::Contour => None,
         }
     }
 
@@ -787,7 +811,7 @@ enum Corners {
 }
 
 /// The corners of a path that is an upright rectangle (a live one keeps its radii) or a whole,
-/// upright live ellipse; `None` for other shapes.
+/// upright live ellipse of 4 anchors or more; `None` for other shapes.
 fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     let upright = |xf: &Affine| {
         let [_, b, c, _, _, _] = xf.as_coeffs();
@@ -801,7 +825,7 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
         {
             // The radii as drawn: no two neighbours' cuts add up to more than their side, so CSS
             // draws them as they are.
-            let base = shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, *w, *h));
+            let base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, *w, *h));
             let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
             let stored = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
             let radii = shapes::fitted_corner_radii(*w, *h, stored);
@@ -813,15 +837,28 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
                 Some(Corners::Round(radii.to_vec()))
             }
         }
-        Some(LiveShape::Ellipse { pie, xf, .. }) if upright(xf) => {
+        // The curves of 2 or 3 anchors stray visibly from the ellipse a border radius draws.
+        Some(LiveShape::Ellipse { pie, xf, anchors: 4.., .. }) if upright(xf) => {
             let sweep = (pie.1 - pie.0).abs();
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }
         Some(
-            LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Line { .. } | LiveShape::Path { .. },
+            LiveShape::Rectangle { .. }
+            | LiveShape::Ellipse { .. }
+            | LiveShape::Polygon { .. }
+            | LiveShape::Star { .. }
+            | LiveShape::Line { .. }
+            | LiveShape::Path { .. },
         ) => None,
         None => is_upright_rectangle(path).then_some(Corners::Square),
     }
+}
+
+/// Whether `pattern` (dash, gap, dash, gap…) draws evenly spaced dots: every dash has zero length
+/// and every gap is the same. An odd-length pattern repeats with dashes and gaps swapped, so its
+/// dashes can't all be zero unless the whole pattern is.
+fn even_dots(pattern: &[f64]) -> bool {
+    pattern.len().is_multiple_of(2) && pattern.chunks(2).all(|c| c.first() == Some(&0.0) && c.get(1) == pattern.get(1))
 }
 
 /// One closed subpath of four straight sides along the axes.
@@ -853,6 +890,21 @@ mod tests {
         assert!(family("a\"b").starts_with("'a\"b'"));
         assert!(family("a(b").starts_with("'a(b'"));
         assert!(family("Arial").starts_with("Arial,"));
+    }
+
+    /// A viewer does not know an installed font by another spelling of its name: the font's own
+    /// name follows it, and the generic family is that font's, also when a composite font has the
+    /// name. A name that is the font's own, or no installed font's, is written alone.
+    #[test]
+    fn another_spelling_of_a_font_is_followed_by_its_own_name() {
+        assert_eq!(family("SourceSans3"), "SourceSans3, 'Source Sans 3', sans-serif");
+        assert_eq!(family("Inter-"), "Inter-, Inter, sans-serif");
+        let hides = vectorcraft_doc::CompositeFont::new("JetBrains Mono", "Inter", "Regular");
+        let lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&hides));
+        assert_eq!(family("JetBrainsMono"), "JetBrainsMono, 'JetBrains Mono', monospace");
+        drop(lent);
+        assert_eq!(family("Source Sans 3"), "'Source Sans 3', sans-serif");
+        assert_eq!(family("NoSuchFamilyCss"), "NoSuchFamilyCss, sans-serif");
     }
 
     #[test]
@@ -895,6 +947,28 @@ mod tests {
             let tag = std::str::from_utf8(form.feature().unwrap()).unwrap();
             assert_eq!(prop(form, "font-feature-settings"), Some(format!("\"{tag}\" 1")), "{form:?}");
             assert_eq!(prop(form, "font-kerning").as_deref(), Some("none"), "{form:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn css_contour_fills_and_borders_report_their_own_unsupported_reason() {
+    use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    use vectorcraft_doc::Appearance;
+
+    for (kind, expected) in
+        [(GradientKind::Contour, Some("a contour gradient")), (GradientKind::Freeform, Some("a freeform gradient")), (GradientKind::Linear, None)]
+    {
+        for stroke in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let gradient = Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let appearance = if stroke { Appearance::basic(Paint::None, paint, 4.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+            let id = d.alloc_id();
+            let art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), appearance);
+            d.insert(d.default_layer(), 0, art).unwrap();
+            assert_eq!(css_rules(&d, &[id], &CssOptions::default()).rules[0].unsupported, expected);
         }
     }
 }

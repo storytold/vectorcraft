@@ -1,0 +1,1 @@
+Alt-click an already selected top-level object with the Selection tool to set or clear the key object when the selection includes another object or a ruler guide. Holding Alt during a move drag copies the selection.

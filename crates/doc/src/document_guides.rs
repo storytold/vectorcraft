@@ -5,6 +5,26 @@ use super::node::{held_guides, map_held, strip_held};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
+/// The line a transform turns a ruler guide's line into ([`Document::transformed_guide`]): vertical
+/// at x `pos`, horizontal at y `pos`, or at `angle` ([`Guide::angle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuideTransform {
+    pub vertical: bool,
+    pub pos: f64,
+    pub angle: f64,
+}
+
+/// What [`Document::transform_ruler_guides`] makes of a ruler guide that a transform turns to an
+/// angle that is not a multiple of 90°.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AngledGuides {
+    /// It stays a ruler guide, at its new angle, and runs edge to edge.
+    Ruler,
+    /// It becomes a guide path along the line it had, its bounding box turned with it when
+    /// `turn_box`, else square to the page.
+    Path { turn_box: bool },
+}
+
 impl Document {
     /// Union of the geometric bounds of `ids` (their visual bounds when `visual`), with symbol
     /// instances measured by their art ([`Node::geometric_bounds_with`]).
@@ -16,15 +36,15 @@ impl Document {
     /// across calls: measuring many instances one by one otherwise measures their art again for
     /// each.
     pub fn bounds_of_with(&self, ids: &[NodeId], visual: bool, symbols: &crate::SymbolBoxes) -> Option<Rect> {
-        ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| {
-            vectorcraft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) })
-        })
+        ids.iter()
+            .filter_map(|id| self.node(*id))
+            .fold(None, |acc, n| craft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }))
     }
 
     /// Visual bounds of all art, with symbol instances measured by their art.
     pub fn art_bounds(&self) -> Option<Rect> {
         let symbols = self.symbol_boxes();
-        self.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
+        self.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
     }
 
     /// Artboard index containing point `p` (topmost = last), its edges included
@@ -48,7 +68,38 @@ impl Document {
         pick(&|r| r.contains(p)).or_else(|| pick(&|r| artboard_holds(r, p)))
     }
 
-    /// The art that moves with an artboard at `rect`: top-level objects (children of layers and
+    /// Which artboard in the document owns object bounds `b`: the artboard that holds its center,
+    /// or the one it has the greatest overlap area with if its center lies outside all artboards.
+    /// Bounds with no width or no height (a straight horizontal or vertical line) have no area, so
+    /// for them the overlap is the length of the line on the artboard.
+    pub fn artboard_for_bounds(&self, b: Rect) -> Option<usize> {
+        let c = b.center();
+        if let Some(i) = self.artboard_holding(c, false) {
+            return Some(i);
+        }
+        let (flat_x, flat_y) = (b.x1 - b.x0 <= 1e-9, b.y1 - b.y0 <= 1e-9);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, a) in self.artboards.iter().enumerate() {
+            let r = a.rect;
+            let w = b.x1.min(r.x1) - b.x0.max(r.x0);
+            let h = b.y1.min(r.y1) - b.y0.max(r.y0);
+            if w < 0.0 || h < 0.0 {
+                continue;
+            }
+            let overlap = match (flat_x, flat_y) {
+                (true, true) => 0.0,
+                (true, false) => h,
+                (false, true) => w,
+                (false, false) => w * h,
+            };
+            if overlap > 1e-9 && best.is_none_or(|(_, max)| overlap > max + 1e-9) {
+                best = Some((i, overlap));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// The art wholly on an artboard at `rect`: top-level objects (children of layers and
     /// sublayers) lying entirely inside it, with symbol instances measured by their art. Locked and
     /// hidden objects and layers stay put unless `locked_and_hidden` (Selection & Anchor Display ›
     /// Move Locked and Hidden Artwork with Artboard).
@@ -76,6 +127,77 @@ impl Document {
         let mut art = vec![];
         for l in self.layers.iter().filter(|l| l.rides_with_artboard(locked_and_hidden)) {
             collect(l, &symbols, rect, locked_and_hidden, &mut art);
+        }
+        art
+    }
+
+    /// Does artboard `index` take an object with geometric bounds `b` along when it moves, is
+    /// copied, cut or scaled? It does when the object lies wholly inside it (edges included, with
+    /// a millionth of a point for rounding), when it lies within the artboard's bleed and no other
+    /// artboard owns it, and when it overlaps the artboard and the artboard owns it by its center
+    /// or its largest overlap ([`Document::artboard_for_bounds`], #4479). A clip group is measured
+    /// by its clipping path. False for an index with no artboard.
+    pub fn artboard_takes(&self, index: usize, b: Rect) -> bool {
+        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return false };
+        // 1. Wholly inside the artboard.
+        if Self::artboard_contains_bounds(rect, b) {
+            return true;
+        }
+        // 2. Within the artboard's bleed rectangle, when the document has a bleed.
+        if self.artboard_bleed_contains_bounds(rect, b) {
+            return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
+        }
+        // 3. Overlapping the artboard, which owns it.
+        let r = rect.inflate(1e-6, 1e-6);
+        if b.x1.min(r.x1) < b.x0.max(r.x0) || b.y1.min(r.y1) < b.y0.max(r.y0) {
+            return false;
+        }
+        self.artboard_for_bounds(b) == Some(index)
+    }
+
+    fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
+        let r = rect.inflate(1e-6, 1e-6);
+        b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1
+    }
+
+    fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
+        self.setup.has_bleed() && Self::artboard_contains_bounds(self.setup.bleed_rect(rect), b)
+    }
+
+    /// The one artboard that takes an object with bounds `b` along when artboards move together
+    /// (Rearrange). First use [`Document::artboard_for_bounds`]. If it finds no owner, use the
+    /// first artboard that contains the bounds within its rectangle or bleed, with the same edge
+    /// tolerance as [`Document::artboard_takes`]. Return `None` when neither search finds a match.
+    pub fn artboard_owning(&self, b: Rect) -> Option<usize> {
+        self.artboard_for_bounds(b).or_else(|| {
+            self.artboards.iter().position(|a| Self::artboard_contains_bounds(a.rect, b) || self.artboard_bleed_contains_bounds(a.rect, b))
+        })
+    }
+
+    /// The art that goes with artboard `index` when it is duplicated or copied: the top-level
+    /// objects (children of layers and sublayers) it takes ([`Document::artboard_takes`]), with
+    /// symbol instances measured by their art. Locked and hidden objects and layers stay unless
+    /// `locked_and_hidden`.
+    pub fn art_with_artboard(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
+        if index >= self.artboards.len() {
+            return vec![];
+        }
+        let on_copy = |b: Rect| self.artboard_takes(index, b);
+        fn collect(n: &Node, s: &SymbolBoxes, on: &dyn Fn(Rect) -> bool, all: bool, out: &mut Vec<NodeId>) {
+            for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
+                if c.is_layer() {
+                    collect(c, s, on, all, out);
+                } else if let Some(b) = c.geometric_bounds_with(s)
+                    && on(b)
+                {
+                    out.push(c.id);
+                }
+            }
+        }
+        let symbols = self.symbol_boxes();
+        let mut art = vec![];
+        for l in self.layers.iter().filter(|l| l.rides_with_artboard(locked_and_hidden)) {
+            collect(l, &symbols, &on_copy, locked_and_hidden, &mut art);
         }
         art
     }
@@ -120,7 +242,7 @@ impl Document {
                 NodeKind::Path { path, .. } => path.control_bounds()?,
                 NodeKind::Compound { children, .. } => children.iter().try_fold(None, |acc, m| {
                     let NodeKind::Path { path, .. } = &m.kind else { return None };
-                    Some(vectorcraft_geom::union_opt(acc, path.control_bounds()))
+                    Some(craft_geom::union_opt(acc, path.control_bounds()))
                 })??,
                 _ => return None,
             };
@@ -141,7 +263,7 @@ impl Document {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, rest)) = children.split_first() else { return false };
                     let paint = clip.clip_paint();
-                    if (paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
+                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
                         return true;
                     }
                     if !exact {
@@ -161,17 +283,40 @@ impl Document {
         self.layers.iter().any(|l| has(l, symbols, rect, exact))
     }
 
-    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_on_artboard`]
-    /// without the objects on another locked artboard, which stay unless `locked_and_hidden`, as
-    /// locked art does.
+    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_with_artboard`],
+    /// the art partly on it included, without the objects on another locked artboard, which stay
+    /// unless `locked_and_hidden`, as locked art does.
     pub fn art_moving_with(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return vec![] };
-        let mut art = self.art_on_artboard(rect, locked_and_hidden);
+        let mut art = self.art_with_artboard(index, locked_and_hidden);
         let locks = self.locked_artboards_except(index);
         if !locked_and_hidden && !locks.is_empty() {
             art.retain(|id| !self.node(*id).is_some_and(|n| locks.holds(n)));
         }
         art
+    }
+
+    /// Managed screen print marks on the first tagged top-level layer, with their recorded
+    /// artboard ids. Marks moved off that layer are ordinary artwork.
+    pub fn screen_print_marks_owners(&self) -> std::collections::HashMap<NodeId, u32> {
+        fn tag(n: &Node) -> Option<&str> {
+            n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == "vc-screen-print-marks").map(|(_, v)| v.as_str())
+        }
+        self.layers
+            .iter()
+            .find(|l| tag(l) == Some("layer"))
+            .and_then(|l| l.children())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| Some((n.id, tag(n)?.parse().ok()?)))
+            .collect()
+    }
+
+    /// The existing artboard owning managed marks containing `id`, including the marks group
+    /// itself. Descendants move only through that group. Marks whose owner was deleted, or
+    /// whose group left the managed layer, are ordinary artwork.
+    pub fn screen_print_marks_owner(&self, id: NodeId) -> Option<u32> {
+        let owners = self.screen_print_marks_owners();
+        self.ancestry(id)?.into_iter().find_map(|id| owners.get(&id).copied()).filter(|owner| self.artboards.iter().any(|a| a.id == *owner))
     }
 
     /// Put the ruler guide nodes a file holds where ruler guides go: directly in a layer or
@@ -245,7 +390,7 @@ impl Document {
                 },
             };
             let id = id.unwrap_or_else(|| self.alloc_id());
-            let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+            let mut n = Node::new(id, guide_kind(g));
             n.name = g.name.clone();
             n.locked = g.locked;
             n.visible = !g.hidden;
@@ -318,7 +463,7 @@ impl Document {
         let Some(mut g) = self.ruler_guide(id) else { return false };
         f(&mut g);
         let Some(n) = self.node_mut(id) else { return false };
-        n.kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard };
+        n.kind = guide_kind(&g);
         true
     }
 
@@ -332,7 +477,7 @@ impl Document {
             None => self.default_layer().unwrap_or_else(|| self.add_layer(None)),
         };
         let id = self.alloc_id();
-        let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+        let mut n = Node::new(id, guide_kind(g));
         n.name = g.name.clone();
         n.locked = g.locked;
         n.visible = !g.hidden;
@@ -361,12 +506,112 @@ impl Document {
         Ok(layer)
     }
 
-    /// Where ruler guide `g` runs along its line (the y range of a vertical guide): across its
-    /// artboard for an artboard guide, None (the whole canvas) for a canvas guide or one whose
-    /// artboard is gone.
+    /// Where ruler guide `g` runs along its line ([`Guide::along`]; the y range of a vertical
+    /// guide): across its artboard for an artboard guide (an angled one from where its line enters
+    /// the artboard to where it leaves it, and nowhere, from infinity to minus infinity, when it
+    /// misses it), None (the whole canvas, edge to edge) for a canvas guide or one whose artboard
+    /// is gone.
     pub fn guide_span(&self, g: &Guide) -> Option<(f64, f64)> {
         let r = self.artboards.iter().find(|a| Some(a.id) == g.artboard)?.rect;
-        Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) })
+        if g.slant().is_none() {
+            return Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) });
+        }
+        Some(g.within(r).unwrap_or((f64::INFINITY, f64::NEG_INFINITY)))
+    }
+
+    /// The line ruler guide `g` stands for as a path: across its artboard for an artboard guide,
+    /// and across the bounds of all the artboards for a canvas guide (as far along its line as the
+    /// corners of those bounds reach). None when there is no artboard to measure a canvas guide by,
+    /// and for an angled artboard guide that misses its artboard.
+    pub fn guide_line(&self, g: &Guide) -> Option<(Point, Point)> {
+        let artboards = || self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
+        let across = |r: Rect| {
+            let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| g.along(p));
+            (ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let (a, b) = self.guide_span(g).or_else(|| artboards().map(across)).filter(|(a, b)| a.is_finite() && b.is_finite())?;
+        Some((g.point_at(a), g.point_at(b)))
+    }
+
+    /// Returns the endpoints from [`Self::guide_line`] when the segment has finite, nonzero length.
+    /// An angled artboard guide must also have corners on both sides of its line, allowing for rounding in the corner offsets.
+    pub fn guide_segment(&self, g: &Guide) -> Option<(Point, Point)> {
+        let (a, b) = self.guide_line(g)?;
+        let length = a.distance(b);
+        let segment = (length > 0.0 && length.is_finite()).then_some((a, b))?;
+        let artboard = g.artboard.filter(|_| g.slant().is_some()).and_then(|id| self.artboards.iter().find(|artboard| artboard.id == id));
+        let Some(artboard) = artboard else {
+            return Some(segment);
+        };
+        let r = artboard.rect;
+        let n = g.normal();
+        let (mut positive, mut negative) = (false, false);
+        for (x, y) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+            let (nx, ny) = (n.x * x, n.y * y);
+            let offset = nx + ny - g.pos;
+            let bound = 4.0 * f64::EPSILON * (nx.abs() + ny.abs() + g.pos.abs());
+            positive |= offset > bound;
+            negative |= offset < -bound;
+        }
+        (positive && negative).then_some(segment)
+    }
+
+    /// Returns the line of ruler guide `g` after applying `xf` to two points along its direction.
+    /// The first point is the start of [`Self::guide_line`] when available, or `g.point_at(0.0)`.
+    /// The points are at least 1 pt apart before the transform. Returns `None` if the transformed
+    /// line cannot be represented with finite coordinates.
+    pub fn transformed_guide(&self, g: &Guide, xf: Affine) -> Option<GuideTransform> {
+        let (a, length) = self.guide_line(g).map_or_else(|| (g.point_at(0.0), 1.0), |(a, b)| (a, a.distance(b).max(1.0)));
+        let b = a + length * g.direction();
+        let (vertical, pos, angle) = crate::guides::line_through(xf * a, xf * b)?;
+        Some(GuideTransform { vertical, pos, angle })
+    }
+
+    /// Apply `xf` to the ruler guides selected in `sel`, each as the line [`Self::guide_line`]
+    /// gives it. A line that stays vertical or horizontal stays a ruler guide, at its new place. A
+    /// line at any other angle stays a ruler guide at that angle with `angled` set to
+    /// [`AngledGuides::Ruler`]. With [`AngledGuides::Path`] it becomes a guide path with that line,
+    /// on the guide's layer, named as the guide was, with its bounding box transformed from
+    /// page-aligned axes ([`crate::orient::transformed_angle`]) when `turn_box`, else square to the
+    /// page; `sel` then holds the path as a selected object instead of the guide. A guide that
+    /// [`Self::guide_segment`] gives no line for stays a ruler guide at its new place either way.
+    /// Guides that cannot be edited ([`Self::guide_editable`]) stay as they are. Returns the ids of
+    /// the guide paths it adds, in the order it adds them.
+    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine, angled: AngledGuides) -> Vec<NodeId> {
+        let mut paths = vec![];
+        for id in sel.guides.clone() {
+            let Some(g) = self.ruler_guide(id).filter(|g| self.guide_editable(g)) else { continue };
+            let Some(GuideTransform { vertical, pos, angle }) = self.transformed_guide(&g, xf) else { continue };
+            // A guide with no line to make a path of (an angled artboard guide off its artboard, or
+            // touching only a corner of it) stays a ruler guide, at its new place, as with
+            // `AngledGuides::Ruler`.
+            let path_line = match angled {
+                AngledGuides::Path { turn_box } if !vertical && angle != 0.0 => self.guide_segment(&g).map(|(a, b)| (turn_box, xf * a, xf * b)),
+                _ => None,
+            };
+            let Some((turn_box, a, b)) = path_line else {
+                self.edit_ruler_guide(id, |g| (g.vertical, g.pos, g.angle) = (vertical, pos, angle));
+                continue;
+            };
+            let Some(layer) = self.parent_of(id) else { continue };
+            let path = self.alloc_id();
+            let look = crate::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(path, craft_geom::shapes::line(a, b), look);
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+            if turn_box {
+                n.bbox_angle = crate::orient::transformed_angle(0.0, xf);
+            }
+            n.name = g.name.clone();
+            if self.insert(Some(layer), usize::MAX, n).is_err() {
+                continue;
+            }
+            self.retain_guides(sel, |g| g.id != Some(id));
+            sel.objects.push(path);
+            paths.push(path);
+        }
+        paths
     }
 
     /// The ruler guide node `g` names, if this document has it.
@@ -406,7 +651,7 @@ impl Document {
 
     /// Does ruler guide `g` run past `p` (up to `tol` beyond its ends)?
     pub fn guide_passes(&self, g: &Guide, p: Point, tol: f64) -> bool {
-        let along = if g.vertical { p.y } else { p.x };
+        let along = g.along(p);
         self.guide_span(g).is_none_or(|(a, b)| along >= a - tol && along <= b + tol)
     }
 
@@ -431,8 +676,8 @@ impl Document {
     }
 
     /// Change the line of every ruler guide on artboard `id` with `f` (whether it is vertical, its
-    /// position).
-    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(bool, &mut f64)) {
+    /// position, its angle).
+    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
         let pick = |n: &Node| matches!(n.kind, NodeKind::RulerGuide { artboard: Some(a), .. } if a == id);
         for l in &mut self.layers {
             if let Some(held) = held_guides(l, &pick) {
@@ -443,14 +688,21 @@ impl Document {
 
     /// Move the guides of artboard `id` by `d` (along with their artboard).
     pub fn move_artboard_guides(&mut self, id: u32, d: Vec2) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| *pos += if vertical { d.x } else { d.y });
+        self.edit_artboard_guides(id, &mut |vertical, pos, angle| *pos += crate::guides::normal(*vertical, *angle).dot(d));
     }
 
     /// Map the guides of artboard `id` through `xf`, an axis-aligned scale and move (Scale Artwork
-    /// with Artboard).
+    /// with Artboard). An angled guide keeps running through the points it ran through, mapped.
     pub fn map_artboard_guides(&mut self, id: u32, xf: Affine) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| {
-            *pos = if vertical { (xf * Point::new(*pos, 0.0)).x } else { (xf * Point::new(0.0, *pos)).y };
+        self.edit_artboard_guides(id, &mut |vertical, pos, angle| {
+            if crate::guides::slant(*vertical, *angle).is_none() {
+                *pos = if *vertical { (xf * Point::new(*pos, 0.0)).x } else { (xf * Point::new(0.0, *pos)).y };
+                return;
+            }
+            let g = Guide { angle: *angle, ..Guide::new(*vertical, *pos) };
+            if let Some(line) = crate::guides::line_through(xf * g.point_at(0.0), xf * g.point_at(1.0)) {
+                (*vertical, *pos, *angle) = line;
+            }
         });
     }
 
@@ -500,11 +752,123 @@ impl Document {
         self.patterns.iter_mut().find(|p| p.name == name)
     }
 
+    /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
+    /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
+    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy.
+    pub const SYMBOL_SET_DENSITY_KEY: &'static str = "symbolSetDensity";
+
+    /// The Symbol Set Densities recorded for `nodes` and their descendants, by id.
+    pub fn set_densities_of(&self, nodes: &[Node]) -> std::collections::BTreeMap<NodeId, serde_json::Value> {
+        let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return Default::default() };
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack: Vec<&Node> = nodes.iter().collect();
+        while let Some(n) = stack.pop() {
+            if let Some(v) = record.get(&n.id.0.to_string()) {
+                out.insert(n.id, v.clone());
+            }
+            stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        }
+        out
+    }
+
+    /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants the Symbol Set
+    /// Densities that `densities` holds for `source` and its descendants, and none for those it
+    /// holds none for (whatever [`Self::reid`] recorded).
+    pub fn carry_set_densities(&mut self, source: &Node, copy: &Node, densities: &std::collections::BTreeMap<NodeId, serde_json::Value>) {
+        if densities.is_empty() && !self.unknown.contains_key(Self::SYMBOL_SET_DENSITY_KEY) {
+            return;
+        }
+        let mut pairs = vec![(source, copy)];
+        while let Some((s, c)) = pairs.pop() {
+            match densities.get(&s.id) {
+                Some(v) => {
+                    if let serde_json::Value::Object(m) =
+                        self.unknown.entry(Self::SYMBOL_SET_DENSITY_KEY).or_insert_with(|| serde_json::Value::Object(Default::default()))
+                    {
+                        m.insert(c.id.0.to_string(), v.clone());
+                    }
+                }
+                None => {
+                    if let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY) {
+                        m.remove(&c.id.0.to_string());
+                    }
+                }
+            }
+            if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
+                pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+    }
+
+    /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
+    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
+    pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut renamed = std::collections::HashMap::new();
+        let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+        while let Some((source, copy)) = pairs.pop() {
+            // Placement can repeat a source ID on clipped pieces. Only a unique copy
+            // represents an entire source object.
+            renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
+            if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+                pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+        fn restore(source: &Node, node: &mut Node, renamed: &std::collections::HashMap<NodeId, Option<NodeId>>) -> bool {
+            let mut found = false;
+            if renamed.get(&source.id) == Some(&Some(node.id))
+                && let Some(mut connector) = source.extras().connector
+            {
+                let was_fully_bound = connector.start.is_some() && connector.end.is_some();
+                for binding in [&mut connector.start, &mut connector.end] {
+                    *binding = binding.and_then(|mut b| {
+                        b.object = renamed.get(&b.object).copied().flatten()?;
+                        Some(b)
+                    });
+                }
+                connector.keep_copied_route =
+                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                node.extras_mut().connector = Some(connector);
+                found = true;
+            }
+            if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
+                for (source, copy) in a.iter().zip(b) {
+                    found |= restore(source, Arc::make_mut(copy), renamed);
+                }
+            }
+            found
+        }
+        for (source, copy) in parts.iter().zip(&mut copies) {
+            self.connectors |= restore(source, copy, &renamed);
+        }
+        copies
+    }
+
+    /// Copy one artwork tree, preserving connector bindings within that tree.
+    pub fn reid_with_connectors(&mut self, node: &Node) -> Node {
+        // A one-element input always produces one copy.
+        self.reid_connector_parts(&[Arc::new(node.clone())]).pop().unwrap_or_else(|| self.reid(node))
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
         n.id = self.alloc_id();
+        // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
+        // is this document's node with that id; a node from another document may share the id of an
+        // unrelated set here.
+        let density = self
+            .unknown
+            .get(Self::SYMBOL_SET_DENSITY_KEY)
+            .and_then(|m| m.get(node.id.0.to_string()))
+            .filter(|_| self.node(node.id) == Some(node))
+            .cloned();
+        if let Some(v) = density
+            && let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)
+        {
+            m.insert(n.id.0.to_string(), v);
+        }
         if let NodeKind::Image(im) = &mut n.kind {
             self.adopt_image_pixels(im);
         }
@@ -514,6 +878,10 @@ impl Document {
             && let Some(dimension) = &mut e.dimension
         {
             dimension.source = None;
+        }
+        // The copied curve keeps its appearance. A copied binding could point to an unrelated id.
+        if let Some(e) = n.extras_if_any() {
+            e.connector = None;
         }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
@@ -527,25 +895,49 @@ impl Document {
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid(&art));
+            let art = Arc::new(self.reid_with_connectors(&art));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }
         }
         let on_path = n.extras().objects_on_path.is_some();
+        let clip_paint = n.extras().clip_paint_bounds.is_some();
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
-            let old: Vec<Arc<Node>> = std::mem::take(ch);
+            let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }
+            if let NodeKind::Blend { children, spec } = &mut n.kind {
+                spec.remap_matches(&old, children);
+            }
+        }
+        // A clipping holder's separated paint can sit inside a plain group. The copy's bounds keep
+        // naming that paint, so include all ordinary descendants, not only the holder's direct children.
+        if clip_paint {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            node.walk(&mut |child| old.push(child.id));
+            n.walk(&mut |child| new.push(child.id));
+            let paint_ids = old.into_iter().zip(new).collect();
+            if let Some(bounds) = n.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+                bounds.rename(&paint_ids);
+            }
         }
         // An Objects on Path group names its path and its objects by id: the copy names the copies.
-        if let Some(e) = n.extras_if_any()
-            && let Some(on_path) = &mut e.objects_on_path
-        {
+        if let Some(on_path) = n.extras_if_any().and_then(|extras| extras.objects_on_path.as_mut()) {
             on_path.rename(&renamed);
+        }
+        // An Image Trace object names the objects its trace made by id: the copy names the copies of
+        // those objects, and no other object.
+        if let Some(made) = node.trace_made() {
+            let mut old = vec![];
+            node.walk(&mut |d| old.push(d.id));
+            let mut new = vec![];
+            n.walk(&mut |d| new.push(d.id));
+            let copies = old.into_iter().zip(new).skip(1).filter(|(o, _)| made.contains(*o)).map(|(_, c)| c);
+            n.set_trace_made(&crate::TraceMade::of(copies));
         }
         n
     }
@@ -675,8 +1067,13 @@ fn tidy_layer(l: &mut Node, found: Picked) -> usize {
 
 /// Node `n`, on layer `layer`, as a [`Guide`] value, if it is a ruler guide.
 fn guide_of(n: &Node, layer: NodeId) -> Option<Guide> {
-    let NodeKind::RulerGuide { vertical, pos, artboard } = n.kind else { return None };
-    Some(Guide { vertical, pos, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible })
+    let NodeKind::RulerGuide { vertical, pos, angle, artboard } = n.kind else { return None };
+    Some(Guide { vertical, pos, angle, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible })
+}
+
+/// The [`NodeKind::RulerGuide`] of guide `g`'s line and artboard.
+fn guide_kind(g: &Guide) -> NodeKind {
+    NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: if g.vertical { 0.0 } else { g.angle }, artboard: g.artboard }
 }
 
 /// The list [`Document::ruler_guides`] last made, with weak pointers to the top-level layers it was
@@ -730,8 +1127,8 @@ impl std::fmt::Debug for GuideCache {
 mod tests {
     use super::*;
     use crate::{Appearance, OpacityMask, Symbol};
+    use craft_geom::shapes;
     use std::cell::Cell;
-    use vectorcraft_geom::shapes;
 
     /// The sublayers in [`nested`]'s chain: with the top-level layer around them and the objects in
     /// the innermost, the deepest a document goes ([`crate::MAX_DEPTH`]).
@@ -742,7 +1139,7 @@ mod tests {
     }
 
     fn guide(id: u64, artboard: Option<u32>) -> Arc<Node> {
-        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, artboard }))
+        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, angle: 0.0, artboard }))
     }
 
     fn group(id: u64, children: Vec<Arc<Node>>) -> Arc<Node> {
@@ -885,8 +1282,8 @@ mod tests {
         let held = held_guides(&d.layers[0], &pick).unwrap();
         assert_eq!(looked.get(), NESTED_CHILDREN, "each child of the layers is looked at once");
         let mut seen = vec![];
-        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical, pos: &mut f64| {
-            seen.push((vertical, *pos));
+        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical: &mut bool, pos: &mut f64, _: &mut f64| {
+            seen.push((*vertical, *pos));
             *pos += 9.0;
         });
         assert_eq!(looked.get(), NESTED_CHILDREN, "changing looks at nothing again");
@@ -1006,5 +1403,135 @@ mod tests {
         let kept = whole.clone();
         assert_eq!(whole.tidy_ruler_guides(), 0);
         assert!(Arc::ptr_eq(&whole.layers[0], &kept.layers[0]));
+    }
+
+    #[test]
+    fn artboard_guide_angles_survive_extreme_scaling() {
+        let mut d = Document::new(1e6, 1e6);
+        let board = d.artboards[0].id;
+        for (vertical, angle) in [(false, 89.95), (false, 0.05), (true, 0.0), (false, 0.0)] {
+            let id = d.add_ruler_guide(&Guide { angle, artboard: Some(board), ..Guide::new(vertical, 0.0) });
+            d.map_artboard_guides(board, Affine::scale(1e-6));
+            let small = d.ruler_guide(id).unwrap();
+            assert_eq!(small.vertical, vertical);
+            assert!((small.angle - angle).abs() < 1e-8, "{small:?}");
+            d.map_artboard_guides(board, Affine::scale(1e6));
+            assert!((d.ruler_guide(id).unwrap().angle - angle).abs() < 1e-8);
+        }
+        assert!(crate::guides::line_through(Point::new(f64::NAN, 0.0), Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::ZERO, Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::new(f64::MAX, 0.0), Point::new(-f64::MAX, 0.0)).is_none());
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(0.0, 1e-6)), Some((true, 0.0, 0.0)));
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(1e-6, 0.0)), Some((false, 0.0, 0.0)));
+    }
+
+    /// An angled artboard guide that touches only a corner has no segment, even if rounding separates its endpoints.
+    /// Guides that cross the artboard retain their segments, including a short sliver and a nearly horizontal crossing far from the origin.
+    /// The nearly horizontal guide also retains its segment as a canvas guide.
+    #[test]
+    fn a_guide_through_a_corner_only_has_no_segment() {
+        let mut d = Document::new(100.0, 100.0);
+        let board = d.artboards[0].id;
+        let at = |angle: f64, p: Point, inward: f64| {
+            let g = Guide { angle, artboard: Some(board), ..Guide::new(false, 0.0) };
+            Guide { pos: g.normal().dot(p.to_vec2()) + inward, ..g }
+        };
+        for (x0, angle) in [(0.0, 45.0), (1.0, 15.0), (100_000.0, 45.0), (3.0, 0.001)] {
+            d.artboards[0].rect = Rect::new(x0, 0.0, x0 + 100.0, 100.0);
+            let corner = at(angle, Point::new(x0, 0.0), 0.0);
+            assert_eq!(d.guide_segment(&corner), None, "{x0}, {angle}°: {:?}", d.guide_line(&corner));
+        }
+        d.artboards[0].rect = Rect::new(100_000.0, 0.0, 100_100.0, 100.0);
+        let sliver = at(45.0, Point::new(100_000.0, 0.0), 0.00001);
+        let (a, b) = d.guide_segment(&sliver).unwrap();
+        assert!(a.distance(b) > 1e-5, "{a:?} {b:?}");
+        let across = Guide { artboard: Some(board), ..Guide::new(false, 50.0) };
+        assert!(d.guide_segment(&across).is_some());
+
+        d.artboards[0].rect = Rect::new(2_000_000.0, 0.0, 2_000_100.0, 100.0);
+        let shallow = at(0.0000001, Point::new(2_000_005.0, 0.0), 0.0);
+        let (a, b) = d.guide_segment(&shallow).unwrap();
+        assert!(a.distance(b) > 4.99, "{a:?} {b:?}");
+
+        d.artboards[0].rect = Rect::new(0.0, 1_000_000.0, 100.0, 1_000_100.0);
+        let shallow = at(0.0000001, Point::new(5.0, 1_000_000.0), 0.0);
+        let (a, b) = d.guide_segment(&shallow).unwrap();
+        assert!(a.distance(b) > 4.99, "{a:?} {b:?}");
+
+        d.artboards[0].rect = Rect::new(2_000_000.0, 0.0, 2_000_001.0, 1.0);
+        let near_axis = at(0.000001, Point::new(2_000_000.5, 0.5), 0.0);
+        let (a, b) = d.guide_segment(&near_axis).unwrap();
+        assert!((b.x - a.x).abs() > 0.99, "{a:?} {b:?}");
+        let canvas = Guide { artboard: None, ..near_axis };
+        assert!(d.guide_segment(&canvas).is_some());
+    }
+
+    /// A ruler guide turned to 30° stays a ruler guide at that angle through the turn's center: a
+    /// canvas guide runs edge to edge and an artboard guide across its artboard. It moves square to
+    /// its line, moves and scales with its artboard, and is saved with its angle. With
+    /// [`AngledGuides::Path`] it becomes a guide path instead.
+    #[test]
+    fn an_angled_ruler_guide_runs_edge_to_edge() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let mut d = Document::new(100.0, 100.0);
+        let board = d.artboards[0].id;
+        let canvas = d.add_ruler_guide(&Guide::new(false, 50.0));
+        let on_board = d.add_ruler_guide(&Guide { artboard: Some(board), ..Guide::new(false, 50.0) });
+        let mut sel = Selection { guides: vec![canvas, on_board], ..Selection::default() };
+        let center = Point::new(50.0, 50.0);
+        // Counter-clockwise on the page, whose y runs down.
+        let turn = Affine::translate(center.to_vec2()) * Affine::rotate(-30_f64.to_radians()) * Affine::translate(-center.to_vec2());
+        assert!(d.transform_ruler_guides(&mut sel, turn, AngledGuides::Ruler).is_empty(), "no guide path is made");
+        assert_eq!(sel.guides, [canvas, on_board], "both stay selected");
+        let g = d.ruler_guide(canvas).unwrap();
+        assert!(!g.vertical && g.slant().is_some_and(|a| close(a, 30.0)) && g.offset(center).abs() < 1e-9, "{g:?}");
+        assert_eq!(d.guide_span(&g), None, "a canvas guide runs edge to edge");
+        let far = g.point_at(1e5);
+        assert!(d.guide_passes(&g, far, 0.5) && g.offset(far).abs() < 1e-6, "it runs past the artboards");
+        let b = d.ruler_guide(on_board).unwrap();
+        let (lo, hi) = d.guide_span(&b).unwrap();
+        let r = d.artboards[0].rect;
+        for end in [b.point_at(lo), b.point_at(hi)] {
+            let edge = [end.x - r.x0, r.x1 - end.x, end.y - r.y0, r.y1 - end.y];
+            assert!(edge.iter().all(|e| *e > -1e-9) && edge.iter().any(|e| e.abs() < 1e-9), "it ends on its artboard's edge: {end:?}");
+        }
+        assert!(d.guide_passes(&b, center, 0.5) && !d.guide_passes(&b, b.point_at(hi + 10.0), 0.5), "it stops at its artboard");
+        // A move goes square to the line; the artboard's moves and scales carry its guide.
+        let down = Vec2::new(0.0, 10.0);
+        assert!(d.edit_ruler_guide(canvas, |g| *g = g.moved(down)));
+        assert!(d.ruler_guide(canvas).unwrap().offset(center + down).abs() < 1e-9);
+        d.move_artboard_guides(board, Vec2::new(20.0, 0.0));
+        let b = d.ruler_guide(on_board).unwrap();
+        assert!(b.offset(Point::new(70.0, 50.0)).abs() < 1e-9 && b.slant().is_some_and(|a| close(a, 30.0)), "{b:?}");
+        d.map_artboard_guides(board, Affine::scale(2.0));
+        let b = d.ruler_guide(on_board).unwrap();
+        assert!(b.offset(Point::new(140.0, 100.0)).abs() < 1e-9 && b.slant().is_some_and(|a| close(a, 30.0)), "{b:?}");
+        // Moved off its artboard, it runs nowhere: no line, no pick, but a transform still finds it.
+        assert!(d.edit_ruler_guide(on_board, |g| *g = g.moved(Vec2::new(0.0, 1000.0))));
+        let off = d.ruler_guide(on_board).unwrap();
+        assert_eq!((d.guide_line(&off), d.guide_passes(&off, off.point_at(0.0), 0.5)), (None, false));
+        assert!(d.transformed_guide(&off, Affine::translate((0.0, -1000.0))).is_some_and(|t| close(t.angle, off.angle)));
+        // One touching only a corner of its artboard keeps its direction through a transform.
+        let corner = Guide { angle: 45.0, artboard: Some(board), ..Guide::new(false, 0.0) };
+        let (a, b) = d.guide_line(&corner).unwrap();
+        assert!(a.distance(b) < 1e-9, "it touches the corner only: {a:?} {b:?}");
+        let nudge = Affine::rotate(-5_f64.to_radians());
+        assert!(d.transformed_guide(&corner, nudge).is_some_and(|t| !t.vertical && close(t.angle, 50.0)));
+        let near_corner = Guide { pos: 1e-10, ..corner };
+        let (a, b) = d.guide_line(&near_corner).unwrap();
+        assert!(a.distance(b) > 0.0 && a.distance(b) < 1e-9);
+        assert!(d.transformed_guide(&near_corner, nudge).is_some_and(|t| !t.vertical && close(t.angle, 50.0)));
+        // Saved with its angle; a level guide writes none.
+        let saved = serde_json::to_value(d.ruler_guide(canvas).unwrap()).unwrap();
+        assert!(saved["angle"].as_f64().is_some_and(|a| close(a, 30.0)), "{saved}");
+        let back: Guide = serde_json::from_value(saved).unwrap();
+        assert_eq!(back, d.ruler_guide(canvas).unwrap());
+        assert!(serde_json::to_value(Guide::new(false, 5.0)).unwrap().get("angle").is_none());
+        // As a guide path.
+        let mut d = Document::new(100.0, 100.0);
+        let id = d.add_ruler_guide(&Guide::new(false, 50.0));
+        let mut sel = Selection { guides: vec![id], ..Selection::default() };
+        let paths = d.transform_ruler_guides(&mut sel, turn, AngledGuides::Path { turn_box: true });
+        assert_eq!((paths.len(), d.ruler_guides().len(), sel.objects.clone()), (1, 0, paths));
     }
 }

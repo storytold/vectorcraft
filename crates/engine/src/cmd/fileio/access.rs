@@ -1,6 +1,5 @@
-#[cfg(not(target_arch = "wasm32"))]
-use super::write_atomic;
 use super::{EngineError, Result, Session, Value, bad, json};
+use vectorcraft_plugins::import::{self, Mode};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
 //
@@ -98,6 +97,15 @@ pub(crate) fn naming_as(e: EngineError, path: &str, name: &str) -> EngineError {
     }
 }
 
+/// [`naming_in_error`] for `real`, the real path of an open file that the read check refused
+/// ([`crate::file_access::check_read_real`]): the message names it by its file name, or as
+/// [`UNNAMED`] when that is not valid text, without looking the path up again.
+#[cfg(any(unix, windows))]
+pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineError {
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or(UNNAMED);
+    naming_as(e, &real.display().to_string(), name)
+}
+
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
 /// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
 /// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
@@ -193,6 +201,15 @@ pub fn check_linked_images(cmd: &str, format: &str, st: &crate::DocState, d: &ve
     check_images_in(cmd, format, d, crate::cmd::links::LinkBase::of(st), p)
 }
 
+/// The live source projection links images and includes visible editing layers.
+pub(crate) fn check_svg_source_images(cmd: &str, st: &crate::DocState) -> Result<()> {
+    use crate::cmd::links::{LinkBase, svg_names_hidden_image};
+    if svg_names_hidden_image(&st.doc, LinkBase::of(st), true, false, false) {
+        return Err(bad(cmd, IMAGE_OUTSIDE));
+    }
+    Ok(())
+}
+
 /// [`check_linked_images`] for `d`, a document whose links are looked for from `base` (the
 /// objects on the clipboard, looked for from the document they came from).
 pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Document, base: crate::cmd::links::LinkBase, p: &Value) -> Result<()> {
@@ -267,14 +284,232 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// [`may_write`], and an error when something other than a regular file is at `path` (a folder):
+/// the check each file of a set gets before the first of them is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_write_file(path: &str) -> Result<()> {
+    may_write(path)?;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(EngineError::Other(format!("{path}: not a file"))),
+        _ => Ok(()),
+    }
+}
+
+/// The most a file read during a script command holds, the limit an importer reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+/// The error of a file past [`SCRIPT_OPEN_MAX_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
+
+thread_local! {
+    static READ_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const READ_TOO_LARGE: &str = "File exceeds scoped read limit";
+
+pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_LIMIT.with(|limit| limit.set(self.0));
+        }
+    }
+    let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
+    f()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The paths [`read_file`] has read on this thread, in order.
+    pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Check a document prefix that already exceeds the FreeHand input limit.
+/// ZIP-based CDR needs the directory at the end of the stream. Its local header
+/// rules out a FreeHand drawing even if the name ends in .fh11 or .ft11.
+pub fn check_document_prefix(name: &str, prefix: &[u8]) -> std::io::Result<()> {
+    document_prefix_limit(name, prefix, None).map(drop)
+}
+
+/// After the FreeHand probe, an extension-only match may continue up to the
+/// eligible plug-in's limit. Templates and libraries do not use plug-ins.
+pub fn document_prefix_limit(name: &str, prefix: &[u8], mode: Option<Mode>) -> std::io::Result<Option<usize>> {
+    if prefix.starts_with(b"PK\x03\x04") || super::load::detect_prefix(name, prefix).is_none_or(|f| f.id != "freehand") {
+        return Ok(None);
+    }
+    if !vectorcraft_freehand::is_freehand(prefix) && mode.is_some_and(|mode| super::importer::handles_extension(name, mode)) {
+        return Ok(Some(import::MAX_INPUT_BYTES));
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the FreeHand file is larger than can be read"))
+}
+
+/// Check a command's inline document before allocating its full decoded size.
+/// Stop at the first complete base64 group that could take it over the limit.
+pub(crate) fn check_document_data(name: &str, data: &str, limit: usize) -> Result<()> {
+    check_document_data_for(name, data, limit, None)
+}
+
+pub(super) fn check_document_data_for(name: &str, data: &str, limit: usize, mode: Option<Mode>) -> Result<()> {
+    let groups = limit / 3 + 1;
+    if data.len() / 4 < groups {
+        return Ok(());
+    }
+    let mut symbols = data.bytes().enumerate().filter(|(_, b)| !b.is_ascii_whitespace());
+    let Some((last, _)) = symbols.nth(groups * 4 - 1) else { return Ok(()) };
+    let prefix = data.get(..=last).and_then(vectorcraft_format::base64_decode).ok_or_else(|| EngineError::Other("bad base64".into()))?;
+    if prefix.len() > limit
+        && let Some(max) = document_prefix_limit(name, &prefix, mode).map_err(|e| EngineError::Other(e.to_string()))?
+        && vectorcraft_format::base64_decoded_len(data) > max as u64
+    {
+        return Err(EngineError::Other(import::too_large().to_string()));
+    }
+    Ok(())
+}
+
+/// Read from one open handle. Stop after the first excess byte for FreeHand,
+/// otherwise keep the prefix and continue on the same stream.
+pub fn read_document_stream(name: &str, stream: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    read_document_stream_for(name, stream, limit, None)
+}
+
+/// Use the same open stream for the probe and any bounded importer continuation.
+pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limit: usize, mode: Option<Mode>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    stream.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        if let Some(max) = document_prefix_limit(name, &bytes, mode)? {
+            stream.take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() > max {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
+            }
+        } else {
+            stream.read_to_end(&mut bytes)?;
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use read_file as read_document_file;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_document_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, true, None)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    read_file_with(path, false, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> Result<Vec<u8>> {
+    use std::io::Read;
     may_read(path)?;
+    #[cfg(test)]
+    FILES_READ.with(|r| r.borrow_mut().push(path.to_string()));
     // A device or pipe may never end: only a regular file is read to its end.
     if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
-    std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    // A script command reads at most `SCRIPT_OPEN_MAX_BYTES`, and a scoped limit
+    // (`with_read_limit`) at most its own count, whichever is smaller.
+    let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
+    let scoped = READ_LIMIT.with(std::cell::Cell::get);
+    let cap = [script, scoped].into_iter().flatten().min();
+    if !document && cap.is_none() {
+        return std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")));
+    }
+    let too_large = |bytes: u64| {
+        if script.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(format!("{path}: {SCRIPT_OPEN_TOO_LARGE}")))
+        } else if scoped.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(READ_TOO_LARGE.into()))
+        } else {
+            None
+        }
+    };
+    let file = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let meta = file.metadata().map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !meta.is_file() {
+        return Err(EngineError::Other(format!("{path}: not a file")));
+    }
+    if let Some(e) = too_large(meta.len()) {
+        return Err(e);
+    }
+    let mut stream = file.take(cap.map_or(u64::MAX, |n| (n as u64).saturating_add(1)));
+    let bytes = if document && cap.is_none_or(|n| n > super::freehand_input_limit()) {
+        read_document_stream_for(path, stream, super::freehand_input_limit(), mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    } else {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        bytes
+    };
+    match too_large(bytes.len() as u64) {
+        Some(e) => Err(e),
+        None => Ok(bytes),
+    }
+}
+
+/// Whether a streamed fingerprint fits the active command's read budget.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_read_allowed(size: u64) -> bool {
+    let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
+    let scoped = READ_LIMIT.with(std::cell::Cell::get);
+    [script, scoped].into_iter().flatten().all(|cap| size <= cap as u64)
+}
+
+/// The hash of exactly `size` bytes from a permitted regular file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_file(path: &str, size: u64) -> Option<String> {
+    let meta = file_metadata(path)?;
+    if meta.len() != size {
+        return None;
+    }
+    hash_file_from_metadata(path, &meta)
+}
+
+/// Hash the regular file identified by an earlier metadata read. Check the read limit and
+/// confirm the path and open handle still identify that file before accepting the fingerprint.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn hash_file_from_metadata(path: &str, before: &std::fs::Metadata) -> Option<String> {
+    let size = before.len();
+    if !before.is_file() || !hash_read_allowed(size) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !same_hash_source(before, &file.metadata().ok()?) {
+        return None;
+    }
+    let (hash, read) = vectorcraft_doc::links::hash_reader_within(&file, size).ok()?;
+    if read != size || !same_hash_source(before, &file.metadata().ok()?) || !same_hash_source(before, &file_metadata(path)?) {
+        return None;
+    }
+    Some(hash)
+}
+
+/// Compare the path, open handle and post-read state so an in-progress rewrite cannot become a fingerprint.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_hash_source(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if !after.is_file() || before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (before.dev(), before.ino(), before.ctime(), before.ctime_nsec()) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        before.created().ok() == after.created().ok()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn hash_file(_: &str, _: u64) -> Option<String> {
+    None
 }
 
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
@@ -296,8 +531,79 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    // Never a half-written file: see [`write_atomic`].
-    write_atomic(std::path::Path::new(path), bytes).map_err(|e| write_error(path, e))
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// Commit an engine export with replacement checks. A name taken during encoding is returned
+/// to the caller for confirmation; an approved existing destination may be replaced.
+pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::ReplaceCheck>) -> Result<bool> {
+    let Some(check) = check else {
+        write_file(path, bytes)?;
+        return Ok(true);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        may_write(path)?;
+        match write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if check(path) {
+                    return Ok(false);
+                }
+                write_file(path, bytes)?;
+                Ok(true)
+            }
+            Err(error) => Err(write_error(path, error)),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if check(path) {
+            return Ok(false);
+        }
+        write_file(path, bytes)?;
+        Ok(true)
+    }
+}
+
+/// [`vectorcraft_format::write_atomic_with`] for `path`, which [`may_write`] allowed. While writes
+/// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
+/// checked again as it is opened, and the file goes into that open folder
+/// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
+/// check does not redirect the write. A file put in place is given to the thread's write record
+/// ([`crate::file_access::with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    let committed = std::cell::RefCell::new(None);
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_atomic_with(path, fill)
+    } else {
+        vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+            // without looking the folder up again. Elsewhere it is `path` itself.
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        })
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    written
+}
+
+/// Gives `path`, where a write put its file (the path its last check was given, when writes are
+/// checked), to the thread's write record ([`crate::file_access::with_write_record`]) when the write
+/// that ended with `written` put the file in place, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        crate::file_access::note_written(path);
+    }
 }
 
 /// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
@@ -315,7 +621,7 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| write_error(path, e))
+    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
 }
 
 /// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
@@ -327,9 +633,44 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// [`write_save_file`] for a streamed save.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
+    write_save_file_noted(path, fill).map(drop)
+}
+
+/// [`write_save_file_with`] → the metadata of the file written ([`metadata_of_written`]), when it
+/// could be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| save_write_error(path, e))
+    let mut written = None;
+    write_checked(path, |f| {
+        fill(f)?;
+        written = f.metadata().ok();
+        Ok(())
+    })
+    .map_err(|e| save_write_error(path, e))?;
+    Ok(written.map(|w| metadata_of_written(w, path)))
+}
+
+/// The metadata of the file at `path` when it is the file that had the metadata `written` before it
+/// was put in place (which changes its change time on Unix), otherwise `written`: a file another
+/// app put there since is never taken for the one written.
+#[cfg(not(target_arch = "wasm32"))]
+fn metadata_of_written(written: std::fs::Metadata, path: &str) -> std::fs::Metadata {
+    let same = |now: &std::fs::Metadata| {
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (now.dev(), now.ino()) == (written.dev(), written.ino())
+        };
+        #[cfg(not(unix))]
+        let same_file = now.is_file();
+        same_file && now.len() == written.len() && now.modified().ok() == written.modified().ok()
+    };
+    std::fs::metadata(path).ok().filter(same).unwrap_or(written)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +686,14 @@ pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::W
     write_file_with(path, fill)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn write_save_file_noted(
+    path: &str,
+    fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<Option<std::fs::Metadata>> {
+    write_file_with(path, fill).map(|()| None)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
     may_write(path)?;
@@ -355,17 +704,31 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
 /// replaced. When the write fails part way, the file it started is removed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    may_write(path)?;
-    let err = |e: std::io::Error| EngineError::Other(format!("{path}: {e}"));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(err)?;
-    let written = f.write_all(bytes).and_then(|()| vectorcraft_format::sync_file(&f));
-    drop(f);
-    written.map_err(|e| {
-        // Best effort: the partly written file is all there is to clean up.
-        let _ = std::fs::remove_file(path);
-        err(e)
-    })
+    write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// Create a complete new file without replacing an existing destination. Uses the same
+/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`. A
+/// file put in place is given to the thread's write record ([`crate::file_access::with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    let path = std::path::Path::new(path);
+    let committed = std::cell::RefCell::new(None);
+    let written = if !crate::file_access::writes_checked() {
+        vectorcraft_format::write_new_with(path, fill)
+    } else {
+        vectorcraft_format::write_new_checked(path, fill, |opened| {
+            *committed.borrow_mut() = Some(opened.to_path_buf());
+            #[cfg(unix)]
+            let checked = crate::file_access::check_write_real(opened);
+            #[cfg(not(unix))]
+            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            checked.map_err(std::io::Error::other)
+        })
+    };
+    note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    written
 }
 
 /// The highest number [`copy_new`] gives a copy's name (`Name 99.png`).
@@ -680,6 +1043,74 @@ mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
 
+    /// A file another app puts at the path as soon as a save is in place is not described as the
+    /// file the save wrote.
+    #[test]
+    fn a_file_put_over_a_saved_one_is_not_taken_for_it() {
+        let dir = std::env::temp_dir().join(format!("vc-access-noted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.vectorcraft");
+        let name = path.to_str().unwrap();
+        let noted = write_save_file_noted(name, &mut |w| w.write_all(b"saved")).unwrap().unwrap();
+        let in_place = std::fs::metadata(&path).unwrap();
+        let other = dir.join("b");
+        std::fs::write(&other, b"another app's version").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let later = metadata_of_written(noted.clone(), name);
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let stamp = |m: &std::fs::Metadata| (m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+            assert_eq!(stamp(&noted), stamp(&in_place), "the save's metadata is that of the file in place");
+        }
+        assert_eq!(noted.len(), in_place.len());
+        assert_eq!(later.len(), 5, "the other app's file is not taken for the saved one");
+    }
+
+    #[test]
+    fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
+        let path = std::env::temp_dir().join(format!("vc-access-read-limit-{}", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        let path_text = path.to_str().unwrap();
+        assert_eq!(read_file(path_text).unwrap(), b"12345");
+        with_read_limit(5, || {
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            with_read_limit(4, || {
+                assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+                with_read_limit(6, || assert!(read_file(path_text).is_err()));
+            });
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            std::fs::write(&path, b"123456").unwrap();
+            assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+        });
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        let _ = std::panic::catch_unwind(|| with_read_limit(0, || panic!("test unwind")));
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writers_report_each_file_they_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("vc-access-write-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (same, new, checked) = (dir.join("same.bin"), dir.join("new.bin"), dir.join("checked.bin"));
+        std::fs::write(&same, b"12345").unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = seen.clone();
+        crate::file_access::with_write_record(std::rc::Rc::new(move |path: &std::path::Path| record.borrow_mut().push(path.to_path_buf())), || {
+            // The same bytes again: a file system with coarse times can show the file unchanged.
+            write_file(same.to_str().unwrap(), b"12345").unwrap();
+            write_new_file(new.to_str().unwrap(), b"x").unwrap();
+            assert!(write_new_file(same.to_str().unwrap(), b"x").is_err());
+            may_write(checked.to_str().unwrap()).unwrap();
+        });
+        write_file(checked.to_str().unwrap(), b"after").unwrap();
+        assert_eq!(*seen.borrow(), [same, new]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An error about a path the client did not give, under roots that don't let it be read: the
     /// path is named by its file name (after a `/` or a `\`), or as [`UNNAMED`] when it ends in no
     /// name or its name is not valid text, and every root and the reason stay whole. A path inside the
@@ -720,6 +1151,74 @@ mod tests {
         let inside = text(&a.join("x.svg"));
         assert_eq!(named(EngineError::Other(format!("{inside}: denied")), &inside), format!("{inside}: denied"));
         assert_eq!(naming_in_error(EngineError::Other(raw.clone()), &file).to_string(), raw);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The second check of a checked write compares the open folder's real path as it is: a folder
+    /// on that path replaced afterwards by a link into the write root does not make a place outside
+    /// the root pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_compares_the_open_folder_without_looking_it_up_again() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(out.join("x")).unwrap();
+        let real = out.join("x/doc.svg");
+        std::fs::remove_dir(out.join("x")).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
+        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
+        assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A refused real path is named by its file name without looking it up again: also when the path,
+    /// looked up now, leads into the read root through a link put in place of a folder on it. A name
+    /// that is not valid text is named as [`UNNAMED`].
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_real_path_is_named_by_its_name_without_looking_it_up_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        let named = |real: &std::path::Path| {
+            confine(roots.as_ref(), || {
+                let refused = crate::file_access::check_read_real(real).unwrap_err();
+                naming_refused(EngineError::Other(refused), real).to_string()
+            })
+        };
+        let real = out.join("x").join("doc.wasm");
+        assert!(confine(roots.as_ref(), || shown(&real.to_string_lossy())), "looked up, it is inside the root");
+        let shown_root = crate::cmd::findfiles::plain(std::fs::canonicalize(&root).unwrap()).display().to_string();
+        assert_eq!(named(&real), format!("automation path rejected: outside the read root {shown_root}: doc.wasm"));
+        let lossy = out.join(std::ffi::OsStr::from_bytes(b"bad\xff.wasm"));
+        assert_eq!(named(&lossy), format!("automation path rejected: outside the read root {shown_root}: {UNNAMED}"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A checked write through a link to a folder whose name is not valid UTF-8, inside the write
+    /// root, is saved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_write_saves_into_a_folder_whose_name_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bytes = base.join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        std::fs::create_dir_all(&bytes).unwrap();
+        std::os::unix::fs::symlink(&bytes, base.join("text")).unwrap();
+        let roots = AutomationRoots::new(&[], &[base.as_path()]).unwrap();
+        let path = base.join("text/doc.svg").to_string_lossy().into_owned();
+        confine(roots.as_ref(), || write_file(&path, b"new")).unwrap();
+        assert_eq!(std::fs::read(bytes.join("doc.svg")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(base);
     }
 }

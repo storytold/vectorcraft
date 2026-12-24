@@ -163,12 +163,15 @@ fn east_asian_type_unit_is_a_preference_that_offers_q_and_ha() {
     assert_eq!(s.prefs.units_asian_type, "ha");
     s.execute("prefs.set", &json!({"key": "unitsAsianType", "value": "Q"})).unwrap();
     assert_eq!(s.prefs.units_asian_type, "q");
-    // No other Units preference offers them.
-    for key in ["unitsGeneral", "unitsStroke", "unitsType"] {
+    // The other drawing preferences keep their existing unit choices.
+    for key in ["unitsGeneral", "unitsStroke"] {
         for v in ["q", "Q", "ha", "Ha"] {
             assert!(s.execute("prefs.set", &json!({"key": key, "value": v})).is_err(), "{key} = {v}");
         }
     }
+    s.execute("prefs.set", &json!({"key": "unitsType", "value": "Q"})).unwrap();
+    assert_eq!(s.type_unit(), Unit::Q);
+    assert!(s.execute("prefs.set", &json!({"key": "unitsType", "value": "Ha"})).is_err());
     assert_eq!((Measure::AsianType.name(), Measure::AsianType.pref_key()), ("asianType", "unitsAsianType"));
     let list = s.execute("prefs.list", &json!({})).unwrap();
     let row = list.as_array().unwrap().iter().find(|r| r["key"] == "unitsAsianType").unwrap().clone();
@@ -193,11 +196,34 @@ fn east_asian_type_unit_leaves_the_document_in_points() {
     assert_eq!(size(after), size(&before));
     assert_eq!(size(after), (12.0, Some(15.0)));
     // Typed in Q or Ha, the value is stored in points.
-    s.execute("text.setStyle", &json!({"size": "17 Q", "leading": "20 H"})).unwrap();
-    let (sz, lead) = size(&s.doc().unwrap().doc);
-    assert!((sz - Unit::Q.to_pt(17.0)).abs() < 1e-9, "{sz}");
-    assert!((lead.unwrap() - Unit::Ha.to_pt(20.0)).abs() < 1e-9, "{lead:?}");
-    assert!((sz - 17.0 * 72.0 / 101.6).abs() < 1e-9);
+    for leading in ["20Ha", "20 H", "20h"] {
+        // Reset the style so each spelling must change the stored values.
+        s.execute("text.setStyle", &json!({"size": 12, "leading": 15})).unwrap();
+        s.execute("text.setStyle", &json!({"size": "17 Q", "leading": leading})).unwrap();
+        let (sz, lead) = size(&s.doc().unwrap().doc);
+        assert!((sz - Unit::Q.to_pt(17.0)).abs() < 1e-9, "{sz}");
+        assert!((lead.unwrap() - Unit::Ha.to_pt(20.0)).abs() < 1e-9, "{leading}: {lead:?}");
+        assert!((sz - 17.0 * 72.0 / 101.6).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn a_workspace_q_override_changes_font_size_units_only() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"values": {"unitsType": "points", "unitsAsianType": "ha"}})).unwrap();
+    s.unit_overrides.set(Measure::Type, Some("q")).unwrap();
+    assert_eq!(s.type_unit(), Unit::Q);
+    assert_eq!(s.east_asian_type_unit(), Unit::Ha);
+    assert!(s.unit_overrides.set(Measure::Stroke, Some("q")).is_err());
+    assert!(s.unit_overrides.set(Measure::Type, Some("ha")).is_err());
+
+    let stored = serde_json::to_value(s.unit_overrides).unwrap();
+    assert_eq!(stored, json!({"type": "q"}));
+    s.unit_overrides = serde_json::from_value(stored).unwrap();
+    assert_eq!(s.type_unit(), Unit::Q, "reopening a workspace keeps its Q preference");
+    s.unit_overrides.set(Measure::Type, None).unwrap();
+    assert_eq!(s.type_unit(), Unit::Points);
+    assert_eq!(s.east_asian_type_unit(), Unit::Ha, "leading still follows the app preference");
 }
 
 /// A session whose Preferences › Units › General is `unit`, with no document open.
@@ -273,4 +299,69 @@ fn revert_reopens_a_file_without_units_in_the_general_unit() {
     s.execute("file.revert", &json!({})).unwrap();
     assert_eq!(units(&s), Unit::Millimeters, "as the file opens");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A workspace's units are used in place of the Stroke and Type preferences while set, leave the
+/// preferences and the document's units as they are, and an unset one follows the preference again.
+#[test]
+fn workspace_units_take_the_place_of_the_preferences_while_set() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "unitsType", "value": "Points"})).unwrap();
+    s.unit_overrides.set(Measure::Type, Some("Millimeters")).unwrap();
+    assert_eq!(s.type_unit(), Unit::Millimeters);
+    assert_eq!(s.unit(Measure::Stroke), Unit::Points, "Stroke still follows its preference");
+    assert_eq!(s.prefs.units_type, "points", "the preference is unchanged");
+    s.execute("prefs.set", &json!({"key": "unitsType", "value": "Inches"})).unwrap();
+    assert_eq!(s.type_unit(), Unit::Millimeters, "a preference set meanwhile does not replace the workspace's unit");
+    s.unit_overrides.set(Measure::Type, None).unwrap();
+    assert_eq!(s.type_unit(), Unit::Inches);
+    assert_eq!(units(&s), Unit::Points, "the document's units are untouched");
+}
+
+/// Only the Stroke and Type units can be set, each to a unit their preferences offer: Ha is East
+/// Asian Type's alone, General is the document's, and an unknown name is refused, each leaving the
+/// units as they were.
+#[test]
+fn workspace_units_refuse_a_unit_the_preference_does_not_offer() {
+    let mut o = units::UnitOverrides::default();
+    assert!(o.set(Measure::Type, Some("Ha")).is_err());
+    assert!(o.set(Measure::Stroke, Some("furlongs")).is_err());
+    assert!(o.set(Measure::General, Some("Millimeters")).is_err());
+    assert!(o.set(Measure::AsianType, Some("Q")).is_err());
+    assert!(o.is_empty());
+    o.set(Measure::Stroke, Some("mm")).unwrap();
+    assert_eq!(o.stroke, Some(Unit::Millimeters));
+}
+
+/// Saved as the preference keys; a saved name that is no unit the preference offers reads as unset.
+#[test]
+fn workspace_units_save_as_preference_keys_and_read_bad_values_as_unset() {
+    let o = units::UnitOverrides { stroke: Some(Unit::FeetInches), type_size: Some(Unit::Millimeters) };
+    let saved = serde_json::to_value(o).unwrap();
+    assert_eq!(saved, json!({"stroke": "feetInches", "type": "millimeters"}));
+    assert_eq!(serde_json::from_value::<units::UnitOverrides>(saved).unwrap(), o);
+    let bad: units::UnitOverrides = serde_json::from_value(json!({"stroke": "furlongs", "type": 3})).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
+    let ha: units::UnitOverrides = serde_json::from_value(json!({"type": "ha"})).unwrap();
+    assert!(ha.is_empty(), "Ha is not a Type unit: {ha:?}");
+}
+
+#[test]
+fn standard_type_units_survive_preferences_and_workspace_round_trips() {
+    let mut s = session();
+    for unit in Unit::ALL {
+        s.execute("prefs.set", &json!({"key": "unitsType", "value": unit.key()})).unwrap();
+        assert_eq!(s.type_unit(), unit);
+    }
+    for unit in Unit::ALL {
+        s.unit_overrides.set(Measure::Type, Some(unit.label())).unwrap();
+        let saved = serde_json::to_value(s.unit_overrides).unwrap();
+        assert_eq!(saved, json!({"type": unit.key()}));
+        s.unit_overrides = serde_json::from_value(saved).unwrap();
+        assert_eq!(s.unit_overrides.get(Measure::Type), Some(unit));
+        assert_eq!(s.type_unit(), unit);
+        assert!(s.unit_overrides.set(Measure::Type, Some("ha")).is_err());
+        assert_eq!(s.type_unit(), unit, "an invalid override preserves the current unit");
+        s.unit_overrides.set(Measure::Type, None).unwrap();
+    }
 }

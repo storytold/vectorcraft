@@ -5,8 +5,8 @@
 //! deletes them without refitting. `[` and `]` make the brush smaller and larger. With Pressure on,
 //! a pen's pressure scales the brush.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
 
@@ -46,18 +46,20 @@ impl Default for AnchorEraserTool {
 impl AnchorEraserTool {
     /// `addon.pathtools.erase`'s params for the stroke so far.
     fn params(&self, cx: &ToolContext) -> Value {
-        let points: Vec<Value> = self
+        let points = self
             .points
             .iter()
             .map(|(p, f)| if self.pressure && *f < 1.0 { json!([p.x, p.y, (f64::from(*f) * 1000.0).round() / 1000.0]) } else { json!([p.x, p.y]) })
             .collect();
-        json!({
-            "points": points,
+        let mut params = json!({
+            "points": null,
             "diameter": cx.tol(self.size).clamp(0.1, SIZE_RANGE.1),
             "tolerance": self.tolerance,
             "ignoreTolerance": self.mods.alt,
             "plain": self.mods.cmd,
-        })
+        });
+        params["points"] = Value::Array(points);
+        params
     }
 }
 

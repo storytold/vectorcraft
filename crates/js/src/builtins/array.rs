@@ -5,11 +5,12 @@
 //! the range is much longer than the object has properties (a sparse array such as
 //! `new Array(4294967295)`), so a long empty range costs nothing and no index is allocated for
 //! it. The list of indices is made again whenever a script adds an index property to any object
-//! while the method runs. Every index visited takes a unit of fuel.
+//! while the method runs. An object of a host class with an indexer has every index of the range
+//! visited, since its elements are not properties. Every index visited takes a unit of fuel.
 
 use super::{
-    Builder, ELEMENT_BYTES, arg, constructor, create_at, delete_at, get_at, has_at, length_of, method, native, new_array, object_to_string, put_at,
-    require_callable, to_integer,
+    Builder, ELEMENT_BYTES, arg, constructor, create_at, delete_at, element_at, get_at, length_of, method, native, new_array, object_to_string,
+    put_at, require_callable, to_integer,
 };
 use crate::heap::{Class, NativeKind, ObjId};
 use crate::interp::{Abrupt, Interp, JsResult, strict_eq};
@@ -96,27 +97,44 @@ fn numeric_index(k: &[u16]) -> Option<u64> {
     Some(n)
 }
 
-/// The objects of the prototype chain from `obj`, with how many properties (and String object
-/// indices) each holds.
-fn chain(interp: &Interp, obj: ObjId) -> Vec<(ObjId, usize)> {
+/// The indices a String object or a typed array holds without properties for them.
+fn index_count(class: &Class) -> usize {
+    match class {
+        Class::String(s) => s.len(),
+        Class::TypedArray(view) => view.length,
+        _ => 0,
+    }
+}
+
+/// The objects of the prototype chain from `obj`, with how many properties (and String object or
+/// typed array indices) each holds, or `None` when a proxy is on the chain: its traps decide which
+/// indices it has, so every index is visited.
+fn chain(interp: &Interp, obj: ObjId) -> Option<Vec<(ObjId, usize)>> {
     let mut out = Vec::new();
     let mut cur = Some(obj);
     while let Some(id) = cur {
+        if interp.is_proxy(id) {
+            return None;
+        }
         let Some(o) = interp.heap.object(id) else { break };
-        let string_len = if let Class::String(s) = &o.class { s.len() } else { 0 };
-        out.push((id, o.props.len().saturating_add(string_len)));
+        out.push((id, o.props.len().saturating_add(index_count(&o.class))));
         cur = o.proto;
     }
-    out
+    Some(out)
 }
 
 impl Indices {
     fn new(interp: &mut Interp, obj: ObjId, lo: u64, hi: u64, ascending: bool, maps: Vec<Map>) -> JsResult<Self> {
         let mut it = Indices { obj, lo, hi, ascending, maps, sparse: None };
-        if hi.saturating_sub(lo) > DENSE_SPAN {
-            let present: usize = chain(interp, obj).iter().map(|(_, n)| *n).fold(0, usize::saturating_add);
+        // An object of a host class with an indexer holds its elements in the host, not in
+        // properties, so every index of the range is visited.
+        if hi.saturating_sub(lo) > DENSE_SPAN
+            && interp.host_indexer(obj)?.is_none()
+            && let Some(links) = chain(interp, obj)
+        {
+            let present: usize = links.iter().map(|(_, n)| *n).fold(0, usize::saturating_add);
             if hi - lo > (present as u64).saturating_mul(8) {
-                it.sparse = Some(it.gather(interp)?);
+                it.sparse = it.gather(interp)?;
             }
         }
         Ok(it)
@@ -130,19 +148,19 @@ impl Indices {
         Self::new(interp, obj, lo, hi, false, vec![Map::Shift(0)])
     }
 
-    /// Lists the indices left to visit from the properties of the object and its prototypes.
-    /// Each property takes a unit of fuel.
-    fn gather(&self, interp: &mut Interp) -> JsResult<Sparse> {
+    /// Lists the indices left to visit from the properties of the object and its prototypes, or
+    /// gives `None` when a proxy is on the chain. Each property takes a unit of fuel.
+    fn gather(&self, interp: &mut Interp) -> JsResult<Option<Sparse>> {
         let epoch = interp.heap.index_epoch;
         let mut list: Vec<u64> = Vec::new();
-        for (id, n) in chain(interp, self.obj) {
+        let Some(links) = chain(interp, self.obj) else { return Ok(None) };
+        for (id, n) in links {
             for _ in 0..n {
                 interp.use_fuel()?;
             }
             interp.reserve_heap(n.saturating_mul(8).saturating_mul(self.maps.len() + 1))?;
             let Some(o) = interp.heap.object(id) else { continue };
-            let string_len = if let Class::String(s) = &o.class { s.len() } else { 0 };
-            let present = (0..string_len as u64).chain(o.props.iter().filter_map(|(k, _)| numeric_index(k)));
+            let present = (0..index_count(&o.class) as u64).chain(o.props.iter().filter_map(|(k, _)| numeric_index(k)));
             for p in present {
                 for map in &self.maps {
                     let p = p as i64;
@@ -164,7 +182,7 @@ impl Indices {
             list.sort_unstable_by(|a, b| b.cmp(a));
         }
         list.dedup();
-        Ok(Sparse { list, pos: 0, epoch })
+        Ok(Some(Sparse { list, pos: 0, epoch }))
     }
 
     /// The next index to visit; it takes a unit of fuel.
@@ -172,8 +190,10 @@ impl Indices {
         if self.lo >= self.hi {
             return Ok(None);
         }
+        // The object may have become one of a host class with an indexer meanwhile, whose
+        // elements are not properties: the rest of the range is then visited index by index.
         if self.sparse.as_ref().is_some_and(|s| s.epoch != interp.heap.index_epoch) {
-            self.sparse = Some(self.gather(interp)?);
+            self.sparse = if interp.host_indexer(self.obj)?.is_some() { None } else { self.gather(interp)? };
         }
         let k = match &mut self.sparse {
             None if self.ascending => self.lo,
@@ -199,11 +219,7 @@ impl Indices {
 
 /// The element at `k` when the object or its prototypes have one.
 fn element(interp: &mut Interp, o: ObjId, k: u64) -> JsResult<Option<Value>> {
-    let k = k as f64;
-    if !has_at(interp, o, k)? {
-        return Ok(None);
-    }
-    get_at(interp, o, k).map(Some)
+    element_at(interp, o, k as f64)
 }
 
 /// ToObject of `this`, kept reachable while `f` runs.
@@ -244,10 +260,10 @@ fn array_ctor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResul
     })
 }
 
-/// `Array.isArray` (section 15.4.3.2).
+/// `Array.isArray` (section 15.4.3.2). A proxy whose target is an array is one, and a revoked
+/// proxy is a `TypeError` (ECMA-262 2020 section 7.2.2).
 fn is_array(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    let a = arg(args, 0).as_object().and_then(|o| interp.heap.object(o)).is_some_and(|o| matches!(o.class, Class::Array { .. }));
-    Ok(Value::Bool(a))
+    interp.is_array(&arg(args, 0)).map(Value::Bool)
 }
 
 // ---- conversions ----
@@ -324,18 +340,32 @@ fn join_item(interp: &mut Interp, v: Value) -> JsResult<Option<Str>> {
 
 /// An element as `toLocaleString` writes it (section 15.4.4.3).
 fn locale_item(interp: &mut Interp, v: Value) -> JsResult<Option<Str>> {
+    locale_call(interp, v, false)
+}
+
+/// An element as `%TypedArray%.prototype.toLocaleString` writes it (ECMA-262 6.0 section
+/// 22.2.3.27): the method is called on the element's value, not on its object.
+fn typed_locale_item(interp: &mut Interp, v: Value) -> JsResult<Option<Str>> {
+    locale_call(interp, v, true)
+}
+
+/// Calls the element's `toLocaleString`, looked up on its object. With `on_value`, the value
+/// itself is `this` for the lookup's getter and for the call (Invoke, section 7.3.18); otherwise
+/// the object is.
+fn locale_call(interp: &mut Interp, v: Value, on_value: bool) -> JsResult<Option<Str>> {
     if v.is_nullish() {
         return Ok(None);
     }
     let e = interp.to_object(&v)?;
-    let f = interp.get_from(e, &crate::heap::key("toLocaleString"), &Value::Object(e))?;
+    let this = if on_value { v } else { Value::Object(e) };
+    let f = interp.get_from(e, &crate::heap::key("toLocaleString"), &this)?;
     require_callable(interp, &f, "an element's toLocaleString")?;
-    let s = interp.call(&f, &Value::Object(e), &[])?;
+    let s = interp.call(&f, &this, &[])?;
     interp.to_str(&s).map(Some)
 }
 
 /// `Array.prototype.join` (section 15.4.4.5).
-fn join(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn join(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let separator = arg(args, 0);
     with_this(interp, &this, |interp, o| join_with(interp, o, &separator, join_item))
 }
@@ -343,6 +373,12 @@ fn join(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
 /// `Array.prototype.toLocaleString` (section 15.4.4.3).
 fn to_locale_string(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     with_this(interp, &this, |interp, o| join_with(interp, o, &Value::Undefined, locale_item))
+}
+
+/// `%TypedArray%.prototype.toLocaleString` (ECMA-262 6.0 section 22.2.3.27), the array method
+/// with each element's method called on the element's value.
+pub(super) fn typed_to_locale_string(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
+    with_this(interp, &this, |interp, o| join_with(interp, o, &Value::Undefined, typed_locale_item))
 }
 
 // ---- methods that change the object ----
@@ -355,13 +391,30 @@ fn concat(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult
             let mut n = 0u64;
             for e in std::iter::once(Value::Object(o)).chain(args.iter().cloned()) {
                 interp.use_fuel()?;
-                let spread = e.as_object().filter(|&id| interp.heap.object(id).is_some_and(|x| matches!(x.class, Class::Array { .. })));
+                // Code run without the ECMAScript 2015 option reads no such Symbol, even in a realm
+                // that has it from an earlier run.
+                let spreadable = if interp.options.es2015 { interp.well_known(|w| &w.is_concat_spreadable) } else { None };
+                let override_spread = match (e.as_object(), spreadable) {
+                    (Some(_), Some(sym)) => interp.get_value_sym(&e, &sym)?,
+                    _ => Value::Undefined,
+                };
+                let spread = if matches!(override_spread, Value::Undefined) { interp.is_array(&e)? } else { override_spread.truthy() };
+                let spread = if spread { e.as_object() } else { None };
                 let Some(e) = spread else {
+                    if n >= 9_007_199_254_740_991 {
+                        return Err(interp.type_error("concat exceeds the maximum safe length"));
+                    }
                     create_at(interp, a, n as f64, e)?;
                     n += 1;
                     continue;
                 };
-                let len = u64::from(length_of(interp, e)?);
+                let len = super::collections::length_of(interp, e)?;
+                if len > 9_007_199_254_740_991 - n {
+                    return Err(interp.type_error("concat exceeds the maximum safe length"));
+                }
+                if len > interp.fuel && chain(interp, e).is_none() {
+                    return Err(Abrupt::Limit(crate::LimitKind::Fuel));
+                }
                 let mut it = Indices::up(interp, e, 0, len)?;
                 while let Some(k) = it.next(interp)? {
                     if let Some(v) = element(interp, e, k)? {
@@ -413,7 +466,7 @@ fn push(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
 }
 
 /// `Array.prototype.reverse` (section 15.4.4.8).
-fn reverse(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn reverse(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     with_this(interp, &this, |interp, o| {
         let len = u64::from(length_of(interp, o)?);
         let middle = len / 2;
@@ -692,7 +745,7 @@ fn sort_elements(interp: &mut Interp, o: ObjId, len: u64, compare: &Value) -> Js
 // ---- searching ----
 
 /// `Array.prototype.indexOf` (section 15.4.4.14).
-fn index_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn index_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     with_this(interp, &this, |interp, o| {
         let len = f64::from(length_of(interp, o)?);
         if len == 0.0 {
@@ -717,7 +770,7 @@ fn index_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResu
 }
 
 /// `Array.prototype.lastIndexOf` (section 15.4.4.15).
-fn last_index_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn last_index_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     with_this(interp, &this, |interp, o| {
         let len = f64::from(length_of(interp, o)?);
         if len == 0.0 {
@@ -794,15 +847,15 @@ fn iterate(interp: &mut Interp, this: Value, args: &[Value], kind: Each) -> JsRe
     })
 }
 
-fn every(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn every(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     iterate(interp, this, args, Each::Every)
 }
 
-fn some(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn some(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     iterate(interp, this, args, Each::Some)
 }
 
-fn for_each(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn for_each(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     iterate(interp, this, args, Each::Visit)
 }
 
@@ -852,10 +905,10 @@ fn fold(interp: &mut Interp, this: Value, args: &[Value], right: bool) -> JsResu
     })
 }
 
-fn reduce(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn reduce(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     fold(interp, this, args, false)
 }
 
-fn reduce_right(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+pub(super) fn reduce_right(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     fold(interp, this, args, true)
 }

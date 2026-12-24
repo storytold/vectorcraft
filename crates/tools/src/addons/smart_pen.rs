@@ -22,17 +22,20 @@
 //!
 //! Each gesture is one undo step (`addon.pen.*`, and `path.*` where the standard command does it).
 
-use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
-use vectorcraft_pathops::addons::pathtools::SMOOTH_RATIO;
-use vectorcraft_pathops::addons::pen::{leave_handle, straighten_segment};
+use std::borrow::Cow;
 
-use crate::direct::hit_handle;
+use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
+use craft_pathops::addons::pathtools::SMOOTH_RATIO;
+use craft_pathops::addons::pen::{leave_handle, straighten_segment};
+use serde_json::{Value, json};
+use vectorcraft_doc::hit::walk_drawn;
+use vectorcraft_doc::{Node, NodeId, NodeKind};
+
+use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{active_path, close_drag, continue_from, first_anchor, open_end_at};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
 pub const ID: &str = "smartPen";
@@ -50,6 +53,8 @@ pub struct SmartPenTool {
     /// The press under way.
     press: Option<Press>,
     hover: Option<Point>,
+    /// A visible direction handle under the raw pointer, with the document and view it was hit in.
+    handle_hover: Option<crate::guides::HandleHover>,
     /// The pointer at the last press or drag (Space moves an anchor being placed by its moves).
     last: Point,
     snap: DrawSnap,
@@ -147,6 +152,18 @@ fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
 }
 
 impl SmartPenTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, p: Point, active: Option<&(NodeId, usize, Cow<'_, SubPath>)>) {
+        if !self.busy()
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some(Hit::Handle(id, si, ai, out)) = Self::close_or_handle(cx, p, active)
+            && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
+        {
+            let p = if out { anchor.h_out } else { anchor.h_in };
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, p));
+        }
+    }
+
     /// The marquee's part of a pointer event: an Alt-press away from paths, with no path being
     /// drawn, starts it; drags move its corner; the release selects the points of the editable
     /// paths inside it (`select.anchorsMany`; Shift: toggled). `None`: the event isn't its.
@@ -169,10 +186,9 @@ impl SmartPenTool {
                 }
                 let editable = cx.doc.editable();
                 let mut items = vec![];
-                crate::draw2::walk_pickable(cx, |n| {
-                    if let NodeKind::Path { path, .. } = &n.kind
-                        && editable(n.id)
-                    {
+                let reads = |n: &Node| matches!(n.kind, NodeKind::Path { .. }) && editable(n.id);
+                walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, _| {
+                    if let Some(path) = drawn.path_data() {
                         let inside: Vec<Value> = path.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| json!([s, i])).collect();
                         if !inside.is_empty() {
                             items.push(json!({"id": n.id.0, "anchors": inside}));
@@ -192,12 +208,12 @@ impl SmartPenTool {
     }
 
     /// The open subpath being drawn: (path, subpath, its data), while it is selected and editable.
-    fn active<'a>(&self, cx: &'a ToolContext) -> Option<(NodeId, usize, &'a SubPath)> {
+    fn active<'a>(&self, cx: &ToolContext<'a>) -> Option<(NodeId, usize, Cow<'a, SubPath>)> {
         let (id, si) = self.path.filter(|_| self.drawing)?;
         if !selected_alone(cx, id) || !cx.doc.is_editable(id) {
             return None;
         }
-        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        let sp = drawn::subpath(cx.doc, id, si)?;
         (!sp.closed && !sp.anchors.is_empty()).then_some((id, si, sp))
     }
 
@@ -215,21 +231,31 @@ impl SmartPenTool {
         (self.drawing, self.path) = (false, None);
     }
 
-    /// What a press at `p` is on.
-    fn hit(&self, cx: &ToolContext, p: Point) -> Hit {
+    /// Closing the current path takes precedence over a visible handle.
+    fn close_or_handle(cx: &ToolContext, p: Point, active: Option<&(NodeId, usize, Cow<'_, SubPath>)>) -> Option<Hit> {
         let tol = cx.tol(5.0).max(cx.point_tol());
         let point = cx.point_tol();
-        let active = self.active(cx);
         if let Some((id, si, sp)) = active
             && sp.anchors.len() > 1
             && let (Some(first), Some(last)) = (sp.anchors.first(), sp.anchors.last())
             && first.p.distance(p) <= tol
             && first.p.distance(p) <= last.p.distance(p)
         {
-            return Hit::Close(id, si, first.p);
+            return Some(Hit::Close(*id, *si, first.p));
         }
-        if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
-            return Hit::Handle(id, si, ai, out);
+        if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || shown_paths(cx)) {
+            return Some(Hit::Handle(id, si, ai, out));
+        }
+        None
+    }
+
+    /// What a press at `p` is on.
+    fn hit(&self, cx: &ToolContext, p: Point) -> Hit {
+        let tol = cx.tol(5.0).max(cx.point_tol());
+        let point = cx.point_tol();
+        let active = self.active(cx);
+        if let Some(hit) = Self::close_or_handle(cx, p, active.as_ref()) {
+            return hit;
         }
         let shown = shown_paths(cx);
         if let Some((id, si, ai)) = anchor_in(cx, shown.iter().copied(), p, point) {
@@ -251,7 +277,7 @@ impl SmartPenTool {
     }
 
     /// The command that previews the anchor being placed: with its handles once `dragged`.
-    fn place_preview(&self, pl: &Place, dragged: bool) -> Action {
+    fn place_preview(&self, cx: &ToolContext, pl: &Place, dragged: bool) -> Action {
         let Place { at, h_in, h_out, path, seg, tabbed } = *pl;
         let Some((id, si)) = path else {
             let mut a = json!({"x": at.x, "y": at.y});
@@ -269,7 +295,7 @@ impl SmartPenTool {
         if let Some(curved) = seg {
             p["segment"] = json!(if curved { "curved" } else { "straight" });
         }
-        Action::Preview("addon.pen.append".into(), p)
+        Action::Preview("addon.pen.append".into(), drawn::on_canvas(cx, [id], p))
     }
 
     /// Where the drag puts handle `h` of the anchor at `anchor`: Shift turns it in 45° steps; with
@@ -291,20 +317,16 @@ impl SmartPenTool {
                 let anchor = first_anchor(cx, id, si).map(|a| (a, a.h_out));
                 self.press = Some(Press { begun: true, ..press(Target::Close { id, si, first, anchor }) });
                 let seg = if self.curved { "curved" } else { "straight" };
-                vec![
-                    Action::Begin("Close Path".into()),
-                    Action::Preview("addon.pen.close".into(), json!({"id": id.0, "subpath": si, "segment": seg})),
-                ]
+                let params = drawn::on_canvas(cx, [id], json!({"id": id.0, "subpath": si, "segment": seg}));
+                vec![Action::Begin("Close Path".into()), Action::Preview("addon.pen.close".into(), params)]
             }
             Hit::Handle(id, si, ai, out) => {
-                let Some(a) = cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).copied()) else {
-                    return vec![];
-                };
+                let Some(a) = drawn::anchor(cx.doc, id, si, ai) else { return vec![] };
                 self.press = Some(press(Target::Handle { id, si, ai, out, anchor: a.p, h: if out { a.h_out } else { a.h_in } }));
                 vec![]
             }
             Hit::Anchor(id, si, ai) => {
-                let Some(sp) = cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)) else { return vec![] };
+                let Some(sp) = drawn::subpath(cx.doc, id, si) else { return vec![] };
                 let Some(a) = sp.anchors.get(ai) else { return vec![] };
                 self.press = Some(press(Target::Point { id, si, ai, p: a.p, n: sp.anchors.len(), closed: sp.closed }));
                 if ev.mods.alt {
@@ -336,7 +358,7 @@ impl SmartPenTool {
                 }
                 let pl = Place { at: p, h_in: p, h_out: p, path, seg: self.curved.then_some(true), tabbed: false };
                 self.press = Some(Press { begun: true, ..press(Target::Place(pl)) });
-                vec![Action::Begin("Smart Pen".into()), self.place_preview(&pl, false)]
+                vec![Action::Begin("Smart Pen".into()), self.place_preview(cx, &pl, false)]
             }
         }
     }
@@ -364,31 +386,29 @@ impl SmartPenTool {
                     pl.h_in = pl.at - (pl.h_out - pl.at);
                 }
                 pr.what = Target::Place(pl);
-                ("", self.place_preview(&pl, true))
+                ("", self.place_preview(cx, &pl, true))
             }
             Target::Close { id, si, first, mut anchor } => {
                 let out = Self::handle_to(cx, first, ev.pos, first, shift, false);
-                let act = close_drag(id, Some(si), None, first - (out - first), alt, anchor.as_mut());
+                let act = close_drag(cx, id, Some(si), None, first - (out - first), alt, anchor.as_mut());
                 pr.what = Target::Close { id, si, first, anchor };
                 ("", act)
             }
             Target::Point { id, si, ai, p, .. } if pr.mods.alt => {
                 let h = Self::handle_to(cx, p, ev.pos, p, shift, false);
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y});
-                ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
+                ("Move Direction Handle", Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], params)))
             }
             Target::Point { id, si, ai, p, .. } => {
                 let to = if shift { p + constrain_angle_from(ev.pos - pr.at, 45.0, cx.constrain_angle) } else { p + (ev.pos - pr.at) };
-                (
-                    "Move Anchor Point",
-                    Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": to.x, "y": to.y})),
-                )
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "x": to.x, "y": to.y});
+                ("Move Anchor Point", Action::Preview("path.moveAnchor".into(), drawn::on_canvas(cx, [id], params)))
             }
             Target::Handle { id, si, ai, out, anchor, h } => {
                 let to = Self::handle_to(cx, anchor, h + (ev.pos - pr.at), h, shift, alt);
                 let which = if out { "out" } else { "in" };
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": to.x, "y": to.y});
-                ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
+                ("Move Direction Handle", Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], params)))
             }
             Target::Segment { id, si, seg, t } => {
                 let d = ev.pos - pr.at;
@@ -400,7 +420,7 @@ impl SmartPenTool {
                     "free"
                 };
                 let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "mode": mode});
-                ("Reshape Segment", Action::Preview("addon.pen.reshape".into(), params))
+                ("Reshape Segment", Action::Preview("addon.pen.reshape".into(), drawn::on_canvas(cx, [id], params)))
             }
         };
         self.last = ev.pos;
@@ -461,7 +481,7 @@ impl SmartPenTool {
             pl.seg = Some(pl.seg == Some(false));
             pl.tabbed = true;
             let (pl, dragged) = (*pl, pr.dragged);
-            return vec![self.place_preview(&pl, dragged)];
+            return vec![self.place_preview(cx, &pl, dragged)];
         }
         let Some((id, si, sp)) = self.active(cx) else { return vec![] };
         let Some(seg) = sp.segment_count().checked_sub(1) else { return vec![] };
@@ -470,8 +490,10 @@ impl SmartPenTool {
 
     /// The next segment as a click at `h` would add it.
     fn rubber_band(&self, sp: &SubPath, h: Point) -> Option<BezPath> {
-        let mut sp = sp.clone();
-        sp.anchors.push(Anchor::corner(h));
+        // Leaving a handle uses the anchor and its immediate neighbours only.
+        let mut tail = sp.anchors.get_range(sp.anchors.len().saturating_sub(2)..)?;
+        tail.push(Anchor::corner(h));
+        let mut sp = SubPath::new(tail, sp.closed);
         let prev = sp.anchors.len().checked_sub(2)?;
         if self.curved {
             leave_handle(&mut sp, prev, true, SMOOTH_RATIO);
@@ -495,14 +517,15 @@ impl Tool for SmartPenTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         self.sync(cx);
         let active = self.active(cx);
         if self.drawing && active.is_none() && ev.kind == PointerKind::Down {
             self.stop();
         }
         // Anchors placed snap to Smart Guides; Shift keeps them to 45° steps from the last one.
-        let drawn = active.map(|a| a.0);
-        let from = active.and_then(|(.., sp)| sp.anchors.last()).map(|a| {
+        let path = active.as_ref().map(|a| a.0);
+        let from = active.as_ref().and_then(|(.., sp)| sp.anchors.last()).map(|a| {
             let leave = Leave::segment(cx, a.p, ev.mods.shift);
             if a.has_out() { leave.without_contact() } else { leave }
         });
@@ -511,12 +534,13 @@ impl Tool for SmartPenTool {
         }
         match ev.kind {
             PointerKind::Move => {
-                self.hover = Some(self.snap.hover(cx, ev.pos, drawn.as_slice(), from.as_ref()));
+                self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
+                self.update_handle_hover(cx, ev.pos, active.as_ref());
                 vec![]
             }
             PointerKind::Down => {
                 self.last = ev.pos;
-                let p = self.snap.press(cx, ev.pos, drawn.as_slice(), from.as_ref());
+                let p = self.snap.press(cx, ev.pos, path.as_slice(), from.as_ref());
                 self.press_down(cx, ev, p)
             }
             PointerKind::Drag => self.press_drag(cx, ev),
@@ -543,6 +567,7 @@ impl Tool for SmartPenTool {
     /// A dropped press does not end the path being drawn, as Escape would: the press and its
     /// marquee are forgotten, so the release does nothing.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.press = None;
         self.marquee = None;
         self.snap.clear();
@@ -559,6 +584,7 @@ impl Tool for SmartPenTool {
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.stop();
         self.marquee = None;
         self.snap.clear();
@@ -570,6 +596,7 @@ impl Tool for SmartPenTool {
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
+        self.handle_hover = None;
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
@@ -579,7 +606,7 @@ impl Tool for SmartPenTool {
             && let (Some((id, _, sp)), Some(h)) = (self.active(cx), self.hover)
         {
             if cx.pen_rubber_band
-                && let Some(path) = self.rubber_band(sp, h)
+                && let Some(path) = self.rubber_band(&sp, h)
             {
                 o.push(Overlay::Path { path, color: cx.doc.layer_color(id), width: 1.0, dashed: false });
             }
@@ -590,7 +617,14 @@ impl Tool for SmartPenTool {
                 o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
             }
         }
-        o.extend_from_slice(self.snap.guides());
+        if !self.busy()
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
+        {
+            o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
+            o.push(label);
+        } else {
+            o.extend_from_slice(self.snap.guides());
+        }
         if let Some((a, b, _)) = self.marquee {
             o.push(Overlay::Marquee(Rect::from_points(a, b)));
         }

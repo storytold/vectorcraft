@@ -1,10 +1,11 @@
 //! Live effects in SVG export: a fill or stroke's own raster effects become filters on that item's
 //! element, and geometry effects on type are baked through its outlines.
 
+use craft_geom::{Affine, Point, Rect, shapes};
+use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ForeignAttribute, Node, NodeId, NodeKind, ObjectAttributes, RepeatSpec, TextObject};
 use vectorcraft_svg::{ExportOptions, export};
 
 fn doc_with(mut n: Node) -> Document {
@@ -21,7 +22,7 @@ fn fx(id: &str) -> Effect {
 
 #[test]
 fn revolve_caps_export_as_additional_vector_faces_and_leave_source_editable() {
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M100 30 L100 160").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 30 L100 160").unwrap());
     let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0));
     n.appearance.effects.push(Effect { params: json!({"offset":30,"rotationX":-35,"segments":16,"cap":false}), ..fx("threeD.revolve") });
     let mut d = doc_with(n);
@@ -41,12 +42,9 @@ fn revolve_caps_export_as_additional_vector_faces_and_leave_source_editable() {
 
 #[test]
 fn revolve_exports_shaded_vector_faces_and_keeps_the_source_live() {
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 L130 50 L130 140 L100 160").unwrap();
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0),
-    );
+    let bp = craft_geom::BezPath::from_svg("M100 30 L130 50 L130 140 L100 160").unwrap();
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0));
     n.appearance.effects.push(fx("threeD.revolve"));
     let d = doc_with(n);
     let before = d.clone();
@@ -58,12 +56,9 @@ fn revolve_exports_shaded_vector_faces_and_keeps_the_source_live() {
 
 #[test]
 fn smooth_revolve_exports_vector_gradients_without_rasterizing_or_editing_the_source() {
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0),
-    );
+    let bp = craft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance.effects.push(Effect { params: json!({"offset":20,"rotationX":-25,"cap":true,"segments":16}), ..fx("threeD.revolve") });
     let d = doc_with(n);
     let before = d.clone();
@@ -100,6 +95,70 @@ fn a_strokes_own_glow_filters_the_stroke_element_only() {
     );
     n.appearance.items[1].effects_mut().push(Effect { visible: false, ..fx("stylize.outerGlow") });
     assert!(!export(&doc_with(n), &ExportOptions::default()).contains("<filter "));
+}
+
+/// A visible stack filter on a type frame encloses the frame's path and leaves the characters outside it.
+#[test]
+fn a_type_path_stack_filter_is_exported_around_its_frame() {
+    let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 100.0)) };
+    let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    ap.effects.push(Effect {
+        id: "svg.filter".into(),
+        params: json!({ "xml": r#"<filter id="frame"><feGaussianBlur stdDeviation="3"/></filter>"# }),
+        visible: true,
+    });
+    t.type_path_paint = Some(Box::new(ap));
+    let svg = export(&doc_with(Node::new(NodeId(0), NodeKind::Text(Box::new(t)))), &ExportOptions::default());
+    assert!(svg.contains("<feGaussianBlur"), "{svg}");
+    let open = svg.find("<g filter=\"url(#").expect("the frame has a filter group");
+    let close = open + svg[open..].find("</g>").expect("the filter group closes");
+    let inside = &svg[open..close];
+    assert!(inside.contains("<path") || inside.contains("<rect"), "{inside}");
+    assert!(inside.contains("fill=\"#ffffff\""), "{inside}");
+    assert!(!inside.contains("<text"), "the filter belongs only to the frame");
+    assert!(svg[close..].contains("<text"), "the characters follow the filtered frame");
+}
+
+/// Separating a named frame from its characters must not reuse their exported IDs.
+#[test]
+fn named_baked_type_frames_have_unique_svg_ids() {
+    for on_path in [false, true] {
+        for row in [false, true] {
+            let mut t = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+            let path = shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 100.0));
+            t.kind = if on_path {
+                vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None }
+            } else {
+                vectorcraft_doc::TextKind::Area { frame: path }
+            };
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let effect = Effect { params: json!({"offset": 5.0}), ..fx("path.offsetPath") };
+            if row {
+                ap.items[0].effects_mut().push(effect);
+            } else {
+                ap.effects.push(effect);
+            }
+            t.type_path_paint = Some(Box::new(ap));
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+            n.name = Some("NamedType".into());
+            let d = doc_with(n);
+            let before = d.clone();
+            let svg = export(&d, &ExportOptions::default());
+            assert!(svg.contains("<text"), "characters stay text: {svg}");
+            assert!(vectorcraft_testkit::svg_shapes(&svg) > 0, "frame artwork is exported");
+            assert!(svg.contains("id=\"NamedType\""), "the source name survives: {svg}");
+            let mut ids = std::collections::HashSet::new();
+            for attr in svg.split(" id=\"").skip(1) {
+                let id = attr.split('"').next().unwrap();
+                assert!(ids.insert(id), "duplicate SVG id {id}; on_path={on_path}, row={row}: {svg}");
+            }
+            let baked = vectorcraft_effects::bake_document(&d).unwrap();
+            let mut ids = std::collections::HashSet::new();
+            baked.walk(|n| assert!(ids.insert(n.id), "duplicate baked node id {}", n.id));
+            assert_eq!(d, before, "export and baking preserve the source");
+        }
+    }
 }
 
 #[test]
@@ -193,4 +252,126 @@ fn painted_clipping_type_exports_with_group_effect() {
         painted_order(layer, false, &mut order);
     }
     assert_eq!(order, [('b', true), ('r', true), ('g', false)], "{svg}");
+}
+
+/// A URL, an SVG id, a class, data, an event and another application's attribute.
+fn attributes() -> ObjectAttributes {
+    ObjectAttributes {
+        url: "https://example.com/badge".into(),
+        svg_id: Some("badge".into()),
+        classes: vec!["mark".into()],
+        data: vec![("part".into(), "7".into())],
+        events: vec![("onclick".into(), "pick()".into())],
+        foreign: vec![ForeignAttribute { ns: "urn:plotter".into(), prefix: "plotter".into(), name: "pen".into(), value: "2".into() }],
+        ..Default::default()
+    }
+}
+
+/// Asserts that one element of `svg` has all of [`attributes`], with `id` as its id, that no id
+/// repeats, and that its URL links `links` elements, that one among them.
+fn assert_attributes_once(svg: &str, id: &str, links: usize, what: &str) {
+    let xml = roxmltree::Document::parse(svg).unwrap_or_else(|e| panic!("{what}: {e}: {svg}"));
+    let holders: Vec<_> = xml.descendants().filter(|e| e.attribute("data-part").is_some()).collect();
+    let [holder] = holders.as_slice() else { panic!("{what}: {} elements have the data: {svg}", holders.len()) };
+    assert_eq!(holder.attribute("data-part"), Some("7"), "{what}: {svg}");
+    assert_eq!(holder.attribute("id"), Some(id), "{what}: {svg}");
+    let mut ids = std::collections::HashSet::new();
+    for id in xml.descendants().filter_map(|e| e.attribute("id")) {
+        assert!(ids.insert(id), "{what}: duplicate id {id}: {svg}");
+    }
+    assert_eq!(holder.attribute("class"), Some("mark"), "{what}: {svg}");
+    assert_eq!(holder.attribute("onclick"), Some("pick()"), "{what}: {svg}");
+    assert_eq!(holder.attribute(("urn:plotter", "pen")), Some("2"), "{what}: {svg}");
+    let link = |e: &roxmltree::Node<'_, '_>| e.attribute(("http://www.w3.org/1999/xlink", "href")) == Some("https://example.com/badge");
+    assert!(holder.ancestors().any(|e| e.has_tag_name(("http://www.w3.org/2000/svg", "a")) && link(&e)), "{what}: {svg}");
+    assert_eq!(xml.descendants().filter(link).count(), links, "{what}: {svg}");
+    assert_eq!(svg.matches("onclick=").count(), 1, "{what}: {svg}");
+}
+
+/// Type, an image, symbol instances and a repeat of a named square reshaped by a geometry effect,
+/// copied with a drop shadow, copied and recolored by a color adjustment, or in a group with a
+/// geometry effect (type), keep their attributes on one element, with their SVG id or, without one,
+/// their layer name as its id.
+#[test]
+fn objects_drawn_through_their_outlines_keep_their_attributes() {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let offset = || Effect { params: json!({"offset": 2}), ..fx("path.offsetPath") };
+    let copied = || vec![fx("stylize.dropShadow"), Effect { params: json!({"moveH": 60, "copies": 2}), ..fx("distort.transform") }];
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut leaf = Node::path(NodeId(1001), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), red.clone());
+    leaf.name = Some("Leaf".into());
+    let kinds = [
+        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![std::sync::Arc::new(leaf)], 5.0, 5.0))),
+        ("type", NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Hi", CharStyle { size: 40.0, ..Default::default() })))),
+        ("image", NodeKind::Image(Box::new(image))),
+        ("symbol instance", NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }),
+        ("instance of two squares", NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY }),
+    ];
+    for (kind, node) in kinds {
+        let levels = || Effect { params: json!({"outputBlack": 40}), ..fx("adjust.levels") };
+        let mut cases =
+            vec![("reshaped", vec![offset()]), ("copied", copied()), ("copied and recolored", copied().into_iter().chain([levels()]).collect())];
+        if matches!(node, NodeKind::SymbolInstance { .. }) {
+            cases.push(("copied without a shadow and recolored", copied().into_iter().skip(1).chain([levels()]).collect()));
+        }
+        for (case, effects) in cases {
+            let mut n = Node::new(NodeId(0), node.clone());
+            n.appearance.effects = effects;
+            n.extras_mut().attrs = Some(Box::new(attributes()));
+            let mut d = doc_with(n);
+            d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1, 2, 3]));
+            let mut square = |x| std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), red.clone()));
+            let (mark, squares) = (square(20.0), vec![square(20.0), square(45.0)]);
+            let pair = std::sync::Arc::new(Node::group(d.alloc_id(), squares));
+            for (name, art) in [("Mark", mark), ("Pair", pair)] {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+            }
+            assert_attributes_once(&export(&d, &ExportOptions::default()), "badge", 1, &format!("{case} {kind}"));
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            n.name = Some("Badge mark".into());
+            n.edit_attrs(|a| a.svg_id = None);
+            assert_attributes_once(&export(&d, &ExportOptions::default()), "Badge_mark", 1, &format!("{case} named {kind}"));
+        }
+        if kind == "type" {
+            let mut n = Node::new(NodeId(1000), node);
+            n.extras_mut().attrs = Some(Box::new(attributes()));
+            let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(n)]);
+            group.appearance.effects.push(offset());
+            assert_attributes_once(&export(&doc_with(group), &ExportOptions::default()), "badge", 1, "type in a reshaped group");
+        }
+    }
+}
+
+/// Clipping type with a geometry effect, filled and stroked: its fill and its stroke link to the
+/// URL, and only the fill has the other attributes, whether the effect is the type's or its
+/// group's.
+#[test]
+fn reshaped_clipping_type_writes_its_attributes_once() {
+    for own in [true, false] {
+        let offset = Effect { params: json!({"offset": 1}), ..fx("path.offsetPath") };
+        let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+        let style = CharStyle { size: 40.0, stroke: green, stroke_width: 2.0, ..Default::default() };
+        let mut text = Node::new(NodeId(1000), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 60.0), "II", style))));
+        text.extras_mut().attrs = Some(Box::new(attributes()));
+        if own {
+            text.appearance.effects.push(offset.clone());
+        }
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(NodeId(1001), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), red);
+        let mut clip = Node::group(NodeId(0), vec![std::sync::Arc::new(text), std::sync::Arc::new(square)]);
+        clip.set_clips(true);
+        if !own {
+            clip.appearance.effects.push(offset);
+        }
+        assert_attributes_once(&export(&doc_with(clip), &ExportOptions::default()), "badge", 2, if own { "type" } else { "group" });
+    }
 }

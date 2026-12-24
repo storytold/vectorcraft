@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Rect, shapes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -147,6 +147,56 @@ fn a_luminosity_soft_mask_of_an_image_keeps_the_images_colour() {
     assert_eq!(mask_image_pixels("Luminosity"), [[0, 0, 0, 255], [0, 0, 0, 0]]);
 }
 
+/// Whether PNG `png` stores its pixels at the fastest level a zlib header names (RFC 1950 §2.2,
+/// FLEVEL 0).
+fn fastest_png(png: &[u8]) -> bool {
+    let mut at = 8;
+    while let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) {
+        if kind == b"IDAT" {
+            return png.get(at + 9).is_some_and(|flg| flg >> 6 == 0);
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    }
+    panic!("a PNG with image data: {png:?}");
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with a soft mask, the soft mask of a CMYK image as its opacity
+/// mask, a gray image and an image mask painted in a color.
+#[test]
+fn imported_images_are_stored_with_fast_compression() {
+    let g = first_extra(1);
+    let image = |space: &str, data: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /{space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /SMask {} 0 R",
+                g + 4
+            ),
+            data,
+        )
+    };
+    let rgb = image("DeviceRGB", "FF000000FF00>");
+    let cmyk = image("DeviceCMYK", "0A141E28 00667F08>");
+    let gray =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "2080>");
+    let stencil = stream("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode", "F0>");
+    let smask =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "FF40>");
+    let bytes = one_page(
+        "q 40 0 0 40 0 0 cm /Im0 Do Q q 40 0 0 40 50 0 cm /Im1 Do Q q 40 0 0 40 0 50 cm /Im2 Do Q 0 0 1 rg q 40 0 0 40 50 50 cm /Im3 Do Q",
+        &format!("/XObject << /Im0 {g} 0 R /Im1 {} 0 R /Im2 {} 0 R /Im3 {} 0 R >>", g + 1, g + 2, g + 3),
+        &[&rgb, &cmyk, &gray, &stencil, &smask],
+    );
+    let d = open(&bytes);
+    let masks = all(&d).iter().filter(|n| n.extras().mask.is_some()).count();
+    assert_eq!(masks, 1, "the CMYK image's soft mask as an opacity mask");
+    let pngs: Vec<&ImageBlob> = d.images.values().filter(|b| b.mime == "image/png").collect();
+    assert_eq!(pngs.len(), 4, "the RGB image, the CMYK image's mask, the gray image and the image mask: {:?}", d.images.keys());
+    for b in pngs {
+        assert!(fastest_png(&b.bytes), "{:?}", &b.bytes[..b.bytes.len().min(48)]);
+    }
+}
+
 #[test]
 fn a_luminosity_soft_mask_becomes_an_opacity_mask() {
     let d = open(&masked("/S /Luminosity", "1 1 1 rg 0 0 50 100 re f"));
@@ -203,6 +253,100 @@ fn opacity_masks_round_trip_through_pdf() {
     }
 }
 
+// ---------- gray images ----------
+
+/// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.
+fn image_page(keys: &str, hex: &str) -> Vec<u8> {
+    let g = first_extra(1);
+    let image = stream(&format!("/Type /XObject /Subtype /Image {keys} /Filter /ASCIIHexDecode"), &format!("{hex}>"));
+    one_page("q 40 0 0 40 0 0 cm /Im0 Do Q", &format!("/XObject << /Im0 {g} 0 R >>"), &[&image])
+}
+
+/// The document's only image as it is stored: its channel layout and its samples.
+fn stored_samples(d: &Document) -> (craft_image_codecs::ChannelLayout, Vec<u8>) {
+    let blobs: Vec<&ImageBlob> = d.images.values().collect();
+    let [blob] = blobs[..] else { panic!("one image expected, found {}", blobs.len()) };
+    let img = craft_image_codecs::decode(&blob.bytes).unwrap();
+    (img.layout(), img.into_data())
+}
+
+/// Stripes of 25, 50, 75 and 100 % black.
+const GRAY_STRIPES: [u8; 4] = [0xBF, 0x7F, 0x40, 0x00];
+
+/// A DeviceGray image comes in as a grayscale image of its own levels, not as RGB, whatever its
+/// depth or Decode array, inline (`/CS /G`) too, and without a colorize paint (#11397). Gray
+/// pixels of a DeviceRGB image stay RGB.
+#[test]
+fn device_gray_images_come_in_as_grayscale_images() {
+    use craft_image_codecs::ChannelLayout::{Gray, Rgb};
+    let d = open(&image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "BF7F4000"));
+    assert_eq!(stored_samples(&d), (Gray, GRAY_STRIPES.to_vec()));
+    let image = all(&d).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+    assert!(image.extras().colorize.is_none(), "not colorized");
+    let inverted = open(&image_page("/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 4 /Decode [1 0]", "F0"));
+    assert_eq!(stored_samples(&inverted), (Gray, vec![0, 255]));
+    let one_bit = open(&image_page("/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1", "A5"));
+    assert_eq!(stored_samples(&one_bit), (Gray, vec![255, 0, 255, 0, 0, 255, 0, 255]));
+    let two_bit = open(&image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 2", "1B"));
+    assert_eq!(stored_samples(&two_bit), (Gray, vec![0, 85, 170, 255]));
+    let inline = open(&one_page("q 40 0 0 40 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID\n2080>\nEI Q", "", &[]));
+    assert_eq!(stored_samples(&inline), (Gray, vec![0x20, 0x80]));
+    let rgb = open(&image_page("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", "404040808080"));
+    assert_eq!(stored_samples(&rgb), (Rgb, vec![0x40, 0x40, 0x40, 0x80, 0x80, 0x80]));
+}
+
+/// A masked DeviceGray image read as RGB samples (4 bits a sample) comes in as gray with its
+/// alpha, each level beside its own alpha (#11397).
+#[test]
+fn a_masked_device_gray_image_comes_in_as_gray_with_alpha() {
+    let g = first_extra(1);
+    let image = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 4 /Filter /ASCIIHexDecode /SMask {} 0 R",
+            g + 1
+        ),
+        "F0>",
+    );
+    let smask =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "40C0>");
+    let d = open(&one_page("q 40 0 0 40 0 0 cm /Im0 Do Q", &format!("/XObject << /Im0 {g} 0 R >>"), &[&image, &smask]));
+    assert_eq!(stored_samples(&d), (craft_image_codecs::ChannelLayout::GrayA, vec![255, 0x40, 0, 0xC0]));
+}
+
+/// A DeviceGray image drawn with transfer functions that tint its grays (ISO 32000-1 §10.5) keeps
+/// the tinted colors as RGB.
+#[test]
+fn a_device_gray_image_tinted_by_transfer_functions_stays_rgb() {
+    let identity = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+    let half = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>";
+    let g = first_extra(1);
+    let image =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "FF00>");
+    let d = open(&one_page(
+        "/GS0 gs q 40 0 0 40 0 0 cm /Im0 Do Q",
+        &format!("/XObject << /Im0 {g} 0 R >> /ExtGState << /GS0 << /TR [{identity} {half} {identity} {identity}] >> >>"),
+        &[&image],
+    ));
+    let (layout, px) = stored_samples(&d);
+    assert_eq!(layout, craft_image_codecs::ChannelLayout::Rgb, "{px:?}");
+    assert_ne!(px[0], px[1], "the green channel is halved: {px:?}");
+}
+
+/// A DeviceGray image opened from a PDF is written in DeviceGray again, with its levels, in an RGB
+/// and in a CMYK document, so its grays print in black ink alone (#11397).
+#[test]
+fn a_device_gray_image_round_trips_as_device_gray() {
+    let pdf = image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "BF7F4000");
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let mut d = open(&pdf);
+        d.color_mode = mode;
+        let out = export(&d, &PdfOptions::uncompressed()).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/ColorSpace/DeviceGray") && !text.contains("/ColorSpace/DeviceRGB"), "{mode:?}");
+        assert_eq!(stored_samples(&open(&out)), (craft_image_codecs::ChannelLayout::Gray, GRAY_STRIPES.to_vec()), "{mode:?}");
+    }
+}
+
 // ---------- isolation and knockout ----------
 
 /// A 50% group (isolated or not) holding a Multiply square over a backdrop.
@@ -256,6 +400,25 @@ fn isolate_and_knockout_flags_of_a_group_are_kept() {
     );
     let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&plain]));
     assert!(all(&d).iter().all(|n| !matches!(n.kind, NodeKind::Group { .. })));
+}
+
+/// An element of a knockout group knocks out all of the area it paints, whatever its constant alpha
+/// (ISO 32000-1, 11.6.4.4): the red below half-opaque blue doesn't show through it.
+#[test]
+fn half_opaque_elements_of_a_knockout_group_knock_out_the_whole_area_they_paint() {
+    let x = first_extra(1);
+    // A filled rectangle, one that is stroked too, and one in a triangular clipping path.
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 /CA 0.5 >> >> >>",
+        "1 0 0 rg 0 0 100 100 re f /H gs 0 0 1 rg 0 0 1 RG 0 0 30 100 re f 8 w 40 10 20 80 re B q 70 0 m 100 0 l 85 100 l h W n 70 0 30 100 re f Q",
+    );
+    let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form]));
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // The stroke is from x = 36 to 44, half of it over the fill.
+    for at in [15, 38, 42, 50, 85] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, [128, 128, 255], 4);
+    }
+    vectorcraft_testkit::raster::assert_rgb(&drawn, 33, 50, [255, 0, 0], 4);
 }
 
 #[test]
@@ -318,6 +481,93 @@ fn tiling_patterns_become_pattern_swatches() {
     ));
     let colors: Vec<Color> = d.patterns.iter().filter_map(|p| fill_color(&p.art[0])).collect();
     assert_eq!(colors, vec![Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]);
+}
+
+#[test]
+fn tiling_patterns_keep_fill_and_stroke_opacity_set_after_selection() {
+    let p = first_extra(1);
+    let stencil = stream("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "0 0 5 5 re f");
+    let d = open(&one_page(
+        "/CS0 cs 1 0 0 /P0 scn /CS0 CS 0 0 1 /P0 SCN /Alpha gs 2 w 10 10 80 30 re f 10 60 80 30 re S",
+        &format!("/Pattern << /P0 {p} 0 R >> /ColorSpace << /CS0 [/Pattern /DeviceRGB] >> /ExtGState << /Alpha << /ca 0.25 /CA 0.625 >> >>"),
+        &[&stencil],
+    ));
+    let paths = all(&d);
+    let fills: Vec<_> = paths.iter().filter_map(|n| n.appearance.fill()).collect();
+    let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke()).collect();
+    let ([fill], [stroke]) = (fills.as_slice(), strokes.as_slice()) else { panic!("expected one pattern fill and one pattern stroke: {paths:?}") };
+    assert_eq!((fill.opacity, stroke.opacity), (0.25, 0.625), "paint-time fill and stroke opacity");
+
+    for (paint, color) in [(&fill.paint, Color::rgb(1.0, 0.0, 0.0)), (&stroke.paint, Color::rgb(0.0, 0.0, 1.0))] {
+        let Paint::Pattern { pattern, .. } = paint else { panic!("expected pattern paint: {paint:?}") };
+        let cell = &d.patterns.iter().find(|p| p.name == *pattern).expect("the referenced pattern").art;
+        let [tile] = cell.as_slice() else { panic!("expected one painted tile: {cell:?}") };
+        let tile_fill = tile.appearance.fill().expect("the pattern's painted tile");
+        assert_eq!(tile_fill.paint.color(), Some(color));
+        assert_eq!(tile.opacity * tile_fill.opacity, 1.0, "alpha belongs to the pattern use, not its tile");
+    }
+}
+
+/// Links in the chains of nested patterns and soft masks below: more than are read.
+const CHAIN: usize = 12;
+
+/// The warnings of opening a page drawing `content` with `resources`, plus `objects`.
+fn warnings_of(objects: &[String], resources: &str, content: &str) -> Vec<String> {
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open_with(&one_page(content, resources, &extra), |_| {}).warnings
+}
+
+/// Tiling patterns whose cells fill with the next pattern are read only so many levels deep: a
+/// chain of them opens, with a warning.
+#[test]
+fn patterns_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let cells: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) = if i + 1 < CHAIN {
+                (
+                    format!("/Pattern << /P0 {} 0 R >> /ExtGState << /Alpha << /ca 0.375 >> >>", first + i + 1),
+                    "/Pattern cs /P0 scn /Alpha gs 0 0 5 5 re f",
+                )
+            } else {
+                (String::new(), "1 0 0 rg 0 0 5 5 re f")
+            };
+            let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10";
+            stream(&format!("{cell} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let extra: Vec<&str> = cells.iter().map(String::as_str).collect();
+    let report = open_with(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &format!("/Pattern << /P0 {first} 0 R >>"), &extra), |_| {});
+    assert!(report.warnings.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{:?}", report.warnings);
+    let mut fallback_opacities = Vec::new();
+    for tile in report.document.patterns.iter().flat_map(|p| &p.art) {
+        tile.walk(&mut |n| {
+            if let Some(fill) = n.appearance.fill()
+                && fill.paint.color() == Some(Color::rgb(0.5, 0.5, 0.5))
+            {
+                fallback_opacities.push(fill.opacity);
+            }
+        });
+    }
+    assert_eq!(fallback_opacities, [0.375], "the flat grey fallback retains the opacity of the pattern it replaces");
+}
+
+/// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain
+/// of them opens, with a warning.
+#[test]
+fn soft_masks_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let mask = |i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
+    let groups: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) =
+                if i + 1 < CHAIN { (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f") } else { (String::new(), "1 1 1 rg 0 0 100 100 re f") };
+            let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+            stream(&format!("{group} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&groups, &mask(0), "/GS0 gs 1 0 0 rg 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("soft masks nested too deeply")), "{w:?}");
 }
 
 // ---------- text ----------
@@ -442,6 +692,30 @@ fn hyphenated_font_names_resolve_to_the_longest_available_family() {
     assert_eq!(f.resolve("Vctest,Bold", None, false), ok("Vctest", "Bold"));
 }
 
+/// LibHaru can repeat the face style after a comma in the subset's BaseFont name.
+#[test]
+fn repeated_pdf_style_keeps_the_same_family_and_face() {
+    let missing = crate::import_text::Families::of(&[]);
+    let available = crate::import_text::Families::of(&["Vctest Sans"]);
+    for name in ["HPDFAB+VctestSans-Bold,Bold", "VctestSans-Bold,bold", "VctestSans-Bold"] {
+        assert_eq!(missing.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), false), "{name}");
+        assert_eq!(available.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), true), "{name}");
+    }
+}
+
+#[test]
+fn repeated_pdf_style_resolves_the_postscript_face() {
+    // With no fallback families, only the bundled face's PostScript name can match.
+    let f = crate::import_text::Families::of(&[]);
+    assert_eq!(f.resolve("HPDFAB+SourceSans3-Bold,Bold", None, false), ("Source Sans 3".to_string(), "Bold".to_string(), true));
+}
+
+#[test]
+fn repeated_pdf_style_preserves_the_longest_available_family() {
+    let f = crate::import_text::Families::of(&["Vctest Sans", "Vctest Sans Bold"]);
+    assert_eq!(f.resolve("VctestSans-Bold,Bold", None, false), ("Vctest Sans Bold".to_string(), "Bold".to_string(), true));
+}
+
 /// A missing font's name is split only at a comma (`Arial,Bold`) or before the first part that is
 /// a style (`Family-BoldOblique`); otherwise the whole name is the family, so the missing font is
 /// reported as `Vcmissing Sans`, not `Vcmissing`.
@@ -471,7 +745,7 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
     let noted = |font: &str| {
         let resources = format!("/Font << /F1 {font} >>");
         let bytes = one_page("BT /F1 24 Tf 10 30 Td <0001> Tj ET", &resources, &[]);
-        let pdf = craft_pdf::syntax::Pdf::new(bytes).unwrap();
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
@@ -499,12 +773,45 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 rg 50 50 30 30 re f");
     let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /X0 {form_no} 0 R >>");
     let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &format!("BT /F1 24 Tf 10 30 Td (Hi) Tj ET {}", "/X0 Do ".repeat(500))) };
-    let pdf = craft_pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
+    let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, None, &mut fonts, pdf.decode_limits().max_decoded_stream());
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
+}
+
+/// Inline images with the same dictionary but other samples come in with their own pixels: the
+/// stencil glyphs of a Type 3 font (#9247) and raster images on the page.
+#[test]
+fn inline_images_with_the_same_dictionary_keep_their_own_pixels() {
+    let n = first_extra(1);
+    let glyph = |hex: &str| {
+        stream("", &format!("1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm BI /IM true /W 8 /H 8 /BPC 1 /D [1 0] /F /AHx ID\n{hex}>\nEI Q"))
+    };
+    let objects = [
+        format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << >> >>",
+            n + 1,
+            n + 2
+        ),
+        glyph("1818181818181818"),
+        glyph("000000FFFF000000"),
+    ];
+    let raster = |hex: &str| format!("q 10 0 0 10 0 0 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /AHx ID\n{hex}>\nEI Q ");
+    let content = format!("BT /T3 24 Tf 10 30 Td (ab) Tj ET {}{}", raster("FF000000FF00"), raster("0000FFFFFFFF"));
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let d = open(&one_page(&content, &format!("/Font << /T3 {n} 0 R >>"), &extra));
+    let blobs: Vec<Arc<Vec<u8>>> = all(&d)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(d.images[&im.key].bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blobs.len(), 4, "two glyphs and two raster images");
+    let distinct: std::collections::HashSet<&Arc<Vec<u8>>> = blobs.iter().collect();
+    assert_eq!(distinct.len(), blobs.len(), "each image has its own pixels");
 }
 
 /// A Type 3 font that every page lists in a font dictionary of its own, and a form lists in its
@@ -539,7 +846,7 @@ fn a_type3_font_on_every_page_has_its_glyph_procedures_read_once() {
         })
         .collect();
     let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
-    let pdf = craft_pdf::syntax::Pdf::new(pdf_with(&pages, &extra, None)).unwrap();
+    let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&pages, &extra, None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     crate::import_scan::TEST_CHARPROC_DECODES.with(|d| d.set(0));
@@ -566,7 +873,7 @@ fn fonts_are_noted_past_font_resources_the_reader_cannot_parse() {
         let resources = format!("/Font << /A {junk} /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>");
         let bytes = one_page("BT /F1 24 Tf 10 30 Td (Hello) Tj ET", &resources, &[]);
         // Opened by the reader alone, without the checks of `pages::open`.
-        let pdf = craft_pdf::syntax::Pdf::new(bytes).unwrap();
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
@@ -627,6 +934,85 @@ fn a_mesh_shading_of_thousands_of_patches_becomes_gradient_meshes() {
     let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[&sh]), |_| {});
     assert!(!r.warnings.iter().any(|w| w.contains("flat grey")), "{:?}", r.warnings);
     assert_eq!(all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Mesh(_))).count(), 5000);
+}
+
+/// The gradient meshes a page drawing shading `sh` (`/Sh0 sh`) comes in as, with the import's
+/// warnings.
+fn meshes_of(sh: &str) -> (Vec<vectorcraft_doc::live::GradientMesh>, Vec<String>) {
+    let s = first_extra(1);
+    let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[sh]), |_| {});
+    let meshes = all(&r.document).into_iter().filter_map(|n| if let NodeKind::Mesh(m) = n.kind { Some(m) } else { None }).collect();
+    (meshes, r.warnings)
+}
+
+/// A tensor-product patch mesh shading's dictionary for [`tensor_patch`] data.
+const TENSOR_MESH: &str = "/ShadingType 7 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One tensor patch over the same boundary as [`coons_patch`], with its four inner points far
+/// outside it at (250, 250).
+fn tensor_patch() -> Vec<u8> {
+    let mut data = coons_patch();
+    let colors = data.split_off(1 + 24);
+    data.extend([250; 8]);
+    data.extend(colors);
+    data
+}
+
+/// A triangle mesh shading's dictionary (types 4 and 5 share their vertex layout).
+const TRIANGLE_MESH: &str = "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One triangle: red at (10, 10), green at (90, 10), blue at (50, 90), each vertex with flag 0.
+fn triangle() -> Vec<u8> {
+    [[0, 10, 10, 255, 0, 0], [0, 90, 10, 0, 255, 0], [0, 50, 90, 0, 0, 255]].concat()
+}
+
+/// A tensor-product patch mesh (type 7) comes in as the gradient mesh of its boundary, the same
+/// mesh a Coons patch over that boundary gives: its inner points do not move it.
+#[test]
+fn a_tensor_patch_mesh_becomes_the_gradient_mesh_of_its_boundary() {
+    let (tensor, warnings) = meshes_of(&stream(TENSOR_MESH, &hex(&tensor_patch())));
+    let [m] = tensor.as_slice() else { panic!("one mesh: {tensor:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    assert!((at(0, 0).p - kurbo::Point::new(10.0, 90.0)).hypot() < 0.01, "{:?}", at(0, 0).p);
+    assert!((at(1, 1).p - kurbo::Point::new(90.0, 10.0)).hypot() < 0.01, "{:?}", at(1, 1).p);
+    assert_eq!(at(0, 0).color.to_rgb(), [1.0, 0.0, 0.0]);
+    assert_eq!(at(1, 0).color.to_rgb(), [0.0, 1.0, 0.0]);
+    assert_eq!(at(1, 1).color.to_rgb(), [0.0, 0.0, 1.0]);
+    assert_eq!(at(0, 1).color.to_rgb(), [1.0, 1.0, 1.0]);
+    let (coons, _) = meshes_of(&stream(COONS_MESH, &hex(&coons_patch())));
+    assert_eq!(Some(m), coons.first(), "the mesh of a Coons patch over the same boundary");
+}
+
+/// A triangle mesh (types 4 and 5) comes in as one gradient mesh per triangle, a patch whose last
+/// two corners are the triangle's third vertex, each corner in its vertex's color.
+#[test]
+fn a_triangle_mesh_becomes_a_gradient_mesh() {
+    let (meshes, warnings) = meshes_of(&stream(TRIANGLE_MESH, &hex(&triangle())));
+    let [m] = meshes.as_slice() else { panic!("one mesh: {meshes:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    // PDF y 10 is page y 90.
+    let want = [((0, 0), (10.0, 90.0), [1.0, 0.0, 0.0]), ((1, 0), (90.0, 90.0), [0.0, 1.0, 0.0]), ((1, 1), (50.0, 10.0), [0.0, 0.0, 1.0])];
+    for ((r, c), (x, y), color) in want {
+        assert!((at(r, c).p - kurbo::Point::new(x, y)).hypot() < 0.01, "({r}, {c}): {:?}", at(r, c).p);
+        assert_eq!(at(r, c).color.to_rgb(), color, "({r}, {c})");
+    }
+    assert_eq!(at(0, 1).p, at(1, 1).p, "the third vertex closes the patch");
+}
+
+/// A tensor patch or triangle mesh of more patches than the importer reads is not a gradient mesh:
+/// it comes in as a flat gray, with a warning.
+#[test]
+fn a_tensor_or_triangle_mesh_over_the_patch_limit_is_a_flat_gray() {
+    let over = 16_385;
+    let tensor: Vec<u8> = std::iter::repeat_n(tensor_patch(), over).flatten().collect();
+    let triangles: Vec<u8> = std::iter::repeat_n(triangle(), over).flatten().collect();
+    for (name, sh) in [("tensor", stream(TENSOR_MESH, &hex(&tensor))), ("triangle", stream(TRIANGLE_MESH, &hex(&triangles)))] {
+        let (meshes, warnings) = meshes_of(&sh);
+        assert!(meshes.is_empty(), "{name}: {} meshes", meshes.len());
+        assert!(warnings.iter().any(|w| w.contains("flat grey")), "{name}: {warnings:?}");
+    }
 }
 
 /// A stroke painted with a mesh shading (how Illustrator writes a freeform gradient on a stroke)
@@ -773,7 +1159,7 @@ fn a_function_based_shading_along_one_axis_becomes_a_linear_gradient() {
 /// as a conic gradient about the origin's place on the page, turning the way the page shows it.
 #[test]
 fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     // The origin at the square's center, a unit 50 pt.
     let r = function_shading("-1 1 -1 1", "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
@@ -802,7 +1188,7 @@ fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
 /// the seam (angle 0) runs through it.
 #[test]
 fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     // The shading's x and y from a point of the 100 pt page (its y up, the document's down).
     let turn = |x: f64, y: f64| {
@@ -842,7 +1228,7 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
 /// about the origin does not.
 #[test]
 fn a_function_based_shading_of_squares_about_the_origin_becomes_a_diamond_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     let fill = |r: &ImportReport| {
         all(&r.document).into_iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
@@ -955,6 +1341,29 @@ fn function_based_shadings_share_one_budget_per_import() {
     let gradients = all(&r.document).iter().filter(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_)))).count();
     assert!(gradients > 0 && gradients < n, "{gradients} of {n} read as gradients");
     assert!(r.warnings.iter().any(|w| w.contains("too many to read")), "{:?}", r.warnings);
+}
+
+/// An import that stops on a later page still counts the evaluations the shadings of the pages
+/// before it took, once each.
+#[test]
+fn an_import_that_stops_on_a_later_page_counts_its_function_evaluations() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _held = shadings();
+    let resources = format!(
+        "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 4 0 1] /Matrix [25 0 0 100 0 0] /Function {} 0 R >> >> >>",
+        first_extra(2)
+    );
+    let function = stream("/FunctionType 4 /Domain [0 4 0 1] /Range [0 1 0 1 0 1]", STRIPES);
+    let shaded = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "/Pattern cs /P0 scn 0 0 100 100 re f") };
+    // The second page's content ends inside a string, so the import stops there.
+    let cut = PdfPage::new(100.0, 100.0, "0 0 5 5 re f (unterminated");
+    let bytes = pdf_with(&[shaded, cut], &[&function], None);
+    crate::import_shading::EVALUATIONS.store(0, Relaxed);
+    let before = function_evaluations_of(&bytes);
+    assert!(import(&bytes).is_err());
+    let used = crate::import_shading::EVALUATIONS.load(Relaxed);
+    assert!(used > 0, "the first page's shading is read");
+    assert_eq!(function_evaluations_of(&bytes) - before, used);
 }
 
 /// A page drawing one small form over and over makes objects only up to the import's limit, then
@@ -1177,6 +1586,113 @@ fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
     assert!((b.x0 - 20.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6, "{b:?}");
 }
 
+/// A nonuniform stroke can reach the page although its path is entirely outside it and the
+/// usual editable average-width stroke would lose that visible strip.
+#[test]
+fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
+    let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    let stroke = objs.iter().find(|n| n.appearance.fill().is_some() && n.appearance.stroke().is_none()).expect("visible stroke artwork");
+    let path = stroke.path_data().expect("a painted path").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(3.0, 50.0)));
+
+    // The usual representation remains an editable stroke when its original outline misses the page.
+    let far = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -10 20 m -10 80 l S Q", "", &[]));
+    let far = objects(&far);
+    assert_eq!(far.len(), 1);
+    assert!(far[0].appearance.fill().is_none() && far[0].appearance.stroke().is_some());
+}
+/// A stroke touching any page edge remains editable, including the right and bottom edges.
+#[test]
+fn a_stretched_stroke_touching_each_page_edge_stays_editable() {
+    for segment in ["0 20 m 0 50 l", "50 20 m 50 50 l", "10 0 m 30 0 l", "10 100 m 30 100 l"] {
+        let d = open(&one_page(&format!("0 G 8 w q 2 0 0 1 0 0 cm {segment} S Q"), "", &[]));
+        let objs = objects(&d);
+        assert_eq!(objs.len(), 1, "{segment}");
+        assert!(objs[0].appearance.stroke().is_some() && objs[0].appearance.fill().is_none(), "{segment}");
+    }
+}
+/// The two legs miss the page even though their shared bounds overlap it.
+#[test]
+fn an_off_page_corner_keeps_its_stretched_stroke() {
+    let d = open(&one_page("0 G 10 w q 4 0 0 1 0 0 cm -3.75 50 m -3.75 -10 l 12.5 -10 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(2.0, 75.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(8.0, 75.0)));
+}
+/// A bounded dashed outline retains both visible dashes and gaps in the strip.
+#[test]
+fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
+    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 78.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 74.0)));
+}
+/// The PDF interpreter normalizes a literal zero-length dash to a tiny positive one. Its round
+/// cap still paints a dot, which must survive outline expansion alongside the longer dashes.
+#[test]
+fn mixed_dot_and_dash_outlines_keep_the_visible_dots_and_gaps() {
+    let d = open(&one_page("0 G 8 w 1 J [0 8 4 8] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 80.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 75.0)));
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 70.0)));
+}
+/// Keep a dense dash editable when expanding it would exceed the existing dash budget.
+#[test]
+fn an_off_page_stroke_beyond_the_dash_budget_stays_editable() {
+    let d = open(&one_page("0 G 8 w [2 2] 0 d q 2 0 0 1 0 0 cm -2 0 m -2 400000 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_none());
+    let stroke = art.appearance.stroke().expect("editable stroke");
+    assert!(stroke.dash.as_ref().is_some_and(|dash| dash.is_dashed()));
+}
+/// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
+/// its character stroke. Keep the strip of the original stroke that reaches the page.
+#[test]
+fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
+    let mut d = Document::new(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { size: 12.0, stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "I", style);
+    // Use the same measured text geometry as a document opened in the app. Place the ink's right
+    // edge 17 pt off the page: the 20 pt horizontal stroke half-width reaches it, and an average
+    // width of sqrt(10 * 6) * 4 / 2 does not.
+    let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &text);
+    let ink = ink.expect("the I glyph has ink");
+    text.cached_bounds = Some(layout.bounds);
+    text.cached_ink = Some((layout.bounds, Some(ink)));
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * ink.x1 - 17.0, 50.0 - 6.0 * ink.center().y]);
+    add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
+    let imported = roundtrip(&d);
+    assert!(
+        objects(&imported).iter().any(|n| {
+            n.appearance.fill().is_some()
+                && n.appearance.stroke().is_none()
+                && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+                && n.path_data().is_some_and(|path| {
+                    craft_geom::hit::fill_contains(&path.to_bezpath(), craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0))
+                })
+        }),
+        "the visible character stroke is retained as painted art"
+    );
+}
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
     // A page-sized clip, then a backdrop far larger than the page and a square on it: the square

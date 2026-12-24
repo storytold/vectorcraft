@@ -3,9 +3,9 @@
 //! zigzag below opened as a closed box. The file is written here from ISO 32000; it has no
 //! Illustrator editing data, so it opens from its PDF content as such an `.ai` does.
 
+use craft_geom::SubPath;
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::SubPath;
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 
 use crate::*;

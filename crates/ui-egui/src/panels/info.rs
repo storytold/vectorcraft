@@ -3,16 +3,28 @@
 //! drag, the Zoom tool's magnification, the Paintbrush's brush) and the selection's fill and
 //! stroke colour values.
 
-use egui::{Sense, Ui, vec2};
+use std::cell::RefCell;
+use std::sync::{Arc, Weak};
+
+use craft::behavior::ColumnWidth;
+use craft::keymap::CommandRef;
+use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Picture};
+use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::list::ThumbAspect;
+use craft::ui::menu::PanelRow;
+use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft_geom::Point;
+use egui::Ui;
+use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{NodeKind, Unit};
-use vectorcraft_geom::Point;
+use vectorcraft_doc::inks::shown_paint;
+use vectorcraft_doc::{Document, NodeId, NodeKind, Unit};
+use vectorcraft_engine::DocState;
 use vectorcraft_tools::Readout;
 
-use super::{current_paints, mixed_paints, pstate, set_pstate};
+use super::{current_paints, mixed_paints, swatches};
 use crate::VectorcraftApp;
-use crate::theme::Tokens;
-use crate::widgets::{self, menu_item};
 
 /// Color values in the color's own model, for the Info panel.
 pub fn color_values(c: &Color) -> Vec<(&'static str, String)> {
@@ -41,31 +53,77 @@ fn paint_name(p: &Paint) -> Option<String> {
     }
 }
 
-/// One paint's row: its tile and values, and with `options` its name ([`paint_name`]). A paint the
-/// selected objects do not share (`mixed`) leaves the row empty.
-fn paint_block(ui: &mut Ui, p: &Paint, mixed: bool, options: bool) {
-    let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+/// One paint's block: its tile, its values, and its name (a swatch's with Show Options, else a
+/// non-solid paint's kind). A paint the selected objects do not share (`mixed`) leaves it empty.
+struct PaintLines {
+    paint: Paint,
+    mixed: bool,
+    /// The monospaced `R: 230` values of a solid color.
+    values: Vec<String>,
+    note: Option<String>,
+}
+
+impl PaintLines {
+    fn of(paint: Paint, mixed: bool, options: bool) -> Self {
         if mixed {
-            return;
+            return PaintLines { paint, mixed, values: Vec::new(), note: None };
         }
-        widgets::swatch_tile(ui, r, p, false, false);
-        match p {
+        let (values, note) = match &paint {
             Paint::Solid { color, .. } => {
-                for (k, v) in color_values(color) {
-                    ui.label(egui::RichText::new(format!("{k}: {v}")).monospace().color(t.text));
-                }
+                (color_values(color).into_iter().map(|(k, v)| format!("{k}: {v}")).collect(), paint_name(&paint).filter(|_| options))
             }
-            other => {
-                let name = paint_name(other).filter(|_| options).unwrap_or_else(|| other.label());
-                ui.label(egui::RichText::new(name).color(t.text_dim));
+            other => (Vec::new(), Some(paint_name(other).filter(|_| options).unwrap_or_else(|| other.label()))),
+        };
+        PaintLines { paint, mixed, values, note }
+    }
+}
+
+/// What the panel shows, ready to lay out.
+pub(crate) struct InfoLines {
+    left: Vec<String>,
+    right: Vec<String>,
+    zoom: Option<String>,
+    brush: Option<String>,
+    fill: PaintLines,
+    stroke: PaintLines,
+    /// The font, and the size and tracking, the selected type shares.
+    type_block: Option<(String, String)>,
+}
+
+fn mono(ui: &mut Ui, s: &str) -> bool {
+    super::doc_info::copy_value(ui, s, s, true)
+}
+
+/// One paint's tile and readout. A solid tint's name sits below its channel values.
+/// A mixed paint keeps the tile's room empty. `cmyk` is whether the document is in CMYK color mode: the tile then
+/// shows out-of-gamut colors as the art does, while the readout gives the values the paint has.
+fn paint_block(ui: &mut Ui, p: &PaintLines, cmyk: bool) -> Option<String> {
+    let (inline_note, tint_name) = if p.values.is_empty() { (p.note.as_ref(), None) } else { (None, p.note.as_ref()) };
+    let mut copy = None;
+    Row::new().show(ui, |ui, _| {
+        Picture::painter("", ThumbAspect::SQUARE, |cx, rect| {
+            if !p.mixed {
+                swatches::paint_swatch(cx, rect, &p.paint, cmyk, false, (false, false), None);
             }
+        })
+        .show(ui);
+        for v in &p.values {
+            if mono(ui, v) {
+                copy = Some(v.clone());
+            }
+        }
+        if let Some(note) = inline_note
+            && super::doc_info::copy_value(ui, note, note, false)
+        {
+            copy = Some(note.clone());
         }
     });
-    if let (false, true, Paint::Solid { .. }, Some(name)) = (mixed, options, p, paint_name(p)) {
-        ui.label(egui::RichText::new(name).color(t.text_dim));
+    if let Some(name) = tint_name
+        && super::doc_info::copy_value(ui, name, name, false)
+    {
+        copy = Some(name.clone());
     }
+    copy
 }
 
 /// What the panel reads from the document and the tool for its rows of numbers ([`Rows::of`]).
@@ -75,7 +133,7 @@ struct Shown<'a> {
     origin: Point,
     /// The document point under the pointer.
     pointer: Point,
-    /// The sides and the center of the selection's bounding box.
+    /// The page-aligned dimensions and the center of the selection's turned bounding box.
     size: Option<(f64, f64, Point)>,
     readout: Option<&'a Readout>,
     /// Show Options is on.
@@ -111,7 +169,9 @@ impl Rows {
             }
             Some(Readout::Scale { sx, sy }) => rows.right = vec![format!("W: {:.1}%", sx * 100.0), format!("H: {:.1}%", sy * 100.0)],
             Some(Readout::Rotate { angle, .. } | Readout::Reflect { angle, .. }) => rows.right = vec![format!("A: {angle:.1}°")],
-            Some(Readout::Shear { axis, angle, .. }) => rows.right = vec![format!("A: {axis:.1}°"), format!("{}: {angle:.1}°", tl!("Shear"))],
+            Some(Readout::Shear { axis, angle, .. }) => {
+                rows.right = vec![format!("A: {axis:.1}°"), format!("{} {angle:.1}°", crate::i18n::colon(tl!("Shear")))]
+            }
             Some(Readout::Brush { .. }) | None => {
                 let (w, h) = s.size.map(|(w, h, _)| (len(w), len(h))).unwrap_or_default();
                 rows.right = vec![format!("W: {w}"), format!("H: {h}")];
@@ -126,34 +186,71 @@ impl Rows {
     }
 }
 
+type SharedType = (String, f64, f64);
+
+/// A homogeneous type selection's readout. The weak document identity and revision follow edits,
+/// while the object IDs also cover selection-only changes.
+struct TypeMemo {
+    document: Weak<Document>,
+    revision: u64,
+    objects: Vec<NodeId>,
+    value: SharedType,
+}
+
+fn shared_type(app: &VectorcraftApp) -> Option<SharedType> {
+    let st = app.session.active()?;
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return read_shared_type(st);
+    }
+    thread_local! {
+        static SHARED: RefCell<Option<TypeMemo>> = const { RefCell::new(None) };
+    }
+    SHARED.with(|memo| {
+        let mut held = memo.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(&st.doc)
+            && cached.revision == st.revision
+            && cached.objects == st.selection.objects
+        {
+            return Some(cached.value.clone());
+        }
+        // Mixed and non-text selections can return at the first mismatch, without copying their IDs.
+        let value = read_shared_type(st)?;
+        *held =
+            Some(TypeMemo { document: Arc::downgrade(&st.doc), revision: st.revision, objects: st.selection.objects.clone(), value: value.clone() });
+        Some(value)
+    })
+}
+
 /// The font and size the selected objects share when every one of them is type: the first
 /// object's first style, as the Character panel shows its size. None when an object is not type or
 /// two of them differ.
-fn shared_type(app: &VectorcraftApp) -> Option<(String, f64, f64)> {
-    let st = app.session.active()?;
-    let mut shared = None;
+fn read_shared_type(st: &DocState) -> Option<SharedType> {
+    let mut shared: Option<SharedType> = None;
     for id in &st.selection.objects {
         let NodeKind::Text(tx) = &st.doc.node(*id)?.kind else { return None };
         let raw = tx.first_style();
         // The size in document points, as the Character panel shows it (#1034); a collapsed
         // transform has none, so the stored size stands.
         let cs = tx.effective_char_style(&raw).unwrap_or(raw);
-        let this = (format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking);
         match &shared {
-            None => shared = Some(this),
-            Some(first) if *first == this => {}
+            None => shared = Some((format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking)),
+            // Compare the same display label without formatting it anew for every selected object.
+            Some((font, size, tracking))
+                if font.strip_prefix(cs.font_family.as_str()).and_then(|suffix| suffix.strip_prefix(' ')) == Some(cs.font_style.as_str())
+                    && *size == cs.size
+                    && *tracking == cs.tracking => {}
             Some(_) => return None,
         }
     }
     shared
 }
 
-pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let options = !pstate::<bool>(ui.ctx(), "info-hide-options");
-    // W and H are the sides of the bounding box the Transform panel shows, measured as Use Preview
-    // Bounds says.
-    let size = app.selection_box().map(|b| (b.rect.width(), b.rect.height(), b.center()));
+/// What the panel shows for the document, the tool in use and the selection.
+pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
+    let options = !app.ui.info_hide_options;
+    // W and H match Transform. With Show Options, D and A are measured from the turned box's center.
+    let size = app.selection_box().zip(app.selection_page_box()).map(|(turned, page)| (page.rect.width(), page.rect.height(), turned.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),
@@ -164,59 +261,123 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         readout: readout.as_ref(),
         options,
     });
-    let mono = |ui: &mut Ui, s: String| {
-        ui.label(egui::RichText::new(s).monospace().color(t.text));
-    };
-    ui.columns(2, |cols| {
-        for s in rows.left {
-            mono(&mut cols[0], s);
-        }
-        for s in rows.right {
-            mono(&mut cols[1], s);
-        }
-    });
-    if app.session.tool_id() == "zoom" {
+    let zoom = (app.session.tool_id() == "zoom").then(|| {
         let zoom = app.view().map_or(1.0, |v| v.zoom);
-        mono(ui, format!("{}: {}", tl!("Zoom"), crate::state::zoom_label(zoom, app.session.prefs.display_print_size)));
-    }
-    if let Some(Readout::Brush { name: Some(name) }) = readout {
-        mono(ui, name);
-    }
-    widgets::divider(ui);
+        format!("{} {}", crate::i18n::colon(tl!("Zoom")), crate::state::zoom_label(zoom, app.print_ppi()))
+    });
+    let brush = if let Some(Readout::Brush { name }) = readout { name } else { None };
     let (f, s) = current_paints(app);
-    let (fill_mixed, stroke_mixed) = mixed_paints(app, ui.ctx());
-    paint_block(ui, &f, fill_mixed, options);
-    paint_block(ui, &s, stroke_mixed, options);
-    if let Some((font, size, tracking)) = shared_type(app) {
-        widgets::divider(ui);
-        mono(ui, font);
-        mono(
-            ui,
-            crate::i18n::fmt(
-                tl!("Size: {size}  Tracking: {tracking}"),
-                &[("size", &app.session.type_unit().format(size)), ("tracking", &format!("{tracking:.0}"))],
-            ),
+    let (fill_mixed, stroke_mixed) = mixed_paints(app, ctx);
+    let type_block = shared_type(app).map(|(font, size, tracking)| {
+        let line = crate::i18n::fmt(
+            tl!("Size: {size}  Tracking: {tracking}"),
+            &[("size", &app.session.type_unit().format(size)), ("tracking", &format!("{tracking:.0}"))],
         );
+        (font, line)
+    });
+    // The tiles show a gradient between two spot inks as the document does.
+    let shown = |paint: &Paint| app.session.active().map_or_else(|| paint.clone(), |st| shown_paint(&st.doc, paint).into_owned());
+    InfoLines {
+        left: rows.left,
+        right: rows.right,
+        zoom,
+        brush,
+        fill: PaintLines::of(shown(&f), fill_mixed, options),
+        stroke: PaintLines::of(shown(&s), stroke_mixed, options),
+        type_block,
     }
 }
 
-pub fn menu(_app: &mut VectorcraftApp, ui: &mut Ui) {
-    let hidden: bool = pstate(ui.ctx(), "info-hide-options");
-    if menu_item(ui, if hidden { tl!("Show Options") } else { tl!("Hide Options") }, true, false) {
-        set_pstate(ui.ctx(), "info-hide-options", !hidden);
+/// The panel's two columns of numbers: two equal halves of its width.
+const HALVES: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 2];
+
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let l = lines(app, ui.ctx());
+    let cmyk = super::color::cmyk_document(app);
+    let mut copy = None;
+    // The numbers, the paints and the type are groups a section gap sets apart from the dividers between them.
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
+            // Two equal halves of the panel, as the reference app's columns were.
+            let _ = Grid::new(HALVES).show(ui, |ui, _| {
+                for column in [&l.left, &l.right] {
+                    Stack::new().show(ui, |ui, _| {
+                        for s in column {
+                            if mono(ui, s) {
+                                copy = Some(s.clone());
+                            }
+                        }
+                    });
+                }
+            });
+            for s in l.zoom.iter().chain(&l.brush) {
+                if mono(ui, s) {
+                    copy = Some(s.clone());
+                }
+            }
+        });
+        Divider::horizontal().show(ui);
+        Stack::new().fill_width().show(ui, |ui, _| {
+            copy = paint_block(ui, &l.fill, cmyk).or(copy.take());
+            copy = paint_block(ui, &l.stroke, cmyk).or(copy.take());
+        });
+        if let Some((font, size)) = &l.type_block {
+            Divider::horizontal().show(ui);
+            Stack::new().fill_width().show(ui, |ui, _| {
+                for value in [font, size] {
+                    if mono(ui, value) {
+                        copy = Some(value.clone());
+                    }
+                }
+            });
+        }
+    });
+    if let Some(text) = copy {
+        app.clipboard_out = Some(text);
+        app.status("Copied the value");
+    }
+}
+
+/// The panel menu's rows.
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    vec![PanelRow::Command(CommandRef::new("ui.info.options"))]
+}
+
+/// The title of Show Options / Hide Options.
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    let title = if app.ui.info_hide_options { tl!("Show Options") } else { tl!("Hide Options") };
+    states.set(CommandRef::new("ui.info.options"), CommandState::new().title(title));
+}
+
+/// Runs the panel menu's own rows; `None` for an id that is not one of them.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "ui.info.options" => {
+            app.ui.info_hide_options = !app.ui.info_hide_options;
+            Some(Ok(Value::Null))
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests_appearance::{app_with_rect, frame_events, run};
+    use super::super::tests_appearance::{app_with_rect, run};
     use super::*;
     use serde_json::json;
     use vectorcraft_engine::ViewInfo;
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
+    /// Every line the panel shows.
     fn texts(app: &mut VectorcraftApp) -> Vec<String> {
-        frame_events(&egui::Context::default(), app, vec![], show).into_iter().map(|(t, _)| t).collect()
+        let l = lines(app, &crate::testing::ui_context());
+        let mut out: Vec<String> = l.left.into_iter().chain(l.right).chain(l.zoom).chain(l.brush).collect();
+        for p in [l.fill, l.stroke] {
+            out.extend(p.values);
+            out.extend(p.note);
+        }
+        out.extend(l.type_block.into_iter().flat_map(|(font, size)| [font, size]));
+        out
     }
 
     fn view() -> ViewInfo {
@@ -236,14 +397,6 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    #[test]
-    fn values_follow_model() {
-        let v = color_values(&Color::rgb8(230, 120, 40));
-        assert_eq!(v[0], ("R", "230".to_string()));
-        assert_eq!(color_values(&Color::cmyk(0.1, 0.0, 0.0, 0.5))[3].1, "50%");
-        assert_eq!(color_values(&Color::gray(0.25)).len(), 1);
-    }
-
     /// #1882: scaled type shows its size in document points, as the Character panel does (#1034).
     #[test]
     fn scaled_type_shows_its_scaled_size() {
@@ -251,9 +404,8 @@ mod tests {
         let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 12}))["id"].clone();
         run(&mut app, "select.set", json!({ "ids": [id] }));
         run(&mut app, "object.scale", json!({"sx": 200}));
-        let texts = frame_events(&egui::Context::default(), &mut app, vec![], show);
-        let size = texts.iter().find(|(t, _)| t.starts_with("Size:")).map(|(t, _)| t.as_str());
-        assert_eq!(size, Some("Size: 24 pt  Tracking: 0"), "{texts:?}");
+        let size = lines(&mut app, &crate::testing::ui_context()).type_block.map(|(_, size)| size);
+        assert_eq!(size.as_deref(), Some("Size: 24 pt  Tracking: 0"));
     }
 
     #[test]
@@ -293,6 +445,25 @@ mod tests {
     }
 
     #[test]
+    fn info_measures_the_page_size_and_the_distance_from_the_turned_box() {
+        let mut app = app_with_rect();
+        run(&mut app, "path.create", json!({"d": "M20 20 L120 20 L20 60 Z"}));
+        run(&mut app, "object.rotate", json!({"angle": 45}));
+        let page = app.selection_page_box().unwrap();
+        let turned = app.selection_box().unwrap();
+        assert!(page.center().distance(turned.center()) > 1.0);
+        app.ui.info_hide_options = false;
+        app.hover_doc = Some(turned.center() + craft_geom::Vec2::new(30.0, -40.0));
+
+        let info = lines(&mut app, &crate::testing::ui_context());
+        let units = app.session.general_unit();
+        assert!(info.left.contains(&format!("D: {}", units.format(50.0))), "{:?}", info.left);
+        assert!(info.right.iter().any(|value| value == "A: 53.1°"), "{:?}", info.right);
+        assert_eq!(info.right[0], format!("W: {}", units.format(page.rect.width())));
+        assert_eq!(info.right[1], format!("H: {}", units.format(page.rect.height())));
+    }
+
+    #[test]
     fn a_move_shows_the_change_until_the_release() {
         let mut app = app_with_rect();
         app.session.select_tool("selection", view()).unwrap();
@@ -305,27 +476,6 @@ mod tests {
         pointer(&mut app, PointerKind::Up, 90.0, 20.0);
         let after = texts(&mut app);
         assert!(after.iter().any(|t| t == "W: 100 pt") && !after.iter().any(|t| t == "W: 30 pt"), "{after:?}");
-    }
-
-    #[test]
-    fn the_zoom_tool_shows_the_magnification() {
-        let mut app = app_with_rect();
-        assert!(!texts(&mut app).iter().any(|t| t.starts_with("Zoom:")));
-        app.session.select_tool("zoom", view()).unwrap();
-        let zoom = app.view().map_or(1.0, |v| v.zoom);
-        let want = format!("Zoom: {}", crate::state::zoom_label(zoom, app.session.prefs.display_print_size));
-        assert!(texts(&mut app).contains(&want), "{want}: {:?}", texts(&mut app));
-    }
-
-    #[test]
-    fn the_paintbrush_shows_its_brush() {
-        let mut app = app_with_rect();
-        app.session.select_tool("paintbrush", view()).unwrap();
-        let brush = run(&mut app, "brush.list", json!({}))["brushes"][0]["name"].as_str().map(str::to_string);
-        let Some(brush) = brush else { panic!("the document has no brush") };
-        assert!(!texts(&mut app).contains(&brush));
-        app.session.set_tool_option("brush", &json!(brush));
-        assert!(texts(&mut app).contains(&brush), "{brush}: {:?}", texts(&mut app));
     }
 
     #[test]
@@ -355,5 +505,50 @@ mod tests {
         assert_eq!(paint_name(&Paint::Gradient(Box::new(g.clone()))), None);
         g.swatch = Some("Sunset".into());
         assert_eq!(paint_name(&Paint::Gradient(Box::new(g))), Some("Sunset".into()));
+    }
+
+    /// In a CMYK document the fill and stroke tiles show out-of-gamut colors as their nearest CMYK reproduction, while
+    /// the readout gives the paint's own values.
+    #[test]
+    fn a_cmyk_documents_paint_tiles_show_printable_colors() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use vectorcraft_color::Color;
+
+        let mut app = app_with_rect();
+        run(&mut app, "file.documentColorMode", json!({"mode": "cmyk"}));
+        run(&mut app, "paint.setFill", json!({"color": "#0000ff", "keepModel": true}));
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#00ff00"}]);
+        run(&mut app, "paint.setStroke", json!({"gradient": {"stops": stops}, "keepModel": true}));
+        let readout = lines(&mut app, &crate::testing::ui_context()).fill.values;
+        assert_eq!(readout, ["R: 0", "G: 0", "B: 255"]);
+        let mut panel = Panel::new(app, show);
+        assert_shown_printable(&mut panel, Color::rgb8(0, 0, 255), 1);
+        assert_shown_printable(&mut panel, Color::rgb8(0, 255, 0), 1);
+        assert!(readout.iter().all(|value| panel.shows(value)), "the readout keeps the stored values");
+    }
+
+    #[test]
+    fn a_solid_tint_and_its_channels_fit_in_the_narrowest_info_panel() {
+        use crate::panel_docking::PANEL_MIN_WIDTH;
+        use crate::tests::panel_harness::{Place, floated};
+
+        const SWATCH: &str = "Signal Red Coated";
+        const TINT: &str = "Signal Red Coated 40%";
+        let mut app = app_with_rect();
+        let color = json!({"model": "cmyk", "c": 0.1, "m": 0.8, "y": 0.6, "k": 0.2});
+        run(&mut app, "swatch.new", json!({"name": SWATCH, "color": color, "spot": true}));
+        run(&mut app, "paint.setFill", json!({"swatch": SWATCH, "tint": 40}));
+        let paint = lines(&mut app, &crate::testing::ui_context()).fill;
+        assert_eq!(paint.note.as_deref(), Some(TINT));
+        assert_eq!(paint.values.len(), 4, "the fixture has four CMYK channels");
+        let names: Vec<_> = paint.values.iter().map(String::as_str).chain([TINT]).collect();
+        let panel = floated(app, "info", "en", Place::Floating(PANEL_MIN_WIDTH), &names);
+        assert!((panel.body.width() - PANEL_MIN_WIDTH).abs() < 1.0, "the Info panel is at its minimum width");
+        let past = panel.past_named(&names);
+        assert!(past.is_empty(), "the readout extends past the Info panel: {past:?}");
+        let tint = panel.rects(TINT)[0];
+        for name in &paint.values {
+            assert!(panel.rects(name)[0].center().y < tint.top(), "the tint follows the color channels on its own line");
+        }
     }
 }

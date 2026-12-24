@@ -105,6 +105,23 @@ fn a_hand_written_file_sets_what_it_names_and_leaves_the_rest() {
     assert_eq!((s.prefs.scratch_primary.as_str(), s.prefs.scratch_secondary.as_str()), ("None", "Startup"));
 }
 
+/// A file exported by a version that had `addToolMenuBeside` sets its other preferences. The removed key is skipped
+/// whatever its value and is not counted, and a file that holds nothing else holds no preferences.
+#[test]
+fn a_file_with_a_removed_preference_imports_the_others() {
+    let mut s = Session::new();
+    for (beside, states) in [(json!(false), 77), (json!(true), 78), (json!("beside"), 79)] {
+        let text = file(json!({"addToolMenuBeside": beside, "historyStates": states}));
+        assert_eq!(s.execute("prefs.import", &json!({"data": text})).unwrap(), json!({"imported": 1}), "{beside}");
+        assert_eq!(s.prefs.history_states, states, "{beside}");
+    }
+    let before = s.prefs.to_json();
+    let alone = file(json!({"addToolMenuBeside": true}));
+    let e = s.execute("prefs.import", &json!({"data": alone})).unwrap_err().to_string();
+    assert!(e.contains("the file holds no preferences"), "{e}");
+    assert_eq!(s.prefs.to_json(), before, "nothing changes");
+}
+
 #[test]
 fn a_bad_preferences_file_is_refused_and_nothing_changes() {
     let mut s = changed();
@@ -196,4 +213,15 @@ fn hold_shortcut_preferences() {
     let restored: Prefs = serde_json::from_value(json!({"keyHoldDelay": 5.0})).unwrap();
     assert_eq!(restored.key_hold_delay(), 1.0);
     assert!(!restored.hold_shortcuts);
+}
+
+/// Display Print Size at 100% Zoom is on by default, also for saved preferences that predate the
+/// key; a saved choice to turn it off stays off.
+#[test]
+fn display_print_size_is_on_unless_turned_off() {
+    assert!(Session::new().prefs.display_print_size);
+    let older: Prefs = serde_json::from_value(json!({"showToolTips": true})).unwrap();
+    assert!(older.display_print_size);
+    let off: Prefs = serde_json::from_value(json!({"displayPrintSize": false})).unwrap();
+    assert!(!off.display_print_size);
 }

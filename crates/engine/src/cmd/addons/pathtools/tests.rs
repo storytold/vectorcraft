@@ -1,12 +1,13 @@
 //! Path Precision Tools' commands: each one undo step, bad params refused, and the tools' gestures
 //! through the session.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{AnchorKind, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeId};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{AnchorKind, PathData, Point, SubPath};
 use vectorcraft_tools::{Action, Overlay, PointerEvent, PointerKind};
 
 use crate::{Session, ViewInfo};
@@ -84,6 +85,7 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
     // A plain delete takes every anchor under it, whatever the shape.
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("addon.pathtools.erase", &json!({"points": [[150, 40], [150, 160]], "diameter": 60, "plain": true})).unwrap();
+    assert!(path(&s, e).anchor_count() > 0);
     assert!(path(&s, e).anchors().all(|(_, _, a)| a.p.x < 121.0));
     // Nothing under the brush: no step.
     let n = steps(&s);
@@ -102,6 +104,516 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
             json!({"points": [[100, 100]], "plain": "yes"}),
         ],
     );
+}
+
+/// The next of a fixed run of numbers from 0 to 1, so a random case is the same on every run.
+fn next_unit(seed: &mut u64) -> f64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*seed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[test]
+fn the_brush_index_covers_the_same_points_as_testing_every_segment() {
+    let mut seed = 7;
+    // A wandering stroke of short steps, as a drag makes, with its pressure changing.
+    let mut pts: Vec<(Point, f64)> = vec![];
+    let mut p = Point::new(200.0, 150.0);
+    for _ in 0..300 {
+        p = Point::new(p.x + next_unit(&mut seed) * 20.0 - 10.0, p.y + next_unit(&mut seed) * 20.0 - 10.0);
+        pts.push((p, 2.0 + next_unit(&mut seed) * 12.0));
+    }
+    let probes: Vec<_> = (0..5000).map(|_| Point::new(next_unit(&mut seed) * 440.0 - 20.0, next_unit(&mut seed) * 340.0 - 20.0)).collect();
+    let brush = super::Brush::new(&pts, (probes.len(), probes.iter().copied())).unwrap();
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let (mut hits, mut misses, mut tests) = (0, 0, 0);
+    for q in probes {
+        let covered = every(q);
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+        if covered { hits += 1 } else { misses += 1 }
+    }
+    assert!(hits > 100 && misses > 100, "{hits} hits, {misses} misses");
+    // The index leaves out most segments for each point: testing every one would take 5000 × 299.
+    assert!(tests < 5000 * 299 / 10, "{tests}");
+    // A lone point is a brush of its own radius.
+    let (hit, miss) = (Point::new(14.0, 10.0), Point::new(16.0, 10.0));
+    let dot = super::Brush::new(&[(Point::new(10.0, 10.0), 5.0)], (2, [hit, miss].into_iter())).unwrap();
+    assert!(dot.covers(hit, &mut tests) && !dot.covers(miss, &mut tests));
+    let origin = Point::new(0.0, 0.0);
+    assert!(!super::Brush::new(&[], (1, std::iter::once(origin))).unwrap().covers(origin, &mut tests));
+}
+
+#[test]
+fn a_short_stroke_builds_no_sub_grid() {
+    let a = (Point::new(0.0, 0.0), 1.0);
+    let b = (Point::new(10.0, 10.0), 1.0);
+    let read = std::cell::Cell::new(0);
+    let anchors = (0..1024).map(|i| {
+        read.set(read.get() + 1);
+        let x = f64::from(i) / 128.0;
+        Point::new(x, x)
+    });
+    let brush = super::Brush::new(&[a, b], (anchors.len(), anchors)).unwrap();
+    assert_eq!(read.get(), 0);
+    assert!(!brush.grid.cells.is_empty());
+    assert_eq!(brush.grid.cells.iter().filter(|cell| cell.subgrid.is_some()).count(), 0);
+
+    let (hit, miss) = (Point::new(5.0, 5.0), Point::new(0.0, 10.0));
+    let mut tests = 0;
+    for q in [hit, miss] {
+        assert!(brush.grid.contains(q));
+        assert_eq!(brush.covers(q, &mut tests), super::segment_covers(a, b, q), "{q:?}");
+    }
+}
+
+#[test]
+fn a_retraced_stroke_skips_anchor_reads_when_every_box_covers_its_cells() {
+    let a = (Point::new(0.0, 0.0), 1.0);
+    let b = (Point::new(10.0, 10.0), 1.0);
+    let pts: Vec<_> = [a, b].into_iter().cycle().take(super::BrushGrid::SUBDIVIDE + 2).collect();
+    let read = std::cell::Cell::new(0);
+    let anchors = (0..100_000)
+        .map(|i| {
+            let x = f64::from(i) / 10_000.0;
+            Point::new(x, x)
+        })
+        .inspect(|_| read.set(read.get() + 1));
+    let count = anchors.len();
+    let brush = super::Brush::new(&pts, (count, anchors)).unwrap();
+    assert_eq!(read.get(), 0);
+    assert!(brush.grid.cells.iter().any(|cell| cell.segments.len() > super::BrushGrid::SUBDIVIDE));
+    assert_eq!(brush.grid.cells.iter().filter(|cell| cell.subgrid.is_some()).count(), 0);
+
+    let (hit, miss) = (Point::new(5.0, 5.0), Point::new(0.0, 10.0));
+    let every = |q| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let mut tests = 0;
+    assert!(every(hit) && !every(miss));
+    for q in [hit, miss] {
+        assert!(brush.grid.contains(q));
+        assert_eq!(brush.covers(q, &mut tests), every(q), "{q:?}");
+    }
+}
+
+#[test]
+fn a_nearly_retraced_stroke_only_counts_anchors_when_no_split_helps() {
+    let a = (Point::new(0.0, 0.0), 1.0);
+    let b = (Point::new(10.0, 10.0), 1.0);
+    let mut pts: Vec<_> = [a, b].into_iter().cycle().take(66).collect();
+    // The final pass ends 0.01 pt short on each axis, so its box misses the top grid's lower bounds.
+    // The top grid and each proposed sub-grid coarsen to four cells per side. The sub-cells are
+    // about 0.75 pt wide, so the shortened box still overlaps every sub-cell.
+    pts.push((Point::new(0.01, 0.01), 1.0));
+    let read = Cell::new(0);
+    // The shortened box overlaps the first top cell, where these anchors are outside the first segment's brush radius.
+    let anchors = (0..100_000).map(|i| Point::new(f64::from(i) / 1_000_000.0, 1.75)).inspect(|_| read.set(read.get() + 1));
+    let count = anchors.len();
+    let brush = super::Brush::new(&pts, (count, anchors)).unwrap();
+    assert_eq!(read.get(), count);
+    assert!(brush.grid.cells.iter().any(|cell| cell.segments.len() > super::BrushGrid::SUBDIVIDE));
+    assert_eq!(brush.grid.cells.iter().filter(|cell| cell.subgrid.is_some()).count(), 0);
+
+    let (hit, miss) = (Point::new(5.0, 5.0), Point::new(0.0, 10.0));
+    let every = |q| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let mut tests = 0;
+    assert!(every(hit) && !every(miss));
+    for q in [hit, miss] {
+        assert!(brush.grid.contains(q));
+        assert_eq!(brush.covers(q, &mut tests), every(q), "{q:?}");
+    }
+}
+
+/// This stroke packs 10,000 short steps into a 10 pt square before sweeping to `end`.
+fn packed_stroke_with_a_long_sweep(end: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut pts: Vec<(f64, f64)> = (0..=10_000).map(|k| (f64::from(k % 100) * 0.1, f64::from(k / 100) * 0.1)).collect();
+    pts.push(end);
+    pts
+}
+
+#[test]
+fn anchors_the_first_segment_covers_are_not_buffered() {
+    let pts: Vec<_> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let anchors = (0..12_000).map(|i| Point::new(f64::from(i) / 120_000.0, 0.02));
+    let read = Cell::new(0);
+    let counted = anchors.clone().inspect(|_| read.set(read.get() + 1));
+    let brush = super::Brush::new(&pts, (anchors.len(), counted)).unwrap();
+    assert_eq!(read.get(), anchors.len());
+    assert!(!brush.grid.cells.is_empty());
+    assert!(brush.grid.cells.iter().all(|cell| cell.subgrid.is_none()));
+
+    for q in anchors {
+        assert!(brush.grid.at(q).unwrap().segments.len() > super::BrushGrid::SUBDIVIDE);
+        let mut tests = 0;
+        assert!(brush.covers(q, &mut tests), "{q:?}");
+        assert_eq!(tests, 1, "{q:?}");
+    }
+}
+
+#[test]
+fn a_small_selection_plans_no_sub_grid() {
+    let pts: Vec<_> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let (hit, miss) = (Point::new(0.0, 0.0), Point::new(20.0, 500.0));
+    let read = Cell::new(false);
+    let anchors = std::iter::once(hit).inspect(|_| read.set(true));
+    let brush = super::Brush::new(&pts, (1, anchors)).unwrap();
+    assert!(!read.get());
+    assert!(brush.grid.at(hit).unwrap().segments.len() > super::BrushGrid::SUBDIVIDE);
+    assert!(!brush.grid.cells.is_empty());
+    assert!(brush.grid.cells.iter().all(|cell| cell.subgrid.is_none()));
+
+    let every = |q| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    assert!(every(hit) && !every(miss));
+    let mut tests = 0;
+    for q in [hit, miss] {
+        assert!(brush.grid.contains(q));
+        assert_eq!(brush.covers(q, &mut tests), every(q), "{q:?}");
+    }
+}
+
+/// These anchors are near the packed steps and beyond the reach of both the steps and the sweep.
+fn anchors_beside_the_packed_steps() -> Vec<(f64, f64)> {
+    (0..12_000).map(|k| (20.0 + f64::from(k) * 0.03, 500.0)).collect()
+}
+
+#[test]
+fn a_discarded_layout_does_not_use_up_the_planning_budget() {
+    // The retrace stays in the first top cell and overlaps every cell of its coarsened layout.
+    let retrace = [(0.0, 0.0), (790.0, 790.0)].into_iter().cycle().take(4_001);
+    let packed = packed_stroke_with_a_long_sweep((99_000.0, 99_000.0)).into_iter().map(|(x, y)| (x + 1_000.0, y + 1_000.0));
+    let pts: Vec<_> = retrace.chain(packed).map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    // The discarded layout lists 64,016 entries, more than the 50,233 available for these anchors.
+    let (first, packed) = (Point::new(0.0, 1.0), Point::new(1_000.0, 1_000.0));
+    let beside = anchors_beside_the_packed_steps().into_iter().take(499).map(|(x, y)| Point::new(x + 1_000.0, y + 1_000.0));
+    let anchors = std::iter::repeat_n(first, 501).chain(beside.clone());
+    let brush = super::Brush::new(&pts, (1_000, anchors)).unwrap();
+
+    let packed_index = brush.grid.index(packed);
+    assert!(brush.grid.index(first) < packed_index);
+    assert!(brush.grid.at(first).unwrap().subgrid.is_none());
+    assert!(brush.grid.at(packed).unwrap().subgrid.is_some());
+
+    for q in beside {
+        assert_eq!(brush.grid.index(q), packed_index);
+        let covered = pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+        assert!(!covered, "{q:?}");
+        let mut tests = 0;
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+    }
+}
+
+#[test]
+fn an_over_budget_layout_leaves_room_for_a_cheaper_cell() {
+    let count = super::BrushGrid::SUBDIVIDE + 1;
+    let mut boxes = vec![[0.1, 0.1, 0.2, 0.2]; count];
+    boxes.extend(std::iter::repeat_n([10.1, 0.1, 19.9, 9.9], count - 1));
+    boxes.push([10.1, 0.1, 10.2, 0.2]);
+    boxes.extend(std::iter::repeat_n([20.1, 0.1, 20.2, 0.2], count));
+    let mut grid = super::BrushGrid { bounds: [0.0, 0.0, 30.0, 10.0], cell: 10.0, cols: 3, rows: 1, cells: Vec::new() };
+    grid.list(&boxes, 0..boxes.len());
+
+    let (_, first) = grid.split_layout(&boxes, 0, usize::MAX).unwrap();
+    let (_, expensive) = grid.split_layout(&boxes, 1, usize::MAX).unwrap();
+    let (_, last) = grid.split_layout(&boxes, 2, usize::MAX).unwrap();
+    assert!(expensive > first + last);
+    for budget in [first + last, first + expensive - 1] {
+        let layouts = super::BrushGrid::split_layouts(&boxes, budget, [(&grid, vec![3, 2, 1])]).unwrap().pop().unwrap();
+        let cells: Vec<_> = layouts.iter().map(|(at, _)| *at).collect();
+        assert_eq!(cells, [0, 2]);
+    }
+}
+
+#[test]
+fn an_empty_cell_does_not_use_up_the_planning_budget() {
+    // The first cell has no anchors. Its layout would list 720,289 entries against a budget of 679,191.
+    let retrace = [(0.0, 0.0), (100.0, 100.0)].into_iter().cycle().take(80_001);
+    let packed = packed_stroke_with_a_long_sweep((198_650.0, 198_650.0)).into_iter().map(|(x, y)| (x + 1_350.0, y + 1_350.0));
+    let pts: Vec<_> = retrace.chain(packed).map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let first = Point::new(0.0, 0.0);
+    let packed = Point::new(1_350.0, 1_350.0);
+    let beside: Vec<_> = anchors_beside_the_packed_steps().into_iter().step_by(100).map(|(x, y)| Point::new(x + 1_350.0, y + 1_350.0)).collect();
+    assert_eq!(beside.len(), 120);
+    let copies_per_position = 100;
+    let total = copies_per_position * beside.len();
+    let anchors = beside.iter().copied().cycle().take(total);
+    let brush = super::Brush::new(&pts, (total, anchors)).unwrap();
+
+    let packed_index = brush.grid.index(packed);
+    assert!(brush.grid.index(first) < packed_index);
+    assert!(brush.grid.at(first).unwrap().subgrid.is_none());
+    assert!(brush.grid.at(packed).unwrap().subgrid.is_some());
+
+    let mut tests = 0;
+    for q in beside {
+        assert!(brush.grid.contains(q));
+        assert_eq!(brush.grid.index(q), packed_index);
+        let covered = pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+        assert!(!covered, "{q:?}");
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+    }
+    assert!(copies_per_position * tests + total <= super::MAX_BRUSH_TESTS);
+}
+
+#[test]
+fn the_brush_index_is_not_refined_where_no_anchor_is() {
+    let pts: Vec<_> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let beside = anchors_beside_the_packed_steps();
+    let outside = beside.iter().map(|&(x, _)| Point::new(x, -500.0));
+    let brush = super::Brush::new(&pts, (outside.len(), outside)).unwrap();
+    assert!(!brush.grid.cells.is_empty());
+    assert_eq!(brush.grid.cells.iter().filter(|cell| cell.subgrid.is_some()).count(), 0);
+
+    assert!(!beside.is_empty());
+    let inside = beside.iter().map(|&(x, y)| Point::new(x, y));
+    let brush = super::Brush::new(&pts, (inside.len(), inside.clone())).unwrap();
+    assert_eq!(inside.filter(|&q| brush.grid.at(q).unwrap().subgrid.is_some()).count(), beside.len());
+}
+
+#[test]
+fn the_brush_index_refines_the_cluster_its_anchors_are_beside() {
+    // The long sweep makes both clusters share a top cell.
+    let mut xy = packed_stroke_with_a_long_sweep((40.0, 0.0));
+    xy.extend((1..=10_000).map(|k| (40.0 + f64::from(k % 100) * 0.1, f64::from(k / 100) * 0.1)));
+    xy.push((400_000.0, 400_000.0));
+    let pts: Vec<_> = xy.into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    // These anchors sit above the second cluster and to the left of the diagonal sweep at that height.
+    let anchors = (0..11_000).map(|k| Point::new(40.1 + f64::from(k) * 0.0001, 14.0));
+    let brush = super::Brush::new(&pts, (anchors.len(), anchors.clone())).unwrap();
+
+    let (first, second) = (Point::new(0.0, 0.0), Point::new(40.0, 0.0));
+    assert_eq!(brush.grid.index(first), brush.grid.index(second));
+    let subgrid = brush.grid.at(first).unwrap().subgrid.as_ref().unwrap();
+    assert_ne!(subgrid.index(first), subgrid.index(second));
+    let first_cell = subgrid.at(first).unwrap();
+    assert!(first_cell.segments.len() > super::BrushGrid::SUBDIVIDE);
+    assert!(first_cell.subgrid.is_none());
+    assert!(subgrid.at(second).unwrap().subgrid.is_some());
+
+    for q in anchors {
+        assert_eq!(subgrid.index(q), subgrid.index(second));
+        let mut tests = 0;
+        assert!(!brush.covers(q, &mut tests), "{q:?}");
+        assert!(tests <= 100, "{q:?}: {tests}");
+    }
+}
+
+#[test]
+fn the_brush_index_passes_over_packed_steps_away_from_an_anchor() {
+    let pts: Vec<(Point, f64)> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let beside: Vec<Point> = anchors_beside_the_packed_steps().into_iter().map(|(x, y)| Point::new(x, y)).collect();
+    let mut probes: Vec<Point> = (0..400).map(|k| Point::new(f64::from(k % 20) * 0.53, f64::from(k / 20) * 0.517)).collect();
+    // The sweep runs from (0, 10) and passes (5000, 5009.5).
+    probes.extend([Point::new(5000.0, 5009.53), Point::new(5000.0, 5009.7), Point::new(-0.04, 0.0), Point::new(-0.06, 0.0)]);
+    let brush = super::Brush::new(&pts, (beside.len() + probes.len(), beside.iter().chain(&probes).copied())).unwrap();
+    // The sub-grid puts these anchors in cells that list the long sweep and omit the packed steps.
+    for &q in &beside {
+        let mut tests = 0;
+        assert!(!brush.covers(q, &mut tests), "{q:?}");
+        assert!(tests <= 100, "{q:?}: {tests}");
+    }
+    let mut tests = 0;
+    // On and among the packed steps, and along the sweep, the index agrees with testing every segment.
+    assert!(every(Point::new(5000.0, 5009.53)) && !every(Point::new(5000.0, 5009.7)));
+    let mut hits = 0;
+    for q in probes.into_iter().chain(beside.iter().step_by(100).copied()) {
+        let covered = every(q);
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+        hits += usize::from(covered);
+    }
+    assert!(hits > 100, "{hits}");
+
+    // The small anchor count leaves the cell holding the packed steps without a sub-grid.
+    let packed = Point::new(0.0, 0.0);
+    let probes = [packed, Point::new(20.0, 500.0), Point::new(5000.0, 5009.53), Point::new(5000.0, 5009.7)];
+    let brush = super::Brush::new(&pts, (probes.len(), probes.into_iter())).unwrap();
+    assert!(brush.grid.at(packed).unwrap().subgrid.is_none());
+    for q in probes {
+        let mut tests = 0;
+        assert_eq!(brush.covers(q, &mut tests), every(q), "{q:?}");
+    }
+}
+
+#[test]
+fn the_brush_index_passes_over_packed_steps_beside_a_longer_sweep() {
+    let pts: Vec<(Point, f64)> = packed_stroke_with_a_long_sweep((200_000.0, 200_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let beside = anchors_beside_the_packed_steps();
+    let beside_probes = beside.iter().map(|&(x, y)| Point::new(x, y));
+    let deeper_probes = [0.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0].map(|x| Point::new(x, 12.0));
+    let packed_probes = (0..400).map(|k| Point::new(f64::from(k % 20) * 0.53, f64::from(k / 20) * 0.517));
+    // The sweep runs from (0, 10) and passes through (5000, 5009.75).
+    let sweep_probes = [Point::new(5000.0, 5009.78), Point::new(5000.0, 5009.95)];
+    let anchors = beside_probes.clone().chain(deeper_probes).chain(packed_probes.clone()).chain(sweep_probes);
+    let brush = super::Brush::new(&pts, (beside.len() + deeper_probes.len() + packed_probes.len() + sweep_probes.len(), anchors)).unwrap();
+    let mut tests = 0;
+    for q in beside_probes {
+        assert!(!brush.covers(q, &mut tests), "{q:?}");
+    }
+    assert!(tests <= 100 * beside.len(), "{tests}");
+
+    // These misses share a first-level sub-grid cell with the packed steps and need deeper levels to skip them.
+    for q in deeper_probes {
+        assert!(!every(q), "{q:?}");
+        let mut tests = 0;
+        assert!(!brush.covers(q, &mut tests), "{q:?}");
+        assert!(tests <= 100, "{q:?}: {tests}");
+    }
+
+    assert!(every(Point::new(5000.0, 5009.78)) && !every(Point::new(5000.0, 5009.95)));
+    let mut hits = 0;
+    for q in packed_probes.chain(sweep_probes) {
+        let covered = every(q);
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+        hits += usize::from(covered);
+    }
+    assert!(hits > 100, "{hits}");
+}
+
+#[test]
+fn the_brush_index_passes_over_packed_steps_between_two_long_sweeps() {
+    // The stroke makes packed steps at each end and sweeps out and back between them.
+    // Sub-grid cells beside the packed steps omit the steps from their segment lists.
+    let mut xy = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0));
+    xy.extend((0..=10_000).map(|k| (100_000.0 + f64::from(k % 100) * 0.1, 100_000.0 + f64::from(k / 100) * 0.1)));
+    xy.push((0.0, 20.0));
+    let pts: Vec<(Point, f64)> = xy.into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let beside: Vec<Point> = anchors_beside_the_packed_steps().into_iter().map(|(x, y)| Point::new(x, y)).collect();
+    let mut probes: Vec<Point> = (0..400).map(|k| Point::new(f64::from(k % 20) * 0.53, f64::from(k / 20) * 0.517)).collect();
+    probes.extend((0..400).map(|k| Point::new(100_000.0 + f64::from(k % 20) * 0.53, 100_000.0 + f64::from(k / 20) * 0.517)));
+    let brush = super::Brush::new(&pts, (beside.len() + probes.len(), beside.iter().chain(&probes).copied())).unwrap();
+    for q in beside {
+        let mut tests = 0;
+        assert!(!brush.covers(q, &mut tests), "{q:?}");
+        assert!(tests <= 100, "{q:?}: {tests}");
+    }
+    let mut tests = 0;
+    let mut hits = 0;
+    for q in probes {
+        let covered = every(q);
+        assert_eq!(brush.covers(q, &mut tests), covered, "{q:?}");
+        hits += usize::from(covered);
+    }
+    assert!(hits > 200, "{hits}");
+}
+
+#[test]
+fn the_brush_index_tries_segments_in_stroke_order_within_a_cell() {
+    let mut pts = vec![(Point::new(10_000.0, 0.0), 10.0), (Point::new(0.0, 0.0), 0.05), (Point::new(0.0, 9.0), 10.0)];
+    // The long sweep makes the top cell wide enough to extend past the retraced segments' boxes.
+    // The cell holds thousands of those segments and splits because their boxes cover only part of it.
+    // The hit probes are inside the retraced segments' boxes but only the first sweep covers them.
+    pts.extend((0..50_000).map(|k| (Point::new(if k % 2 == 0 { 0.01 } else { 0.0 }, 9.0), 10.0)));
+    let every = |q: Point| pts.windows(2).any(|w| matches!(w, [a, b] if super::segment_covers(*a, *b, q)));
+    let probes = [(8.0, -0.04, true), (8.0, 0.0, true), (8.0, 0.04, true), (30.0, 15.0, false), (32.0, 12.0, false)];
+    // Coincident anchors at the probes provide the full budget for subdivision.
+    let anchors = probes.into_iter().cycle().take(pts.len()).map(|(x, y, _)| Point::new(x, y));
+    let brush = super::Brush::new(&pts, (pts.len(), anchors)).unwrap();
+    for (x, y, hit) in probes {
+        let q = Point::new(x, y);
+        assert!(brush.grid.at(q).unwrap().subgrid.is_some(), "{q:?}");
+        if hit {
+            assert!(brush.near(q).len() > 1000, "{q:?}");
+        }
+        let mut tests = 0;
+        let covered = brush.covers(q, &mut tests);
+        assert_eq!(covered, hit, "{q:?}");
+        assert_eq!(covered, every(q), "{q:?}");
+        assert!(tests <= 2, "{q:?}: {tests}");
+    }
+}
+
+#[test]
+fn a_long_sweep_does_not_make_packed_steps_refuse_a_stroke() {
+    let mut s = session();
+    // Three anchors lie on the packed steps. The 12,000 anchors beside them fall in sub-grid
+    // cells that omit the packed steps from their segment lists.
+    let mut anchors = vec![(20.0, 500.0), (5.0, 5.0), (6.0, 5.0), (7.0, 6.0)];
+    anchors.extend(anchors_beside_the_packed_steps().into_iter().skip(1));
+    let id = line(&mut s, &anchors, false);
+    select(&mut s, &[id]);
+    let points: Vec<Value> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| json!([x, y])).collect();
+    let n = steps(&s);
+    let r = s.execute("addon.pathtools.erase", &json!({"points": points, "diameter": 0.1, "plain": true})).unwrap();
+    assert_eq!(r["removed"], json!(3));
+    assert_eq!(steps(&s), n + 1);
+    // The 12,000 anchors beside the packed steps are the ones left.
+    let left = path(&s, id);
+    assert_eq!(left.anchor_count(), 12_000);
+    assert_eq!(left.anchors().filter(|(_, _, a)| a.p.y == 500.0).count(), 12_000);
+}
+
+#[test]
+fn a_stroke_that_would_test_too_many_anchors_is_refused() {
+    let mut s = session();
+    // Two subpaths of the first path and the second path each have 450 anchors. The first path
+    // alone stays under the limit. Testing all three runs together goes over it.
+    let zigzag = |from: i32| -> Vec<(f64, f64)> {
+        (from..from + 450).map(|k| (100.0 + f64::from(k) * 0.05, if k % 2 == 0 { 100.0 } else { 200.0 })).collect()
+    };
+    let id = compound(&mut s, &[&zigzag(0), &zigzag(450)]);
+    let other = line(&mut s, &zigzag(900), false);
+    select(&mut s, &[id, other]);
+    // The box of each of the 99,999 retraced segments contains every top cell, so the brush
+    // keeps the top grid's lists.
+    let scribble: Vec<Value> = (0..100_000).map(|k| if k % 2 == 0 { json!([100, 100]) } else { json!([200, 200]) }).collect();
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let err = s.execute("addon.pathtools.erase", &json!({"points": scribble, "diameter": 4, "plain": true})).unwrap_err();
+    assert!(err.to_string().contains("passes over too many anchors"), "{err}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before, "the document changed");
+    // Each segment the brush tries counts once. Cell lookups add nothing to the count.
+    select(&mut s, &[id]);
+    s.execute("addon.pathtools.erase", &json!({"points": scribble, "diameter": 4, "plain": true})).unwrap();
+    let after = path(&s, id).anchor_count();
+    assert!(after < 900, "{after}");
+    assert_eq!(path(&s, other).anchor_count(), 450);
+    // A short stroke along the anchors at y = 100 still erases. The diagonal scribble passed
+    // close to those anchors only near its start.
+    s.execute("addon.pathtools.erase", &json!({"points": [[100, 100], [200, 100]], "diameter": 4, "plain": true})).unwrap();
+    assert!(path(&s, id).anchor_count() < after);
+}
+
+#[test]
+fn a_canceled_stroke_changes_nothing() {
+    let mut s = session();
+    let e = circle(&mut s);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let r = vectorcraft_doc::cancel::scope(&token, None, || {
+        s.execute("addon.pathtools.erase", &json!({"points": [[150, 40], [150, 160]], "diameter": 60, "plain": true}))
+    });
+    assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{r:?}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before);
+    assert_eq!(path(&s, e).anchor_count(), 16);
+}
+
+#[test]
+fn a_cancel_stops_the_brush_index_while_it_is_built() {
+    let pts: Vec<_> = packed_stroke_with_a_long_sweep((100_000.0, 100_000.0)).into_iter().map(|(x, y)| (Point::new(x, y), 0.05)).collect();
+    let anchors = pts.iter().map(|&(p, _)| p);
+    let brush = super::Brush::new(&pts, (anchors.len(), anchors.clone())).unwrap();
+    let packed_anchor = Point::new(0.0, 0.0);
+    assert!(brush.grid.at(packed_anchor).unwrap().subgrid.is_some());
+
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || super::Brush::new(&pts, (anchors.len(), anchors)));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled)));
+
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let anchors_read = Cell::new(0usize);
+    let anchor_count = super::CANCEL_EVERY + 2;
+    let anchors = std::iter::repeat_n(packed_anchor, anchor_count).inspect(|_| {
+        anchors_read.set(anchors_read.get() + 1);
+        // The first checkpoint runs after the iterator yields its first anchor.
+        if anchors_read.get() == 2 {
+            token.cancel();
+        }
+    });
+    let result = vectorcraft_doc::cancel::scope(&token, None, || super::Brush::new(&pts, (anchor_count, anchors)));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled)));
+    assert!(anchors_read.get() <= super::CANCEL_EVERY + 1, "Read {} of {anchor_count} anchors.", anchors_read.get());
 }
 
 #[test]
@@ -178,6 +690,7 @@ fn smooth_corner_and_equalize_edit_the_selected_anchors_in_one_step_each() {
     select(&mut s, &[r]);
     let n = steps(&s);
     assert_eq!(s.execute("addon.pathtools.smooth", &json!({})).unwrap()["anchors"], json!(4));
+    assert_eq!(path(&s, r).anchor_count(), 4);
     assert!(path(&s, r).anchors().all(|(_, _, a)| a.kind == AnchorKind::Smooth && (a.h_out - a.p).hypot() > 39.0));
     assert_eq!(steps(&s), n + 1);
     // Only the direct-selected anchor.
@@ -237,6 +750,7 @@ fn add_points_splits_selected_segments_evenly() {
     let n = steps(&s);
     assert_eq!(s.execute("addon.pathtools.addPoints", &json!({"count": 3})).unwrap()["added"], json!(3));
     let xs: Vec<f64> = path(&s, l).anchors().map(|(_, _, a)| a.p.x).collect();
+    assert_eq!(xs.len(), 5, "{xs:?}");
     assert!(xs.iter().zip([0.0, 25.0, 50.0, 75.0, 100.0]).all(|(x, w)| (x - w).abs() < 1e-3), "{xs:?}");
     assert_eq!(steps(&s), n + 1);
     refuses(&mut s, "addon.pathtools.addPoints", &[json!({"count": 0}), json!({"count": 101}), json!({"count": 1.5})]);
@@ -423,8 +937,35 @@ fn crossings_add_anchors_on_each_subpath_of_a_compound_path() {
 
 // ---------- Parametric Shape Tool ----------
 
+#[test]
+fn basic_shape_restores_defaults_and_keeps_placement_in_one_undo_step() {
+    let mut s = session();
+    let custom = id_of(&s.execute(
+        "addon.pathtools.shape.create",
+        &json!({"kind":"star","center":[200,150],"width":120,"height":80,"rotation":30,"count":7,"a":0.3,"radius":2,"sliceStart":30,"sliceEnd":90}),
+    ).unwrap());
+    let before = shape_of(&s, custom).unwrap();
+    let already_basic = star(&mut s);
+    select(&mut s, &[custom, already_basic]);
+    let undo = steps(&s);
+    let result = s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap();
+    assert_eq!(result["ids"], json!([custom.0]));
+    let after = shape_of(&s, custom).unwrap();
+    let expected = craft_pathops::addons::pathtools::shapes::ParametricShape {
+        rotation: before.rotation,
+        ..craft_pathops::addons::pathtools::shapes::ParametricShape::new(before.kind, before.center, before.width, before.height)
+    };
+    assert_eq!(after, expected);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![custom, already_basic]);
+    assert_eq!(steps(&s), undo + 1);
+    assert_eq!(s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap()["ids"], json!([]));
+    assert_eq!(steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shape_of(&s, custom), Some(before));
+}
+
 /// The parametric shape object `id` is now, as the tool reads it.
-fn shape_of(s: &Session, id: NodeId) -> Option<vectorcraft_pathops::addons::pathtools::shapes::ParametricShape> {
+fn shape_of(s: &Session, id: NodeId) -> Option<craft_pathops::addons::pathtools::shapes::ParametricShape> {
     vectorcraft_tools::addons::parametric_shape::read(s.doc().unwrap().doc.node(id).unwrap())
 }
 
@@ -474,6 +1015,305 @@ fn set_changes_the_numbers_in_one_step_and_nothing_without_a_change() {
     assert_eq!(path(&s, id).anchor_count(), 7);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).anchor_count(), 16);
+}
+
+#[test]
+fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
+    let mut s = session();
+    let corner = |s: &Session, id: NodeId, i: usize| s.transform_box(&[id]).unwrap().reference_point(i);
+    // (kind, its own rotation, a turn with object.rotate, which turns its bounding box too)
+    for (kind, rotation, turn) in [
+        ("rectangle", 0.0, 0.0),
+        ("rectangle", 30.0, 0.0),
+        ("rectangle", 180.0, 0.0),
+        ("rectangle", 0.0, 30.0),
+        ("star", 0.0, 0.0),
+        ("heart", 0.0, 0.0),
+    ] {
+        let r = s.execute("addon.pathtools.shape.create", &json!({"kind": kind, "center": [200, 150], "rotation": rotation})).unwrap();
+        let id = id_of(&r);
+        if turn != 0.0 {
+            s.execute("object.rotate", &json!({"angle": turn, "origin": [200, 150]})).unwrap();
+        }
+        assert!((s.transform_box(&[id]).unwrap().angle - turn).abs() < 1e-9, "the box follows its stored angle");
+        // Each of the box's nine references stays fixed while its width and height change.
+        for refi in 0..9 {
+            for key in ["width", "height"] {
+                let (before, was) = (shape_of(&s, id).unwrap(), corner(&s, id, refi));
+                let grown = if key == "width" { before.width } else { before.height } + 10.0;
+                s.execute("addon.pathtools.shape.set", &json!({"id": id.0, key: grown, "reference": refi})).unwrap();
+                let moved = corner(&s, id, refi).distance(was);
+                assert!(moved < 1e-6, "{kind} at {rotation}°, reference {refi}, {key}: the point moved {moved} pt");
+                let after = shape_of(&s, id).unwrap();
+                assert!((if key == "width" { after.width } else { after.height } - grown).abs() < 1e-9, "{kind}, {key}: the new size");
+            }
+        }
+        // Without a reference point, and with an explicit center, the old rules hold.
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 80})).unwrap();
+        let c = shape_of(&s, id).unwrap().center;
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 120})).unwrap();
+        assert!(shape_of(&s, id).unwrap().center.distance(c) < 1e-9, "the center stays by default");
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 60, "center": [10, 20], "reference": 0})).unwrap();
+        assert!(shape_of(&s, id).unwrap().center.distance(Point::new(10.0, 20.0)) < 1e-9, "a center given wins");
+    }
+    let id = star(&mut s);
+    refuses(
+        &mut s,
+        "addon.pathtools.shape.set",
+        &[
+            json!({"id": id.0, "width": 50, "reference": -1}),
+            json!({"id": id.0, "width": 50, "reference": 1.5}),
+            json!({"id": id.0, "width": 50, "reference": 9}),
+            json!({"id": id.0, "width": 50, "reference": 9.0}),
+        ],
+    );
+    // A whole number written with a decimal point picks the same point.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 50, "reference": 8.0})).unwrap();
+    let written_whole = shape_of(&s, id).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 50, "reference": 8})).unwrap();
+    assert!(shape_of(&s, id).unwrap().center.distance(written_whole.center) < 1e-9, "`8.0` and `8` pick the same point");
+    s.execute("edit.undo", &json!({})).unwrap();
+    // With Use Preview Bounds the point is on the box as drawn: a star's stroked tips reach past
+    // its anchors by more as the star is stretched, so the drawn box and the anchors' box move apart.
+    s.prefs.use_preview_bounds = true;
+    let stroked = id_of(&s.execute("addon.pathtools.shape.create", &json!({"kind": "star", "center": [300, 300], "count": 5})).unwrap());
+    s.execute("paint.setStroke", &json!({"ids": [stroked.0], "color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [stroked.0], "weight": 12})).unwrap();
+    let geometric = |s: &Session, i: usize| s.doc().unwrap().doc.oriented_bounds(&[stroked], false).unwrap().reference_point(i);
+    for refi in [0, 2, 6, 8] {
+        let (was, anchors_were) = (corner(&s, stroked, refi), geometric(&s, refi));
+        let wide = shape_of(&s, stroked).unwrap().width * 2.5;
+        s.execute("addon.pathtools.shape.set", &json!({"id": stroked.0, "width": wide, "reference": refi})).unwrap();
+        let moved = corner(&s, stroked, refi).distance(was);
+        assert!(moved < 1e-6, "stroked star, reference {refi}: the drawn box's point moved {moved} pt");
+        assert!(geometric(&s, refi).distance(anchors_were) > 1e-3, "reference {refi}: the anchors' box is not the one kept");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    s.prefs.use_preview_bounds = false;
+    // A shape set by id, not selected, that the edit would take past the coordinate limit.
+    let edge = id_of(&s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [3_999_900, 100]})).unwrap());
+    select(&mut s, &[]);
+    refuses(
+        &mut s,
+        "addon.pathtools.shape.set",
+        &[json!({"id": edge.0, "width": 180, "reference": 0}), json!({"id": edge.0, "center": [3_999_990, 100]})],
+    );
+    s.execute("addon.pathtools.shape.set", &json!({"id": edge.0, "width": 180, "reference": 2})).unwrap();
+}
+
+#[test]
+fn set_takes_a_linked_mask_and_placed_gradient_with_the_shape() {
+    let mut s = session();
+    let id =
+        id_of(&s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [200, 150], "width": 100, "height": 60})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [id.0], "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [id.0], "start": [170, 150], "end": [230, 150]})).unwrap();
+    let m = id_of(&s.execute("shape.rectangle", &json!({"x": 160, "y": 130, "width": 40, "height": 40})).unwrap());
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [id.0, m.0]})).unwrap();
+    // Where the mask art and the gradient's vector sit in the shape's own frame: the same before and after.
+    let local = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let frame = shape_of(s, id).unwrap();
+        let to_local = craft_geom::Affine::scale_non_uniform(1.0 / frame.width, 1.0 / frame.height) * frame.frame().inverse();
+        let mask = n.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
+        let vectorcraft_color::Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
+        let geom = g.geom.unwrap();
+        [to_local * mask.center(), to_local * geom.start, to_local * geom.end]
+    };
+    let was = local(&s);
+    for edit in [
+        json!({"center": [320, 260]}),
+        json!({"width": 180}),
+        json!({"rotation": 90}),
+        json!({"height": 90, "reference": 0}),
+        json!({"count": 6, "kind": "polygon"}),
+    ] {
+        let mut p = edit.clone();
+        p["id"] = json!(id.0);
+        s.execute("addon.pathtools.shape.set", &p).unwrap();
+        for (now, then) in local(&s).iter().zip(&was) {
+            assert!(now.distance(*then) < 1e-9, "{edit}: moved off the shape to {now:?} from {then:?}");
+        }
+    }
+    // With Scale Strokes & Effects on, a new size scales the stroke as a transform does; off, it keeps its weight.
+    let weight = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width();
+    s.execute("stroke.set", &json!({"ids": [id.0], "weight": 4})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 360, "height": 180, "strokes": false})).unwrap();
+    assert!((weight(&s) - 4.0).abs() < 1e-9);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 720, "height": 360, "strokes": true})).unwrap();
+    assert!(weight(&s) > 4.0 + 1.0, "the stroke scaled with the shape");
+    refuses(&mut s, "addon.pathtools.shape.set", &[json!({"id": id.0, "width": 50, "strokes": "yes"})]);
+}
+
+#[test]
+fn a_slice_cuts_the_shape_through_its_center_in_one_step() {
+    let mut s = session();
+    let n = steps(&s);
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap();
+    let id = id_of(&r);
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!((r["shape"]["sliceStart"].clone(), r["shape"]["sliceEnd"].clone()), (json!(0.0), json!(90.0)));
+    // The top right quarter, from the center.
+    let b = path(&s, id).bounds().unwrap();
+    assert!((b.x0 - 200.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y0 - 120.0).abs() < 1e-9 && (b.y1 - 150.0).abs() < 1e-9, "{b:?}");
+    assert_eq!(path(&s, id).subpaths[0].anchors[0].p, Point::new(200.0, 150.0));
+    // Turned the other way round: the three quarters left, one more step; moving keeps the slice.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 90, "sliceEnd": 0})).unwrap();
+    assert_eq!(steps(&s), n + 2);
+    let b = path(&s, id).bounds().unwrap();
+    assert!((b.x0 - 150.0).abs() < 1e-9 && (b.y1 - 180.0).abs() < 1e-9, "{b:?}");
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(shape_of(&s, id).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+    // The same start and end: the whole ellipse again.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 90})).unwrap();
+    assert_eq!(path(&s, id).anchor_count(), 4);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(path(&s, id).anchor_count() > 4, "undo brings the slice back");
+    refuses(
+        &mut s,
+        "addon.pathtools.shape.set",
+        &[json!({"id": id.0, "sliceStart": -10}), json!({"id": id.0, "sliceEnd": 361}), json!({"id": id.0, "sliceEnd": "90"})],
+    );
+}
+
+#[test]
+fn reverse_slice_swaps_the_start_and_end_of_each_sliced_shape_in_one_step() {
+    let mut s = session();
+    let e = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap(),
+    );
+    let r = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [100, 100], "width": 80, "height": 80, "sliceStart": 30, "sliceEnd": 200}),
+        )
+        .unwrap(),
+    );
+    let whole = star(&mut s);
+    let plain = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+    let ring_before = path(&s, r);
+    select(&mut s, &[e, r, whole, plain]);
+    let n = steps(&s);
+    let out = s.execute("addon.pathtools.shape.reverseSlice", &json!({})).unwrap();
+    assert_eq!(out["ids"], json!([e.0, r.0]), "the whole star and the plain path are skipped");
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+    assert_eq!(shape_of(&s, r).map(|g| (g.slice_start, g.slice_end)), Some((200.0, 30.0)));
+    // The ellipse keeps the three quarters it left out, from the center.
+    let b = path(&s, e).bounds().unwrap();
+    assert!((b.x0 - 150.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y1 - 180.0).abs() < 1e-9, "{b:?}");
+    assert_eq!(path(&s, e).subpaths[0].anchors[0].p, Point::new(200.0, 150.0));
+    assert_ne!(path(&s, r), ring_before);
+    assert_eq!(shape_of(&s, whole).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 0.0)));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 4, "the selection stays");
+    // Reversed again: as it was; undo brings back each step.
+    s.execute("addon.pathtools.shape.reverseSlice", &json!({"ids": [r.0]})).unwrap();
+    assert_eq!(path(&s, r), ring_before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+    assert_eq!(path(&s, r), ring_before);
+    // Nothing sliced, unknown or locked: refused.
+    s.execute("object.setProps", &json!({"ids": [e.0], "locked": true})).unwrap();
+    refuses(
+        &mut s,
+        "addon.pathtools.shape.reverseSlice",
+        &[json!({"ids": [whole.0, plain.0]}), json!({"ids": [123456]}), json!({"ids": [e.0]}), json!({"ids": "all"})],
+    );
+    select(&mut s, &[whole]);
+    refuses(&mut s, "addon.pathtools.shape.reverseSlice", &[json!({})]);
+    // The left half of an ellipse at the coordinate limit: its right half would lie past it.
+    let edge = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [3_999_990, 0], "width": 100, "height": 100, "sliceStart": 180, "sliceEnd": 360}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[]);
+    refuses(&mut s, "addon.pathtools.shape.reverseSlice", &[json!({"ids": [edge.0]})]);
+}
+
+#[test]
+fn slice_commands_use_the_selected_compound_member() {
+    let mut s = session();
+    let member = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind":"ellipse","center":[200,150],"width":100,"height":60,"sliceStart":0,"sliceEnd":90}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[member]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[member]);
+
+    let reversed = s.execute("addon.pathtools.shape.reverseSlice", &json!({})).unwrap();
+    assert_eq!(reversed["ids"], json!([member.0]));
+    assert_eq!(shape_of(&s, member).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+
+    let duplicated = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({})).unwrap();
+    let copy = NodeId(duplicated["ids"][0].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    let children = st.doc.node(compound).unwrap().children().unwrap();
+    assert_eq!(children.iter().map(|child| child.id).collect::<Vec<_>>(), [member, copy]);
+    assert_eq!(st.selection.objects, [copy]);
+    assert_eq!(shape_of(&s, copy).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+}
+
+#[test]
+fn duplicate_and_reverse_slice_adds_the_other_part_above_each_shape_in_one_step() {
+    let mut s = session();
+    let e = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap(),
+    );
+    let whole = star(&mut s);
+    let before = path(&s, e);
+    select(&mut s, &[e, whole]);
+    let n = steps(&s);
+    let out = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let copies: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    let [copy] = copies.as_slice() else { panic!("one copy, of the sliced ellipse only: {out}") };
+    assert_ne!(*copy, e);
+    // The original keeps its quarter; the copy is the other three quarters, directly above it.
+    assert_eq!(path(&s, e), before);
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+    assert_eq!(shape_of(&s, *copy).map(|g| (g.kind.id(), g.slice_start, g.slice_end)), Some(("ellipse", 90.0, 0.0)));
+    let b = path(&s, *copy).bounds().unwrap();
+    assert!((b.x0 - 150.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y1 - 180.0).abs() < 1e-9, "{b:?}");
+    let d = &s.doc().unwrap().doc;
+    let (at, up) = (d.index_paths([e, *copy]), d.parent_of(e));
+    assert_eq!(up, d.parent_of(*copy));
+    assert_eq!(at[copy].last().copied(), at[&e].last().map(|i| i + 1), "directly above the original");
+    assert_eq!(s.doc().unwrap().selection.objects, vec![*copy], "the copy is selected");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(*copy).is_none(), "undo removes the copy");
+    refuses(&mut s, "addon.pathtools.shape.duplicateReverseSlice", &[json!({"ids": [whole.0]}), json!({"ids": [123456]})]);
+    // A copy whose part would lie past the coordinate limit is refused.
+    let edge = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [3_999_990, 0], "width": 100, "height": 100, "sliceStart": 180, "sliceEnd": 360}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[]);
+    refuses(&mut s, "addon.pathtools.shape.duplicateReverseSlice", &[json!({"ids": [edge.0]})]);
 }
 
 #[test]
@@ -750,8 +1590,10 @@ fn corner_items_take_their_documented_keys() {
     assert_eq!(drawn(&s, id, 2), 6.0);
     let r = s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i, "anchors": [0]}]})).unwrap();
     assert_eq!((r["corners"].clone(), drawn(&s, id, 0), drawn(&s, id, 2)), (json!(1), 0.0, 6.0));
-    // A null `ids` beside `items` counts as not given.
-    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).unwrap();
+    // A null `ids` beside `items` is refused and changes nothing.
+    assert!(s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).is_err());
+    assert_eq!(drawn(&s, id, 2), 6.0);
+    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}]})).unwrap();
     assert_eq!(drawn(&s, id, 2), 0.0);
 }
 
@@ -1086,6 +1928,159 @@ fn the_tangent_circle_tool_keeps_its_first_segment_when_drawing_fails() {
     assert!(!shown(&mut s), "the first segment is forgotten once the circle is drawn");
 }
 
+/// With Add Points to Existing Paths on, the Tangent Circle tool's circle and an anchor point where
+/// it touches each line are one undo step; the lines keep their shape, and one Undo takes all of it
+/// back.
+#[test]
+fn the_tangent_circle_tool_adds_points_where_the_circle_touches_in_one_step() {
+    let mut s = session();
+    let a = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    let b = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    let n = steps(&s);
+    for (kind, x, y) in
+        [(PointerKind::Down, 150.0, 101.0), (PointerKind::Up, 150.0, 101.0), (PointerKind::Down, 200.0, 139.0), (PointerKind::Up, 200.0, 139.0)]
+    {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let points = |s: &Session, id| path(s, id).subpaths[0].anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>();
+    let near = |got: Vec<(f64, f64)>, want: &[(f64, f64)]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-6 && (g.1 - w.1).abs() < 1e-6)
+    };
+    assert!(near(points(&s, a), &[(100.0, 100.0), (150.0, 100.0), (300.0, 100.0)]), "{:?}", points(&s, a));
+    assert!(near(points(&s, b), &[(100.0, 140.0), (150.0, 140.0), (300.0, 140.0)]), "{:?}", points(&s, b));
+    let st = s.doc().unwrap();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    let r = st.doc.node(circle).and_then(|c| c.path_data()).and_then(|pd| pd.bounds()).unwrap();
+    assert!((r.x0 - 130.0).abs() < 1e-6 && (r.y0 - 100.0).abs() < 1e-6 && (r.width() - 40.0).abs() < 1e-6, "{r:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((steps(&s), points(&s, a).len(), points(&s, b).len()), (n, 2, 2));
+    assert!(s.doc().unwrap().doc.node(circle).is_none(), "the circle is gone too");
+}
+
+#[test]
+fn tangent_circle_with_added_points_follows_select_newly_drawn_objects() {
+    use PointerKind::{Down, Up};
+    for select_new in [true, false] {
+        for both_selected in [true, false] {
+            let mut s = session();
+            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            let a = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+            let b = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+            let other = line(&mut s, &[(100.0, 240.0), (300.0, 240.0)], false);
+            let before = if both_selected { vec![a, b, other] } else { vec![a, other] };
+            s.select(|_, sel| {
+                sel.set(before.iter().copied());
+                sel.anchors.insert(a, BTreeSet::from([(0, 0)]));
+                sel.anchors.insert(other, BTreeSet::from([(0, 0)]));
+            })
+            .unwrap();
+            let before_anchors = s.doc().unwrap().selection.anchors.clone();
+            let mut after_anchors = before_anchors.clone();
+            after_anchors.remove(&a);
+            if select_new {
+                after_anchors.clear();
+            }
+            let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+            s.select_tool("tangentCircle", view).unwrap();
+            s.set_tool_option("addPoints", &json!(true));
+            let n = steps(&s);
+            for (kind, x, y) in [(Down, 150.0, 101.0), (Up, 150.0, 101.0), (Down, 200.0, 139.0), (Up, 200.0, 139.0)] {
+                s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+            }
+
+            let st = s.doc().unwrap();
+            let children = st.doc.layers[0].children().unwrap();
+            assert_eq!(children.len(), 4);
+            let circle = children.last().unwrap().id;
+            let after = if select_new { vec![circle] } else { before.clone() };
+            assert_eq!(st.selection.objects, after);
+            assert_eq!(st.selection.anchors, after_anchors);
+            let anchor_counts = |s: &Session| [a, b].map(|id| path(s, id).subpaths[0].anchors.len());
+            assert_eq!(anchor_counts(&s), [3, 3]);
+            assert_eq!(steps(&s), n + 1);
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(steps(&s), n);
+            assert_eq!(s.doc().unwrap().selection.objects, before);
+            assert_eq!(s.doc().unwrap().selection.anchors, before_anchors);
+            assert_eq!(anchor_counts(&s), [2, 2]);
+            assert!(s.doc().unwrap().doc.node(circle).is_none());
+
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, after);
+            assert_eq!(s.doc().unwrap().selection.anchors, after_anchors);
+            assert_eq!(anchor_counts(&s), [3, 3]);
+            assert!(s.doc().unwrap().doc.node(circle).is_some());
+        }
+    }
+}
+
+#[test]
+fn tangent_circle_clears_picks_on_paths_changed_by_global_edit() {
+    use PointerKind::{Down, Up};
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+    let a = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    line(&mut s, &[(100.0, 140.0), (250.0, 140.0)], false);
+    let copy = line(&mut s, &[(100.0, 200.0), (300.0, 200.0)], false);
+    let other = line(&mut s, &[(100.0, 240.0), (200.0, 240.0)], false);
+    select(&mut s, &[a]);
+    let global_edit = s.execute("select.globalEdit", &json!({"size": true})).unwrap();
+    assert_eq!(global_edit["ids"], json!([a.0, copy.0]));
+
+    let anchors = BTreeSet::from([(0, 0), (0, 1)]);
+    let segments = BTreeSet::from([(0, 0)]);
+    s.select(|_, sel| {
+        sel.set([a, copy, other]);
+        for id in [copy, other] {
+            sel.anchors.insert(id, anchors.clone());
+            sel.segments.insert(id, segments.clone());
+        }
+    })
+    .unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    for (kind, x, y) in [(Down, 150.0, 101.0), (Up, 150.0, 101.0), (Down, 200.0, 139.0), (Up, 200.0, 139.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+
+    assert_eq!(path(&s, copy).subpaths[0].anchors.len(), 3);
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [a, copy, other]);
+    assert_eq!(selection.anchors, BTreeMap::from([(other, anchors)]));
+    assert_eq!(selection.segments, BTreeMap::from([(other, segments)]));
+}
+
+/// In Draw Behind, the Tangent Circle tool's circle goes behind the object selected before the
+/// clicks, also when Add Points to Existing Paths adds anchors to lines that were not selected.
+#[test]
+fn the_tangent_circle_tool_adding_points_draws_behind_the_selection() {
+    let mut s = session();
+    line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    let other = line(&mut s, &[(100.0, 400.0), (300.0, 400.0)], false);
+    select(&mut s, &[other]);
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    for (kind, x, y) in
+        [(PointerKind::Down, 150.0, 101.0), (PointerKind::Up, 150.0, 101.0), (PointerKind::Down, 200.0, 139.0), (PointerKind::Up, 200.0, 139.0)]
+    {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    let st = s.doc().unwrap();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    let at = |id| st.doc.position(id).map(|(parent, index, _)| (parent, index));
+    let (Some((p, c)), Some((q, o))) = (at(circle), at(other)) else { panic!("not placed") };
+    assert!(p == q && c + 1 == o, "the circle is right behind the selected line: {c} and {o}");
+}
+
 fn ids(v: &Value) -> Vec<NodeId> {
     v["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect()
 }
@@ -1105,6 +2100,7 @@ fn divide_into_dashes_cuts_a_path_into_open_pieces_keeping_its_look() {
     let st = s.doc().unwrap();
     let spans: Vec<(f64, f64)> = pieces.iter().map(|id| path(&s, *id).bounds().map(|b| (b.x0, b.x1)).unwrap()).collect();
     let want = [(0.0, 30.0), (40.0, 70.0), (80.0, 100.0)];
+    assert_eq!(spans.len(), want.len());
     assert!(spans.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6), "{spans:?}");
     assert!(pieces.iter().all(|id| st.doc.node(*id).unwrap().appearance.stroke_width() == 3.0), "the stroke stays");
     assert_eq!(st.selection.objects, pieces);
@@ -1273,8 +2269,9 @@ fn expand_dashes_turns_dots_into_paths_on_their_point_and_releases_compound_path
     select(&mut s, &[l]);
     s.execute("stroke.set", &json!({"dash": [0, 20], "cap": "round"})).unwrap();
     let r = s.execute("addon.pathtools.expandDashes", &json!({})).unwrap();
-    assert_eq!(ids(&r).len(), 6, "a dot every 20 from 0 to 100");
-    assert!(ids(&r).iter().all(|id| path(&s, *id).bounds().unwrap().width() == 0.0));
+    let dots = ids(&r);
+    assert_eq!(dots.len(), 6, "a dot every 20 from 0 to 100");
+    assert!(dots.iter().all(|id| path(&s, *id).bounds().unwrap().width() == 0.0));
     s.execute("edit.undo", &json!({})).unwrap();
     // Under a butt cap a dot paints nothing, so there is nothing to expand.
     s.execute("stroke.set", &json!({"cap": "butt"})).unwrap();

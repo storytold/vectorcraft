@@ -1,8 +1,8 @@
 //! The Liquify tools: their options (Brush Affects, Simplify, Use Pressure Pen, Show Brush Size),
 //! Alt-drag brush sizing, holding still, what they leave alone and incremental strokes.
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
-use vectorcraft_geom::{PathData, Point};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -66,6 +66,37 @@ fn brush_affects_reach_the_command() {
     t.execute("edit.undo", &json!({})).unwrap();
     t.execute(&cmd, &all).unwrap();
     assert_ne!(path(&t, b), path(&s, a));
+}
+
+#[test]
+fn a_crystallize_click_changes_only_the_nearby_part_of_a_long_path() {
+    let mut s = session();
+    let created = s
+        .execute(
+            "path.create",
+            &json!({
+                "anchors": [{"x": 30, "y": 100}, {"x": 770, "y": 100}],
+                "closed": false
+            }),
+        )
+        .unwrap();
+    let id = NodeId(created["id"].as_u64().unwrap());
+    let before = path(&s, id);
+    assert_eq!(before.anchor_count(), 2);
+    s.select_tool("crystallize", ViewInfo::default()).unwrap();
+    s.set_tool_option("diameter", &json!(60));
+    stroke(&mut s, &[(150.0, 100.0), (150.0, 100.0)], 1.0);
+    let after = path(&s, id);
+    let anchors = &after.subpaths[0].anchors;
+    let inserted: Vec<_> = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).collect();
+    assert!(inserted.len() > 1, "the brush subdivides the nearby part of the line");
+    assert_eq!(anchors[0].p, Point::new(30.0, 100.0));
+    assert_eq!(anchors.last().unwrap().p, Point::new(770.0, 100.0));
+    assert!(inserted.iter().all(|anchor| (119.999..=180.001).contains(&anchor.p.x)), "{inserted:?}");
+    let far = after.subpaths[0].segment(anchors.len() - 2);
+    assert!((far.p3.y - far.p0.y).abs() < 1e-6 && (far.p3.y - far.p2.y).abs() < 1e-6, "{far:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), before);
 }
 
 #[test]
@@ -291,7 +322,7 @@ fn guides_are_left_alone_in_selection_mode_and_the_tool_reports_skips() {
     assert!(matches!(ui.first(), Some(UiRequest::Status(m)) if m.contains("type")), "{ui:?}");
     s.pointer(&ev(PointerKind::Up, 290.0, 200.0), v).unwrap();
     assert_eq!(path(&s, g), guide);
-    assert_ne!(path(&s, a).bounds().unwrap(), vectorcraft_geom::Rect::new(120.0, 120.0, 280.0, 280.0));
+    assert_ne!(path(&s, a).bounds().unwrap(), craft_geom::Rect::new(120.0, 120.0, 280.0, 280.0));
 }
 
 // ---------- incremental strokes ----------

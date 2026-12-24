@@ -82,6 +82,63 @@ fn per_artboard_names_keep_the_folder_and_extension() {
     assert_eq!(names, ["C:\\out\\shot-Hero---Wide.jpeg", "C:\\out\\shot-hero---wide-2.jpeg", "C:\\out\\shot-Artboard-3.jpeg"]);
 }
 
+/// A Flatpak file chooser's answer is a path in a folder of the document portal, which keeps only
+/// the name answered: an export that also writes files beside it is refused before any is written.
+#[test]
+fn an_export_of_several_files_into_a_document_portal_folder_is_refused() {
+    let mut s = session(20.0, 20.0, 2);
+    // The same folder spelled with a `.` component or a doubled separator is refused the same way.
+    for portal in ["/run/user/1000/doc/a1b2c3d4/poster.png", "/run/user/1000/doc/a1b2c3d4/./poster.png", "/run/user/1000//doc/a1b2c3d4/poster.png"] {
+        let error = s.execute("document.export", &json!({"path": portal, "useArtboards": true})).unwrap_err().to_string();
+        assert!(error.contains("only “poster.png”") && error.contains("2 other files"), "{portal}: {error}");
+    }
+    // Save writes a central EPS file and a file per artboard beside it: refused the same way.
+    let eps = "/run/flatpak/doc/a1b2c3d4/poster.eps";
+    let error = s.execute("file.saveAs", &json!({"path": eps, "format": "eps", "useArtboards": true})).unwrap_err().to_string();
+    assert!(error.contains("only “poster.eps”") && error.contains("2 other files"), "{error}");
+    // The same export into an ordinary folder writes every file.
+    let dir = tmp_dir("portal");
+    let path = dir.join("poster.png").to_string_lossy().to_string();
+    let r = s.execute("document.export", &json!({"path": path, "useArtboards": true})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn document_portal_paths_are_one_file_in_a_portal_folder() {
+    for path in ["/run/user/1000/doc/a1b2/poster.png", "/run/flatpak/doc/a1b2/poster.png"] {
+        assert!(in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/run/user/1000/doc/a1b2/poster.html"]).is_err(), "{path}");
+    }
+    // Empty and `.` components name the same file, in the path and in the files written for it.
+    for path in ["/run/user/1000/doc/a1b2/./poster.png", "/run/user/1000//doc/a1b2/poster.png", "/run/flatpak/doc/./a1b2//poster.png"] {
+        assert!(in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path]).is_ok(), "{path}");
+        let canonical = if path.starts_with("/run/flatpak") { "/run/flatpak/doc/a1b2/poster.png" } else { "/run/user/1000/doc/a1b2/poster.png" };
+        assert!(export_names::portal_grants_only(path, [canonical]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(canonical, [path]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/run/user/1000/doc/a1b2/./poster-2.png"]).is_err(), "{path}");
+    }
+    for path in [
+        "/home/me/run/user/1000/doc/a1b2/poster",
+        "/run/user/me/doc/a1b2/poster",
+        "/run/user/1000/doc/a1b2/sub/poster",
+        "/run/user/1000/doc/a1b2/sub/./poster",
+        "/run/user/1000/doc/a1b2/",
+        "/run/user/1000/doc/a1b2/./",
+        "/run/user/1000/doc/a1b2/poster/.",
+        "/run/user/1000/doc/a1b2/../a1b2/poster",
+        // `..` as the folder or the file: `/run/user/1000/doc/../poster.png` is `/run/user/1000/poster.png`.
+        "/run/user/1000/doc/../poster.png",
+        "/run/flatpak/doc/../poster.png",
+        "/run/user/1000/doc/a1b2/..",
+    ] {
+        assert!(!in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/tmp/other.png"]).is_ok(), "{path}");
+    }
+}
+
 #[test]
 fn bad_artboard_choices_error() {
     let mut s = session(20.0, 20.0, 3);

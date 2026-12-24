@@ -10,6 +10,11 @@ updates:
       interval: "daily"
       time: "06:00"
       timezone: "America/New_York"
+    ignore:
+      # crates/engine/Cargo.toml pins heic-rs exactly twice (the portable and the native target
+      # sections), at the version photocraft-heif uses. Dependabot rewrites only one of the two
+      # clauses, which leaves the pins out of step, so both are updated together by hand.
+      - dependency-name: "heic-rs"
     groups:
       # A dependency that matches several groups goes to the first one it matches, so the
       # lockstep families are listed before the catch-all cargo-patch group.

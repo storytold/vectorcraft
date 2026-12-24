@@ -147,6 +147,90 @@ fn pipes_and_folders_are_not_read() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A param of the wrong type is an error that names it, before any file is read, instead of a
+/// reply that leaves the included files out.
+#[test]
+fn a_param_of_the_wrong_type_is_refused() {
+    let dir = folder("types");
+    std::fs::write(dir.join("scripts/main.jsx"), "#include 'lib/net.jsxinc'\n").unwrap();
+    std::fs::write(dir.join("scripts/lib/net.jsxinc"), "var s = new Socket();\n").unwrap();
+    let path = dir.join("scripts/main.jsx").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let none = dir.join("none.jsx").to_string_lossy().into_owned();
+    for bad in [json!("true"), json!(1), json!([true]), json!({"on": true})] {
+        for path in [&path, &none] {
+            let e = s.execute("script.check", &json!({"path": path, "includes": bad})).unwrap_err().to_string();
+            assert!(e.contains("`includes` must be true or false"), "{bad}: {e}");
+        }
+        let e = s.execute("script.check", &json!({"data": "alert(1);", "includes": bad})).unwrap_err().to_string();
+        assert!(e.contains("`includes` must be true or false"), "{bad}: {e}");
+    }
+    for key in ["path", "data", "dataBase64", "name"] {
+        for bad in [json!(5), json!(true), json!([]), json!({})] {
+            for path in [&path, &none] {
+                let mut p = json!({"path": path, "includes": true});
+                p[key] = bad.clone();
+                let e = s.execute("script.check", &p).unwrap_err().to_string();
+                assert!(e.contains(&format!("`{key}` must be a string")), "{p}: {e}");
+            }
+        }
+    }
+    for (includes, status) in [(true, "checked"), (false, "notRead")] {
+        assert_eq!(statuses(&check(json!({"path": path, "includes": includes}))), [status]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Live null parameters are rejected before reading files; saved values retain source fallback.
+#[test]
+fn null_params_are_rejected_live_and_saved_steps_keep_defaults() {
+    let dir = folder("null");
+    let path = dir.join("scripts/main.jsx");
+    std::fs::write(&path, "#include 'lib/net.jsxinc'\n").unwrap();
+    std::fs::write(dir.join("scripts/lib/net.jsxinc"), "var s = new Socket();\n").unwrap();
+    let base = json!({"path": path.to_string_lossy()});
+    for key in ["data", "dataBase64", "name", "includes"] {
+        let mut p = base.clone();
+        p[key] = Value::Null;
+        let error = Session::new().execute("script.check", &p).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert_eq!(Session::new().replay("script.check", &p).unwrap(), check(base.clone()));
+    }
+    let text = json!({"data": "alert(1);"});
+    let encoded = json!({"dataBase64": vectorcraft_format::base64_encode(b"alert(1);")});
+    for base in [text, encoded] {
+        for key in ["path", "data", "dataBase64", "name", "includes"] {
+            if base.get(key).is_none() {
+                let mut p = base.clone();
+                p[key] = Value::Null;
+                let error = Session::new().execute("script.check", &p).unwrap_err().to_string();
+                assert!(error.contains(key), "{error}");
+                assert_eq!(Session::new().replay("script.check", &p).unwrap(), check(base.clone()));
+            }
+        }
+    }
+    let mut s = Session::new();
+    let e = s.execute("script.check", &json!({"path": null, "data": null, "dataBase64": null, "name": null, "includes": null})).unwrap_err();
+    assert!(e.to_string().contains("`path` must be a string"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn checking_file_bytes_encodes_only_through_the_size_limit() {
+    use crate::cmd::scripts::check_bytes_params;
+    let limit = vectorcraft_scriptcheck::Limits::default().file_bytes;
+    let bytes = vec![0; limit + 512];
+    for (len, kind) in [(0, "script"), (limit, "notText"), (limit + 1, "tooLarge"), (bytes.len(), "tooLarge")] {
+        let params = check_bytes_params("input.js", &bytes[..len]);
+        let encoded = params["dataBase64"].as_str().unwrap();
+        let decoded = vectorcraft_format::base64_decode(encoded).unwrap();
+        assert_eq!(decoded.len(), len.min(limit + 1), "only the size-checking prefix is encoded");
+        let report = check(params);
+        assert_eq!(report["name"], "input.js");
+        assert_eq!(report["kind"], kind, "input length {len}");
+    }
+}
+
 #[test]
 fn kinds_limits_and_bad_params() {
     let kind = |p: Value| check(p)["kind"].as_str().unwrap().to_string();

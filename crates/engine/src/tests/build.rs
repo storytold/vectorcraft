@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{Effect, FillLayer, StrokeLayer};
 use vectorcraft_doc::{AppearanceItem, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -45,7 +45,7 @@ fn outline(n: &Node) -> (PathData, FillRule) {
 
 fn area(s: &Session, id: NodeId) -> f64 {
     let (p, r) = outline(&node(s, id));
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 /// Rect A (0..100) and rect B (50..150), both 100 tall, selected. A red, B blue.
@@ -69,6 +69,137 @@ fn layer_children(s: &Session) -> usize {
 }
 
 // ---------- Shape Builder ----------
+
+/// A merge warns when the remaining path loses edges between its winding levels.
+#[test]
+fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
+    for n in [4, 260] {
+        let mut s = session();
+        let path = PathData::new(
+            (0..n).flat_map(|k| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-f64::from(k))).subpaths).collect(),
+        );
+        let id = s
+            .edit("t", |d, sel| {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"ids": [id.0], "points": [[300, 300]]});
+        let r = s.execute("shapeBuilder.merge", &params).unwrap();
+        assert_eq!(r["regions"], 1);
+        if n > 256 {
+            assert_eq!(r["warning"], "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.");
+            s.execute("edit.undo", &json!({})).unwrap();
+            let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warning"].as_str())));
+        } else {
+            assert!(r.get("warning").is_none());
+        }
+    }
+}
+
+#[test]
+fn shape_builder_keeps_mixed_open_pieces_outside_the_merge() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Add divider", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        let mut outline = path.to_bezpath();
+        outline.move_to((50.0, -20.0));
+        outline.line_to((50.0, 120.0));
+        *path = PathData::from_bezpath(&outline);
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[25, 50], [75, 50]]})).unwrap();
+    assert_eq!(result["regions"], 2);
+    let mut open: Vec<_> = ids(&result)
+        .iter()
+        .flat_map(|id| outline(&node(&s, *id)).0.subpaths)
+        .filter(|part| !part.closed)
+        .map(|part| {
+            let p = part.anchors[0].p.y;
+            let q = part.anchors.last().unwrap().p.y;
+            (p.min(q), p.max(q))
+        })
+        .collect();
+    open.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(open.len(), 2, "{open:?}");
+    for ((lo, hi), (expected_lo, expected_hi)) in open.into_iter().zip([(-20.0, 0.0), (100.0, 120.0)]) {
+        assert!((lo - expected_lo).abs() < 1e-6 && (hi - expected_hi).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_capped_shape_builder_merge_preserves_the_open_contours_fill_rule() {
+    use craft_geom::{SubPath, shapes};
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    set_fill(&mut s, id, Color::rgb(1.0, 0.0, 0.0));
+    let loop_points = [Point::new(150.0, 0.0), Point::new(250.0, 0.0), Point::new(250.0, 100.0), Point::new(150.0, 100.0)];
+    let double_loop = SubPath::polyline(&[loop_points, loop_points].concat(), false);
+    s.edit("Set mixed contours", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, rule, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        *rule = FillRule::EvenOdd;
+        path.subpaths.extend(shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)).subpaths);
+        path.subpaths.push(double_loop.clone());
+        let cap = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let points: Vec<_> = (0..=cap).map(|i| Point::new(i as f64, 200.0)).collect();
+        path.subpaths.push(SubPath::polyline(&points, false));
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[50, 50]], "openFilledAsClosed": false})).unwrap();
+    let merged = NodeId(result["merged"].as_u64().unwrap());
+    let remnants: Vec<_> = ids(&result).into_iter().filter(|&id| id != merged).map(|id| outline(&node(&s, id))).collect();
+    assert_eq!(remnants.len(), 2, "the united faces and open contours keep separate fill rules");
+    let (open, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().any(|sp| !sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::EvenOdd);
+    assert_eq!(open.subpaths[0], double_loop);
+    let mut filled = PathData::single(double_loop);
+    filled.subpaths[0].closed = true;
+    let center = Point::new(200.0, 50.0);
+    assert!(!vectorcraft_tools::builder::path_contains(&filled, *rule, center));
+    assert!(vectorcraft_tools::builder::path_contains(&filled, FillRule::NonZero, center));
+    let (closed, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().all(|sp| sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::NonZero);
+    assert!(vectorcraft_tools::builder::path_contains(closed, *rule, Point::new(350.0, 50.0)));
+}
+
+#[test]
+fn erasing_a_separate_line_keeps_a_filled_contours_drawn_open_outline() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    set_fill(&mut s, id, Color::rgb(1.0, 0.0, 0.0));
+    s.edit("Set open contours", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.line_to((100.0, 0.0));
+        outline.line_to((100.0, 100.0));
+        outline.line_to((0.0, 100.0));
+        outline.move_to((150.0, 0.0));
+        outline.line_to((150.0, 100.0));
+        *path = PathData::from_bezpath(&outline);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[150, 50]], "erase": true, "openFilledAsClosed": true})).unwrap();
+    let kept = ids(&r);
+    assert_eq!(kept.len(), 1);
+    let path = outline(&node(&s, kept[0])).0;
+    assert_eq!(path.subpaths.len(), 1);
+    assert!(!path.subpaths[0].closed, "the filled path keeps its drawn open outline");
+    assert_eq!(path.subpaths[0].anchors.len(), 4);
+}
 
 #[test]
 fn shape_builder_drag_merges_touched_regions() {
@@ -496,7 +627,7 @@ fn shape_builder_rect_past_the_segment_limit_merges_whole_regions_as_a_drag_does
             .edit("t", |d, _| {
                 let id = d.alloc_id();
                 let top = d.children(d.default_layer()).map_or(0, |c| c.len());
-                d.insert(d.default_layer(), top, Node::path(id, PathData::single(vectorcraft_geom::SubPath::polyline(&pts, false)), look))?;
+                d.insert(d.default_layer(), top, Node::path(id, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look))?;
                 Ok(id)
             })
             .unwrap();
@@ -505,7 +636,7 @@ fn shape_builder_rect_past_the_segment_limit_merges_whole_regions_as_a_drag_does
         let r = s.execute("shapeBuilder.merge", &params).unwrap();
         area(&s, NodeId(r["merged"].as_u64().unwrap()))
     };
-    let past = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    let past = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
     let marquee = json!({"rect": [20, 120, 260, 20]});
     let drag = json!({"points": [[50, 130], [250, 130]]});
     for (segments, want) in [(2, 15000.0), (past, 30000.0)] {
@@ -559,6 +690,41 @@ fn shape_builder_merges_the_gap_touching_circles_enclose() {
     let r = s.execute("shapeBuilder.merge", &json!({"points": [[100, 100]]})).unwrap();
     assert_eq!(ids(&r).len(), 5);
     assert!((area(&s, NodeId(r["merged"].as_u64().unwrap())) - 2146.0).abs() < 10.0);
+}
+
+/// #13050: four kites meet at the middle of a square, each tip 1 pt from the middle of a side.
+/// With Gap Detection the four corners are pockets of their own. Merging one leaves the rest of
+/// the square touching every kite at the middle, and the other three corners stay apart.
+#[test]
+fn shape_builder_gap_pockets_stay_apart_after_one_is_merged() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    for tip in [[100.0, 1.0], [199.0, 100.0], [100.0, 199.0], [1.0, 100.0]] {
+        // The kite's side points sit 60 pt toward the tip and 20 pt to either side.
+        let (dx, dy) = ((tip[0] - 100.0) / 99.0, (tip[1] - 100.0) / 99.0);
+        let side = |k: f64| json!({"x": 100.0 + dx * 60.0 - dy * k, "y": 100.0 + dy * 60.0 + dx * k});
+        let anchors = json!([{"x": 100, "y": 100}, side(-20.0), {"x": tip[0], "y": tip[1]}, side(20.0)]);
+        s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let corner_area = |s: &mut Session, at: [f64; 2]| {
+        let r = s.execute("shapeBuilder.merge", &json!({"points": [at], "gap": 3})).unwrap();
+        let merged = area(s, NodeId(r["merged"].as_u64().unwrap()));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        merged
+    };
+    // The square (40,000) less four kites of 1,980 each, in four corners of 8,020.
+    for at in [[20.0, 20.0], [180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} before a merge: {merged}");
+    }
+    s.execute("shapeBuilder.merge", &json!({"points": [[20, 20]], "gap": 3})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for at in [[180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} after the first merge: {merged}");
+    }
 }
 
 #[test]
@@ -1514,6 +1680,267 @@ fn shape_builder_tool_gap_detection_option() {
     );
 }
 
+/// The center of [`ring_of_circles`].
+const RING_CENTER: (f64, f64) = (400.0, 300.0);
+/// The radius of [`ring_of_circles`]' small circles: 5 mm.
+const RING_R: f64 = 14.173228346456693;
+
+/// Unfilled circles of radius 6 and 8 × [`RING_R`] about [`RING_CENTER`], and six of radius
+/// [`RING_R`] between them: the first on the center's right and each next one turned 60° about the
+/// center, as Rotate with copies places them. The first and fourth touch the big circles at
+/// anchors; the turned ones miss them by about 0.02 pt where the curves bulge between anchors.
+/// The circles are selected, the small ones last.
+pub(crate) fn ring_of_circles(s: &mut Session) -> Vec<NodeId> {
+    let (cx, cy) = RING_CENTER;
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let circle = |s: &mut Session, x: f64, r: f64| {
+        let made = s.execute("shape.ellipse", &json!({"x": x - r, "y": cy - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let mut ids = vec![circle(s, cx, 6.0 * RING_R), circle(s, cx, 8.0 * RING_R)];
+    for k in 0..6 {
+        let small = circle(s, cx + 7.0 * RING_R, RING_R);
+        s.execute("select.set", &json!({"ids": [small.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 60 * k, "origin": [cx, cy]})).unwrap();
+        ids.push(small);
+    }
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// The point in the middle of [`ring_of_circles`]' ring at `degrees`: 30, 90, 150, ... are in the
+/// pockets between the small circles.
+pub(crate) fn ring_point(degrees: f64) -> Point {
+    let a = degrees.to_radians();
+    Point::new(RING_CENTER.0 + 7.0 * RING_R * a.cos(), RING_CENTER.1 + 7.0 * RING_R * a.sin())
+}
+
+/// The area of one pocket of [`ring_of_circles`]: a sixth of the ring less one small circle.
+pub(crate) fn ring_pocket_area() -> f64 {
+    std::f64::consts::PI * RING_R * RING_R * (64.0 - 36.0 - 6.0) / 6.0
+}
+
+/// Shape Builder over the ring of circles: with Gap Detection off, or a Gap Length below the
+/// hairlines left where the turned circles miss the ring's circles, the pockets between the small
+/// circles are one region; a Gap Length of 0.05 pt bridges the hairlines, so the hover outlines one
+/// pocket and a click merges only it, as one undo step.
+#[test]
+fn shape_builder_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let v = ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let (at, beside) = (ring_point(30.0), ring_point(90.0));
+    let inside = |bp: &kurbo::BezPath, p: Point| kurbo::Shape::winding(bp, kurbo::Point::new(p.x, p.y)) != 0;
+    // The outline the hover draws round the region under the pointer.
+    let hovered = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        let outlines: Vec<kurbo::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                vectorcraft_tools::Overlay::Path { path, width: 1.0, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(outlines.iter().any(|bp| inside(bp, at)), "the hover outlines the region under the pointer");
+        outlines.iter().any(|bp| inside(bp, beside))
+    };
+    let kids = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.children(d.default_layer()).map(|c| c.iter().map(|n| n.id).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let click = |s: &mut Session| {
+        let before = s.doc().unwrap().doc.clone();
+        let old = kids(s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.merge");
+        let merged = kids(s).into_iter().find(|i| !old.contains(i) && inside(&outline(&node(s, *i)).0.to_bezpath(), at)).expect("the merged pocket");
+        let a = area(s, merged);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "one undo step takes the merge back");
+        a
+    };
+    let pocket = ring_pocket_area();
+    for (detect, length) in [(false, 3.0), (true, 0.01)] {
+        s.set_tool_option_cmd(&json!({"values": {"gapDetection": detect, "gapLength": length}})).unwrap();
+        assert!(hovered(&mut s), "{detect} {length}: the pockets are one region");
+        let a = click(&mut s);
+        assert!(a > 2.0 * pocket, "{detect} {length}: the click merges more than one pocket: {a}");
+    }
+    s.set_tool_option_cmd(&json!({"values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    assert!(!hovered(&mut s), "the hairlines are bridged: one pocket is outlined");
+    let a = click(&mut s);
+    assert!((a - pocket).abs() < 0.01 * pocket, "the click merges one pocket: {a} for {pocket}");
+}
+
+/// Live Paint over the ring of circles: paint leaks between the pockets through the hairlines
+/// until Gap Detection is on with a size above them.
+#[test]
+fn live_paint_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let face = |s: &Session, p: Point| vectorcraft_tools::builder::face_at(&node(s, g), p).map(|f| f.id);
+    let (a, b) = (ring_point(30.0), ring_point(90.0));
+    assert!(face(&s, a).is_some());
+    assert_eq!(face(&s, a), face(&s, b), "Gap Detection off: one face");
+    s.execute("livePaint.gapOptions", &json!({"detect": true, "size": 0.01})).unwrap();
+    assert_eq!(face(&s, a), face(&s, b), "the hairlines are wider than 0.01 pt");
+    let r = s.execute("livePaint.gapOptions", &json!({"size": 0.05})).unwrap();
+    assert!(!gaps_of(&r).is_empty(), "the hairlines are gaps");
+    assert!(face(&s, a).is_some() && face(&s, b).is_some());
+    assert_ne!(face(&s, a), face(&s, b), "a face for each pocket");
+    let f = s.execute("livePaint.fill", &json!({"group": g.0, "point": [a.x, a.y], "color": "#00ff00"})).unwrap();
+    let filled = node(&s, NodeId(f["face"].as_u64().unwrap()));
+    let filled_area = craft_pathops::area(filled.path_data().unwrap(), FillRule::NonZero).abs();
+    assert!((filled_area - ring_pocket_area()).abs() < 0.01 * ring_pocket_area(), "one pocket is filled: {filled_area}");
+}
+
+/// Close Gaps With Paths over the ring of circles adds a path across each hairline once: a second
+/// Close finds no gap left, adds no path and makes no undo step.
+#[test]
+fn close_gaps_with_paths_twice_adds_no_more_paths() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let sources = |s: &Session| vectorcraft_tools::builder::sources(&node(s, g)).unwrap().children().unwrap().len();
+    let before = sources(&s);
+    let first = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    let closed = first["closed"].as_u64().unwrap() as usize;
+    assert!(closed > 0, "the hairlines are closed: {first}");
+    assert_eq!(sources(&s), before + closed);
+    assert!(gaps_of(&first).is_empty(), "no gap is left: {first}");
+    let depth = history_state(&s).0;
+    let second = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    assert_eq!((&second["closed"], gaps_of(&second).len()), (&json!(0), 0), "{second}");
+    assert_eq!(sources(&s), before + closed, "no path is added again");
+    assert_eq!(history_state(&s).0, depth, "no undo step");
+}
+
+/// Eighty unfilled circles 0.0001 pt apart about one center, and a line from just outside them,
+/// selected: the closed paths nearly touch so often that the gap search passes its work limit at
+/// a gap of 0.05 pt.
+fn crowded_circles(s: &mut Session) -> Vec<NodeId> {
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let mut ids: Vec<NodeId> = (0..80)
+        .map(|i| {
+            let r = 10.0 + f64::from(i) * 0.0001;
+            let made = s.execute("shape.ellipse", &json!({"x": 100.0 - r, "y": 100.0 - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        })
+        .collect();
+    ids.push(line(s, (100.0 + 10.0 + 79.0 * 0.0001 + 0.04, 100.0), (120.0, 100.0)));
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// When the gap search passes its work limit, Shape Builder, Fill Area and Live Paint's Gap Options
+/// stop with the work-limit status instead of closing only some of the gaps, and Live Paint Info
+/// reports the limit with `gapsLimited`.
+#[test]
+fn gap_search_past_its_work_limit_is_an_error() {
+    let limit = |r: std::result::Result<Value, crate::EngineError>| r.expect_err("the gap search passes its work limit").to_string();
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let before = snapshot(&s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let msg = limit(s.execute("shapeBuilder.regions", &json!({"ids": all, "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.merge", &json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.copyRegion", &json!({"point": [100.0, 100.0], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    assert!(*s.doc().unwrap().doc == before.0, "Shape Builder and Fill Area change nothing");
+    assert_eq!(history_state(&s).0, before.1.0);
+    s.execute("select.set", &json!({"ids": all})).unwrap();
+    let g = live_group_only(&mut s);
+    let depth = history_state(&s).0;
+    let lp = "Live Paint: the paths have too many segments or pieces to paint";
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, depth, "Close Gaps With Paths adds no path");
+    // Gap Options opens from Info, so Info still answers, with the stored options and gapsLimited.
+    let info = s.execute("livePaint.info", &json!({"group": g.0})).expect("Info answers past the gap search's work limit");
+    assert_eq!(info["gapsLimited"], json!(true), "{info}");
+    assert!(info["gapOptions"]["points"].as_f64().is_some(), "{info}");
+    assert!(info["gaps"].is_array(), "{info}");
+    // A new preview color, or a new size with Gap Detection off, needs no complete list of gaps.
+    for params in [json!({"id": g.0, "color": "Green"}), json!({"id": g.0, "detect": false, "size": 0.05})] {
+        let r = s.execute("livePaint.gapOptions", &params).expect("Gap Options applies a change that needs no complete gap search");
+        assert_eq!(r["gapsLimited"], json!(true), "{params}: {r}");
+    }
+    let applied = history_state(&s).0;
+    assert_eq!(applied, depth + 2, "each change is one undo step");
+    assert!((gap_options(&s, g).size.points() - 0.05).abs() < 1e-9, "{:?}", gap_options(&s, g));
+    assert_eq!(gap_options(&s, g).color, [0x4f, 0xff, 0x4f], "the preview color is Green");
+    // Gap Detection on builds the faces with every gap closed, so it stops with the status.
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "detect": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, applied, "Gap Detection on changes nothing");
+}
+
+/// Shape Builder and its regions query run the checked gap search once, before building a map,
+/// and past the work limit build no map. A map keeps the answer, so asking it again does not
+/// search again.
+#[test]
+fn gap_search_runs_once_before_the_map() {
+    use vectorcraft_tools::builder::{BuilderMap, gap_searches, maps_built, shape_builder_shapes, sorted_roots};
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let past_limit = [
+        ("shapeBuilder.regions", json!({"ids": all, "gap": 0.05})),
+        ("shapeBuilder.merge", json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})),
+    ];
+    for (cmd, params) in past_limit {
+        let (searches, maps) = (gap_searches(), maps_built());
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} passes the gap search's work limit");
+        assert_eq!((gap_searches() - searches, maps_built() - maps), (1, 0), "{cmd}: one search and no map");
+    }
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &sorted_roots(d, &ids), true);
+    let searches = gap_searches();
+    let map = BuilderMap::of_shapes(shapes, false, 0.05);
+    assert_eq!(gap_searches() - searches, 1, "the map searches once while building");
+    assert!(map.gaps_limited());
+    assert!(map.gaps_limited());
+    assert_eq!(gap_searches() - searches, 1, "asking the map does not search again");
+}
+
+#[test]
+fn fill_area_and_checked_shape_builder_keep_the_bridges_from_their_single_gap_search() {
+    use vectorcraft_tools::builder::{AreaFinder, BuilderMap, gap_searches, shape_builder_shapes};
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let made = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 0, "y": 2}, {"x": 0, "y": 10}, {"x": 10, "y": 10}, {"x": 10, "y": 0}, {"x": 0, "y": 0}
+            ]}),
+        )
+        .unwrap();
+    let roots = [NodeId(made["id"].as_u64().unwrap())];
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &roots, false);
+    let searches = gap_searches();
+    let map = BuilderMap::checked(shapes, false, 3.0);
+    assert_eq!(gap_searches() - searches, 1);
+    assert!(!map.gaps_limited());
+    assert_eq!(map.regions.len(), 1);
+    assert_eq!(gap_searches() - searches, 1);
+    let mut finder = AreaFinder::new(d, &roots, None, 3.0, false);
+    let searches = gap_searches();
+    for p in [Point::new(5.0, 5.0), Point::new(6.0, 6.0)] {
+        let enclosed = finder.find(p).expect("the gap is bridged");
+        assert!((craft_pathops::area(&enclosed.path, FillRule::NonZero).abs() - 100.0).abs() < 1e-6);
+        assert!(!finder.gaps_limited());
+        assert_eq!(gap_searches() - searches, 1, "the cached map and merge reuse the gap search");
+    }
+}
+
 #[test]
 fn shape_builder_closes_filled_open_paths() {
     let mut s = session();
@@ -1753,7 +2180,8 @@ fn shape_builder_swatches_keep_the_current_fill_and_the_first_covered_objects_lo
 }
 
 /// The Shape Builder tool sends the point where the drag started first and the point where it
-/// ended last, so a drag from the hole into the square takes the square's look.
+/// ended last, so with Pick Color From Artwork a drag from the hole into the square takes the
+/// square's look.
 #[test]
 fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     let mut s = session();
@@ -1762,6 +2190,7 @@ fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     select_ids(&mut s, &bars.iter().copied().chain([red]).collect::<Vec<_>>());
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 85.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 120.0, 50.0), v).unwrap();
@@ -1853,6 +2282,7 @@ fn shape_builder_arrow_keys_step_the_current_fill_through_the_swatches() {
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
     let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     assert!(!s.tool_claims_key(ToolKey::Right, v), "Artwork leaves the arrows to nudging");
     let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
     s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
@@ -1897,6 +2327,327 @@ fn shape_builder_arrow_keys_pass_swatches_of_the_same_color() {
     s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
     let after = vectorcraft_tools::builder::color_swatches(&s.doc().unwrap().doc)[(a + 2) % names.len()].paint.clone();
     assert_eq!(s.paint.fill, after, "the swatch after Twin B");
+}
+
+/// While the Shape Builder is active, with either Pick Color From, a fill chosen without `ids`,
+/// `id` or `item` (a swatch, a color, Swap, Default) changes only the current fill: the selected
+/// paths keep their fills, no undo step is recorded and the Fill proxy shows the chosen fill. A
+/// stroke chosen then still paints the selection, since a merge takes no stroke from it.
+#[test]
+fn shape_builder_fill_choice_leaves_the_selection_unpainted() {
+    let fills = |s: &Session, ids: [NodeId; 2]| ids.map(|id| node(s, id).appearance.fill_paint());
+    for mode in ["artwork", "swatches"] {
+        let mut s = session();
+        let (a, b) = two(&mut s);
+        s.execute("swatch.new", &json!({"name": "Leaf", "color": "#00ff00"})).unwrap();
+        s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": mode}})).unwrap();
+        let before = fills(&s, [a, b]);
+        let steps = s.doc().unwrap().history.undo.len();
+        let r = s.execute("paint.setFill", &json!({"swatch": "Leaf"})).unwrap();
+        assert_eq!(r["objects"], 0, "{mode}");
+        let leaf = s.paint.fill.clone();
+        assert_eq!(leaf.color(), Some(Color::from_hex("#00ff00").unwrap()), "{mode}");
+        for cmd in ["paint.swap", "paint.swap", "paint.default"] {
+            s.execute(cmd, &json!({})).unwrap();
+        }
+        s.execute("paint.setFill", &json!({"swatch": "Leaf"})).unwrap();
+        assert_eq!(fills(&s, [a, b]), before, "{mode}: the selected paths keep their fills");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{mode}: no undo step");
+        assert_eq!(s.proxy_paints().0, leaf, "{mode}: the Fill proxy shows the chosen fill");
+        // A stroke goes to the selection, and the Stroke proxy shows the selection's.
+        let r = s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+        assert!(r["objects"].as_u64().unwrap() > 0, "{mode}: {r}");
+        let blue = Paint::solid(Color::from_hex("#0000ff").unwrap());
+        assert_eq!(node(&s, a).appearance.stroke_paint(), blue, "{mode}");
+        s.execute("stroke.set", &json!({"weight": 7})).unwrap();
+        assert_eq!(node(&s, b).appearance.stroke_at(None).map(|l| l.width), Some(7.0), "{mode}: the selection takes the weight");
+        assert_eq!(fills(&s, [a, b]), before, "{mode}");
+    }
+}
+
+/// While the Shape Builder is active, Swap Fill and Stroke gives the current fill the stroke the
+/// Stroke proxy shows (the selection's), not a stroke for new art that no proxy shows, and the
+/// selected path keeps its fill and stroke. With mixed strokes shown, the fill takes the stroke
+/// for new art.
+#[test]
+fn shape_builder_swap_gives_the_fill_the_shown_stroke() {
+    let mut s = session();
+    let (a, b) = two(&mut s);
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    s.paint.stroke = Paint::solid(Color::from_hex("#0000ff").unwrap());
+    s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+    assert_eq!(s.proxy_paints().1, green, "the Stroke proxy shows the selection's stroke");
+    // No stroke for new art: the old fill becomes a 1 pt stroke for new art, as without the tool.
+    (s.paint.stroke, s.paint.stroke_width) = (Paint::None, 0.0);
+    let before = node(&s, a).appearance;
+    s.execute("paint.swap", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, green, "the current fill takes the stroke the proxy showed");
+    assert_eq!(s.paint.stroke_width, 1.0, "the old fill is a stroke that draws");
+    assert_eq!(node(&s, a).appearance, before, "the selected path keeps its fill and stroke");
+    // The Stroke proxy shows mixed strokes: the current fill takes the stroke for new art.
+    s.execute("paint.setStroke", &json!({"ids": [b.0], "color": "#ff00ff"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert!(s.proxy_mixed().1, "the selection's strokes differ");
+    let blue = Paint::solid(Color::from_hex("#0000ff").unwrap());
+    s.paint.stroke = blue.clone();
+    s.execute("paint.swap", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, blue, "no stroke of the selection was shown");
+    // With nothing selected, the stroke for new art (a freeform gradient drawn as lines) moves to
+    // the fill as it is.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "freeform", "mode": "lines"})).unwrap();
+    let stroke = s.paint.stroke.clone();
+    assert!(matches!(&stroke, Paint::Gradient(g) if g.freeform.is_some()), "{stroke:?}");
+    s.execute("paint.swap", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, stroke, "the stroke for new art, unchanged");
+}
+
+/// While the Shape Builder is active, the fill chosen for it stays the current fill when the
+/// selection changes, with New Art Has Basic Appearance on or off (off, new art still takes the
+/// rest of the new selection's appearance), and the freeform point commands refuse the fill's
+/// gradient, which lies on no object, instead of editing the selection's.
+#[test]
+fn shape_builder_fill_stays_across_selections() {
+    for basic in [false, true] {
+        let mut s = session();
+        let (a, b) = two(&mut s);
+        s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+        // B's own fill is a freeform gradient, whose points the commands could edit.
+        s.execute("paint.editGradient", &json!({"ids": [b.0], "stroke": false, "kind": "freeform"})).unwrap();
+        // B is linked to a graphic style.
+        s.execute("graphicStyle.new", &json!({"id": b.0, "name": "Bee"})).unwrap();
+        s.execute("graphicStyle.apply", &json!({"name": "Bee", "ids": [b.0]})).unwrap();
+        s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+        s.execute("paint.editGradient", &json!({"stroke": false, "kind": "freeform", "mode": "lines"})).unwrap();
+        // The tool's freeform gradient has no points yet: its stops take the colors given.
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+        let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+        assert_eq!(g.gradient.stops[0].color, Color::from_hex("#ff0000").unwrap(), "{basic}: the stop color given");
+        let chosen = s.paint.fill.clone();
+        assert!(matches!(&chosen, Paint::Gradient(_)), "{basic}");
+        s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        assert_eq!(s.paint.fill, chosen, "basic {basic}: the chosen fill stays");
+        assert_eq!(s.paint.inherited, !basic, "basic {basic}: whether new art takes the selection's appearance");
+        // New art with the chosen fill does not look like B's style, so it is not linked to it.
+        assert_eq!(s.paint.style, None, "basic {basic}");
+        let before = [a, b].map(|id| node(&s, id));
+        let e = s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#ff0000"})).unwrap_err().to_string();
+        assert!(e.contains("Shape Builder"), "{basic}: {e}");
+        assert_eq!([a, b].map(|id| node(&s, id)), before, "basic {basic}: the selection keeps its paint");
+    }
+}
+
+/// While the Shape Builder is active with the Fill proxy in front, a gradient preset or edit that
+/// names no kind goes to the tool's fill, also while a stroke row of the selection is the
+/// Appearance panel's active row; with the Stroke proxy in front, an active fill row still keeps
+/// the edit off the selection.
+#[test]
+fn shape_builder_gradient_edits_follow_the_proxy_in_front() {
+    let mut s = session();
+    let (a, _) = two(&mut s);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let row = |s: &Session, fill: bool| node(s, a).appearance.items.iter().position(|it| it.is_fill() == fill).unwrap();
+    s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+    let before = node(&s, a);
+    s.execute("appearance.setActiveItem", &json!({"index": row(&s, false)})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.presets.apply", &json!({"name": "vignette"})).unwrap();
+    assert!(matches!(s.paint.fill, Paint::Gradient(_)), "the tool's fill takes the preset");
+    assert_eq!(node(&s, a).appearance, before.appearance, "the selection keeps its paint");
+    s.execute("appearance.setActiveItem", &json!({"index": row(&s, true)})).unwrap();
+    s.fill_active = false;
+    assert!(s.execute("paint.editGradient", &json!({"kind": "linear", "ids": null})).is_err());
+    assert_eq!(node(&s, a).appearance, before.appearance, "a null `ids` is refused");
+    for kind in ["diamond", "linear"] {
+        let tool_fill = s.paint.fill.clone();
+        let p = json!({ "kind": kind });
+        s.execute("paint.editGradient", &p).unwrap();
+        assert_ne!(s.paint.fill, tool_fill, "{p}: the tool's fill takes the edit");
+        assert_eq!(node(&s, a).appearance, before.appearance, "{p}: the selection keeps its paint");
+    }
+    // A freeform stroke on the selection, its row active and the Fill proxy in front: a point
+    // edit without `stroke` is for the tool's fill, which has no points, and changes nothing.
+    s.execute("paint.editGradient", &json!({"ids": [a.0], "stroke": true, "kind": "freeform"})).unwrap();
+    let stroked = node(&s, a);
+    s.execute("appearance.setActiveItem", &json!({"index": row(&s, false)})).unwrap();
+    s.fill_active = true;
+    assert!(s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#ff0000"})).is_err());
+    assert_eq!(node(&s, a).appearance, stroked.appearance, "the selection's stroke keeps its points");
+    // A `stroke` that is not a switch is reported as such.
+    let e = s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#ff0000", "stroke": "true"})).unwrap_err();
+    assert!(e.to_string().contains("stroke"), "{e}");
+}
+
+/// A fill previewed while the Shape Builder is active (a Color panel drag) is the tool's fill,
+/// which a cancel puts back, also after another tool was chosen during the drag.
+#[test]
+fn shape_builder_fill_preview_is_put_back_by_a_cancel() {
+    let mut s = session();
+    two(&mut s);
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    s.select_tool("shapeBuilder", ViewInfo::default()).unwrap();
+    let before = s.paint.fill.clone();
+    s.begin_interaction("Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+    assert_eq!(s.paint.fill.color(), Some(Color::from_hex("#ff00ff").unwrap()), "the preview sets the tool's fill");
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, before, "the cancel puts the fill back");
+}
+
+/// With the Shape Builder's default options, a fill picked while it is active (a swatch or a
+/// color) fills the next merge: the tool sends `pickColorFrom: "swatches"`, and the merged shape
+/// is not the red or blue of the art.
+#[test]
+fn shape_builder_default_merge_fills_with_the_picked_fill() {
+    let v = ViewInfo::default();
+    for pick in [json!({"swatch": "Leaf"}), json!({"color": "#ff8800"})] {
+        let mut s = session();
+        two(&mut s);
+        s.execute("swatch.new", &json!({"name": "Leaf", "color": "#00ff00"})).unwrap();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.execute("paint.setFill", &pick).unwrap();
+        let picked = s.paint.fill.clone();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 75.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 125.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 125.0, 50.0), v).unwrap();
+        let (cmd, params) = s.journal.last().unwrap().clone();
+        assert_eq!((cmd.as_str(), &params["pickColorFrom"]), ("shapeBuilder.merge", &json!("swatches")), "{pick}");
+        let d = &s.doc().unwrap().doc;
+        let fills: Vec<Paint> = d.children(d.default_layer()).into_iter().flatten().map(|n| n.appearance.fill_paint()).collect();
+        assert_eq!(fills, vec![picked], "{pick}: the two squares merged into one shape with the picked fill");
+    }
+}
+
+/// With Pick Color From Color Swatches, a merge fills with the fill chosen while the Shape Builder
+/// is active, and the Gradient panel's eyedropper samples into a stop of that fill's gradient.
+#[test]
+fn shape_builder_merge_fills_with_the_chosen_fill() {
+    let mut s = session();
+    let (a, b) = two(&mut s);
+    s.execute("swatch.new", &json!({"name": "Leaf", "color": "#00ff00"})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "swatches"}})).unwrap();
+    let (a0, b0) = (node(&s, a), node(&s, b));
+    s.execute("paint.setFill", &json!({"swatch": "Leaf"})).unwrap();
+    let leaf = s.paint.fill.clone();
+    assert_eq!((node(&s, a), node(&s, b)), (a0, b0), "the selected paths keep their paint");
+    // The tool's merge fills with the chosen swatch.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 75.0, 50.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 75.0, 50.0), v).unwrap();
+    assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.merge");
+    let d = &s.doc().unwrap().doc;
+    let fills: Vec<Paint> = d.children(d.default_layer()).into_iter().flatten().map(|n| n.appearance.fill_paint()).collect();
+    assert!(fills.contains(&leaf), "a merged shape filled with the swatch: {fills:?}");
+    // A gradient and the Gradient panel's eyedropper sample into a stop of the gradient the tool
+    // paints with, and the art keeps its paint.
+    let art = |s: &Session| -> Vec<Node> {
+        let d = &s.doc().unwrap().doc;
+        d.children(d.default_layer()).into_iter().flatten().map(|n| Node::clone(n)).collect()
+    };
+    let before = art(&s);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+    }
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    assert_eq!(Paint::solid(g.gradient.stops[1].color), leaf, "the sampled stop");
+    assert_eq!(art(&s), before, "the art keeps its paint");
+    // Armed again, a pick whose stop went away when the Stroke proxy came to the front (the
+    // selection's stroke), also after the stop was cleared first, ends without copying an
+    // appearance onto the art.
+    for clear in [false, true] {
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.fill_active = true;
+        s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+        s.select_tool("eyedropper", v).unwrap();
+        s.set_tool_option("stop", &json!("shapeBuilder"));
+        if clear {
+            s.execute("gradient.selectStop", &json!({"index": null})).unwrap();
+        }
+        s.fill_active = false;
+        assert_eq!(s.selected_stop(), None);
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+        }
+        assert_eq!(art(&s), before, "the art keeps its paint (cleared first: {clear})");
+    }
+    // With the Stroke proxy in front, a stop of the selection's stroke gradient is the selection's,
+    // and the pick samples into it.
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    assert_ne!(art(&s), before, "the selection takes the stroke gradient");
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+    }
+    assert_eq!(s.journal.last().unwrap().0, "paint.sampleColor", "the pick samples into the selection's stop");
+    // A pick armed for a stop of the tool's fill does not sample into a stop selected since on
+    // the selection's stroke: it ends.
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    s.fill_active = false;
+    let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": true, "stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    let armed = art(&s);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+    }
+    assert_eq!(art(&s), armed, "the selection's stroke keeps its stops");
+    s.execute("gradient.selectStop", &json!({"index": null})).unwrap();
+    // A pick armed for another tool is not that stop's: with no stop selected, its click copies
+    // the appearance as usual.
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("selection"));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+    }
+    assert_eq!(s.journal.last().unwrap().0, "appearance.copyFrom");
+    // Choosing another tool drops the stop a pick was armed for.
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.fill_active = true;
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the tool's stop");
+    s.select_tool("selection", v).unwrap();
+    assert!(s.stop_pick.is_none(), "another tool was chosen");
+    // Armed while the Eyedropper waits for a Cmd-drag it lent the Selection tool to, the pick
+    // still ends once the Stroke proxy comes to the front.
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    let lent = s.make_tool("selection");
+    s.lender = Some(std::mem::replace(&mut s.tool, lent));
+    s.set_tool_options(Some("eyedropper"), json!({"stop": "shapeBuilder"}).as_object().unwrap());
+    s.give_back_tool(v).unwrap();
+    assert_eq!(s.tool_id(), "eyedropper");
+    s.fill_active = false;
+    let (armed, journal) = (art(&s), s.journal.len());
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 25.0, 50.0), v).unwrap();
+    }
+    assert_eq!(art(&s), armed, "the art keeps its paint (armed during a loan)");
+    let ran: Vec<&str> = s.journal.since(journal).iter().map(|j| j.0.as_str()).collect();
+    assert!(!ran.contains(&"appearance.copyFrom"), "{ran:?}");
 }
 
 /// The colors of the cursor swatch preview's chips, left to right, and which one is ringed.
@@ -2208,6 +2959,9 @@ fn shape_builder_erase_click_or_drag_from_inside_a_narrow_overlap_deletes_it() {
         assert_eq!(r["edges"].as_u64(), Some(0), "{points}: {r}");
         let d = &s.doc().unwrap().doc;
         let left: Vec<f64> = d.children(d.default_layer()).unwrap().iter().filter_map(|c| c.geometric_bounds()).map(|b| b.width()).collect();
+        let erased = r["regions"].as_u64().unwrap();
+        assert!((1..=3).contains(&erased), "{points}: {r}");
+        assert_eq!(left.len() as u64, 3 - erased, "{points}: the regions not erased stay: {left:?}");
         assert!(left.iter().all(|w| *w > 2.0), "{points}: no strip is left: {left:?}");
     }
 }
@@ -2289,7 +3043,7 @@ fn shape_builder_click_on_a_stroke_does_not_split_off_all_but_a_speck() {
     let journal = s.journal.len();
     s.pointer(&PointerEvent::new(PointerKind::Move, 50.0, 1.0), v).unwrap();
     assert!(s.overlays(v).is_empty(), "{:?}", s.overlays(v));
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(50.0, 1.0), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
+    assert_eq!(s.cursor(craft_geom::Point::new(50.0, 1.0), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
     s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 1.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 1.0), v).unwrap();
     assert_eq!((s.journal.len(), layer_children(&s)), (journal, 1), "the click runs no command");
@@ -2340,7 +3094,7 @@ fn shape_builder_stroke_split_keeps_the_path_direction() {
         let sp = &p.subpaths[0];
         (sp.anchors.first().unwrap().p, sp.anchors.last().unwrap().p)
     };
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     for reverse in [false, true] {
         let mut s = session();
         let (a, l) = square_and_line(&mut s);
@@ -2598,8 +3352,8 @@ fn shape_builder_tool_click_on_a_stroke_splits_with_the_option() {
     s.pointer(&PointerEvent::new(PointerKind::Move, 50.0, -1.0), v).unwrap();
     let ov = s.overlays(v);
     let [vectorcraft_tools::Overlay::Path { path, color: [0x4f, 0x80, 0xff], .. }] = ov.as_slice() else { panic!("{ov:?}") };
-    assert_eq!(vectorcraft_geom::Shape::bounding_box(path), Rect::new(0.0, 0.0, 100.0, 0.0));
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(50.0, -1.0), Mods::default(), v), vectorcraft_tools::Cursor::Scissors);
+    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(0.0, 0.0, 100.0, 0.0));
+    assert_eq!(s.cursor(craft_geom::Point::new(50.0, -1.0), Mods::default(), v), vectorcraft_tools::Cursor::Scissors);
     s.set_tool_option_cmd(&json!({"values": {"highlightStroke": false}})).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Move, 50.0, -1.0), v).unwrap();
     assert!(s.overlays(v).is_empty());
@@ -2627,7 +3381,7 @@ fn shape_builder_tool_does_not_offer_to_split_a_lone_line() {
     let journal = s.journal.len();
     s.pointer(&PointerEvent::new(PointerKind::Move, 50.0, 1.0), v).unwrap();
     assert!(s.overlays(v).is_empty(), "{:?}", s.overlays(v));
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(50.0, 1.0), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
+    assert_eq!(s.cursor(craft_geom::Point::new(50.0, 1.0), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
     s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 1.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 1.0), v).unwrap();
     assert_eq!((s.journal.len(), layer_children(&s)), (journal, 1), "the click runs no command");
@@ -2650,7 +3404,7 @@ fn shape_builder_tool_does_not_offer_to_split_a_side_too_short_to_cut() {
     let at = (101.0, 0.015);
     s.pointer(&PointerEvent::new(PointerKind::Move, at.0, at.1), v).unwrap();
     assert!(s.overlays(v).is_empty(), "{:?}", s.overlays(v));
-    assert_eq!(s.cursor(vectorcraft_geom::Point::new(at.0, at.1), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
+    assert_eq!(s.cursor(craft_geom::Point::new(at.0, at.1), Mods::default(), v), vectorcraft_tools::Cursor::ShapeBuilder);
     s.pointer(&PointerEvent::new(PointerKind::Down, at.0, at.1), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, at.0, at.1), v).unwrap();
     assert_eq!((s.journal.len(), layer_children(&s)), (journal, 1), "the click runs no command");
@@ -2686,8 +3440,8 @@ fn live_paint_make_builds_group_with_hidden_sources() {
 /// Make and Expand preserve the colors of compound paths sharing a curved boundary.
 #[test]
 fn live_paint_make_and_expand_keep_abutting_compound_colors() {
+    use craft_geom::shapes;
     use kurbo::Shape as _;
-    use vectorcraft_geom::shapes;
 
     let mut s = session();
     let mut ring = shapes::ellipse(Rect::new(0.0, 0.0, 1.0, 1.0));
@@ -3281,8 +4035,8 @@ fn live_paint_bucket_paint_and_stroke_commands_leave_the_selection_unpainted() {
                 move |s: &Session| s.paint.fill == cyan
             }),
         ),
-        // A null `ids` or `id` names no object, as it does for every other command.
-        ("paint.setFill", json!({"color": "#00ffff", "ids": null, "id": null}), Box::new(move |s: &Session| s.paint.fill == cyan)),
+        // Without `ids` or `id`, no object is named.
+        ("paint.setFill", json!({"color": "#00ffff"}), Box::new(move |s: &Session| s.paint.fill == cyan)),
         ("paint.editGradient", json!({"stroke": false, "angle": 45}), Box::new(move |s: &Session| is_gradient(&s.paint.fill))),
         (
             "paint.editGradient",
@@ -3294,8 +4048,6 @@ fn live_paint_bucket_paint_and_stroke_commands_leave_the_selection_unpainted() {
         ("stroke.set", json!({"weight": 5}), Box::new(|s: &Session| s.paint.stroke_width == 5.0 && s.shown_stroke().map(|st| st.width) == Some(5.0))),
         ("stroke.weightUp", json!({}), Box::new(|s: &Session| s.paint.stroke_width == 3.0)),
         ("stroke.weightDown", json!({}), Box::new(|s: &Session| s.paint.stroke_width == 1.0)),
-        ("stroke.set", json!({"weight": 6, "ids": null}), Box::new(|s: &Session| s.paint.stroke_width == 6.0)),
-        ("stroke.weightUp", json!({"id": null}), Box::new(|s: &Session| s.paint.stroke_width == 3.0)),
         (
             "stroke.setAdvanced",
             json!({"arrowScale": [150, 200]}),
@@ -3329,6 +4081,244 @@ fn live_paint_bucket_paint_and_stroke_commands_leave_the_selection_unpainted() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A paint or stroke command that the Live Paint Bucket kept to its own colors is journaled with
+/// `defaultsOnly: true`, also when its params gave `false`. Replaying the entry with the Selection
+/// tool active changes the same defaults and leaves the selection's paint as it was, also with New
+/// Art Has Basic Appearance off. Every command that fails is listed.
+#[test]
+fn live_paint_bucket_commands_replay_from_the_journal_with_another_tool() {
+    let blue = Color::from_hex("#0000ff").unwrap();
+    // A Live Paint group and a rectangle, both selected, a library with a fill color, a radial
+    // gradient as the default fill and a 2 pt default weight.
+    let setup = |s: &mut Session, basic: bool| {
+        s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+        let g = live(s);
+        let art = rect(s, 300.0, 300.0, 40.0, 40.0);
+        s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [art.0]})).unwrap();
+        let lib = s.execute("library.create", &json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        let item = s.execute("library.add", &json!({"library": lib, "kind": "fillColor"})).unwrap()["name"].as_str().unwrap().to_string();
+        s.execute("select.set", &json!({"ids": [g.0, art.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "radial"}, "defaultsOnly": true})).unwrap();
+        s.paint.stroke_width = 2.0;
+        s.last_solid = blue;
+        (g, art, lib, item)
+    };
+    let cases: Vec<(&str, Value)> = vec![
+        ("paint.setFill", json!({"color": "#00ffff"})),
+        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": false})),
+        ("paint.setStroke", json!({"color": "#00ffff"})),
+        ("paint.none", json!({})),
+        ("paint.swap", json!({})),
+        ("paint.default", json!({})),
+        ("paint.lastColor", json!({"stroke": false})),
+        ("paint.lastGradient", json!({"stroke": true})),
+        ("paint.invert", json!({"stroke": false})),
+        ("paint.complement", json!({"stroke": false})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": true})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": false, "stop": 0})),
+        ("paint.editGradient", json!({"stroke": false, "angle": 45})),
+        ("gradient.presets.apply", json!({"name": "vignette"})),
+        ("stroke.set", json!({"weight": 5})),
+        ("stroke.weightUp", json!({})),
+        ("stroke.weightDown", json!({})),
+        ("stroke.setAdvanced", json!({"arrowScale": [150, 200]})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"})),
+        ("library.use", json!({"kind": "fillColor"})),
+    ];
+    let mut failed = vec![];
+    for basic in [true, false] {
+        for (cmd, params) in &cases {
+            let mut params = params.clone();
+            let mut a = session();
+            let (_, _, lib, item) = setup(&mut a, basic);
+            if *cmd == "library.use" {
+                params["library"] = json!(lib);
+                params["item"] = json!(item);
+            }
+            a.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+            let start = a.journal.len();
+            if let Err(e) = a.execute(cmd, &params) {
+                failed.push(format!("{cmd} {params} (basic {basic}): {e}"));
+                continue;
+            }
+            let Some((id, recorded)) = a.journal.since(start).last().cloned() else {
+                failed.push(format!("{cmd} {params} (basic {basic}): not journaled"));
+                continue;
+            };
+            if recorded.get("defaultsOnly") != Some(&json!(true)) {
+                failed.push(format!("{cmd} {params} (basic {basic}): the journal entry {recorded} does not keep the change to the defaults"));
+            }
+            let mut b = session();
+            let (g, art, _, _) = setup(&mut b, basic);
+            let (group, painted) = (node(&b, g), node(&b, art));
+            if let Err(e) = b.replay(&id, &recorded) {
+                failed.push(format!("{cmd} {params} (basic {basic}): the replay failed: {e}"));
+                continue;
+            }
+            if node(&b, g) != group || node(&b, art) != painted {
+                failed.push(format!("{cmd} {params} (basic {basic}): the replay painted the selection"));
+            }
+            if (&b.paint.fill, &b.paint.stroke, b.paint.stroke_width, b.new_art_stroke())
+                != (&a.paint.fill, &a.paint.stroke, a.paint.stroke_width, a.new_art_stroke())
+            {
+                failed.push(format!("{cmd} {params} (basic {basic}): the replay left other defaults"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // In a batch with New Art Has Basic Appearance off, a selection change after a `defaultsOnly`
+    // step still gives new art the new selection's appearance; without one, the defaults stay.
+    let cyan = Paint::solid(Color::from_hex("#00ffff").unwrap());
+    let set_cyan = json!({"command": "paint.setFill", "params": {"color": "#00ffff", "defaultsOnly": true}});
+    let mut s = session();
+    let (_, art, ..) = setup(&mut s, false);
+    s.execute("command.batch", &json!({"commands": [set_cyan.clone()]})).unwrap();
+    assert_eq!(s.paint.fill, cyan, "the defaults keep the batch's fill");
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    s.execute("command.batch", &json!({"commands": [set_cyan.clone(), {"command": "select.key", "params": {"id": art.0}}]})).unwrap();
+    assert_eq!(s.paint.fill, cyan, "a new key object leaves the objects new art takes its appearance from");
+    s.execute("command.batch", &json!({"commands": [set_cyan.clone(), {"command": "select.set", "params": {"ids": [art.0]}}]})).unwrap();
+    assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#00ff00").unwrap()), "new art takes the newly selected fill");
+    // A later step that changes the selected object's appearance gives new art that appearance.
+    s.execute("command.batch", &json!({"commands": [set_cyan, {"command": "transparency.set", "params": {"opacity": 40, "ids": [art.0]}}]})).unwrap();
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    assert_eq!((&s.paint.fill, s.paint.opacity), (&green, 0.4), "new art takes the selection's new opacity, and its fill");
+    // `defaultsOnly: true` with the Selection tool: a canceled preview puts the defaults back, and
+    // each preview starts from the defaults the interaction began with.
+    let mut s = session();
+    let (g, art, ..) = setup(&mut s, true);
+    let (group, painted, fill) = (node(&s, g), node(&s, art), s.paint.fill.clone());
+    s.begin_interaction("Fill Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#123456", "defaultsOnly": true})).unwrap();
+    assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#123456").unwrap()));
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, fill, "the canceled color is not kept");
+    s.begin_interaction("Stroke Weight").unwrap();
+    for _ in 0..3 {
+        s.preview("stroke.weightUp", &json!({"defaultsOnly": true})).unwrap();
+    }
+    assert_eq!(s.paint.stroke_width, 3.0, "each preview starts from 2 pt");
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.stroke_width, 2.0);
+    // A preview with `defaultsOnly: true` after one that set the defaults with the selection
+    // starts from the defaults the interaction began with too.
+    s.begin_interaction("Stroke Weight").unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    assert_eq!(s.paint.stroke_width, 7.0);
+    s.preview("paint.setFill", &json!({"color": "#123456", "defaultsOnly": true})).unwrap();
+    assert_eq!(s.paint.stroke_width, 2.0, "the discarded preview's weight is not kept");
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (fill.clone(), 2.0));
+    assert_eq!((node(&s, g), node(&s, art)), (group, painted), "the selection keeps its paint");
+    // A later preview without `defaultsOnly` leaves the interaction one that changed the defaults:
+    // canceling puts them back.
+    s.begin_interaction("Stroke Weight").unwrap();
+    s.preview("stroke.weightUp", &json!({"defaultsOnly": true})).unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.stroke_width, 2.0, "the canceled interaction's weight is not kept");
+    // With New Art Has Basic Appearance off and an object selected, canceling such an interaction
+    // keeps the defaults it began with, not the selection's appearance.
+    let mut s = session();
+    let (_, art, ..) = setup(&mut s, false);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let (red, selected) = (s.paint.fill.clone(), node(&s, art));
+    s.begin_interaction("Fill Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ffff", "defaultsOnly": true})).unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (red, 2.0), "the defaults the interaction began with stay");
+    assert_eq!(node(&s, art), selected, "the selection keeps its paint");
+    // The same when the defaults-only step was inside a batch that a later preview replaced.
+    s.begin_interaction("Fill Color").unwrap();
+    let step = json!({"command": "paint.setFill", "params": {"color": "#00ffff", "defaultsOnly": true}});
+    s.preview("command.batch", &json!({"commands": [step]})).unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#ff0000").unwrap()), "a batch's defaults-only step is put back");
+    // `defaultsOnly` is a bool, and names no objects or brush.
+    let (g, ..) = setup(&mut s, true);
+    for (cmd, params) in [
+        ("paint.none", json!({"defaultsOnly": true, "ids": [g.0]})),
+        ("paint.none", json!({"defaultsOnly": true, "id": g.0})),
+        ("paint.none", json!({"defaultsOnly": true, "item": null})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "id": g.0})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "item": null})),
+        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": "yes"})),
+        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]})),
+        ("stroke.set", json!({"weight": 3, "defaultsOnly": true, "item": 0})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]})),
+        ("paint.none", json!({"defaultsOnly": 1})),
+        ("stroke.setAdvanced", json!({"brush": null, "defaultsOnly": true})),
+        ("stroke.setAdvanced", json!({"brush": "3 pt. Round", "defaultsOnly": true})),
+    ] {
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} {params}");
+    }
+}
+
+/// `paint.editGradient` with an `aspect` and no object to edit (the Live Paint Bucket's gradient,
+/// nothing selected, or a fill edit of a Live Paint group without faces) is an error that leaves the default gradient as it was, since a gradient
+/// fitted to each object has no aspect of its own. Named objects still take the aspect.
+#[test]
+fn edit_gradient_aspect_without_objects_is_an_error() {
+    let aspect = |n: &Node| match n.appearance.fill_paint() {
+        Paint::Gradient(g) => g.geom.map(|x| x.aspect),
+        _ => None,
+    };
+    let mut s = session();
+    let g = live(&mut s);
+    let rect = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [g.0, rect.0]})).unwrap();
+    s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+    s.execute("gradient.presets.apply", &json!({"name": "vignette"})).unwrap();
+    let (group, art, fill) = (node(&s, g), node(&s, rect), s.paint.fill.clone());
+    let steps = s.doc().unwrap().history.undo.len();
+    assert!(!s.gradient_edit_has_objects(false), "the bucket edits its own gradient");
+    for params in [json!({"stroke": false, "aspect": 50}), json!({"stroke": false, "aspect": 50, "reverse": true})] {
+        assert!(s.execute("paint.editGradient", &params).is_err(), "{params}");
+        assert_eq!(s.paint.fill, fill, "{params}: the bucket's gradient stays");
+    }
+    assert_eq!((node(&s, g), node(&s, rect)), (group, art), "the selection keeps its paint");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step");
+    // Named objects take it.
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "radial", "aspect": 50, "ids": [rect.0]})).unwrap();
+    assert_eq!(aspect(&node(&s, rect)), Some(0.5));
+    // Without the bucket and with nothing selected, the default gradient has no aspect either.
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let fill = s.paint.fill.clone();
+    assert!(!s.gradient_edit_has_objects(false));
+    assert!(s.execute("paint.editGradient", &json!({"stroke": false, "aspect": 50})).is_err());
+    assert_eq!(s.paint.fill, fill, "the default gradient stays");
+    // An empty group has nothing to paint.
+    let empty = s
+        .edit("Group", |d, _| {
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), 0, Node::group(id, vec![]))?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [empty.0]})).unwrap();
+    assert!(!s.gradient_edit_has_objects(false), "an empty group");
+    assert!(s.execute("paint.editGradient", &json!({"stroke": false, "aspect": 50})).is_err());
+    // A fill edit of a Live Paint group with edges and no faces edits no object; a stroke edit edits its edges.
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0})).unwrap()["id"].as_u64().unwrap());
+    let edges_only = NodeId(s.execute("livePaint.make", &json!({"ids": [line.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [edges_only.0]})).unwrap();
+    let (fill, group, steps) = (s.paint.fill.clone(), node(&s, edges_only), s.doc().unwrap().history.undo.len());
+    assert!(!s.gradient_edit_has_objects(false), "a Live Paint group without faces");
+    assert!(s.gradient_edit_has_objects(true), "its edges take a stroke edit");
+    assert!(s.execute("paint.editGradient", &json!({"stroke": false, "aspect": 50})).is_err());
+    assert_eq!((&s.paint.fill, node(&s, edges_only)), (&fill, group), "the default and the group stay");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step");
+    // A selected object takes it.
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    assert!(s.gradient_edit_has_objects(false) && s.gradient_edit_has_objects(true));
+    s.execute("paint.editGradient", &json!({"stroke": false, "aspect": 25})).unwrap();
+    assert_eq!(aspect(&node(&s, rect)), Some(0.25));
 }
 
 /// With the Live Paint Bucket active, objects named with `ids` still take a stroke, and a brush
@@ -3370,6 +4360,93 @@ fn live_paint_bucket_gradient_preset_and_sampled_stop_follow_the_active_proxy() 
     let Paint::Gradient(g) = &s.paint.fill else { panic!("the bucket's fill is not a gradient") };
     assert_eq!(g.gradient.stops[0].color, Color::from_hex("#00ffff").unwrap(), "the sampled stop");
     assert_eq!(node(&s, rect), art, "the selection keeps its paint");
+}
+
+/// The Gradient panel's eyedropper, used on a stop of the Live Paint Bucket's gradient, samples the
+/// color clicked into that stop of the bucket's fill, and the selection keeps its paint. A Cmd-click
+/// with the bucket, or with the Eyedropper armed for it, which the selection tool takes, leaves the
+/// bucket's colors as they were.
+#[test]
+fn live_paint_bucket_keeps_its_colors_through_the_stop_eyedropper_and_a_cmd_click() {
+    let v = ViewInfo::default();
+    let click = |s: &mut Session, mods: Mods| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 320.0, 320.0).with_mods(mods), v).unwrap();
+        }
+    };
+    let mut s = session();
+    live(&mut s);
+    let rect = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [rect.0]})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.select_tool("livePaintBucket", v).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    let art = node(&s, rect);
+    // The panel's eyedropper (`stop_eyedropper`): the Eyedropper, set to switch back to the bucket.
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("livePaintBucket"));
+    assert_eq!(s.selected_stop(), Some(1), "the bucket's stop stays selected for the pick");
+    // A Cmd-click while the pick is armed selects the rectangle and leaves the bucket's gradient.
+    let fill = s.paint.fill.clone();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    click(&mut s, Mods { cmd: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, vec![rect], "the selection tool took the click");
+    assert_eq!((s.paint.fill.clone(), s.selected_stop()), (fill, Some(1)), "the bucket's fill and stop stay");
+    click(&mut s, Mods::default());
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the bucket's fill is not a gradient") };
+    assert_eq!(g.gradient.stops[1].color, Color::from_hex("#00ff00").unwrap(), "the sampled stop");
+    assert_eq!(node(&s, rect), art, "the selection keeps its paint");
+    // A Cmd-click selects the rectangle; the bucket keeps its gradient.
+    s.select_tool("livePaintBucket", v).unwrap();
+    let fill = s.paint.fill.clone();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    click(&mut s, Mods { cmd: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, vec![rect], "the selection tool took the click");
+    assert_eq!(s.paint.fill, fill, "the bucket's fill stays");
+    // Armed again, a Cmd-click on another object deselects the stop; the next click (a Shift-click,
+    // which would sample a color) ends the pick and leaves the bucket's gradient.
+    let other = self::rect(&mut s, 400.0, 400.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("livePaintBucket"));
+    for mods in [Mods { cmd: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 420.0, 420.0).with_mods(mods), v).unwrap();
+        }
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other], "the Cmd-click selected the other object");
+    assert_eq!((s.paint.fill.clone(), s.tool_returns_to()), (fill, None), "the pick ended without a sample");
+}
+
+/// A Cmd-drag of a corner widget with the Live Paint Bucket that is cut short by choosing the
+/// bucket again (the Selection tool it lent cancels the drag as it goes back) leaves the bucket's
+/// colors as they were, with New Art Has Basic Appearance off: the selected object's appearance
+/// does not replace them.
+#[test]
+fn live_paint_bucket_keeps_its_colors_when_a_lent_drag_is_cut_short() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    let rect = rect(&mut s, 300.0, 300.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [rect.0]})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.select_tool("livePaintBucket", v).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let fill = s.paint.fill.clone();
+    let st = s.doc().unwrap();
+    let w = vectorcraft_tools::corners::CornerWidgets::showing(&st.doc, &st.selection, v.zoom, false, true, 180.0).expect("corner widgets show");
+    let at = w.visible().next().expect("a widget");
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(cmd), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 8.0, at.y + 8.0).with_mods(cmd), v).unwrap();
+    assert_eq!(s.tool_id(), "selection", "the bucket lent the Selection tool for the drag");
+    assert!(s.in_interaction(), "the corner widget drag is in progress");
+    s.select_tool("livePaintBucket", v).unwrap();
+    assert_eq!(s.tool_id(), "livePaintBucket");
+    assert_eq!(s.paint.fill, fill, "the bucket's fill stays");
 }
 
 /// A gradient stop selected on the selection's gradient is not selected once the Live Paint
@@ -3422,6 +4499,26 @@ fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
             assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width), before, "{tool}: {cmd} {p}");
         }
     }
+}
+
+/// With nothing selected, Invert and Complement refuse a bad `target` or `aligned` and leave the
+/// default fill and stroke as they are.
+#[test]
+fn invert_and_complement_refuse_a_bad_target_or_aligned_with_nothing_selected() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#336699", "defaultsOnly": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (s.paint.fill.clone(), s.paint.stroke.clone());
+    for cmd in ["paint.invert", "paint.complement"] {
+        for p in
+            [json!({"stroke": false, "target": "content"}), json!({"stroke": false, "aligned": "yes"}), json!({"stroke": true, "target": "bogus"})]
+        {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), before, "{cmd} {p}");
+        }
+    }
+    s.execute("paint.invert", &json!({"stroke": false})).unwrap();
+    assert_ne!(s.paint.fill, before.0, "a good call still inverts the default");
 }
 
 /// While the Live Paint Bucket is active, each preview of a paint command in one interaction starts
@@ -3691,7 +4788,7 @@ fn live_paint_merge_single_group_is_no_op() {
 
 /// Shape Builder refuses an on/off option that is not true or false and a tolerance or gap that is
 /// not a number, given as text or as another value of the wrong kind, naming the key; the document
-/// and the undo history stay as they were. True, false and null still work.
+/// and the undo history stay as they were; so does a null. True and false still work.
 #[test]
 fn shape_builder_refuses_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -3710,15 +4807,16 @@ fn shape_builder_refuses_a_number_or_boolean_given_as_text() {
         not_a_number("shapeBuilder.merge", merge(json!({"gap": "5"})), "gap"),
         not_a_switch("shapeBuilder.regions", json!({"openFilledAsClosed": 1}), "openFilledAsClosed"),
         not_a_number("shapeBuilder.regions", json!({"gap": [5]}), "gap"),
+        not_a_switch("shapeBuilder.merge", merge(json!({"erase": false, "openFilledAsClosed": null})), "openFilledAsClosed"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("shapeBuilder.merge", &merge(json!({"erase": false, "openFilledAsClosed": null}))).unwrap();
+    s.execute("shapeBuilder.merge", &merge(json!({"erase": false}))).unwrap();
 }
 
 /// Live Paint and Image Trace refuse an on/off option that is not true or false and a width or
 /// tolerance that is not a number, given as text or as another value of the wrong kind, naming the
-/// key; the document and the undo history stay as they were. Numbers and null still work.
+/// key; the document and the undo history stay as they were; so does a null. Numbers still work.
 #[test]
 fn live_paint_and_image_trace_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -3728,11 +4826,12 @@ fn live_paint_and_image_trace_refuse_a_number_or_boolean_given_as_text() {
         not_a_switch("livePaint.gapOptions", json!({"closeGaps": "true"}), "closeGaps"),
         not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "width": "3"}), "width"),
         not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "tolerance": [4]}), "tolerance"),
+        not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "width": 3, "tolerance": null}), "tolerance"),
         not_a_switch("imageTrace.make", json!({"enhanced": "true"}), "enhanced"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    let r = s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [100, 50], "width": 3, "tolerance": null})).unwrap();
+    let r = s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [100, 50], "width": 3})).unwrap();
     assert_eq!(node(&s, NodeId(r["edge"].as_u64().unwrap())).appearance.stroke_width(), 3.0);
 }
 
@@ -3763,7 +4862,7 @@ fn live_paint_fill_skips_hidden_faces() {
     let mut s = session();
     let g = live(&mut s);
     // The face from x=50 to x=100 is hidden on its own; the group stays visible.
-    let hidden = vectorcraft_tools::builder::face_at(&node(&s, g), vectorcraft_geom::Point::new(75.0, 50.0)).unwrap().id;
+    let hidden = vectorcraft_tools::builder::face_at(&node(&s, g), craft_geom::Point::new(75.0, 50.0)).unwrap().id;
     s.execute("object.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let children = node(&s, g).children().unwrap().len();
@@ -3913,6 +5012,7 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
     s.execute("paint.default", &json!({})).unwrap();
     let (faces, edges) = part_looks(&s, g);
+    assert_eq!((faces.len(), edges.len() >= 4), (3, true), "{}", edges.len());
     assert!(faces.iter().all(|f| f.fill_paint().is_none() && f.stroke_paint().is_none()));
     assert!(edges.iter().all(|e| e.stroke_paint() == Paint::solid(Color::BLACK) && e.stroke_width() == 0.5 && e.fill_paint().is_none()));
     assert_eq!(sources_looks(&s, g), sources0);
@@ -3945,6 +5045,39 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     assert_eq!(node(&s, r).appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
 }
 
+/// Edit Colors › Blend Front to Back grades the faces of a Live Paint group, selected itself, as a
+/// key of a selected blend or in a compound shape (itself selected or a blend's key), and leaves its
+/// hidden source paths as they are.
+#[test]
+fn edit_colors_blend_leaves_live_paint_sources_alone() {
+    for containers in [&[][..], &["object.blend.make"], &["object.compoundShape.make"], &["object.compoundShape.make", "object.blend.make"]] {
+        let mut s = session();
+        let g = live(&mut s);
+        let faces: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
+        for (f, color) in faces.iter().zip(["#000000", "#ff0000", "#ffffff"]) {
+            s.execute("paint.setFill", &json!({"ids": [f.0], "color": color})).unwrap();
+        }
+        let sources = sources_looks(&s, g);
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let mut inner = g.0;
+        for make in containers {
+            // With no fill, the other object takes no part in the blend of colors.
+            let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+            s.execute("paint.setFill", &json!({"ids": [r.0], "none": true})).unwrap();
+            s.execute("select.set", &json!({"ids": [r.0, inner]})).unwrap();
+            inner = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+        }
+        s.execute("edit.colors.blendFrontToBack", &json!({})).unwrap();
+        assert_eq!(sources_looks(&s, g), sources, "in {containers:?}");
+        let fills: Vec<Paint> = part_looks(&s, g).0.iter().map(|f| f.fill_paint()).collect();
+        assert_eq!((&fills[0], &fills[2]), (&Paint::solid(Color::BLACK), &Paint::solid(Color::WHITE)), "the end faces stay");
+        let Paint::Solid { color, .. } = &fills[1] else { panic!("{fills:?}") };
+        let percent = color.to_rgb().map(|c| (c * 100.0).round());
+        assert_eq!(percent, [50.0; 3], "the middle face is halfway between the ends in {containers:?}");
+    }
+}
+
 /// Invert on a whole selected Live Paint group recolors its faces' fills and leaves its edges and
 /// hidden source paths as they are.
 #[test]
@@ -3957,6 +5090,7 @@ fn live_paint_group_invert_recolors_the_faces_fill() {
     let (_, edges0) = part_looks(&s, g);
     s.execute("paint.invert", &json!({"stroke": false})).unwrap();
     let (faces, edges) = part_looks(&s, g);
+    assert_eq!((faces.len(), edges.len() >= 4), (3, true), "{}", edges.len());
     assert!(faces.iter().all(|f| f.fill_paint() == Paint::solid(Color::rgb(0.0, 1.0, 1.0))));
     assert_eq!(edges, edges0);
     assert_eq!(sources_looks(&s, g), sources0);
@@ -3964,12 +5098,14 @@ fn live_paint_group_invert_recolors_the_faces_fill() {
     s.execute("paint.invert", &json!({"stroke": true, "target": "contents"})).unwrap();
     let (faces1, edges1) = part_looks(&s, g);
     assert_eq!(faces1, faces);
+    assert_eq!(edges1.len(), edges.len());
     assert!(edges1.iter().all(|e| e.stroke_paint() == Paint::solid(Color::WHITE)));
     assert_eq!(sources_looks(&s, g), sources0);
     // A gradient edit of the fill goes to the faces only.
     s.execute("paint.setFill", &json!({"gradient": {}})).unwrap();
     s.execute("paint.editGradient", &json!({"stroke": false, "angle": 45})).unwrap();
     let (faces2, edges2) = part_looks(&s, g);
+    assert_eq!(faces2.len(), 3);
     assert!(faces2.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(_))));
     assert_eq!(edges2, edges1, "edges take no fill gradient");
     assert_eq!(sources_looks(&s, g), sources0);
@@ -4004,14 +5140,16 @@ fn live_paint_group_gradient_vector_and_freeform_edits_change_its_faces() {
     assert_eq!(sources_looks(&s, g), sources0);
     s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform"}})).unwrap();
     s.execute("paint.freeform.addPoint", &json!({"stroke": false, "at": [25, 50], "color": "#00ff00"})).unwrap();
-    assert!(part_looks(&s, g).0.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(gr) if gr.freeform.is_some())));
+    let faces_now = part_looks(&s, g).0;
+    assert_eq!(faces_now.len(), face_ids.len());
+    assert!(faces_now.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(gr) if gr.freeform.is_some())));
     assert_eq!(part_looks(&s, g).1, edges0);
     assert_eq!(sources_looks(&s, g), sources0);
 }
 
-/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape or
-/// a blend keeps its parts' paint when the compound shape or blend takes the default, Invert
-/// remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
+/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape
+/// keeps its parts' paint when the compound shape takes the default, one in a blend takes it on its
+/// parts as in a group, Invert remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
 /// proxy show the next selected object's fill, while an empty plain group does not.
 #[test]
 fn live_paint_group_rules_stop_where_paint_commands_stop() {
@@ -4027,11 +5165,10 @@ fn live_paint_group_rules_stop_where_paint_commands_stop() {
     assert_eq!(part_looks(&s, g), looks, "a compound shape's member keeps its paint");
     s.execute("paint.default", &json!({"ids": [c.0, g.0]})).unwrap();
     assert_eq!(part_looks(&s, g), looks, "a compound shape's member given as well keeps its paint");
-    // Given alone, the member is a Live Paint group: a fill paints its faces and leaves its edges.
+    // Given alone, the Live Paint group still paints the compound shape and keeps its parts' looks.
     s.execute("paint.setFill", &json!({"ids": [g.0], "color": "#ff00ff"})).unwrap();
-    let (faces, edges) = part_looks(&s, g);
-    assert!(faces.iter().all(|f| f.fill_paint() == Paint::solid(Color::from_hex("#ff00ff").unwrap())));
-    assert_eq!(edges, looks.1, "the edges of a member given alone take no fill");
+    assert_eq!(node(&s, c).appearance.fill_paint(), Paint::solid(Color::from_hex("#ff00ff").unwrap()));
+    assert_eq!(part_looks(&s, g), looks, "the parts of a member given alone keep their looks");
 
     // A Live Paint group selected with one of its edges: the edge counts with the group.
     let mut s = session();
@@ -4045,17 +5182,27 @@ fn live_paint_group_rules_stop_where_paint_commands_stop() {
     s.execute("paint.setFill", &json!({"ids": [g.0, edge.0], "color": "#0000ff"})).unwrap();
     assert!(node(&s, edge).appearance.fill_paint().is_none(), "an edge given with its group takes no fill");
 
-    // The same for a blend's key.
-    let mut s = session();
-    let g = live(&mut s);
-    let looks = part_looks(&s, g);
-    let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
-    s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
-    let b = NodeId(s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
-    s.execute("paint.default", &json!({})).unwrap();
-    s.execute("paint.swap", &json!({})).unwrap();
-    assert_eq!(part_looks(&s, g), looks, "a blend's key keeps its paint");
+    // A Live Paint group that is a blend's key takes the paint on its parts, as one in a group does.
+    let painted_in = |container: &str| {
+        let mut s = session();
+        let g = live(&mut s);
+        let sources = sources_looks(&s, g);
+        let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+        s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
+        let c = NodeId(s.execute(container, &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+        let mut looks = vec![part_looks(&s, g)];
+        for command in ["paint.default", "paint.swap"] {
+            s.execute(command, &json!({})).unwrap();
+            looks.push(part_looks(&s, g));
+        }
+        assert_eq!(sources_looks(&s, g), sources, "the hidden source paths keep their paint in {container}");
+        looks
+    };
+    let in_blend = painted_in("object.blend.make");
+    assert_ne!(in_blend[1], in_blend[0], "a blend's key takes the default");
+    assert_ne!(in_blend[2], in_blend[1], "a blend's key swaps its paints");
+    assert_eq!(in_blend, painted_in("object.group"), "the parts take them as in a group");
 
     // A Live Paint group inside a selected group: Invert recolors its faces' fills only.
     let mut s = session();
@@ -4162,6 +5309,444 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     assert_eq!(node(&s, g).appearance.stroke().map(|st| st.width), Some(1.0));
 }
 
+/// A face or edge selected before its Live Paint group counts with the group: the Fill proxy shows
+/// the faces' fill and the Stroke panel the edges' stroke, whatever the order of the selection.
+#[test]
+fn live_paint_group_proxies_do_not_depend_on_the_selection_order() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 6})).unwrap();
+    let magenta = serde_json::to_value(Paint::solid(Color::from_hex("#ff00ff").unwrap())).unwrap();
+    let edge = vectorcraft_tools::builder::edges(&node(&s, g))[0].id;
+    s.execute("select.set", &json!({"ids": [edge.0, g.0]})).unwrap();
+    assert_eq!(s.execute("paint.proxies", &json!({})).unwrap()["fill"], magenta, "an edge first shows the faces' fill");
+    // A face with a stroke of its own (from a file, say), selected first, shows the edges' stroke.
+    let face = vectorcraft_tools::builder::faces(&node(&s, g))[0].id;
+    s.edit("t", |d, _| {
+        let n = d.node_mut(face).unwrap();
+        n.appearance.set_stroke(Paint::solid(Color::BLACK));
+        n.appearance.stroke_at_mut(None).unwrap().width = 2.0;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [face.0, g.0]})).unwrap();
+    assert_eq!(s.shown_stroke().map(|st| st.width), Some(6.0), "a face first shows the edges' stroke");
+}
+
+/// The Eyedropper onto a whole selected Live Paint group, or reversed onto a clicked one, gives the
+/// picked fill attributes to its faces and the picked stroke attributes to its edges; its hidden
+/// source paths keep their paint.
+#[test]
+fn live_paint_group_eyedropper_gives_the_fill_to_faces_and_the_stroke_to_edges() {
+    for reverse in [false, true] {
+        let mut s = session();
+        let g = live(&mut s);
+        let src = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+        s.execute("paint.setFill", &json!({"ids": [src.0], "color": "#ff00ff"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [src.0], "color": "#0000ff"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [src.0], "weight": 3})).unwrap();
+        let (faces0, edges0) = part_looks(&s, g);
+        let sources0 = sources_looks(&s, g);
+        if reverse {
+            s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+            s.execute("appearance.copyFrom", &json!({"source": g.0, "reverse": true})).unwrap();
+        } else {
+            s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+            s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+        }
+        let (faces1, edges1) = part_looks(&s, g);
+        let magenta = Paint::solid(Color::from_hex("#ff00ff").unwrap());
+        let blue = Paint::solid(Color::from_hex("#0000ff").unwrap());
+        for (f, f0) in faces1.iter().zip(&faces0) {
+            assert_eq!(f.fill_paint(), magenta, "reverse {reverse}: a face takes the fill");
+            assert_eq!((f.stroke_paint(), f.stroke_width()), (f0.stroke_paint(), f0.stroke_width()), "reverse {reverse}: a face takes no stroke");
+        }
+        for (e, e0) in edges1.iter().zip(&edges0) {
+            assert_eq!((e.stroke_paint(), e.stroke_width()), (blue.clone(), 3.0), "reverse {reverse}: an edge takes the stroke");
+            assert_eq!(e.fill_paint(), e0.fill_paint(), "reverse {reverse}: an edge takes no fill");
+        }
+        assert_eq!(sources_looks(&s, g), sources0, "reverse {reverse}: the hidden source paths keep their paint");
+    }
+}
+
+/// A whole-appearance Eyedropper pick of a source with several fills and strokes gives each face
+/// of a selected Live Paint group every fill row and each edge every stroke row.
+#[test]
+fn live_paint_group_eyedropper_gives_every_fill_and_stroke_row() {
+    let mut s = session();
+    let g = live(&mut s);
+    let src = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [src.0], "color": "#ff00ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [src.0], "color": "#0000ff"})).unwrap();
+    s.execute("appearance.addFill", &json!({"ids": [src.0]})).unwrap();
+    s.execute("appearance.addStroke", &json!({"ids": [src.0]})).unwrap();
+    let kinds = |a: &vectorcraft_doc::Appearance, fill: bool| a.items.iter().filter(|it| it.is_fill() == fill).count();
+    let source = (*node(&s, src).appearance).clone();
+    assert_eq!((kinds(&source, true), kinds(&source, false)), (2, 2));
+    // A face with a stroke row below its fill keeps that row below the picked fills.
+    let face = vectorcraft_tools::builder::faces(&node(&s, g))[0].id;
+    s.edit("t", |d, _| {
+        let n = d.node_mut(face).unwrap();
+        n.appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 9.0)));
+        Ok(())
+    })
+    .unwrap();
+    let (faces0, edges0) = part_looks(&s, g);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let (faces1, edges1) = part_looks(&s, g);
+    let order: Vec<bool> = faces1[0].items.iter().map(|it| it.is_fill()).collect();
+    assert_eq!(order.first(), Some(&false), "the face's lower stroke row stays below its fills: {order:?}");
+    for (f, f0) in faces1.iter().zip(&faces0) {
+        assert_eq!(kinds(f, true), 2, "a face takes every fill row");
+        assert_eq!(kinds(f, false), kinds(f0, false), "a face keeps its strokes");
+    }
+    for (e, e0) in edges1.iter().zip(&edges0) {
+        assert_eq!(kinds(e, false), 2, "an edge takes every stroke row");
+        assert_eq!(kinds(e, true), kinds(e0, true), "an edge keeps its fills");
+    }
+}
+
+/// The Appearance panel's edits of a Live Paint group's contents (`target: "contents"`) follow the
+/// group's rule: a new fill goes on its faces, a new stroke on its edges, and its hidden source paths
+/// keep their appearance under every contents edit.
+#[test]
+fn live_paint_group_contents_edits_follow_the_group_rule() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let (faces0, edges0) = part_looks(&s, g);
+    let sources0 = sources_looks(&s, g);
+    s.execute("appearance.addFill", &json!({"target": "contents"})).unwrap();
+    let (faces1, edges1) = part_looks(&s, g);
+    assert_eq!((faces0.len(), faces1.len(), edges0.len() >= 4), (3, 3, true), "{}", edges0.len());
+    assert!(faces1.iter().zip(&faces0).all(|(f, f0)| f.items.len() == f0.items.len() + 1), "every face takes a new fill");
+    assert_eq!(edges1, edges0, "edges take no new fill");
+    s.execute("appearance.addStroke", &json!({"target": "contents"})).unwrap();
+    let (faces2, edges2) = part_looks(&s, g);
+    assert_eq!(faces2, faces1, "faces take no new stroke");
+    assert_eq!(edges2.len(), edges1.len());
+    assert!(edges2.iter().zip(&edges1).all(|(e, e0)| e.items.len() == e0.items.len() + 1), "every edge takes a new stroke");
+    // A stroke row edit of the contents reaches the edges, not the faces.
+    s.execute("stroke.set", &json!({"target": "contents", "item": 0, "weight": 7})).unwrap();
+    let (faces3, edges3) = part_looks(&s, g);
+    assert_eq!(faces3, faces2, "faces keep their rows");
+    assert_eq!(edges3.len(), edges2.len());
+    assert!(edges3.iter().all(|e| e.stroke_at(Some(0)).map(|st| st.width) == Some(7.0)), "every edge's stroke row takes the weight");
+    s.execute("appearance.clear", &json!({"target": "contents"})).unwrap();
+    assert_eq!(sources_looks(&s, g), sources0, "the hidden source paths keep their appearance");
+}
+
+/// Fill edits of a Live Paint group's contents with an `item` (a gradient vector, Invert, Overprint
+/// Fill) change its faces and leave an edge's fill row as it is, and Overprint on the whole group goes
+/// to the faces' fills and the edges' strokes, leaving the hidden source paths as they are.
+#[test]
+fn live_paint_group_item_edits_and_overprint_follow_the_group_rule() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"gradient": {}})).unwrap();
+    // Each edge gets a copy of a face's gradient fill row, below its stroke.
+    let n = node(&s, g);
+    let face_row = vectorcraft_tools::builder::faces(&n)[0].appearance.items[0].clone();
+    let edge_ids: Vec<NodeId> = vectorcraft_tools::builder::edges(&n).iter().map(|e| e.id).collect();
+    let mut face_ids: Vec<u64> = vectorcraft_tools::builder::faces(&n).iter().map(|f| f.id.0).collect();
+    face_ids.sort_unstable();
+    s.edit("t", |d, _| {
+        for e in &edge_ids {
+            d.node_mut(*e).unwrap().appearance.items.insert(0, face_row.clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (faces0, edges0) = part_looks(&s, g);
+    let sources0 = sources_looks(&s, g);
+    let r = s.execute("paint.setGradientGeom", &json!({"stroke": false, "item": 0, "target": "contents", "start": [0, 0], "end": [100, 0]})).unwrap();
+    let mut changed: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    changed.sort_unstable();
+    assert_eq!(changed, face_ids, "only the faces take the vector");
+    assert_eq!(part_looks(&s, g).1, edges0, "an edge's fill row keeps its vector");
+    let stops = |a: &vectorcraft_doc::Appearance| match a.fill_paint() {
+        Paint::Gradient(gr) => gr.gradient.stops.iter().map(|st| st.color).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    let before: Vec<_> = part_looks(&s, g).0.iter().map(stops).collect();
+    s.execute("paint.invert", &json!({"stroke": false, "item": 0, "target": "contents"})).unwrap();
+    for (f, b) in part_looks(&s, g).0.iter().zip(&before) {
+        assert_eq!(stops(f), b.iter().rev().copied().collect::<Vec<_>>(), "the black-to-white stops of a face's fill are inverted");
+    }
+    assert_ne!(part_looks(&s, g).0, faces0);
+    assert_eq!(part_looks(&s, g).1, edges0, "an edge's fill row is not inverted");
+    s.execute("object.setOverprint", &json!({"fill": true, "item": 0, "target": "contents"})).unwrap();
+    let (faces1, edges1) = part_looks(&s, g);
+    assert!(faces1.iter().all(|f| f.items[0].overprint()), "the faces' fill overprints");
+    assert_eq!(edges1, edges0, "an edge's fill row does not overprint");
+    s.execute("object.setOverprint", &json!({"fill": true, "stroke": true})).unwrap();
+    let (_, edges2) = part_looks(&s, g);
+    assert!(edges2.iter().all(|e| e.items.iter().all(|it| it.overprint() != it.is_fill())), "only the edges' strokes overprint");
+    assert_eq!(sources_looks(&s, g), sources0, "the hidden source paths keep their flags");
+}
+
+/// A face selected before an ordinary group that holds its Live Paint group counts with that group:
+/// the Stroke panel shows the edges' stroke.
+#[test]
+fn live_paint_group_inside_a_selected_group_keeps_the_proxies_independent_of_order() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 6})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let face = vectorcraft_tools::builder::faces(&node(&s, g))[0].id;
+    s.edit("t", |d, _| {
+        let n = d.node_mut(face).unwrap();
+        n.appearance.set_stroke(Paint::solid(Color::BLACK));
+        n.appearance.stroke_at_mut(None).unwrap().width = 2.0;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [face.0, outer.0]})).unwrap();
+    assert_eq!(s.shown_stroke().map(|st| st.width), Some(6.0), "a face first shows the edges' stroke");
+    assert!(!s.active().unwrap().stroke_mixed().weight, "the face's own stroke does not make the weight mixed");
+    // An unfilled edge selected with the outer group does not make the faces' fill mixed.
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let edge = vectorcraft_tools::builder::edges(&node(&s, g))[0].id;
+    s.execute("select.set", &json!({"ids": [edge.0, outer.0]})).unwrap();
+    let r = s.execute("paint.proxies", &json!({})).unwrap();
+    assert_eq!(r["fill"], serde_json::to_value(Paint::solid(Color::from_hex("#ff0000").unwrap())).unwrap());
+    assert_eq!(r["fillMixed"], false, "the edge counts with its group");
+}
+
+/// The Eyedropper picks up a whole Live Paint group as its faces' fill under its edges' stroke, and
+/// `append` onto a whole group adds the picked fills and strokes without the picked effects.
+#[test]
+fn live_paint_group_eyedropper_picks_up_the_group_and_appends_without_effects() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5})).unwrap();
+    s.edit("t", |d, _| {
+        d.node_mut(g).unwrap().opacity = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    let target = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": target.0, "reverse": true})).unwrap();
+    let a = (*node(&s, target).appearance).clone();
+    assert_eq!(a.fill_paint(), Paint::solid(Color::from_hex("#ff00ff").unwrap()), "the faces' fill");
+    assert_eq!((a.stroke_paint(), a.stroke_width()), (Paint::solid(Color::from_hex("#0000ff").unwrap()), 5.0), "the edges' stroke");
+    assert_eq!(node(&s, target).opacity, 0.5, "the group's own opacity");
+    // A Live Paint group with no face and no edge is not picked up: the next selected object is.
+    let empty = rect(&mut s, 600.0, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [empty.0]})).unwrap();
+    let e = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let en = node(&s, e);
+    let parts: Vec<NodeId> =
+        vectorcraft_tools::builder::faces(&en).iter().chain(vectorcraft_tools::builder::edges(&en).iter()).map(|p| p.id).collect();
+    assert!(!parts.is_empty());
+    s.edit("t", |d, _| {
+        d.node_mut(e).unwrap().children_mut().unwrap().retain(|c| !parts.contains(&c.id));
+        Ok(())
+    })
+    .unwrap();
+    assert!(vectorcraft_tools::builder::is_live_paint(&node(&s, e)));
+    let other = rect(&mut s, 700.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [other.0], "color": "#00ff00"})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0, other.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": target.0, "reverse": true})).unwrap();
+    assert_eq!(node(&s, target).appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()), "the next selected object's fill");
+    // Append a source with a drop shadow onto the whole group.
+    let src = rect(&mut s, 500.0, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+    assert!(!node(&s, src).appearance.effects.is_empty());
+    let (faces0, edges0) = part_looks(&s, g);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "append": true})).unwrap();
+    let (faces1, edges1) = part_looks(&s, g);
+    for (p, p0) in faces1.iter().chain(&edges1).zip(faces0.iter().chain(&edges0)) {
+        assert_eq!(p.effects, p0.effects, "a face or edge takes no effect");
+    }
+    assert!(faces1.iter().zip(&faces0).all(|(f, f0)| f.items.len() > f0.items.len()), "every face takes the fill");
+}
+
+/// Reversed onto a clicked object, an empty Live Paint group first in the selection passes to the next
+/// selected Live Paint group, whose faces' fill and edges' stroke are both picked up.
+#[test]
+fn live_paint_group_eyedropper_reversed_skips_an_empty_group_for_the_next_whole_group() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5})).unwrap();
+    let empty = rect(&mut s, 600.0, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [empty.0]})).unwrap();
+    let e = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let en = node(&s, e);
+    let parts: Vec<NodeId> =
+        vectorcraft_tools::builder::faces(&en).iter().chain(vectorcraft_tools::builder::edges(&en).iter()).map(|p| p.id).collect();
+    s.edit("t", |d, _| {
+        d.node_mut(e).unwrap().children_mut().unwrap().retain(|c| !parts.contains(&c.id));
+        Ok(())
+    })
+    .unwrap();
+    let target = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+    s.execute("appearance.copyFrom", &json!({"source": target.0, "reverse": true, "ids": [e.0, g.0]})).unwrap();
+    let a = (*node(&s, target).appearance).clone();
+    assert_eq!(a.fill_paint(), Paint::solid(Color::from_hex("#ff00ff").unwrap()), "the faces' fill");
+    assert_eq!((a.stroke_paint(), a.stroke_width()), (Paint::solid(Color::from_hex("#0000ff").unwrap()), 5.0), "the edges' stroke");
+}
+
+/// An Eyedropper pick whose source is the selected Live Paint group leaves the group's own faces and
+/// edges as they are.
+#[test]
+fn live_paint_group_eyedropper_does_not_target_its_own_source_group() {
+    let mut s = session();
+    let g = live(&mut s);
+    s.execute("livePaint.fill", &json!({"group": g.0, "point": [25, 50], "color": "#ff0000"})).unwrap();
+    s.execute("livePaint.fill", &json!({"group": g.0, "point": [75, 50], "color": "#00ff00"})).unwrap();
+    let before = part_looks(&s, g);
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": g.0})).unwrap();
+    assert_eq!(part_looks(&s, g), before);
+}
+
+/// A Live Paint group left with only its hidden source paths is still a selection: a stroke edit of its
+/// contents changes nothing and leaves the settings for new art as they are.
+#[test]
+fn live_paint_group_with_only_source_paths_leaves_new_art_alone_for_a_contents_edit() {
+    let mut s = session();
+    let g = live(&mut s);
+    let n = node(&s, g);
+    let parts: Vec<NodeId> = vectorcraft_tools::builder::faces(&n).iter().chain(vectorcraft_tools::builder::edges(&n).iter()).map(|p| p.id).collect();
+    s.edit("t", |d, _| {
+        d.children_mut(Some(g)).unwrap().retain(|c| !parts.contains(&c.id));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let (paint0, stroke0) = (s.paint.clone(), s.new_art_stroke());
+    s.execute("stroke.setAdvanced", &json!({"target": "contents", "item": 0, "arrowScale": [200, 150]})).unwrap();
+    assert_eq!((s.paint.clone(), s.new_art_stroke()), (paint0, stroke0), "new art keeps its stroke");
+}
+
+/// Adding a fill or a stroke to the contents of a Live Paint group left with only its hidden source paths
+/// succeeds and changes nothing, while an empty selection is still refused.
+#[test]
+fn live_paint_group_with_only_source_paths_ignores_add_fill_and_add_stroke_of_its_contents() {
+    let mut s = session();
+    let g = live(&mut s);
+    let n = node(&s, g);
+    let parts: Vec<NodeId> = vectorcraft_tools::builder::faces(&n).iter().chain(vectorcraft_tools::builder::edges(&n).iter()).map(|p| p.id).collect();
+    s.edit("t", |d, _| {
+        d.children_mut(Some(g)).unwrap().retain(|c| !parts.contains(&c.id));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let before = node(&s, g);
+    for cmd in ["appearance.addFill", "appearance.addStroke"] {
+        s.execute(cmd, &json!({"target": "contents"})).unwrap();
+        assert_eq!(node(&s, g), before, "{cmd} changes nothing");
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("appearance.addFill", &json!({"target": "contents"})).is_err(), "no selection is still refused");
+}
+
+/// Whether every face of Live Paint group `g` holds only fill rows and every edge only stroke rows.
+fn parts_hold_their_kind(s: &Session, g: NodeId) -> bool {
+    let (faces, edges) = part_looks(s, g);
+    faces.iter().all(|a| a.items.iter().all(|it| it.is_fill())) && edges.iter().all(|a| a.items.iter().all(|it| !it.is_fill()))
+}
+
+/// A graphic style applied to the contents of a Live Paint group, replacing their appearance or added to it, gives
+/// the faces its fills and the edges its strokes, and the faces and edges are not linked to it.
+#[test]
+fn live_paint_group_contents_take_a_graphic_style_by_kind() {
+    let red = Paint::solid(Color::from_hex("#ff0000").unwrap());
+    let blue = Paint::solid(Color::from_hex("#0000ff").unwrap());
+    for add in [false, true] {
+        let mut s = session();
+        let g = live(&mut s);
+        let r = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+        s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+        s.execute("graphicStyle.new", &json!({"name": "Both", "id": r.0})).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        s.execute("graphicStyle.apply", &json!({"name": "Both", "target": "contents", "add": add})).unwrap();
+        assert!(parts_hold_their_kind(&s, g), "add {add}: faces hold fills and edges strokes");
+        let (faces, edges) = part_looks(&s, g);
+        assert_eq!((faces.len(), edges.len() >= 4), (3, true), "add {add}: {}", edges.len());
+        assert!(faces.iter().all(|a| a.items.iter().any(|it| *it.paint() == red)), "add {add}: each face takes the style's fill");
+        assert!(edges.iter().all(|a| a.items.iter().any(|it| *it.paint() == blue)), "add {add}: each edge takes the style's stroke");
+        let n = node(&s, g);
+        let mut parts = vectorcraft_tools::builder::faces(&n).into_iter().chain(vectorcraft_tools::builder::edges(&n));
+        assert!(parts.all(|p| p.extras().graphic_style.is_none()), "add {add}: no face or edge is linked");
+    }
+}
+
+/// A fill-only graphic style added to the contents of a Live Paint group without faces changes nothing and records no
+/// undo step.
+#[test]
+fn live_paint_group_contents_without_faces_take_no_fill_only_style() {
+    let mut s = session();
+    let g = live(&mut s);
+    let faces: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|p| p.id).collect();
+    s.edit("t", |d, _| {
+        d.children_mut(Some(g)).unwrap().retain(|c| !faces.contains(&c.id));
+        Ok(())
+    })
+    .unwrap();
+    let r = rect(&mut s, 400.0, 0.0, 50.0, 50.0);
+    s.edit("t", |d, _| {
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::from_hex("#ff0000").unwrap())));
+        d.node_mut(r).unwrap().appearance = vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() }.into();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Fill", "id": r.0})).unwrap();
+    // The edges are linked to a style of their own, which they keep.
+    let edge = vectorcraft_tools::builder::edges(&node(&s, g))[0].id;
+    s.execute("graphicStyle.new", &json!({"name": "Edge", "id": edge.0})).unwrap();
+    assert!(node(&s, g).children().unwrap().iter().any(|c| c.extras().graphic_style.is_some()), "an edge is linked");
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let (before, undo) = (node(&s, g), s.doc().unwrap().history.undo.len());
+    s.execute("graphicStyle.apply", &json!({"name": "Fill", "target": "contents", "add": true})).unwrap();
+    assert_eq!(node(&s, g), before, "the edges keep their rows and their link");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
+}
+
+/// Clear Appearance and Reduce to Basic Appearance on the contents of a Live Paint group leave each face with fill
+/// rows only and each edge with stroke rows only.
+#[test]
+fn live_paint_group_contents_clear_and_reduce_keep_each_part_to_its_kind() {
+    for cmd in ["appearance.clear", "appearance.reduceToBasic"] {
+        let mut s = session();
+        let g = live(&mut s);
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+        // A face and an edge given rows of the other kind through their own ids.
+        let n = node(&s, g);
+        let (face, edge) = (vectorcraft_tools::builder::faces(&n)[0].id, vectorcraft_tools::builder::edges(&n)[0].id);
+        s.execute("appearance.addStroke", &json!({"ids": [face.0]})).unwrap();
+        s.execute("appearance.addFill", &json!({"ids": [edge.0]})).unwrap();
+        assert!(!parts_hold_their_kind(&s, g), "{cmd}: the face and the edge hold rows of the other kind");
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        s.execute(cmd, &json!({"target": "contents"})).unwrap();
+        assert!(parts_hold_their_kind(&s, g), "{cmd}: faces hold fills and edges strokes");
+        let (faces, edges) = part_looks(&s, g);
+        assert!(faces.iter().chain(&edges).all(|a| !a.items.is_empty()), "{cmd}: each face and edge keeps a row");
+    }
+}
+
 /// A selected Live Paint group with no part of the edited kind is still a selection: a stroke edit
 /// of a group without edges, or a fill gradient edit of a group without faces, changes nothing and
 /// leaves the settings for new art as they are.
@@ -4183,6 +5768,8 @@ fn live_paint_group_without_parts_of_the_edited_kind_leaves_new_art_alone() {
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     s.execute("stroke.weightUp", &json!({})).unwrap();
     s.execute("stroke.setAdvanced", &json!({"arrowScale": [200, 150]})).unwrap();
+    // A stroke row edit of the group's contents finds no edge either.
+    s.execute("stroke.set", &json!({"target": "contents", "item": 0, "weight": 9})).unwrap();
     assert_eq!((s.paint.clone(), s.new_art_stroke()), (paint0, stroke0), "new art keeps its stroke");
     assert_eq!(part_looks(&s, g), looks);
 
@@ -5093,6 +6680,7 @@ fn live_paint_bucket_edge_double_click_after_filling_a_face_paints_the_joined_ed
     let black = Paint::solid(Color::rgb(0.0, 0.0, 0.0));
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let all = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
+    assert!(all.len() >= 3, "the outline and the shared edge: {all:?}");
     paint_parts(&mut s, &all, &black, &[(a, black.clone()), (b, black.clone())]);
     let v = ViewInfo::default();
     s.select_tool("livePaintBucket", v).unwrap();
@@ -5463,7 +7051,7 @@ fn live_paint_merge_keeps_paint_and_adds_faces() {
     assert_eq!(NodeId(r["id"].as_u64().unwrap()), g);
     assert!(r["faces"].as_u64().unwrap() > 3);
     let gn = node(&s, g);
-    let f = vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(25.0, 50.0)).unwrap();
+    let f = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(25.0, 50.0)).unwrap();
     assert_eq!(f.appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
     let src = vectorcraft_tools::builder::sources(&gn).unwrap();
     assert_eq!(src.children().unwrap().len(), 3, "the rectangle joined the sources");
@@ -6252,7 +7840,7 @@ fn layers_drag_of_an_empty_live_paint_group_into_another_joins_it() {
 /// graphic style link, and return it as it then is.
 fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
     use vectorcraft_doc::{Knockout, OpacityMask};
-    let mask = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
+    let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("t", |d, _| {
         let n = d.node_mut(g).unwrap();
         n.locked = true;
@@ -6302,7 +7890,7 @@ fn live_paint_merge_keeps_the_groups_lock_visibility_mask_and_graphic_style() {
 fn live_paint_make_and_fill_with_a_live_paint_group_selected_add_the_paths_to_it() {
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let fill_at = |s: &Session, g: NodeId, x: f64, y: f64| {
-        vectorcraft_tools::builder::face_at(&node(s, g), vectorcraft_geom::Point::new(x, y)).map(|f| f.appearance.fill_paint())
+        vectorcraft_tools::builder::face_at(&node(s, g), craft_geom::Point::new(x, y)).map(|f| f.appearance.fill_paint())
     };
     // Make, and the Live Paint Bucket on a path beside the group, each keep the group, its
     // properties and the paint of its faces.
@@ -6360,14 +7948,14 @@ fn live_paint_gap_detection_stops_paint_at_a_gap() {
     assert_eq!(gaps_of(&r), [[0.0, 0.0, 0.0, 2.0]]);
     let f = s.execute("livePaint.fill", &json!({"group": g.0, "point": [50, 50], "color": "#00ff00"})).unwrap();
     let face = node(&s, NodeId(f["face"].as_u64().unwrap()));
-    assert!((vectorcraft_pathops::area(face.path_data().unwrap(), FillRule::NonZero).abs() - 10000.0).abs() < 1e-6);
+    assert!((craft_pathops::area(face.path_data().unwrap(), FillRule::NonZero).abs() - 10000.0).abs() < 1e-6);
     assert_eq!(vectorcraft_tools::builder::edges(&node(&s, g)).len(), 1, "the gap is no edge");
     // A color change keeps the face and its paint.
     s.execute("livePaint.gapOptions", &json!({"id": g.0, "color": "Green"})).unwrap();
     let opts = gap_options(&s, g);
     assert_eq!((opts.detect, opts.size, opts.color), (true, vectorcraft_doc::GapSize::Small, [0x4f, 0xff, 0x4f]));
     let gn = node(&s, g);
-    let kept = vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(50.0, 50.0)).unwrap();
+    let kept = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(50.0, 50.0)).unwrap();
     assert_eq!(kept.appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
     // A custom size narrower than the gap lets paint leak again, and so does Gap Detection off.
     let r = s.execute("livePaint.gapOptions", &json!({"size": 1.5})).unwrap();
@@ -6443,7 +8031,7 @@ fn gap_options_keep_the_paint_of_split_faces_and_of_unpainted_faces() {
     s.execute("livePaint.fill", &json!({"group": g.0, "point": [25, 50], "color": "#00ff00"})).unwrap();
     let fill_at = |s: &Session, x: f64| {
         let gn = node(s, g);
-        vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(x, 50.0)).map(|f| f.appearance.fill_paint())
+        vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(x, 50.0)).map(|f| f.appearance.fill_paint())
     };
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     // Closing the gap splits the face in two, and both halves keep its paint.
@@ -6455,7 +8043,7 @@ fn gap_options_keep_the_paint_of_split_faces_and_of_unpainted_faces() {
     s.execute("livePaint.fill", &json!({"group": g.0, "point": [75, 50], "none": true})).unwrap();
     s.execute("livePaint.gapOptions", &json!({"color": "Blue"})).unwrap();
     assert_eq!((fill_at(&s, 25.0), fill_at(&s, 75.0)), (Some(green.clone()), Some(Paint::None)));
-    let left = vectorcraft_tools::builder::face_at(&node(&s, g), vectorcraft_geom::Point::new(25.0, 50.0)).unwrap().id;
+    let left = vectorcraft_tools::builder::face_at(&node(&s, g), craft_geom::Point::new(25.0, 50.0)).unwrap().id;
     s.edit("t", |d, _| {
         d.node_mut(left).unwrap().opacity = 0.5;
         Ok(())
@@ -6463,7 +8051,7 @@ fn gap_options_keep_the_paint_of_split_faces_and_of_unpainted_faces() {
     .unwrap();
     s.execute("livePaint.gapOptions", &json!({"size": 12})).unwrap();
     let gn = node(&s, g);
-    let f = vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(25.0, 50.0)).unwrap();
+    let f = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(25.0, 50.0)).unwrap();
     assert_eq!((f.opacity, f.appearance.fill_paint()), (0.5, green));
     assert_eq!(fill_at(&s, 75.0), Some(Paint::None));
 }
@@ -6826,7 +8414,7 @@ fn live_paint_bucket_tool_fills_face() {
     assert!(!s.overlays(v).is_empty(), "red face highlight");
     s.pointer(&PointerEvent::new(PointerKind::Down, 125.0, 50.0), v).unwrap();
     let gn = node(&s, g);
-    let f = vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(125.0, 50.0)).unwrap();
+    let f = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(125.0, 50.0)).unwrap();
     assert_eq!(f.appearance.fill_paint(), s.paint.fill);
     // A Live Paint Selection click selects the face.
     s.select_tool("livePaintSelection", v).unwrap();
@@ -7175,9 +8763,9 @@ fn live_paint_bucket_fills_an_area_enclosed_by_lines() {
     let gn = node(&s, g);
     assert!(vectorcraft_tools::builder::is_live_paint(&gn));
     assert_eq!(vectorcraft_tools::builder::faces(&gn).len(), 1);
-    let f = vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(50.0, 70.0)).unwrap();
+    let f = vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(50.0, 70.0)).unwrap();
     assert_eq!(f.appearance.fill_paint(), s.paint.fill);
-    assert!((vectorcraft_pathops::area(f.path_data().unwrap(), FillRule::NonZero).abs() - 900.0).abs() < 1e-6);
+    assert!((craft_pathops::area(f.path_data().unwrap(), FillRule::NonZero).abs() - 900.0).abs() < 1e-6);
     // The lines are edges, cut where they cross, and keep their stroke.
     let edges = vectorcraft_tools::builder::edges(&gn);
     assert_eq!(edges.len(), 9);
@@ -7198,7 +8786,7 @@ fn a_line_across_a_live_paint_shape_splits_its_face() {
     let g = NodeId(made["id"].as_u64().unwrap());
     s.execute("livePaint.fill", &json!({"group": g.0, "point": [80, 25], "color": "#0000ff"})).unwrap();
     let gn = node(&s, g);
-    let face = |x: f64| vectorcraft_tools::builder::face_at(&gn, vectorcraft_geom::Point::new(x, 25.0)).unwrap().appearance.fill_paint();
+    let face = |x: f64| vectorcraft_tools::builder::face_at(&gn, craft_geom::Point::new(x, 25.0)).unwrap().appearance.fill_paint();
     assert_eq!(face(10.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), "the left half keeps the rectangle's fill");
     assert_eq!(face(80.0), Paint::solid(Color::from_hex("#0000ff").unwrap()));
 }
@@ -7363,7 +8951,7 @@ fn shape_builder_keeps_the_edges_of_an_unfilled_live_paint_group() {
 fn shape_builder_merge_keeps_a_locked_live_paint_face() {
     let mut s = session();
     let g = live(&mut s);
-    let locked = vectorcraft_tools::builder::face_at(&node(&s, g), vectorcraft_geom::Point::new(125.0, 50.0)).unwrap().id;
+    let locked = vectorcraft_tools::builder::face_at(&node(&s, g), craft_geom::Point::new(125.0, 50.0)).unwrap().id;
     s.execute("object.lock", &json!({"ids": [locked.0]})).unwrap();
     s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
     let map = s.execute("shapeBuilder.regions", &json!({})).unwrap();
@@ -7382,7 +8970,7 @@ fn shape_builder_merge_keeps_a_locked_live_paint_face() {
 fn shape_builder_merge_keeps_a_hidden_live_paint_face() {
     let mut s = session();
     let g = live(&mut s);
-    let hidden = vectorcraft_tools::builder::face_at(&node(&s, g), vectorcraft_geom::Point::new(125.0, 50.0)).unwrap().id;
+    let hidden = vectorcraft_tools::builder::face_at(&node(&s, g), craft_geom::Point::new(125.0, 50.0)).unwrap().id;
     s.execute("object.hide", &json!({"ids": [hidden.0]})).unwrap();
     s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
     let r = s.execute("shapeBuilder.merge", &json!({"points": [[25, 50], [75, 50]]})).unwrap();
@@ -7577,7 +9165,7 @@ fn image_trace_make_places_paths_over_the_image() {
     assert_eq!(paths.len(), 1);
     let (p, rule) = outline(&paths[0]);
     let want = std::f64::consts::PI * 60.0 * 60.0; // r = 30 px × 2
-    let got = vectorcraft_pathops::area(&p, rule);
+    let got = craft_pathops::area(&p, rule);
     assert!((got - want).abs() / want < 0.03, "{got} vs {want}");
     let bb = p.bounds().unwrap();
     assert!((bb.center().x - 150.0).abs() < 1.5 && (bb.center().y - 150.0).abs() < 1.5, "{bb:?}");
@@ -8111,16 +9699,23 @@ fn image_trace_refuses_an_unknown_setting() {
     }
 }
 
-/// Every preset's settings, as imageTrace.presets lists them, trace when passed back whole.
+/// A preset's settings, as imageTrace.presets lists them, trace when passed back whole, and the
+/// trace keeps them: a preset with an enhanced version, both ways, and a preset without one.
 #[test]
-fn image_trace_takes_every_preset_back_as_params() {
+fn image_trace_takes_a_preset_back_as_params() {
     let list = session().execute("imageTrace.presets", &json!({})).unwrap();
-    for preset in list["presets"].as_array().unwrap() {
-        for params in [&preset["params"], &preset["enhanced"]].into_iter().filter(|p| !p.is_null()) {
-            let mut s = session();
-            image_doc(&mut s);
-            let r = s.execute("imageTrace.make", &json!({"preset": preset["name"], "params": params}));
-            assert!(r.is_ok(), "{}: {r:?}", preset["name"]);
+    let preset = |name: &str| list["presets"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap().clone();
+    let (six, flat) = (preset("6 Colors"), preset("Flat Logo"));
+    for (name, params) in [("6 Colors", &six["params"]), ("6 Colors", &six["enhanced"]), ("Flat Logo", &flat["params"])] {
+        let mut s = session();
+        image_doc(&mut s);
+        let r = s.execute("imageTrace.make", &json!({"preset": name, "params": params})).unwrap();
+        let stored = node(&s, NodeId(r["id"].as_u64().unwrap())).extras().trace.clone().unwrap();
+        assert_eq!(stored["preset"], name);
+        let given = params.as_object().unwrap();
+        assert!(given.len() > 1, "{name}: {params}");
+        for (key, value) in given {
+            assert_eq!(&stored["params"][key], value, "{name}: `{key}` is kept");
         }
     }
 }
@@ -9159,6 +10754,142 @@ fn image_trace_built_in_presets_cannot_be_saved_over_or_deleted() {
     assert_eq!(six["params"], serde_json::to_value(vectorcraft_trace::preset("6 Colors").unwrap()).unwrap());
 }
 
+/// Saved tracing presets go out to a .vctracepresets file and come back with their names and
+/// settings; a hand-written file in the documented layout imports too.
+#[test]
+fn image_trace_presets_export_and_import_round_trip() {
+    let mut s = session();
+    assert!(s.execute("imageTrace.presets.export", &json!({})).unwrap_err().to_string().contains("no saved tracing presets"));
+    s.execute("imageTrace.presets.save", &json!({"name": "Poster", "preset": "6 Colors", "params": {"noise": 40, "ignoreWhite": true}})).unwrap();
+    s.execute("imageTrace.presets.save", &json!({"name": "Ink", "params": {"threshold": 90, "fills": false, "strokes": true}})).unwrap();
+    let e = s.execute("imageTrace.presets.export", &json!({"names": ["Default"]})).unwrap_err().to_string();
+    assert!(e.contains("only saved presets are exported"), "{e}");
+    assert!(s.execute("imageTrace.presets.export", &json!({"names": ["Nope"]})).is_err());
+    let all = s.execute("imageTrace.presets.export", &json!({})).unwrap();
+    assert_eq!(all["count"], 2);
+    let one = s.execute("imageTrace.presets.export", &json!({"names": ["poster", "Poster"]})).unwrap();
+    assert_eq!(one["count"], 1);
+    let file: Value = serde_json::from_str(all["data"].as_str().unwrap()).unwrap();
+    assert_eq!((file["format"].as_str(), file["version"].as_u64()), (Some("vctracepresets"), Some(1)));
+    let saved = s.prefs.trace_presets.clone();
+    // Into a session without them: the same names and settings, and a new revision the panel follows.
+    let mut t = session();
+    let before = t.trace_presets_revision();
+    let r = t.execute("imageTrace.presets.import", &json!({"data": all["data"]})).unwrap();
+    assert_eq!(r, json!({"imported": ["Poster", "Ink"], "replaced": [], "skipped": []}));
+    assert_eq!(t.prefs.trace_presets, saved);
+    assert_eq!(t.trace_presets_revision(), before + 2);
+    // A file written by hand in the documented layout: missing settings are Default's.
+    let hand = r#"{"format": "vctracepresets", "version": 1, "presets": [{"name": "Hand", "params": {"mode": "grayscale", "colors": 12}}]}"#;
+    t.execute("imageTrace.presets.import", &json!({ "dataBase64": vectorcraft_format::base64_encode(hand.as_bytes()) })).unwrap();
+    let hand = t.trace_preset("hand").unwrap().params.clone();
+    assert_eq!((hand.mode, hand.colors, hand.threshold), (vectorcraft_trace::Mode::Grayscale, 12, 128));
+}
+
+/// Export writes no file that import would refuse (more than 1,000 presets, or more than 4 MiB),
+/// and no more than 1,000 tracing presets can be saved.
+#[test]
+fn image_trace_presets_export_keeps_to_what_import_reads() {
+    let mut s = session();
+    let params = vectorcraft_trace::preset("Default").unwrap();
+    let preset = |name: String| crate::cmd::TracePreset { name, params: params.clone() };
+    s.prefs.trace_presets = (1..=1001).map(|i| preset(format!("P{i}"))).collect();
+    let e = s.execute("imageTrace.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("more than one file holds (1000)"), "{e}");
+    s.prefs.trace_presets.pop();
+    let all = s.execute("imageTrace.presets.export", &json!({})).unwrap();
+    assert_eq!(all["count"], 1000);
+    let mut t = session();
+    assert_eq!(t.execute("imageTrace.presets.import", &json!({"data": all["data"]})).unwrap()["imported"].as_array().map(Vec::len), Some(1000));
+    // No more can be saved or imported then, so every saved preset still fits in one file; a
+    // saved preset can still change, and a file of saved names still replaces them.
+    let e = t.execute("imageTrace.presets.save", &json!({"name": "One More"})).unwrap_err().to_string();
+    assert!(e.contains("delete one first"), "{e}");
+    t.execute("imageTrace.presets.save", &json!({"name": "P1", "params": {"noise": 9}})).unwrap();
+    let one = json!({"format": "vctracepresets", "version": 1, "presets": [{"name": "Fresh", "params": {}}]}).to_string();
+    let e = t.execute("imageTrace.presets.import", &json!({ "data": one })).unwrap_err().to_string();
+    assert!(e.contains("more than 1000 saved"), "{e}");
+    let again = json!({"format": "vctracepresets", "version": 1, "presets": [{"name": "P2", "params": {}}]}).to_string();
+    assert_eq!(t.execute("imageTrace.presets.import", &json!({"data": again, "replace": true})).unwrap()["replaced"], json!(["P2"]));
+    assert_eq!(t.prefs.trace_presets.len(), 1000);
+    s.prefs.trace_presets = vec![preset("x".repeat(4 << 20))];
+    let e = s.execute("imageTrace.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("larger than 4 MiB"), "{e}");
+}
+
+/// A saved preset of the same name is skipped unless `replace` is on; a file with a fault, or one
+/// too large, changes nothing.
+#[test]
+fn image_trace_presets_import_checks_the_whole_file_first() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    let file = |rows: Value| json!({"format": "vctracepresets", "version": 1, "presets": rows}).to_string();
+    let data = file(json!([{"name": "poster", "params": {"noise": 7}}, {"name": "Fresh", "params": {}}]));
+    let r = s.execute("imageTrace.presets.import", &json!({ "data": data })).unwrap();
+    assert_eq!(r, json!({"imported": ["Fresh"], "replaced": [], "skipped": ["poster"]}));
+    assert_eq!(s.trace_preset("Poster").unwrap().params.noise, 40);
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true})).unwrap();
+    assert_eq!(r, json!({"imported": [], "replaced": ["Poster", "Fresh"], "skipped": []}));
+    assert_eq!(s.trace_preset("Poster").unwrap().params.noise, 7);
+    assert!(s.execute("imageTrace.presets.import", &json!({"data": data, "replace": "yes"})).is_err());
+    let saved = s.prefs.trace_presets.clone();
+    let revision = s.trace_presets_revision();
+    let bad_files = [
+        (file(json!([{"name": "New One", "params": {}}, {"name": "[Default]", "params": {}}])), "built-in preset"),
+        (file(json!([{"name": "custom", "params": {}}])), "built-in preset"),
+        (file(json!([{"name": "Twice", "params": {}}, {"name": "twice", "params": {}}])), "two presets named"),
+        (file(json!([{"name": " ", "params": {}}])), "has no name"),
+        (file(json!([{"name": "No Params"}])), "has no `params`"),
+        (file(json!([{"name": "Neither", "params": {"fills": false, "strokes": false}}])), "Create needs fills"),
+        (file(json!([{"name": "Typo", "params": {"nosie": 3}}])), "nosie"),
+        (json!({"format": "vctracepresets", "version": 2, "presets": []}).to_string(), "newer"),
+        (json!({"format": "vcflattener", "version": 1, "presets": []}).to_string(), "not a tracing presets file"),
+        ("{".to_string(), "not a tracing presets file"),
+        (file(Value::Array(vec![json!({"name": "x", "params": {}}); 1001])), "more than 1000"),
+        (" ".repeat((4 << 20) + 1), "larger than 4 MiB"),
+    ];
+    for (data, why) in bad_files {
+        let e = s.execute("imageTrace.presets.import", &json!({ "data": data })).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    let big = vectorcraft_format::base64_encode(&vec![b' '; (4 << 20) + 1]);
+    assert!(s.execute("imageTrace.presets.import", &json!({ "dataBase64": big })).unwrap_err().to_string().contains("larger than 4 MiB"));
+    assert!(s.execute("imageTrace.presets.import", &json!({})).is_err());
+    assert_eq!(s.prefs.trace_presets, saved, "nothing changed");
+    assert_eq!(s.trace_presets_revision(), revision);
+}
+
+/// `names` imports only those presets of the file: with `replace`, the other saved presets of the
+/// file's names keep their settings, and the file's other presets are not added. A name the file
+/// does not hold, an empty list or a name that is not text changes nothing.
+#[test]
+fn image_trace_presets_import_names_limits_the_import() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    s.execute("imageTrace.presets.save", &json!({"name": "Ink", "params": {"noise": 30}})).unwrap();
+    let rows = json!([{"name": "Poster", "params": {"noise": 7}}, {"name": "Ink", "params": {"noise": 8}}, {"name": "Fresh", "params": {}}]);
+    let data = json!({"format": "vctracepresets", "version": 1, "presets": rows}).to_string();
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": [" poster "]})).unwrap();
+    assert_eq!(r, json!({"imported": [], "replaced": ["Poster"], "skipped": []}));
+    assert_eq!((s.trace_preset("Poster").unwrap().params.noise, s.trace_preset("Ink").unwrap().params.noise), (7, 30));
+    assert!(s.trace_preset("Fresh").is_none(), "a preset not named is not added");
+    let saved = s.prefs.trace_presets.clone();
+    let revision = s.trace_presets_revision();
+    for (names, why) in [
+        (json!(["Poster", "Missing"]), "no preset named `Missing`"),
+        (json!([]), "`names` is empty"),
+        (json!([3]), "must hold preset names"),
+        (json!("Poster"), "must be an array"),
+    ] {
+        let e = s.execute("imageTrace.presets.import", &json!({"data": data, "replace": true, "names": names})).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(s.prefs.trace_presets, saved, "nothing changed");
+    assert_eq!(s.trace_presets_revision(), revision);
+    let r = s.execute("imageTrace.presets.import", &json!({"data": data, "names": ["Fresh", "fresh"]})).unwrap();
+    assert_eq!(r, json!({"imported": ["Fresh"], "replaced": [], "skipped": []}));
+}
+
 /// Saved tracing presets are kept with the preferences, are not a preference key, and survive
 /// resetting the preferences.
 #[test]
@@ -9262,7 +10993,7 @@ fn image_trace_flat_logo_preset_makes_a_true_circle() {
     let paths = traced_paths(&n);
     let (p, rule) = outline(&paths[0]);
     let want = std::f64::consts::PI * 60.0 * 60.0;
-    let got = vectorcraft_pathops::area(&p, rule);
+    let got = craft_pathops::area(&p, rule);
     assert!((got - want).abs() / want < 0.01, "area {got} vs {want}");
     let bb = p.bounds().unwrap();
     // The disc is at (50.3, 49.6) in a x2 image placed at (50, 50): centre (150.6, 149.2).
@@ -9429,9 +11160,12 @@ fn image_trace_split_view_keeps_and_validates_its_divider() {
     assert_eq!((back.node(g).unwrap().trace_view(), back.node(g).unwrap().trace_split()), (vectorcraft_doc::TraceView::Split, 0.25));
     // Bad dividers are refused and change nothing.
     let steps = s.doc().unwrap().history.undo.len();
-    for bad in [json!(-0.1), json!(1.01), json!("0.5"), json!(true), json!([0.5])] {
+    for bad in [json!(-0.1), json!(1.01), json!("0.5"), json!(true), json!([0.5]), json!(null)] {
         assert!(s.execute("imageTrace.setView", &json!({"view": "split", "split": bad})).is_err(), "{bad}");
     }
+    // A null divider with another view is refused too, and the view stays.
+    assert!(s.execute("imageTrace.setView", &json!({"view": "outlines", "split": null})).is_err());
+    assert_eq!(node(&s, g).trace_view(), vectorcraft_doc::TraceView::Split);
     assert_eq!((s.doc().unwrap().history.undo.len(), node(&s, g).trace_split()), (steps, 0.25));
     for edge in [0.0, 1.0] {
         s.execute("imageTrace.setView", &json!({"view": "split", "split": edge})).unwrap();
@@ -9563,8 +11297,8 @@ fn rosette_rings_merge_cleanly(turns: &[(u32, &[f64])]) {
     let merged = merged.unwrap();
     for id in s.doc().unwrap().selection.objects.clone().into_iter().filter(|id| *id != merged) {
         let (p, r) = outline(&node(&s, id));
-        let over = vectorcraft_pathops::boolean(&p, r, &ring, rule, vectorcraft_pathops::BoolOp::Intersect);
-        let a = vectorcraft_pathops::area(&over, FillRule::NonZero);
+        let over = craft_pathops::boolean(&p, r, &ring, rule, craft_pathops::BoolOp::Intersect);
+        let a = craft_pathops::area(&over, FillRule::NonZero);
         assert!(a < 1.0, "{id:?} overlaps the merged shape by {a} pt²");
     }
     // No outline is a sliver or carries a spur (2 × area / length: its mean width).
@@ -9572,16 +11306,16 @@ fn rosette_rings_merge_cleanly(turns: &[(u32, &[f64])]) {
         let (p, r) = outline(&node(&s, id));
         for sp in &p.subpaths {
             let one = PathData::new(vec![sp.clone()]);
-            let width = 2.0 * vectorcraft_pathops::area(&one, r) / one.length();
+            let width = 2.0 * craft_pathops::area(&one, r) / one.length();
             assert!(width > 1.0, "{id:?} has an outline {width:.3} pt wide on average, {:.1} pt long", one.length());
         }
     }
     // The ring is one outline around the centre (the regions the drags missed aside): the
     // petals' tips are no outlines of their own beside it, apart by a hairline.
-    let big = ring.subpaths.iter().filter(|sp| vectorcraft_pathops::area(&PathData::new(vec![(*sp).clone()]), rule) > 100.0).count();
-    assert_eq!(big, 2, "{:?}", ring.subpaths.iter().map(|sp| vectorcraft_pathops::area(&PathData::new(vec![sp.clone()]), rule)).collect::<Vec<_>>());
+    let big = ring.subpaths.iter().filter(|sp| craft_pathops::area(&PathData::new(vec![(*sp).clone()]), rule) > 100.0).count();
+    assert_eq!(big, 2, "{:?}", ring.subpaths.iter().map(|sp| craft_pathops::area(&PathData::new(vec![sp.clone()]), rule)).collect::<Vec<_>>());
     // An inner edge would be a second outline over the merged area: normalising would drop it.
-    let clean = vectorcraft_pathops::normalize(&ring, rule);
+    let clean = craft_pathops::normalize(&ring, rule);
     assert!((ring.length() - clean.length()).abs() < 1.0, "{} pt of outline, {} without inner edges", ring.length(), clean.length());
 }
 

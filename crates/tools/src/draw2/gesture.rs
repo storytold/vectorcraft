@@ -3,12 +3,15 @@
 //!
 //! Pencil and Paintbrush preview the fitted path live (`path.freehand` re-applied on the snapshot)
 //! and commit on release; with Live curve fitting off, the Pencil's preview joins the stroke's
-//! points with straight segments and the release fits them; Alt on release (or ending near the start) closes the path, and starting
+//! points with straight segments and the release fits them; an end of the stroke that wobbles is
+//! drawn as one short straight stretch (`settle_ends`), so the wobble does not turn it, and a
+//! wobble made at a pause is taken out the same way once the pointer has moved on; Alt on release (or ending near the start) closes the path, and starting
 //! near an end of a selected open path continues it. Shift held at the press draws a straight
 //! Pencil line at 45° steps from the Constrain Angle instead, and Alt held at the press (with Alt
 //! key toggles to Smooth Tool off) draws a straight line at any angle. The Pencil ignores Smart
 //! Guides and Snap to Point: it shows no Smart Guides, hovering or drawing, and its ends follow the
-//! hand. Snap to Grid and Snap to Pixel still move its ends (`grid_snaps`). The Paintbrush records the pen pressure of each point (a stroke a pen
+//! hand. Snap to Pixel still moves its ends, and Snap to Grid those of its straight lines only: a
+//! freehand stroke keeps its ends off the grid (`grid_snaps`, `freehand_snaps`, #2958). The Paintbrush records the pen pressure of each point (a stroke a pen
 //! pressed less than fully on sends `[x, y, pressure]` points) for pressure-sensitive brushes, and
 //! the pen's tilt, barrel rotation and airbrush finger wheel where the pen reads them (`[x, y,
 //! pressure, tiltX, tiltY, rotation, wheel]` points, `null` for what a point lacks) for brushes
@@ -32,22 +35,24 @@
 
 mod area;
 mod line;
+mod settle;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
-use vectorcraft_pathops as po;
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview};
 use line::LinePreview;
+use settle::{Settle, settle_ends};
 
 /// How far from its drag the Smooth tool smooths, in screen pixels. Alt smoothing with the
 /// Pencil, Paintbrush or Blob Brush uses the same radius.
@@ -85,15 +90,35 @@ const BAND_WORK_PER_CALL: usize = 20_000;
 const PREVIEW_FIDELITY_PX: f64 = 0.5;
 /// The Smooth tool's Fidelity (screen pixels) until Smooth Tool Options sets another.
 const SMOOTH_FIDELITY: f64 = 2.5;
+/// The Smooth tool's Smoothness (percent) until Smooth Tool Options sets another: the strength
+/// `path.smoothRegion` smooths with when a drag leaves it out. VectorCraft's own value.
+const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// How far the pointer goes from the press point, in screen pixels, before a Shift-drag of the
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
-/// The `fidelity` (points) the Pencil and the Paintbrush send `path.freehand` for `px` screen pixels
-/// at the current zoom, within the range the command takes
+/// The fit tolerance the Knife and Eraser request, in screen pixels. A release can use a smooth cut when
+/// it passes the fit checks and saves enough anchors. A pointer can report whole pixels.
+const CUT_FIDELITY_PX: f64 = 1.0;
+
+/// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
 /// ([`super::MIN_FIT_TOLERANCE`]..[`super::MAX_FIT_TOLERANCE`]).
 fn fit_tolerance(cx: &ToolContext, px: f64) -> f64 {
     cx.tol(px).clamp(super::MIN_FIT_TOLERANCE, super::MAX_FIT_TOLERANCE)
+}
+
+/// The `fidelity` (points) the Smooth tool, and an Alt smoothing drag, send `path.smoothRegion` for
+/// `px` screen pixels at the current zoom, within the range the command takes
+/// ([`super::SMOOTH_MIN_TOLERANCE`]..[`super::SMOOTH_MAX_TOLERANCE`]).
+fn smooth_tolerance(cx: &ToolContext, px: f64) -> f64 {
+    cx.tol(px).clamp(super::SMOOTH_MIN_TOLERANCE, super::SMOOTH_MAX_TOLERANCE)
+}
+
+/// The distance (points) the Smooth, Join and Path Eraser tools send for `px` screen pixels at the
+/// current zoom, within [`super::REACH_RANGE`].
+fn reach(cx: &ToolContext, px: f64) -> f64 {
+    let (lo, hi) = super::REACH_RANGE;
+    cx.tol(px).clamp(lo, hi)
 }
 
 pub struct GestureTool {
@@ -120,6 +145,8 @@ pub struct GestureTool {
     extend: Option<(NodeId, bool)>,
     /// The other end of the path `extend` continues: a release near it closes the path.
     close_to: Option<Point>,
+    /// The end of the path `extend` continues from, where the continued stroke starts.
+    extend_from: Option<Point>,
     /// A Pencil stroke continuing a selected open path: the other paths selected at the press,
     /// whose open ends it connects to.
     connect_to: Vec<NodeId>,
@@ -132,9 +159,10 @@ pub struct GestureTool {
     pub fidelity: f64,
     /// Brush / eraser diameter in points (the Eraser's across its tip's long axis).
     pub size: f64,
-    /// Blob Brush and Eraser Tool Options' Size mode: Fixed or Pressure for the Blob Brush (with
-    /// Pressure the tip is `size` − `size_variation` wide at the lightest pen pressure and `size` +
-    /// `size_variation` at the heaviest), and any [`Variation`] for the Eraser.
+    /// Blob Brush and Eraser Tool Options' Size mode: Fixed, Pressure or Stylus Wheel for the Blob
+    /// Brush (with Pressure the tip is `size` − `size_variation` wide at the lightest pen pressure
+    /// and `size` + `size_variation` at the heaviest, and with Stylus Wheel from one end of an
+    /// airbrush pen's finger wheel travel to the other), and any [`Variation`] for the Eraser.
     pub size_mode: Variation,
     /// Blob Brush and Eraser Tool Options' Size Variation, in points.
     pub size_variation: f64,
@@ -168,6 +196,11 @@ pub struct GestureTool {
     /// The Smooth tool's Fidelity (screen pixels), used when Alt switches the Pencil, Paintbrush or
     /// Blob Brush to Smooth. The engine sets it from Smooth Tool Options (`smoothFidelity`).
     smooth_fidelity: f64,
+    /// Smooth Tool Options' Smoothness (percent, 0 to 100): how strongly a Smooth drag smooths the
+    /// path before it is refitted. The Smooth tool's own (`smoothness`), and for the Pencil,
+    /// Paintbrush and Blob Brush the one an Alt smoothing drag uses, which the engine sets from
+    /// Smooth Tool Options (`smoothSmoothness`).
+    smoothness: f64,
     /// Active drag is smoothing with the Pencil, Paintbrush or Blob Brush (Alt held).
     smoothing: bool,
     /// The pointer has moved from the press point, by any distance (a move too short to add a
@@ -209,6 +242,10 @@ pub struct GestureTool {
     bristle_pen: Option<(PenPose, f64)>,
     /// A pen pressed less than fully at a point of the stroke whose pressure is kept.
     light: bool,
+    /// For the last released stroke that drew or erased with pressures from two or more points:
+    /// whether the pen read less than full pressure at any of them. `None` after any other release.
+    /// [`super::pressure_status`] reads it.
+    released_light: Option<bool>,
     /// Which way the pen leaned at the last point of the stroke where it leaned 1° or more from
     /// upright ([`super::pen_bearing`]), for the Eraser's tip outline.
     bearing: Option<f64>,
@@ -292,11 +329,11 @@ struct LongSegment {
 
 impl LongSegment {
     /// The two sides of its band at `radius`, over its part outside the squares.
-    fn sides(&self, radius: f64) -> [vectorcraft_geom::Line; 2] {
+    fn sides(&self, radius: f64) -> [craft_geom::Line; 2] {
         let d = self.b - self.a;
         let s = Vec2::new(-d.y, d.x) * (radius / d.hypot());
         let (p, q) = (self.a.lerp(self.b, self.from), self.a.lerp(self.b, self.to));
-        [vectorcraft_geom::Line::new(p + s, q + s), vectorcraft_geom::Line::new(p - s, q - s)]
+        [craft_geom::Line::new(p + s, q + s), craft_geom::Line::new(p - s, q - s)]
     }
 }
 
@@ -589,9 +626,8 @@ impl SmoothBand {
         let (r, eps) = (self.radius, 1e-3 * self.radius);
         let others: Vec<(usize, &LongSegment)> = l.meets.iter().filter_map(|&j| self.long.get(j).map(|o| (j, o))).collect();
         // Whether a square's band area holds `q`.
-        let in_tiles = |q: Point| {
-            self.tile_of(q).and_then(|k| self.tiles.get(&k)).is_some_and(|t| vectorcraft_geom::Shape::winding(&t.area.to_bezpath(), q) != 0)
-        };
+        let in_tiles =
+            |q: Point| self.tile_of(q).and_then(|k| self.tiles.get(&k)).is_some_and(|t| craft_geom::Shape::winding(&t.area.to_bezpath(), q) != 0);
         let mut out = BezPath::new();
         let mut work = 1;
         for line in l.sides(r) {
@@ -631,7 +667,7 @@ impl SmoothBand {
                 let mid = 0.5 * (w[0] + w[1]);
                 let hidden = in_tiles(p.midpoint(q)) || spans_cover(&inside, mid, mid) || spans_cover(&along, w[0], w[1]);
                 if !hidden {
-                    push_seg(&mut out, &mut pen, PathSeg::Line(vectorcraft_geom::Line::new(p, q)));
+                    push_seg(&mut out, &mut pen, PathSeg::Line(craft_geom::Line::new(p, q)));
                 }
             }
         }
@@ -697,12 +733,12 @@ impl SmoothBand {
                 let m = if whole { mid } else { p.midpoint(q) };
                 let past = at + away * eps;
                 let probe = if *upright { Point::new(past, m.y) } else { Point::new(m.x, past) };
-                if vectorcraft_geom::Shape::winding(area, probe) != 0 {
+                if craft_geom::Shape::winding(area, probe) != 0 {
                     pen = None;
                 } else if whole {
                     push_seg(&mut out, &mut pen, seg);
                 } else {
-                    push_seg(&mut out, &mut pen, PathSeg::Line(vectorcraft_geom::Line::new(p, q)));
+                    push_seg(&mut out, &mut pen, PathSeg::Line(craft_geom::Line::new(p, q)));
                 }
             }
         }
@@ -742,7 +778,7 @@ fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
 
 /// The stretch of `line`, as `line_t` from and to (0 at its start, 1 at its end, and beyond),
 /// within `rad` of the segment from `a` to `b`; `None` when no point of the line is.
-fn capsule_span(line: vectorcraft_geom::Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> {
+fn capsule_span(line: craft_geom::Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> {
     let (p, d) = (line.p0, line.p1 - line.p0);
     let dd = d.hypot2();
     if dd <= 0.0 || rad.is_nan() || rad < 0.0 {
@@ -827,7 +863,7 @@ fn has_selected_smooth_path(cx: &ToolContext) -> bool {
 /// joined by a curve.
 pub fn can_smooth(doc: &vectorcraft_doc::Document, selection: &vectorcraft_doc::Selection) -> bool {
     let editable = doc.editable();
-    let smoothable = |sp: &vectorcraft_geom::SubPath| sp.anchors.len() >= 3 || (0..sp.segment_count()).any(|i| !super::segment_is_straight(sp, i));
+    let smoothable = |sp: &craft_geom::SubPath| sp.anchors.len() >= 3 || (0..sp.segment_count()).any(|i| !super::segment_is_straight(sp, i));
     selection.objects.iter().filter_map(|id| doc.node(*id)).any(|n| {
         let mut found = false;
         n.walk(&mut |child| {
@@ -874,6 +910,7 @@ impl GestureTool {
             connects: false,
             extend: None,
             close_to: None,
+            extend_from: None,
             connect_to: vec![],
             redraw: None,
             fidelity,
@@ -893,6 +930,7 @@ impl GestureTool {
             live_preview: true,
             live_fit: true,
             smooth_fidelity: SMOOTH_FIDELITY,
+            smoothness: SMOOTH_SMOOTHNESS,
             smoothing: false,
             moved: false,
             marquee: false,
@@ -909,6 +947,7 @@ impl GestureTool {
             tip_alt: false,
             bristle_pen: None,
             light: false,
+            released_light: None,
             bearing: None,
             bearings: vec![],
             first_bearing: None,
@@ -925,14 +964,22 @@ impl GestureTool {
     /// Pixel (for drawing) and Snap to Grid turn off (`PointSnap::new`). Its ends snap: the press,
     /// and the release unless Shift keeps it on a 45° step.
     fn knife_snaps(&self, cx: &ToolContext) -> bool {
-        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.snap_to_grid
+        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.grid_overrides_snap_targets()
     }
 
-    /// Do the Pencil's ends snap? Only to the grid or to pixels, with View → Snap to Grid or Snap
-    /// to Pixel on: those are separate from Smart Guides (and turn them off), and the grid case is
-    /// its own question (#2958). Smart Guides and Snap to Point never move them.
+    /// Do the ends of the Pencil's straight line snap? Only to the grid or to pixels, with View →
+    /// Snap to Grid or Snap to Pixel on: those are separate from Smart Guides (and turn them off).
+    /// Smart Guides and Snap to Point never move them.
     fn grid_snaps(&self, cx: &ToolContext) -> bool {
         self.id == "pencil" && (cx.snap_to_grid || cx.snaps_to_pixel(crate::PixelOp::Drawing))
+    }
+
+    /// Do the ends of a freehand Pencil stroke snap? Only to pixels, with Snap to Pixel on. With
+    /// Snap to Grid on the ends of a new stroke stay where the pointer was: a grid point can be
+    /// several points away, and a stroke drawn by hand would jump there at each end (#2958). A
+    /// stroke that continues a path still ends on the grid, where it can meet another path's end.
+    fn freehand_snaps(&self, cx: &ToolContext) -> bool {
+        self.grid_snaps(cx) && (!cx.snap_to_grid || self.extend.is_some())
     }
 
     /// Does the end of a straight line without Shift snap: the Pencil's Alt line's to the grid or
@@ -943,7 +990,7 @@ impl GestureTool {
 
     /// Where a stroke or straight line released at `p` ends: where it snaps when its end snaps.
     fn release_end(&mut self, cx: &ToolContext, p: Point) -> Point {
-        if (self.grid_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
+        if (self.freehand_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
     }
 
     /// Is a straight line with its end at `end` back at its press point (within a pixel), so that
@@ -987,22 +1034,24 @@ impl GestureTool {
         }
     }
 
-    /// Give the Eraser's last stroke sample the pen's tilt and rotation of the event `ev`, a drag
-    /// within a pixel of that sample that adds none: a pen turned or tilted in place turns its tip
-    /// there, in the outline and in what the release erases. The sample keeps its pressure, which
-    /// the area outline of the drag was built with, and its pose when `ev` reads none.
+    /// Give the Eraser's or the Blob Brush's last stroke sample the pen's tilt, rotation and wheel
+    /// of the event `ev`, a drag within a pixel of that sample that adds none: a pen turned or
+    /// tilted in place, or its wheel turned there, changes its tip there, in the outline and in
+    /// what the release erases or paints. The sample keeps its pressure, which the area outline of
+    /// the drag was built with, and its pose when `ev` reads none.
     fn refresh_last_pose(&mut self, ev: &PointerEvent) {
-        if self.id != "eraser" || self.poses.len() != self.points.len() || ev.pen.is_none() {
+        if !matches!(self.id, "eraser" | "blobBrush") || self.poses.len() != self.points.len() || ev.pen.is_none() {
             return;
         }
         let pose = ev.pen.map(PenPose::sanitized);
         let Some(last) = self.poses.last_mut() else { return };
         let had_bearing = last.and_then(super::pen_bearing).is_some();
         *last = pose;
+        let previous_bearing = self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten();
         // The bearing is that of the last sample the pen leaned at, as `push` keeps it.
         self.bearing = match pose.and_then(super::pen_bearing) {
             Some(b) => Some(b),
-            None if had_bearing => self.poses.iter().rev().find_map(|q| q.and_then(super::pen_bearing)),
+            None if had_bearing => previous_bearing,
             None => self.bearing,
         };
         if let Some(b) = self.bearings.last_mut() {
@@ -1010,7 +1059,7 @@ impl GestureTool {
         }
         // The bearings carry forward, so the last sample gives the first bearing only when the one
         // before it has none.
-        if self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten().is_none() {
+        if previous_bearing.is_none() {
             self.first_bearing = self.bearing;
         }
     }
@@ -1053,7 +1102,7 @@ impl GestureTool {
             && let Some(&start) = self.points.first()
         {
             let origin = if self.id == "knife" { 0.0 } else { cx.constrain_angle };
-            return start + vectorcraft_geom::constrain_angle_from(p - start, 45.0, origin);
+            return start + craft_geom::constrain_angle_from(p - start, 45.0, origin);
         }
         let shifts = (self.id == "blobBrush" && !self.smoothing) || self.id == "eraser";
         let Some(&start) = self.points.first().filter(|_| shifts && m.shift) else {
@@ -1067,14 +1116,14 @@ impl GestureTool {
             if v.hypot() * cx.zoom < ERASER_SHIFT_PX {
                 return self.points.last().copied().unwrap_or(start);
             }
-            let c = vectorcraft_geom::constrain_angle_from(v, 45.0, cx.constrain_angle);
+            let c = craft_geom::constrain_angle_from(v, 45.0, cx.constrain_angle);
             self.shift_line = Some(-c.y.atan2(c.x).to_degrees());
         }
         if self.shift_line.is_none() {
             // Raw press-to-pointer displacement in logical screen pixels along the constraint
             // axes. Zoom changes the document distance, not the activation tolerance.
             let v = p - start;
-            let v = vectorcraft_geom::constrain_axes(cx.constrain_angle).map_or(Point::new(v.x, v.y), |axes| axes.inverse() * Point::new(v.x, v.y));
+            let v = craft_geom::constrain_axes(cx.constrain_angle).map_or(Point::new(v.x, v.y), |axes| axes.inverse() * Point::new(v.x, v.y));
             let x = v.x.abs() * cx.zoom;
             let y = v.y.abs() * cx.zoom;
             self.shift_line = if x >= 1.0 && y < 0.5 {
@@ -1086,7 +1135,7 @@ impl GestureTool {
                 return self.points.last().copied().unwrap_or(start);
             };
         }
-        start + vectorcraft_geom::constrain_angle_from(p - start, 180.0, self.shift_line.unwrap_or(cx.constrain_angle))
+        start + craft_geom::constrain_angle_from(p - start, 180.0, self.shift_line.unwrap_or(cx.constrain_angle))
     }
 
     /// [`Self::constrained`] for a drag to `p`: the Eraser's tip outline shows where its stroke
@@ -1112,8 +1161,8 @@ impl GestureTool {
     }
 
     /// The Blob Brush's or the Eraser's tip at the pointer, before and while painting: its outline
-    /// `size` across at its angle and roundness (the Eraser's as the pen varies them while it
-    /// erases, [`Self::tip_now`]), at the zoom, black on a white halo so it reads on
+    /// `size` across at its angle and roundness (as the pen varies them while it erases or
+    /// paints, [`Self::tip_now`]), at the zoom, black on a white halo so it reads on
     /// any art. Precise cursors show only the crosshair, and smoothing shows no tip.
     fn tip_outline(&self, cx: &ToolContext) -> Vec<Overlay> {
         let Some(at) = self.tip_at.filter(|_| !self.smoothing && !cx.precise_cursors) else { return vec![] };
@@ -1261,7 +1310,7 @@ impl GestureTool {
         outline.filter(|o| !o.elements().is_empty())
     }
 
-    /// Does the tool's Size take Fixed or Pressure (the Blob Brush and the Eraser)?
+    /// Does the tool's Size take a variation mode (the Blob Brush and the Eraser)?
     fn varies_size(&self) -> bool {
         matches!(self.id, "blobBrush" | "eraser")
     }
@@ -1293,17 +1342,18 @@ impl GestureTool {
         self.light && self.pressures.len() == self.points.len()
     }
 
+    /// For the last release that drew or erased with the stroke's pressures, whether the pen read
+    /// less than full pressure at any point. Each release's answer is given once. Smoothing and
+    /// redraws leave the existing pressure profiles in place.
+    pub fn take_released_light(&mut self) -> Option<bool> {
+        self.released_light.take()
+    }
+
     /// Does the release read the stroke's tilts and rotations ([`Self::stroke_json`]): a pose for
     /// every point? A mode set to Tilt, Bearing or Rotation during the drag leaves the points
     /// before it without one.
     fn reads_poses(&self) -> bool {
         self.poses.len() == self.points.len()
-    }
-
-    /// The tip at point `i` of the stroke, as `path.eraseRegion` reads the pen there
-    /// ([`Self::controls_of_point`]).
-    fn tip_of_point(&self, i: usize) -> [f64; 3] {
-        self.tip_of_controls(self.controls_of_point(i))
     }
 
     /// The tip halfway along the step from point `j` to point `j + 1`, as `path.eraseRegion` reads
@@ -1316,7 +1366,7 @@ impl GestureTool {
         // Bearing and rotation read ½ plus the angle over 360° ([`super::pen_controls`]).
         let turn = |a: f64, b: f64| {
             let (a, b) = ((a - 0.5) * 360.0, (b - 0.5) * 360.0);
-            0.5 + vectorcraft_geom::normalize_deg(a + vectorcraft_geom::normalize_deg(b - a) / 2.0) / 360.0
+            0.5 + craft_geom::normalize_deg(a + craft_geom::normalize_deg(b - a) / 2.0) / 360.0
         };
         self.tip_of_controls([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, turn(a[2], b[2]), turn(a[3], b[3]), (a[4] + b[4]) / 2.0])
     }
@@ -1357,14 +1407,23 @@ impl GestureTool {
     /// value on a mode that follows the pen goes from the value less its Variation to the value
     /// plus it as the pen reads now (the pressure once the pen has pressed less than fully, the
     /// tilt, rotation and wheel of the last point, and the bearing of the last point the pen leaned 1° or
-    /// more at), as `path.eraseRegion` reads the stroke; before a press, and for Random, Fixed and a
-    /// pen that gives no reading, the values themselves. The Blob Brush's are its own values.
+    /// more at), as `path.eraseRegion` reads the stroke; before a press, and for Random, Fixed, a
+    /// pen that gives no reading and a reading the release does not send (a mode set during the
+    /// drag), the values themselves. The Blob Brush's size follows the pen the
+    /// same way while it paints, as `path.blob` reads the stroke, and its angle and roundness are
+    /// its own values (a roundness of 0 included).
     fn tip_now(&self) -> [f64; 3] {
-        if self.id != "eraser" || !self.active {
+        if !matches!(self.id, "eraser" | "blobBrush") || !self.active {
             return [self.angle, self.roundness, self.size];
         }
-        let pressure = if self.light { self.pressures.last().map_or(0.5, |p| f64::from(*p)) } else { 0.5 };
-        self.tip_for(pressure, self.poses.last().copied().flatten(), self.bearing)
+        // What the release does not read ([`Self::reads_pressures`], [`Self::reads_poses`]) reads ½.
+        let pressure = if self.reads_pressures() { self.pressures.last().map_or(0.5, |p| f64::from(*p)) } else { 0.5 };
+        let (pose, bearing) = if self.reads_poses() { (self.poses.last().copied().flatten(), self.bearing) } else { (None, None) };
+        let tip = self.tip_for(pressure, pose, bearing);
+        if self.id == "blobBrush" {
+            return [self.angle, self.roundness, tip[2]];
+        }
+        tip
     }
 
     /// The tip's angle, roundness and size for a pen at `pressure` held as `pose`, leaning toward
@@ -1403,6 +1462,32 @@ impl GestureTool {
     /// pressed fully all along), else `[x, y, pressure]` when a pen pressed less than fully
     /// anywhere (a mouse always presses fully), else `[x, y]`.
     fn stroke_json(&self) -> Value {
+        self.samples_json(self.points.iter().copied().enumerate())
+    }
+
+    /// The Pencil's or the Paintbrush's points as [`Self::stroke_json`] writes them, both ends
+    /// settled ([`settle_ends`]) so that a wobble there leaves no tiny segment pointing somewhere
+    /// else. The stroke starts at `joined` before its first point, when given, and at the end of
+    /// the path it continues in place of its first point. It ends at `onto` in place of its last
+    /// point, when given: where `path.freehand` ends a stroke that connects to a path or closes the
+    /// one it continues.
+    fn settled_json(&self, cx: &ToolContext, joined: Option<Point>, onto: Option<Point>) -> Value {
+        let mut pts: Vec<Point> = joined.into_iter().chain(self.points.iter().copied()).collect();
+        if let (Some(end), Some(first)) = (self.extend_from, pts.first_mut()) {
+            *first = end;
+        }
+        if let (Some(onto), [_, .., last]) = (onto, pts.as_mut_slice()) {
+            *last = onto;
+        }
+        // The point it is joined at has the pen's reading of the press.
+        let before = usize::from(joined.is_some());
+        let settled = settle_ends(&pts, Settle::new(self.fidelity, cx.tol(1.0)));
+        self.samples_json(settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)))
+    }
+
+    /// `samples`, each the index of a stroke sample and where it goes, in the form
+    /// [`Self::stroke_json`] describes.
+    fn samples_json(&self, samples: impl Iterator<Item = (usize, Point)>) -> Value {
         let n = self.points.len();
         let pressed = self.pressures.len() == n && self.pressures.iter().any(|p| *p < 1.0);
         let poses = || self.poses.iter().flatten();
@@ -1410,10 +1495,10 @@ impl GestureTool {
         let posed = wheeled || (self.poses.len() == n && poses().any(|q| q.tilt.is_some() || q.rotation.is_some()));
         let round = |v: f32, k: f64| (f64::from(v) * k).round() / k;
         if posed {
-            let points = self.points.iter().zip(&self.pressures).zip(&self.poses).map(|((p, f), q)| {
-                let q = q.unwrap_or_default();
+            let points = samples.map(|(i, p)| {
+                let q = self.poses.get(i).copied().flatten().unwrap_or_default();
                 let (tilt, rotation) = (q.tilt.map(|t| t.map(|v| round(v, 100.0))), q.rotation.map(|r| round(r, 100.0)));
-                let pressure = pressed.then(|| round(*f, 1000.0));
+                let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| round(*f, 1000.0));
                 if wheeled {
                     json!([p.x, p.y, pressure, tilt.map(|t| t[0]), tilt.map(|t| t[1]), rotation, q.wheel.map(|w| round(w, 1000.0))])
                 } else {
@@ -1422,9 +1507,10 @@ impl GestureTool {
             });
             Value::Array(points.collect())
         } else if pressed {
-            Value::Array(self.points.iter().zip(&self.pressures).map(|(p, f)| json!([p.x, p.y, round(*f, 1000.0)])).collect())
+            let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| round(*f, 1000.0));
+            Value::Array(samples.map(|(i, p)| json!([p.x, p.y, pressure(i)])).collect())
         } else {
-            points_json(&self.points)
+            Value::Array(samples.map(|(_, p)| json!([p.x, p.y])).collect())
         }
     }
 
@@ -1456,9 +1542,11 @@ impl GestureTool {
         a.map(|a| a.p)
     }
 
-    /// Continues the path at the open end `find_extend` found, if any, noting its other end.
+    /// Continues the path at the open end `find_extend` found, if any, noting that end and the
+    /// path's other end.
     fn set_extend(&mut self, cx: &ToolContext, found: Option<(NodeId, bool, Point)>) {
         self.extend = found.map(|(id, at_start, _)| (id, at_start));
+        self.extend_from = found.map(|(_, _, end)| end);
         self.close_to = found.and_then(|(id, at_start, _)| Self::other_end(cx, id, at_start));
     }
 
@@ -1534,11 +1622,19 @@ impl GestureTool {
         self.draws_path() && !self.smoothing && self.redraw.is_none() && self.ends_near_start(cx, end) && self.connects_at(cx, end).is_none()
     }
 
-    /// Parameters of `path.freehand` for the current stroke, fitted at Fidelity on screen. Only the
+    /// Parameters of `path.freehand` for the current stroke, its ends settled
+    /// ([`Self::settled_json`]) and fitted at Fidelity on screen. Only the
     /// Pencil and the Paintbrush (`draws_path`) send it; the Blob Brush's Fidelity stays in points.
     pub fn freehand_params(&self, cx: &ToolContext, closed: bool) -> Value {
+        let fidelity = fit_tolerance(cx, self.fidelity);
+        let other_end = self.close_to.filter(|to| closed && self.points.last().is_some_and(|p| p.distance(*to) <= super::closing_reach(fidelity)));
+        self.params_of(cx, closed, self.settled_json(cx, None, other_end))
+    }
+
+    /// [`Self::freehand_params`] with `points` as the stroke's points.
+    fn params_of(&self, cx: &ToolContext, closed: bool, points: Value) -> Value {
         let mut v = json!({
-            "points": self.stroke_json(),
+            "points": points,
             "fidelity": fit_tolerance(cx, self.fidelity),
             "closed": closed,
             "style": if self.id == "paintbrush" { "brush" } else { "pencil" },
@@ -1553,17 +1649,105 @@ impl GestureTool {
         v
     }
 
+    /// The preview of a stroke being drawn: [`Self::freehand_params`], except that a stroke that
+    /// redraws a selected path is shown as it is drawn, joined at its start to the point of the
+    /// path nearest to it, with no fill, on top in any drawing mode, and leaves the path and the
+    /// selection as they are: where the stroke ends is only known at the release, which redraws
+    /// the path (`finish`).
+    fn drawing_params(&self, cx: &ToolContext) -> Value {
+        let Some((id, _)) = self.redraw else { return self.freehand_params(cx, false) };
+        let on = self.points.first().and_then(|&p| cx.doc.node(id)?.path_data()?.nearest(p)).map(|n| n.3);
+        let mut v = self.params_of(cx, false, self.settled_json(cx, on, None));
+        if let Some(o) = v.as_object_mut() {
+            o.remove("redraw");
+        }
+        v["fill"] = json!(false);
+        v["keepSelected"] = json!(false);
+        v["preview"] = json!(true);
+        v
+    }
+
+    /// Whether the drag smooths: the Smooth tool's, or one Alt switched to the Smooth tool.
+    fn smooths(&self) -> bool {
+        self.id == "smooth" || self.smoothing
+    }
+
+    /// `path.smoothRegion`'s params for the drag so far: the Smooth tool's Fidelity, or for an Alt
+    /// smoothing drag the one Smooth Tool Options set.
+    fn smooth_params(&self, cx: &ToolContext) -> Value {
+        let fidelity = if self.smoothing { self.smooth_fidelity } else { self.fidelity };
+        json!({
+            "points": points_json(&self.points),
+            "radius": reach(cx, SMOOTH_RADIUS),
+            "fidelity": smooth_tolerance(cx, fidelity),
+            "smoothness": self.smoothness
+        })
+    }
+
+    /// A smoothing drag smooths the selected paths while it moves. Its first step with a path it can
+    /// smooth begins the edit, and each step previews the whole drag so far on the paths as they were
+    /// at the press, so the release keeps the drag as one undo step.
+    fn smooth_preview(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if self.points.len() < 2 || !crate::previews_at(self.points.len()) {
+            return vec![];
+        }
+        let mut out = vec![];
+        if !self.began {
+            if !has_selected_smooth_path(cx) {
+                return vec![];
+            }
+            self.began = true;
+            out.push(Action::Begin("Smooth".into()));
+        }
+        self.previewed = self.points.len();
+        out.push(Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)));
+        out
+    }
+
+    /// A drag step of a Pencil or Paintbrush stroke: its first step begins the edit, and its steps
+    /// preview the stroke drawn so far.
+    fn stroke_preview(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if !self.draws_path() {
+            return vec![];
+        }
+        let mut out = vec![];
+        if !self.began {
+            self.began = true;
+            out.push(Action::Begin(self.label().into()));
+        }
+        // With the Pencil's Live preview off a thin line shows instead (`overlays`).
+        if self.previews() && crate::previews_at(self.points.len()) {
+            let mut v = self.drawing_params(cx);
+            let fidelity = self.fidelity.max(PREVIEW_FIDELITY_PX);
+            v["fidelity"] = json!(fit_tolerance(cx, fidelity));
+            // A preview fitted coarser than the stroke kept is stale (`deactivate`).
+            self.previewed = if fidelity > self.fidelity { 0 } else { self.points.len() };
+            if !self.live_fit {
+                // Live curve fitting off: the release fits the stroke (`finish`).
+                v["fit"] = json!(false);
+            }
+            out.push(Action::Preview("path.freehand".into(), v));
+        }
+        out
+    }
+
+    /// The end of a smoothing drag that has begun its edit: the steps after the last preview are
+    /// previewed, and the edit is kept as one undo step.
+    fn smooth_commit(&self, cx: &ToolContext) -> Vec<Action> {
+        let stale = (self.previewed != self.points.len()).then(|| Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)));
+        stale.into_iter().chain([Action::Commit]).collect()
+    }
+
     fn finish(&mut self, cx: &ToolContext, m: Mods) -> Vec<Action> {
+        if self.smooths() && self.began {
+            return self.smooth_commit(cx);
+        }
         let pts = &self.points;
         let has_sel = !cx.selection.is_empty();
-        let tol = cx.tol(self.edit_within);
-        let radius = cx.tol(SMOOTH_RADIUS);
+        let tol = reach(cx, self.edit_within);
         if self.smoothing {
             if pts.len() >= 2 && has_selected_smooth_path(cx) {
-                return vec![Action::Exec(
-                    "path.smoothRegion".into(),
-                    json!({"points": points_json(pts), "radius": radius, "fidelity": cx.tol(self.smooth_fidelity)}),
-                )];
+                return vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))];
             }
             return vec![];
         }
@@ -1577,6 +1761,20 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
+                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // draws a dot where it pressed, as a new path. A move of less than a screen
+                    // pixel adds no sample, so a pen's jitter during a tap still counts as a
+                    // click; a release farther away without a drag step draws nothing, as before.
+                    if self.id == "paintbrush"
+                        && cx.paintbrush_click_dot
+                        && let [first] = pts.as_slice()
+                    {
+                        let points = self.samples_json(std::iter::once((0, *first)));
+                        return vec![Action::Exec(
+                            "path.freehand".into(),
+                            json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),
+                        )];
+                    }
                     return vec![];
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
@@ -1588,10 +1786,13 @@ impl GestureTool {
                 // A Pencil stroke that continues a selected path and ends on an open end of another
                 // path selected at the press connects the two, and doesn't close.
                 let connect = pts.last().and_then(|&end| self.connects_at(cx, end));
-                let mut params = self.freehand_params(cx, closed && connect.is_none());
-                if let Some((other, at_start, _)) = connect {
+                let params = if let Some((other, at_start, onto)) = connect {
+                    let mut params = self.params_of(cx, false, self.settled_json(cx, None, Some(onto)));
                     params["connect"] = json!({"id": other.0, "end": if at_start { "start" } else { "end" }});
-                }
+                    params
+                } else {
+                    self.freehand_params(cx, closed)
+                };
                 vec![Action::Preview("path.freehand".into(), params), Action::Commit]
             }
             "blobBrush" => vec![Action::Exec(
@@ -1608,9 +1809,11 @@ impl GestureTool {
                     "mergeOnlySelection": self.merge_only_selection
                 }),
             )],
-            "eraser" => vec![Action::Exec(
-                "path.eraseRegion".into(),
-                json!({
+            // The drag's band follows the samples. The release requests one screen pixel as its
+            // fit tolerance and can cut along a smooth path when it passes the checks and
+            // saves enough anchors, so a higher zoom requests a closer fit.
+            "eraser" => {
+                let mut params = json!({
                     "points": self.stroke_json(),
                     "size": self.size,
                     "sizeMode": self.size_mode.id(),
@@ -1621,16 +1824,21 @@ impl GestureTool {
                     "roundness": self.roundness,
                     "roundnessMode": self.roundness_mode.id(),
                     "roundnessVariation": self.roundness_variation
-                }),
-            )],
-            "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
-            "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => {
-                vec![Action::Exec(
-                    "path.smoothRegion".into(),
-                    json!({"points": points_json(pts), "radius": radius, "fidelity": cx.tol(self.fidelity)}),
-                )]
+                });
+                if self.tip_modes().iter().all(|mode| *mode == Variation::Fixed) {
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
+                }
+                vec![Action::Exec("path.eraseRegion".into(), params)]
             }
-            "pathEraser" if has_sel => vec![Action::Exec("path.eraseSegments".into(), json!({"points": points_json(pts), "width": cx.tol(8.0)}))],
+            "knife" if pts.len() >= 2 => {
+                let mut params = json!({"points": points_json(pts)});
+                if !self.straight {
+                    params["fidelity"] = json!(fit_tolerance(cx, CUT_FIDELITY_PX));
+                }
+                vec![Action::Exec("path.knife".into(), params)]
+            }
+            "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))],
+            "pathEraser" if has_sel => vec![Action::Exec("path.eraseSegments".into(), json!({"points": points_json(pts), "width": reach(cx, 8.0)}))],
             "join" if pts.len() >= 2 => vec![Action::Exec("path.joinScrub".into(), json!({"points": points_json(pts), "tolerance": tol}))],
             _ => vec![],
         }
@@ -1678,11 +1886,15 @@ impl Tool for GestureTool {
                 };
                 self.redraw = if self.draws_path() && !self.smoothing && self.extend.is_none() { self.find_redraw(cx, p) } else { None };
                 // A path continued starts at its end, one redrawn on it; a new one at the press,
-                // or on the grid or a pixel when they snap. A straight line is constrained from the
+                // or on a pixel when its ends snap (a straight line's on the grid too). A straight line is constrained from the
                 // end it continues, so it starts there.
                 let start = if let Some((_, _, end)) = extend.filter(|_| self.straight) {
                     end
-                } else if self.grid_snaps(cx) && !self.smoothing && self.extend.is_none() && self.redraw.is_none() {
+                } else if (if self.straight { self.grid_snaps(cx) } else { self.freehand_snaps(cx) })
+                    && !self.smoothing
+                    && self.extend.is_none()
+                    && self.redraw.is_none()
+                {
                     self.snap.press(cx, p, &[], None)
                 } else if self.knife_snaps(cx) {
                     // A straight Knife cut, its overlay and Shift's 45° steps start from the snapped point.
@@ -1691,6 +1903,7 @@ impl Tool for GestureTool {
                     p
                 };
                 self.clear();
+                self.released_light = None;
                 self.pressed = p;
                 self.push(start, ev);
                 vec![]
@@ -1703,11 +1916,11 @@ impl Tool for GestureTool {
                     self.smoothing = true;
                 }
                 self.knife_shift(ev.mods);
-                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > vectorcraft_geom::EPS);
+                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 let p = self.constrained_drag(cx, p, ev.mods);
                 let mut end = p;
-                if self.grid_snaps(cx) && !self.smoothing && !self.straight {
-                    // Where the stroke would end on the grid or a pixel: taken on release.
+                if self.freehand_snaps(cx) && !self.smoothing && !self.straight {
+                    // Where the stroke would end on a pixel: taken on release.
                     end = self.snap.drag(cx, p, None);
                 }
                 let p = if self.line_end_snaps(cx) {
@@ -1734,7 +1947,7 @@ impl Tool for GestureTool {
                 } else if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) || self.points.len() >= crate::MAX_STROKE_SAMPLES {
                     // A release here keeps the last point unless it snaps (`Up`), so the ring
                     // follows the point `finish` will test.
-                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.grid_snaps(cx));
+                    let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.freehand_snaps(cx));
                     let release_end = kept.unwrap_or(end);
                     self.near_start = self.release_closes_near_start(cx, release_end);
                     self.connects = self.connects_at(cx, release_end).is_some();
@@ -1746,35 +1959,14 @@ impl Tool for GestureTool {
                 self.push(p, ev);
                 self.near_start = self.release_closes_near_start(cx, end);
                 self.connects = self.connects_at(cx, end).is_some();
-                if !self.draws_path() || self.smoothing {
-                    return vec![];
-                }
-                let mut out = vec![];
-                if !self.began {
-                    self.began = true;
-                    out.push(Action::Begin(self.label().into()));
-                }
-                // With the Pencil's Live preview off a thin line shows instead (`overlays`).
-                if self.previews() && crate::previews_at(self.points.len()) {
-                    let mut v = self.freehand_params(cx, false);
-                    let fidelity = self.fidelity.max(PREVIEW_FIDELITY_PX);
-                    v["fidelity"] = json!(fit_tolerance(cx, fidelity));
-                    // A preview fitted coarser than the stroke kept is stale (`deactivate`).
-                    self.previewed = if fidelity > self.fidelity { 0 } else { self.points.len() };
-                    if !self.live_fit {
-                        // Live curve fitting off: the release fits the stroke (`finish`).
-                        v["fit"] = json!(false);
-                    }
-                    out.push(Action::Preview("path.freehand".into(), v));
-                }
-                out
+                if self.smooths() { self.smooth_preview(cx) } else { self.stroke_preview(cx) }
             }
             PointerKind::Up => {
                 if !self.active {
                     return vec![];
                 }
                 // A release away from the press point counts as movement.
-                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > vectorcraft_geom::EPS);
+                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 // Alt pressed while the pointer stood still at the press point switches the release too.
                 if self.blob_alt_smooths(ev.mods) {
                     self.smoothing = true;
@@ -1797,7 +1989,7 @@ impl Tool for GestureTool {
                 } else {
                     // A release within a pixel of the last step gives it the pen's pose there.
                     self.refresh_last_pose(ev);
-                    if self.grid_snaps(cx)
+                    if self.freehand_snaps(cx)
                         && !self.smoothing
                         && self.points.len() > 1
                         && let Some(last) = self.points.last_mut()
@@ -1806,7 +1998,14 @@ impl Tool for GestureTool {
                         *last = end;
                     }
                 }
-                let out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                let mut out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                // A continuation appends pen samples; a redraw keeps the old pressure profile.
+                let draws = out.iter().any(|a| matches!(a, Action::Exec(..) | Action::Preview(..) | Action::Commit));
+                let kept = draws && !self.smoothing && self.redraw.is_none() && self.points.len() > 1 && self.pressures.len() == self.points.len();
+                self.released_light = kept.then_some(self.light);
+                if self.tip_modes().contains(&Variation::Pressure) {
+                    out.extend(super::pressure_status(self.released_light));
+                }
                 self.active = false;
                 self.began = false;
                 self.near_start = false;
@@ -1817,6 +2016,7 @@ impl Tool for GestureTool {
                 self.clear();
                 self.extend = None;
                 self.close_to = None;
+                self.extend_from = None;
                 self.connect_to.clear();
                 self.redraw = None;
                 if self.id == "paintbrush" {
@@ -1832,6 +2032,11 @@ impl Tool for GestureTool {
     /// only needs where its scribble crosses the ends.
     fn wants_samples(&self) -> bool {
         matches!(self.id, "pencil" | "paintbrush" | "blobBrush" | "eraser" | "knife" | "smooth" | "pathEraser")
+    }
+    /// The Blob Brush's and the Eraser's tip varies with the wheel when a value is on Stylus Wheel
+    /// with a Variation above 0.
+    fn reads_wheel(&self, _cx: &ToolContext) -> bool {
+        self.tip_modes().contains(&Variation::StylusWheel)
     }
     /// The outline of a long Blob Brush or Eraser drag, and a smoothing drag's band outlined again
     /// after a zoom change, reach the whole drag over several frames.
@@ -1875,10 +2080,15 @@ impl Tool for GestureTool {
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         let began = self.began;
         self.tip_at = None;
-        // Drags past the last preview are in the stroke kept, too, and with Live curve fitting
-        // off the stroke kept is fitted.
-        let stale = (began && (self.previewed != self.points.len() || !self.live_fit) && self.draws_path() && !self.smoothing)
-            .then(|| Action::Preview("path.freehand".into(), self.freehand_params(cx, false)));
+        // Drags past the last preview are in the stroke kept, too, with Live curve fitting off the
+        // stroke kept is fitted, and a stroke that redraws a path redraws it (`drawing_params`). A
+        // smoothing drag keeps what it has smoothed, with the drags past its last preview.
+        let stale = if self.smooths() {
+            (began && self.previewed != self.points.len()).then(|| Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)))
+        } else {
+            (began && (self.previewed != self.points.len() || !self.live_fit || self.redraw.is_some()) && self.draws_path())
+                .then(|| Action::Preview("path.freehand".into(), self.freehand_params(cx, false)))
+        };
         self.snap.clear();
         self.active = false;
         self.near_start = false;
@@ -1903,24 +2113,20 @@ impl Tool for GestureTool {
             o.push(Overlay::Marquee(r));
             return o;
         }
-        // A path being drawn shows itself, except with the Pencil's Live preview off.
-        if !self.active || self.points.len() < 2 || (self.began && self.previews()) {
+        // A path being drawn shows itself, except with the Pencil's Live preview off. A smoothing
+        // drag keeps its line and band over the paths it smooths.
+        if !self.active || self.points.len() < 2 || (self.began && self.previews() && !self.smooths()) {
             o.extend(self.tip_outline(cx));
             return o;
         }
-        // A smoothing drag with a selected path it can smooth also shows, dashed, the band its
-        // release smooths.
+        // A smoothing drag with a selected path it can smooth also shows, dashed, the band it
+        // smooths.
         if (self.id == "smooth" || self.smoothing)
             && has_selected_smooth_path(cx)
-            && let Some(path) = self.smooth_band(cx.tol(SMOOTH_RADIUS))
+            && let Some(path) = self.smooth_band(reach(cx, SMOOTH_RADIUS))
         {
-            o.push(Overlay::SharedPath { path, color: FEEDBACK, width: 1.0, dash: Some(0.0) });
+            o.push(Overlay::SharedPath { path, color: FEEDBACK, dash: Some(0.0) });
         }
-        // A Blob Brush drag that smooths shows the Smooth tool's thin line.
-        let width = match self.id {
-            "blobBrush" | "eraser" if !self.smoothing => (self.size * cx.zoom) as f32,
-            _ => 1.0,
-        };
         let color = if self.id == "eraser" { [0x80, 0x80, 0x80] } else { FEEDBACK };
         // A tip that is not round shows the outline of the area it covers, each step of the drag
         // with the tip the pen gives there on the modes that follow the pen. So does a round Blob
@@ -1945,43 +2151,42 @@ impl Tool for GestureTool {
             };
             let mut area = self.area.take().filter(|a| a.fits(key, &self.points)).unwrap_or_else(|| AreaPreview::new(key, self.points[0]));
             let sized = |[angle, roundness, size]: [f64; 3]| [angle, roundness, if size_varies { size } else { self.size }];
-            area.step(&self.points, &|i| sized(self.tip_of_point(i)), &|j| sized(self.tip_between(j)));
+            area.step(&self.points, &|j| sized(self.tip_between(j)));
             let paths = area.paths(&self.points);
-            o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, width: 1.0, dash: None }));
+            o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, dash: None }));
             o.extend(paths.live.into_iter().map(|path| Overlay::Path { path, color, width: 1.0, dashed: false }));
             self.area_pending.set(area.pending(&self.points));
             self.area.set(Some(area));
-        } else if size_varies {
-            // With Size on a mode that follows the pen, each step of the drag shows as wide as the
-            // tip the pen gives at its ends. A long drag's steps are kept from call to call
-            // ([`LinePreview::segments`]).
-            let width_of = |j: usize| ((self.tip_of_point(j)[2] + self.tip_of_point(j + 1)[2]) / 2.0 * cx.zoom) as f32;
-            if self.points.len() > line::PIECE_SEGMENTS + 1 {
-                let mut kept = self.line.take().unwrap_or_default();
-                for (j, path) in kept.segments(&self.points).into_iter().enumerate() {
-                    o.push(Overlay::SharedPath { path, color, width: width_of(j), dash: None });
-                }
-                self.line.set(Some(kept));
+        } else if self.id == "eraser" {
+            // A round Eraser tip shows the band it covers, round at both ends as the cut is. With
+            // Size on a mode that follows the pen, each step of the drag is a band as wide as the
+            // tip the pen gives halfway along it, as `path.eraseRegion` reads it. The bands are kept
+            // from call to call ([`LinePreview`]).
+            let mut kept = self.line.take().unwrap_or_default();
+            if size_varies {
+                let width_of = |j: usize| (self.tip_between(j)[2] * cx.zoom) as f32;
+                o.extend(kept.segments(&self.points).into_iter().enumerate().map(|(j, path)| Overlay::Band { path, color, width: width_of(j) }));
             } else {
-                for (j, seg) in self.points.windows(2).enumerate() {
-                    o.push(Overlay::Path { path: polyline(seg), color, width: width_of(j), dashed: false });
-                }
+                let width = (self.size * cx.zoom) as f32;
+                o.extend(kept.pieces(&self.points).into_iter().map(|piece| Overlay::Band { path: piece.path, color, width }));
             }
-        } else if self.points.len() > line::PIECE_SEGMENTS + 1 {
-            // A long drag's line shows in pieces kept from call to call ([`LinePreview::pieces`]).
+            self.line.set(Some(kept));
+        } else if self.id == "knife" || self.points.len() > line::PIECE_SEGMENTS + 1 {
+            // A long drag's line, and the Knife's dashed one from its start, shows in pieces kept
+            // from call to call ([`LinePreview::pieces`]).
             let mut kept = self.line.take().unwrap_or_default();
             let dashed = self.id == "knife";
             for piece in kept.pieces(&self.points) {
-                o.push(Overlay::SharedPath { path: piece.path, color, width, dash: dashed.then_some(piece.along) });
+                o.push(Overlay::SharedPath { path: piece.path, color, dash: dashed.then_some(piece.along) });
             }
             self.line.set(Some(kept));
         } else {
-            o.push(Overlay::Path { path: polyline(&self.points), color, width, dashed: self.id == "knife" });
+            o.push(Overlay::Path { path: polyline(&self.points), color, width: 1.0, dashed: false });
         }
         if cx.measurement_labels && self.id == "blobBrush" && !self.smoothing {
             let last = self.points[self.points.len() - 1];
             let length = self.length;
-            o.push(Overlay::Measure { p: last + vectorcraft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
+            o.push(Overlay::Measure { p: last + craft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
         }
         // Over the stroke's footprint, which reaches the tip's edge at the pointer.
         o.extend(self.tip_outline(cx));
@@ -2060,7 +2265,7 @@ impl Tool for GestureTool {
                     "closeWithin": self.close_within
                 })
             }
-            "smooth" => json!({"fidelity": self.fidelity}),
+            "smooth" => json!({"fidelity": self.fidelity, "smoothness": self.smoothness}),
             "blobBrush" => {
                 json!({
                     "fidelity": self.fidelity,
@@ -2091,10 +2296,10 @@ impl Tool for GestureTool {
         match key {
             "fidelity" => self.fidelity = v.as_f64().unwrap_or(self.fidelity).clamp(super::min_fidelity(self.id), 100.0),
             "size" => self.size = v.as_f64().unwrap_or(self.size).clamp(0.1, 1000.0),
-            // The Blob Brush's Size is Fixed or Pressure; the Eraser's Angle, Roundness and Size
-            // take any mode.
+            // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel; the Eraser's Angle,
+            // Roundness and Size take any mode.
             "sizeMode" if self.varies_size() => match v.as_str().and_then(Variation::parse) {
-                Some(m) if self.id == "eraser" || matches!(m, Variation::Fixed | Variation::Pressure) => self.size_mode = m,
+                Some(m) if self.id == "eraser" || super::BLOB_SIZE_MODES.contains(&m) => self.size_mode = m,
                 _ => {}
             },
             "angleMode" if self.id == "eraser" => self.angle_mode = v.as_str().and_then(Variation::parse).unwrap_or(self.angle_mode),
@@ -2113,6 +2318,11 @@ impl Tool for GestureTool {
             "smoothFidelity" if matches!(self.id, "pencil" | "paintbrush" | "blobBrush") => {
                 self.smooth_fidelity = v.as_f64().unwrap_or(self.smooth_fidelity).clamp(super::min_fidelity("smooth"), 100.0)
             }
+            // A value that is not a number from 0 to 100 leaves the Smoothness as it is.
+            "smoothness" if self.id == "smooth" => self.smoothness = v.as_f64().filter(|n| (0.0..=100.0).contains(n)).unwrap_or(self.smoothness),
+            "smoothSmoothness" if matches!(self.id, "pencil" | "paintbrush" | "blobBrush") => {
+                self.smoothness = v.as_f64().filter(|n| (0.0..=100.0).contains(n)).unwrap_or(self.smoothness)
+            }
             "keepSelected" => self.keep_selected = v.as_bool().unwrap_or(self.keep_selected),
             "mergeOnlySelection" => self.merge_only_selection = v.as_bool().unwrap_or(self.merge_only_selection),
             "editWithin" => self.edit_within = v.as_f64().unwrap_or(self.edit_within).clamp(0.0, 100.0),
@@ -2120,17 +2330,19 @@ impl Tool for GestureTool {
             _ => {}
         }
     }
-    /// The options the tool shows ([`Self::options`]), and the Smooth tool's Fidelity that the
-    /// Pencil, Paintbrush and Blob Brush smooth with while Alt is held (`smoothFidelity`).
+    /// The options the tool shows ([`Self::options`]), and the Smooth tool's Fidelity and Smoothness
+    /// that the Pencil, Paintbrush and Blob Brush smooth with while Alt is held (`smoothFidelity`,
+    /// `smoothSmoothness`).
     fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
         use crate::option_check as c;
-        let smooth_store = key == "smoothFidelity" && matches!(self.id, "pencil" | "paintbrush" | "blobBrush");
+        let smooth_store = matches!(key, "smoothFidelity" | "smoothSmoothness") && matches!(self.id, "pencil" | "paintbrush" | "blobBrush");
         if !smooth_store && self.options().get(key).is_none() {
             return Err(c::unknown(key));
         }
         match key {
             "fidelity" => c::number(key, v, super::min_fidelity(self.id), 100.0),
             "smoothFidelity" => c::number(key, v, super::min_fidelity("smooth"), 100.0),
+            "smoothness" | "smoothSmoothness" => c::number(key, v, 0.0, 100.0),
             "size" => c::number(key, v, 0.1, 1000.0),
             "sizeVariation" => c::number(key, v, 0.0, 1000.0),
             "angle" => c::number(key, v, -180.0, 180.0),
@@ -2138,9 +2350,9 @@ impl Tool for GestureTool {
             "editWithin" | "closeWithin" => c::number(key, v, 0.0, 100.0),
             "angleVariation" => c::number(key, v, 0.0, 180.0),
             "roundnessVariation" => c::number(key, v, 0.0, 100.0),
-            // The Blob Brush's Size is Fixed or Pressure; the Eraser's Angle, Roundness and Size
-            // take any mode (`set_option`).
-            "sizeMode" if self.id != "eraser" => c::one_of(key, v, &[Variation::Fixed.id(), Variation::Pressure.id()]),
+            // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel; the Eraser's Angle,
+            // Roundness and Size take any mode (`set_option`).
+            "sizeMode" if self.id != "eraser" => c::one_of(key, v, &super::BLOB_SIZE_MODES.map(Variation::id)),
             "sizeMode" | "angleMode" | "roundnessMode" => c::one_of(key, v, &Variation::ALL.map(Variation::id)),
             "fill" | "altSmooth" | "livePreview" | "liveFit" | "keepSelected" | "mergeOnlySelection" => c::boolean(key, v),
             _ => Err(c::unknown(key)),

@@ -1,39 +1,59 @@
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use craft::ui::contract::{Entry, MemoKey, MemoProps, Show as _};
+use craft::ui::display::Divider;
+use craft::ui::patterns::presets::PresetRow;
+use craft::ui::primitives::ContentPainterCx;
+use egui::{Rect, Ui};
+use serde_json::{Value, json};
+use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES};
+use vectorcraft_color::{Color, Gradient, GradientPaint, Paint, Swatch, SwatchLibrary};
+use vectorcraft_doc::{Document, inks};
+use vectorcraft_engine::cmd::patternlib::{CATEGORY as PATTERN_CATEGORY, PATTERN_LIBRARIES};
+use vectorcraft_engine::cmd::swatchlib;
 
 use super::actions::deletable;
-use super::dnd::selection;
-use super::tiles::{describe, global_mark, list_icons, pattern_thumb_in};
-use super::{
-    Arc, BuiltinLibrary, GRADIENT_LIBRARIES, Item, LibraryKind, LibraryRef, PATTERN_LIBRARIES, Rect, Row, SWATCH_LIBRARIES, Swatch, SwatchLibrary,
-    Ui, Value, VectorcraftApp, json, library_panel, menu_item, swatch_tile, swatchlib,
-};
+use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
+use super::{describe, item, kind_icons, paint_swatch, selected};
+use crate::VectorcraftApp;
+use crate::menus::{Node, Sep, c, cp, sub};
 
 fn library_refs(libs: Vec<swatchlib::LibraryInfo>) -> Vec<LibraryRef> {
     libs.into_iter().map(|l| LibraryRef { submenu: library_panel::submenu(l.category), id: l.id, name: l.name }).collect()
 }
 
-/// The swatch libraries with solid colours (not the gradient-only ones), for Limit to Library.
+/// The swatch libraries with solid colours, for Limit to Library.
 pub(crate) fn colour_libraries(app: &VectorcraftApp) -> Vec<LibraryRef> {
     let has_colours = |id: &str| swatchlib::library(&app.session, id).is_some_and(|(_, lib)| lib.iter().any(|w| w.paint.color().is_some()));
-    library_refs(swatchlib::libraries(&app.session).into_iter().filter(|l| l.category != "gradients" && has_colours(&l.id)).collect())
+    // Built-in gradient and pattern libraries cannot supply solid colours. Do not materialize them.
+    library_refs(
+        swatchlib::libraries(&app.session)
+            .into_iter()
+            .filter(|l| !matches!(l.category, "gradients" | PATTERN_CATEGORY) && has_colours(&l.id))
+            .collect(),
+    )
 }
 
-/// The name of library choice `key` (the document's swatches or a swatch library, as Image
-/// Trace's Document Library and Find Nearest Swatch pick one); a library that is gone shows its key.
-pub(crate) fn library_label(app: &VectorcraftApp, key: &str) -> String {
-    match limit_name(app, key) {
-        Some(_) if key == swatchlib::DOCUMENT_SWATCHES => tl!(DOCUMENT_SWATCHES).to_string(),
-        Some(name) => library_panel::library_name(key, &name).to_string(),
-        None => key.to_string(),
+/// The library choices of a `Select`: the document's swatches, a separator, the colour libraries at
+/// the top level of the library menu, then each submenu's libraries under its heading.
+pub(crate) fn library_entries(app: &VectorcraftApp) -> Vec<Entry<String>> {
+    let libs = colour_libraries(app);
+    let entry = |l: &LibraryRef| Entry::new(l.id.clone(), library_panel::library_name(&l.id, &l.name).to_string());
+    let mut entries = vec![Entry::new(swatchlib::DOCUMENT_SWATCHES.to_string(), tl!(DOCUMENT_SWATCHES)), Entry::separator()];
+    entries.extend(libs.iter().filter(|l| l.submenu.is_none()).map(entry));
+    let mut submenus: Vec<&'static str> = Vec::new();
+    for submenu in libs.iter().filter_map(|l| l.submenu) {
+        if !submenus.contains(&submenu) {
+            submenus.push(submenu);
+        }
     }
-}
-
-/// The library choices: the document's swatches, then the colour libraries (`current` checked) →
-/// the key chosen.
-pub(crate) fn library_list(app: &VectorcraftApp, ui: &mut Ui, current: &str) -> Option<String> {
-    let document = menu_item(ui, DOCUMENT_SWATCHES, true, current == swatchlib::DOCUMENT_SWATCHES).then(|| swatchlib::DOCUMENT_SWATCHES.to_string());
-    ui.separator();
-    library_panel::library_items(ui, &colour_libraries(app), &|id| id == current).or(document)
+    for submenu in submenus {
+        entries.push(Entry::heading(tl!(submenu)));
+        entries.extend(libs.iter().filter(|l| l.submenu == Some(submenu)).map(entry));
+    }
+    entries
 }
 
 /// What Limit to Library menus call the document's own swatches ([`swatchlib::DOCUMENT_SWATCHES`]).
@@ -61,6 +81,90 @@ pub(crate) fn limit_key(app: &VectorcraftApp, l: &str) -> Result<String, String>
 /// Swatch libraries in library panels (engine: `swatch.library.*`).
 pub(crate) struct SwatchLibraries;
 
+#[cfg(test)]
+thread_local! {
+    static PREPARED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl SwatchLibraries {
+    pub(crate) fn prepared_rows() -> usize {
+        PREPARED_ROWS.with(std::cell::Cell::get)
+    }
+}
+
+/// What a library's tiles read besides its swatches.
+#[derive(MemoProps)]
+pub(crate) struct TileInputs {
+    /// Whether the active document, which a click adds the swatch to, is in CMYK color mode.
+    cmyk: bool,
+    /// The color settings and profiles in use, which decide how the swatches' colors show.
+    colors: u64,
+    /// The documents the pattern swatches draw from, by swatch name.
+    patterns: PatternSources,
+    /// The spot inks the gradient swatches print over each other.
+    inks: LinkedInks,
+}
+
+/// The color of each spot ink that a library's gradients between two swatches link to, by swatch name.
+struct LinkedInks(BTreeMap<String, Color>);
+
+impl LinkedInks {
+    /// The spot inks that `gradients`, swatches of `lib`, link to under the names they have there: a name is the
+    /// library's first swatch of it when that is a global or spot color, else the first one of `doc`, the active
+    /// document, as `swatch.library.add` links them. A spot color named like a process plate prints on that plate
+    /// unless the library's own color takes a numbered name because of a conflicting swatch or color group in `doc`.
+    fn of<'a>(doc: Option<&Document>, lib: &'a SwatchLibrary, gradients: impl Iterator<Item = &'a Gradient>) -> Self {
+        let mut names: HashSet<&str> = gradients.flat_map(|g| g.stops.iter().filter_map(|s| s.swatch.as_deref())).collect();
+        if names.is_empty() {
+            return Self(BTreeMap::new());
+        }
+        let first = lib.iter().filter(|w| names.remove(w.name.as_str())).collect::<Vec<_>>();
+        let (own, process): (Vec<_>, Vec<_>) = first.into_iter().partition(|w| w.global || w.spot);
+        names.extend(process.iter().map(|w| w.name.as_str()));
+        let others = doc.into_iter().flat_map(|d| d.swatches_iter()).filter(|w| names.remove(w.name.as_str()));
+        let own_ink = |w: &Swatch| {
+            inks::swatch_ink(w).or_else(|| {
+                let color = w.paint.color()?;
+                let d = doc?;
+                (w.spot
+                    && vectorcraft_color::cms::PROCESS_PLATES.contains(&w.name.as_str())
+                    && d.swatch(&w.name).map_or_else(|| d.swatch_name_taken(&w.name), |existing| existing != w))
+                .then_some(color)
+            })
+        };
+        let shown = |ink| doc.map_or(ink, |d| d.linked_color(ink, true));
+        let own = own.into_iter().filter_map(|w| Some((w.name.clone(), shown(own_ink(w)?))));
+        Self(own.chain(others.filter_map(|w| Some((w.name.clone(), shown(inks::swatch_ink(w)?))))).collect())
+    }
+
+    /// `paint` with a gradient's spot inks side by side printed over each other, in CMYK for a document in CMYK color
+    /// mode (`cmyk`); `None` when it shows as it is.
+    fn shown(&self, paint: &Paint, cmyk: bool) -> Option<Paint> {
+        let Paint::Gradient(g) = paint else { return None };
+        if self.0.is_empty() || !g.gradient.links_two_inks() {
+            return None;
+        }
+        let gradient = inks::SpotInks::among(&g.gradient, cmyk, |name| self.0.get(name).copied())?.mixed(&g.gradient)?;
+        Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..(**g).clone() })))
+    }
+}
+
+/// By every ink's name and color, as `Debug` writes them.
+impl MemoProps for LinkedInks {
+    fn key(&self, key: &mut MemoKey) {
+        format!("{:?}", self.0).key(key);
+    }
+}
+
+/// The documents a library's pattern swatches draw from, by swatch name.
+struct PatternSources(HashMap<String, Arc<Document>>);
+
+/// Covered by the browser's rows: they name the library, whose pattern documents stay as it loaded them.
+impl MemoProps for PatternSources {
+    fn key(&self, _: &mut MemoKey) {}
+}
+
 impl LibraryKind for SwatchLibraries {
     const KIND: &'static str = "swatches";
     const OPEN: &'static str = "window.swatchLibrary";
@@ -69,7 +173,9 @@ impl LibraryKind for SwatchLibraries {
     const MENU: &'static str = "Swatch Libraries Menu";
     const ADD: &'static str = "Add to Swatches";
     type Lib = Arc<SwatchLibrary>;
+    type Items = SwatchLibrary;
     type Item = Swatch;
+    type Thumbs = TileInputs;
 
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef> {
         library_refs(swatchlib::libraries(&app.session))
@@ -83,22 +189,37 @@ impl LibraryKind for SwatchLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.swatch_libraries.path(id).map(str::to_string)
     }
-    /// Ungrouped swatches, then each colour group's folder and swatches (a group whose name
-    /// matches shows all of them), as in the Swatches panel. Find matches a name as shown and as
-    /// stored.
-    fn rows<'a>(lib: &'a Self::Lib, id: &str, query: &str) -> Vec<Row<'a, Swatch>> {
-        let found = |n: &str| query.is_empty() || n.to_lowercase().contains(query) || Self::label(id, n).to_lowercase().contains(query);
-        let row = |w: &'a Swatch| Row { name: &w.name, item: Some(w) };
-        let mut out: Vec<Row<Swatch>> = lib.swatches.iter().filter(|w| found(&w.name)).map(row).collect();
-        for g in &lib.groups {
-            let all = found(&g.name);
-            let mut items = g.swatches.iter().filter(|w| all || found(&w.name)).map(row).peekable();
-            if items.peek().is_some() {
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
+    }
+    /// Ungrouped swatches, then each colour group's folder and swatches, as in the Swatches panel; the browser's Find
+    /// narrows them.
+    fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, Swatch>> {
+        use library_panel::ItemIndex;
+        let row = |w: &'a Swatch, index| Row { name: &w.name, item: Some((w, index)) };
+        let mut out: Vec<Row<Swatch>> = lib.swatches.iter().enumerate().map(|(i, w)| row(w, ItemIndex::Flat(i))).collect();
+        for (group, g) in lib.groups.iter().enumerate() {
+            if !g.swatches.is_empty() {
                 out.push(Row { name: &g.name, item: None });
-                out.extend(items);
+                out.extend(g.swatches.iter().enumerate().map(|(item, w)| row(w, ItemIndex::Grouped { group, item })));
             }
         }
+        #[cfg(test)]
+        PREPARED_ROWS.with(|rows| rows.set(rows.get() + out.len()));
         out
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        match index {
+            library_panel::ItemIndex::Flat(index) => items.swatches.get(index),
+            library_panel::ItemIndex::Grouped { group, item } => items.groups.get(group)?.swatches.get(item),
+        }
+    }
+    fn needs_thumb_context(item: &Self::Item) -> bool {
+        match &item.paint {
+            Paint::Pattern { .. } => true,
+            Paint::Gradient(g) => g.gradient.links_two_inks(),
+            _ => false,
+        }
     }
     /// A built-in library's swatch or color group in the UI language, a numbered one ("Warm Gray
     /// 3") with its number as it is; a User Defined or loaded library's as it is named.
@@ -106,18 +227,35 @@ impl LibraryKind for SwatchLibraries {
         let built_in = SWATCH_LIBRARIES.iter().chain(GRADIENT_LIBRARIES).any(|b| b.id == id) || PATTERN_LIBRARIES.iter().any(|b| b.id == id);
         if built_in { crate::i18n::numbered_label(crate::i18n::current(), name) } else { Cow::Borrowed(name) }
     }
-    fn draw(app: &VectorcraftApp, ui: &Ui, r: Rect, w: &Swatch, selected: bool, hovered: bool) {
-        swatch_tile(ui, r, &w.paint, selected, hovered);
-        // A pattern library's pattern, or a loaded library's, drawn from the library.
-        if let Some(src) = swatchlib::pattern_source(&app.session, w) {
-            pattern_thumb_in(&src, ui, r.shrink(1.0), &w.paint);
-        }
-        if w.global {
-            global_mark(ui, r, w.spot);
-        }
+    /// The browser's Find matches the shown name or the stored one (`search_name`).
+    fn row(id: &str, w: &Swatch, label: &str) -> PresetRow<LibraryKey> {
+        let key = LibraryKey { panel: library_panel::panel_id(Self::KIND, id), name: w.name.clone(), folder: false };
+        let mut row = PresetRow::item(key, label, 0);
+        row.trailing = kind_icons(&w.paint, w.global, w.spot);
+        row.tooltip = Some(format!("{label} ({})", describe(&w.paint, w.global, w.spot)));
+        row.search_name = Some(w.name.clone());
+        row
     }
-    fn row_icons(ui: &Ui, r: Rect, w: &Swatch) {
-        list_icons(ui, r, &w.paint, w.global, w.spot);
+    fn thumbs(app: &VectorcraftApp, lib: &Self::Lib, context_items: &[library_panel::ItemIndex]) -> TileInputs {
+        let items = || context_items.iter().filter_map(|&index| Self::item_at(lib, index));
+        let sources = items().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|doc| (w.name.clone(), doc)));
+        let patterns = PatternSources(sources.collect());
+        let gradients = items().filter_map(|w| match &w.paint {
+            Paint::Gradient(g) => Some(&g.gradient),
+            _ => None,
+        });
+        let inks = LinkedInks::of(app.session.active().map(|st| &*st.doc), lib, gradients);
+        TileInputs { cmyk: crate::panels::color::cmyk_document(app), colors: crate::panels::color_key(), patterns, inks }
+    }
+    /// The swatch's tile as the active document shows its colors; a pattern library's pattern, or a loaded library's,
+    /// drawn from the library, and a gradient's spot inks side by side printed over each other.
+    fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
+        let shown = inputs.inks.shown(&w.paint, inputs.cmyk);
+        let paint = shown.as_ref().unwrap_or(&w.paint);
+        paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name).map(|d| &**d));
+    }
+    fn drags() -> bool {
+        true
     }
     fn describe(w: &Swatch) -> String {
         describe(&w.paint, w.global, w.spot)
@@ -136,22 +274,22 @@ impl LibraryKind for SwatchLibraries {
         add_from_library(app, json!({"library": id, "names": names}));
     }
     fn menu_head(app: &mut VectorcraftApp, ui: &mut Ui) {
-        if menu_item(ui, tl!("Default Swatches"), app.session.active().is_some(), false) {
+        if item(ui, tl!("Default Swatches"), app.session.active().is_some(), None) {
             app.run("swatch.resetDefaults", json!({})).ok();
         }
-        ui.separator();
+        Divider::horizontal().show(ui);
     }
     fn menu_tail(app: &mut VectorcraftApp, ui: &mut Ui) {
-        ui.separator();
+        Divider::horizontal().show(ui);
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
-        if menu_item(ui, tl!("Other Library…"), true, false)
+        if item(ui, tl!("Other Library…"), true, None)
             && let Err(e) = app.run("window.swatchLibrary.other", json!({}))
         {
             app.status(e);
         }
-        if menu_item(ui, tl!("Save Swatch Library…"), app.session.active().is_some(), false) {
-            let names = deletable(app, &selection(app, ui));
+        if item(ui, tl!("Save Swatch Library…"), app.session.active().is_some(), None) {
+            let names = deletable(app, &selected(app));
             app.run("ui.saveSwatchLibrary", json!({ "names": names })).ok();
         }
     }
@@ -175,13 +313,9 @@ pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Va
     open_library(app, &json!({ "library": r["library"] }))
 }
 
-/// Other Library…: load the library (or document) at `path`, else one picked in an open dialog
-/// (on the web the picked file arrives later and opens through [`crate::io::open_bytes`]).
+/// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.
 pub(crate) fn other_library(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
-    match library_panel::pick_library_file(app, path, library_panel::library_pick_filters(SwatchLibraries::KIND))? {
-        Some(path) => load_library(app, json!({ "path": path })),
-        None => Ok(Value::Null),
-    }
+    library_panel::pick_library_file(app, path, library_panel::library_pick_filters(SwatchLibraries::KIND), load_library)
 }
 
 /// The id prefix of the Window → Swatch Libraries → User Defined slots.
@@ -193,7 +327,7 @@ pub(crate) fn user_library(app: &VectorcraftApp, id: &str) -> Option<swatchlib::
 }
 
 /// Window → Swatch Libraries.
-pub(crate) fn window_menu() -> Vec<Item> {
+pub(crate) fn window_menu() -> Vec<Node> {
     const SLOTS: [&str; 10] = [
         "window.userSwatchLibrary1",
         "window.userSwatchLibrary2",
@@ -206,18 +340,22 @@ pub(crate) fn window_menu() -> Vec<Item> {
         "window.userSwatchLibrary9",
         "window.userSwatchLibrary10",
     ];
-    let open = |b: &'static BuiltinLibrary| Item::Cmd(b.name, "window.swatchLibrary", json!({ "library": b.id }));
-    let patterns = PATTERN_LIBRARIES.iter().map(|b| Item::Cmd(b.name, "window.swatchLibrary", json!({ "library": b.id }))).collect();
-    let mut items = vec![Item::Cmd("Default Swatches", "swatch.resetDefaults", Value::Null), Item::Sep];
+    let open = |b: &'static BuiltinLibrary| cp(b.name, "window.swatchLibrary", json!({ "library": b.id }));
+    let patterns = PATTERN_LIBRARIES.iter().map(open_pattern).collect();
+    let mut items = vec![c("Default Swatches", "swatch.resetDefaults"), Sep];
     items.extend(SWATCH_LIBRARIES.iter().map(open));
     items.extend([
-        Item::Sub("Gradients", GRADIENT_LIBRARIES.iter().map(open).collect()),
-        Item::Sub("Patterns", patterns),
-        Item::Sep,
-        Item::Sub("User Defined", SLOTS.iter().map(|id| Item::Cmd("User Library", id, Value::Null)).collect()),
-        Item::Sep,
-        Item::Cmd("Other Library…", "window.swatchLibrary.other", Value::Null),
-        Item::Cmd("Save Swatch Library…", "ui.saveSwatchLibrary", Value::Null),
+        sub("Gradients", GRADIENT_LIBRARIES.iter().map(open).collect()),
+        sub("Patterns", patterns),
+        Sep,
+        sub("User Defined", SLOTS.iter().map(|id| c("User Library", id)).collect()),
+        Sep,
+        c("Other Library…", "window.swatchLibrary.other"),
+        c("Save Swatch Library…", "ui.saveSwatchLibrary"),
     ]);
     items
+}
+
+fn open_pattern(b: &vectorcraft_engine::cmd::patternlib::BuiltinPatternLibrary) -> Node {
+    cp(b.name, "window.swatchLibrary", json!({ "library": b.id }))
 }

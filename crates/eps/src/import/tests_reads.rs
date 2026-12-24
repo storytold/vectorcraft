@@ -9,8 +9,8 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Affine, Rect};
 
 use super::data::Stream;
 use super::graphics::{GState, Out};
@@ -356,4 +356,11 @@ fn one_pass_reads_timed() {
     compare("readhexstring", &program(Form::Current(b"\n"), &data), hex_one_pass, hex_by_bytes, 3_000, 1_000);
     let lines: Vec<u8> = (0..200_000).flat_map(|i| format!("{:<39}\n", format!("line {i}")).into_bytes()).collect();
     compare("readline", &program(Form::Current(b"\n"), &lines), line_one_pass, line_by_bytes, 80, 200_000);
+}
+
+#[test]
+fn currentfile_at_eof_without_trailing_newline_stops_cleanly() {
+    line_case(b"partial-eof", 32, b"partial-eof", true, b"");
+    line_case(b"partial-eof", 7, b"partial", false, b"-eof");
+    hex_case(b"deadbeef", 16, &[0xde, 0xad, 0xbe, 0xef], b"");
 }

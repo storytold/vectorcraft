@@ -33,10 +33,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Point, Rect};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -304,7 +304,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
             warn(&mut warnings, PAST_CLASSIC_RANGE);
         }
         let bytes = match opts.version {
-            Version::Hpgl => plain(&by_pen),
+            Version::Hpgl => craft_plotter::hpgl::write::write_hpgl(&by_pen),
             Version::Hpgl2 => encoded(&by_pen, &pens),
         };
         out.push(HpglOutput { bytes, pens: pens.clone(), warnings, setting_notes });
@@ -511,70 +511,15 @@ fn inner_first(left: Vec<(usize, Vec<(i64, i64)>)>, outer: &[Vec<usize>], waitin
     paths.extend(held.into_iter().flatten());
 }
 
-/// HP-GL: `IN;`, each pen's paths as `PU` and `PD`, `PU;SP0;`.
-fn plain(by_pen: &[Vec<Vec<(i64, i64)>>]) -> Vec<u8> {
-    let mut s = String::from("IN;");
-    for (i, paths) in by_pen.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-        s.push_str(&format!("PU;SP{};", i + 1));
-        for path in paths {
-            let Some(((x, y), rest)) = path.split_first() else { continue };
-            s.push_str(&format!("PU{x},{y};PD"));
-            for (k, (x, y)) in rest.iter().enumerate() {
-                if k > 0 {
-                    s.push(',');
-                }
-                s.push_str(&format!("{x},{y}"));
-            }
-            s.push(';');
-        }
-    }
-    s.push_str("PU;SP0;");
-    s.into_bytes()
-}
-
 /// HP-GL/2: `IN;`, the palette, each pen's paths as one `PE`, `PU;SP0;`.
 fn encoded(by_pen: &[Vec<Vec<(i64, i64)>>], pens: &[[u8; 3]]) -> Vec<u8> {
-    let mut out = b"IN;".to_vec();
-    if !pens.is_empty() {
-        // Pens 1 to n on a plotter, and on a raster device (whose pens are 0 to NP − 1) too.
-        let np = (pens.len() + 1).next_power_of_two().max(2);
-        out.extend(format!("NP{np};").bytes());
-        for (i, [r, g, b]) in pens.iter().enumerate() {
-            out.extend(format!("PC{},{r},{g},{b};", i + 1).bytes());
-        }
-    }
-    let mut at: Option<(i64, i64)> = None;
-    for (i, paths) in by_pen.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-        out.extend(format!("PU;SP{};PE", i + 1).bytes());
-        for path in paths {
-            for (k, &p) in path.iter().enumerate() {
-                if k == 0 {
-                    out.push(b'<');
-                }
-                // The first move of the plot is absolute, and so is one longer than the range a
-                // device takes for each number; every other is relative.
-                match at.map(|a| (p.0 - a.0, p.1 - a.1)).filter(|d| d.0.abs() <= MAX_COORD && d.1.abs() <= MAX_COORD) {
-                    None => {
-                        out.push(b'=');
-                        pe_number(&mut out, p.0);
-                        pe_number(&mut out, p.1);
-                    }
-                    Some((dx, dy)) => {
-                        pe_number(&mut out, dx);
-                        pe_number(&mut out, dy);
-                    }
-                }
-                at = Some(p);
-            }
-        }
-        out.push(b';');
-    }
-    out.extend(b"PU;SP0;");
-    out
+    let pens: Vec<_> = pens.iter().enumerate().map(|(index, &rgb)| craft_plotter::hpgl::write::Pen { number: index + 1, rgb }).collect();
+    craft_plotter::hpgl::write::write_hpgl2(&pens, by_pen)
 }
 
 /// `v` as a base-64 PE number: the sign in the low bit, the low digits from 63 up and the last
 /// digit from 191 up.
+#[cfg(test)]
 fn pe_number(out: &mut Vec<u8>, v: i64) {
     let mut n = (v.unsigned_abs() << 1) | u64::from(v < 0);
     while n >= 64 {
@@ -594,6 +539,7 @@ struct Run {
 struct Walk<'a> {
     doc: &'a Document,
     symbols: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The region the art is cut at.
     region: Rect,
     edge: Option<Region>,
@@ -618,6 +564,8 @@ struct Walk<'a> {
     symbol_nodes: u64,
     /// Objects the live art written made, together ([`MAX_GENERATED`]).
     generated: u64,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
     /// A copy of the document without its layers, to bake symbol art in ([`Walk::baked`]).
     scratch: Option<Document>,
     /// The symbols whose art holds geometry effects ([`Walk::baked`]), or instances of such
@@ -630,6 +578,7 @@ impl<'a> Walk<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
+            brushes: Default::default(),
             region,
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
             range: None,
@@ -643,6 +592,10 @@ impl<'a> Walk<'a> {
             clip_tests: 0,
             warnings: vec![],
             nest: 0,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            #[cfg(test)]
+            symbol_nodes: crate::expansion_test::initial_used(),
+            #[cfg(not(test))]
             symbol_nodes: 0,
             generated: 0,
             scratch: None,
@@ -693,8 +646,12 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
+        {
             self.warn(RASTER_FX);
         }
         match &n.kind {
@@ -756,6 +713,10 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 self.generated += count;
                 self.nest += 1;
                 art.iter().for_each(|c| self.node(c, false));
@@ -795,7 +756,6 @@ impl<'a> Walk<'a> {
             }
             Some(None) => {}
             None => {
-                self.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
                 self.warn(SYMBOLS_LEFT_OUT);
             }
         }
@@ -839,6 +799,9 @@ impl<'a> Walk<'a> {
             return;
         };
         let mut paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
         let type_stroke = |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
@@ -875,6 +838,12 @@ impl<'a> Walk<'a> {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
+            } else if matches!(first.kind, NodeKind::Text(_)) {
+                let mut foreground = (**first).clone();
+                if let NodeKind::Text(t) = &mut foreground.kind {
+                    t.type_path_paint = None;
+                }
+                self.node(&foreground, false);
             } else {
                 self.node(first, false);
             }
@@ -966,17 +935,15 @@ impl<'a> Walk<'a> {
         };
         let (made, taken) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
         let elements = bp.iter().take_while(|_| made.get() < budget).inspect(|_| taken.set(taken.get() + 1));
-        vectorcraft_geom::flatten(elements, self.tolerance, |el| {
+        craft_geom::flatten(elements, self.tolerance, |el| {
             made.set(made.get() + 1);
             match el {
                 PathEl::MoveTo(p) => {
                     end(&mut cur, &mut out, false);
                     cur.push(p);
                 }
-                PathEl::LineTo(p) => {
-                    if cur.last() != Some(&p) {
-                        cur.push(p);
-                    }
+                PathEl::LineTo(p) if cur.last() != Some(&p) => {
+                    cur.push(p);
                 }
                 PathEl::ClosePath => {
                     let s = cur.first().copied();

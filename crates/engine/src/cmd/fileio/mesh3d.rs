@@ -3,11 +3,14 @@
 //! USDZ (the USDA layer in an uncompressed ZIP, its data on a 64-byte boundary).
 //!
 //! Each solid of the object ([`vectorcraft_render::effects::three_d_meshes`]) is its own mesh, with a
-//! material in the color it is painted (solids of one color share it). Positions are y up and
+//! material in the color it is painted. Parts of one color and picture share a material; glTF and
+//! USD also distinguish Roughness and Metallic, which OBJ's MTL omits. Positions are y up and
 //! about the point the object turns about: in points in OBJ and USD (whose layer says how many
 //! meters a unit is), in meters in glTF, as its specification asks. glTF and USD colors are linear,
 //! as their specifications ask; MTL colors are the display colors. Materials are two-sided, since
-//! an open solid or a turned plane is seen from both sides.
+//! an open solid or a turned plane is seen from both sides. Every corner carries its normal and
+//! texture coordinates (`vt`, `TEXCOORD_0`, `primvars:st`); a mesh whose lists do not match, or
+//! that holds a value that is not a number, is refused before anything is written.
 //!
 //! The graphics mapped onto a face of a solid ([`textures`]) are a PNG picture of that face: its
 //! color with the graphics drawn over it, flat and unshaded, which the face's own mesh shows through
@@ -22,11 +25,13 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Affine, Rect};
-use vectorcraft_render::effects::{MeshGraphics, SolidMesh};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
+
+mod library_materials;
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
@@ -136,10 +141,17 @@ pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
     images(textures.len(), textures).0.iter().map(|(_, map)| map.is_some()).collect()
 }
 
+/// Named files of an exported 3D object, in write order.
+pub(crate) type MeshFiles = Vec<(String, Vec<u8>)>;
+
 /// The files of a 3D object named `stem` in `format` ([`FORMATS_3D`]): `(file name, bytes)`, the
 /// OBJ with its MTL after it and the PNG files of `textures` last (an OBJ's opacity maps each after
 /// its texture). `textures` holds the picture of each part that has one, in the order of `parts`.
-pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<MeshFiles, String> {
+    check_parts(parts)?;
+    if parts.iter().any(|part| part.surface.is_some()) {
+        return Err("A library surface needs the document texture resources for 3D export.".into());
+    }
     let (images, image) = images(parts.len(), textures);
     let maps: Vec<bool> = images.iter().map(|(_, map)| map.is_some()).collect();
     let names = mesh_file_names(stem, format, &maps)?;
@@ -164,6 +176,26 @@ pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures
     Ok(names.into_iter().zip(bytes).collect())
 }
 
+/// Export an asset with the document resources needed by its library material. glTF preserves
+/// its PBR maps, original mesh coordinates and material UV transform. Other mesh formats
+/// report that their material representation cannot carry this surface.
+pub(crate) fn mesh_files_in(
+    doc: &Document,
+    stem: &str,
+    format: &str,
+    parts: &[SolidMesh],
+    textures: &[Option<Texture>],
+) -> Result<(MeshFiles, Vec<String>), String> {
+    if parts.iter().any(|part| part.surface.is_some()) {
+        if format != "gltf" {
+            return Err("Export a 3D asset with a library material as glTF, or export its material separately from Materials.".into());
+        }
+        let (bytes, warnings) = library_materials::export(doc, stem, parts, textures)?;
+        return Ok((vec![(format!("{stem}.gltf"), bytes)], warnings));
+    }
+    Ok((mesh_files(stem, format, parts, textures)?, vec![]))
+}
+
 /// The parts of an object with their pictures: `image` is each part's index among `pictures`, and
 /// `maps` says for each picture whether it has an opacity map.
 struct Scene<'a> {
@@ -180,25 +212,49 @@ impl Scene<'_> {
         let t = self.textures.get(k)?.as_ref()?;
         Some((t.uv.as_slice(), (*self.image.get(k)?)?))
     }
+
+    /// Part `k`'s texture coordinates, one for each corner, 0 to 1 across from the left and down
+    /// from the top: its picture's when it has one, else its mesh's own.
+    fn coords(&self, k: usize) -> Option<&[[f64; 2]]> {
+        let count = self.parts.get(k)?.mesh.positions.len();
+        let own = self.parts.get(k).map(|p| p.mesh.uvs.as_slice());
+        self.texture(k).map(|(uv, _)| uv).into_iter().chain(own).find(|uv| uv.len() == count && count > 0)
+    }
 }
 
-/// A material: a color, with a picture that replaces its red, green and blue.
+/// An error when a part's mesh cannot be written as it is: its lists do not match, or a
+/// position, normal or texture coordinate is not a number
+/// ([`vectorcraft_render::effects::Mesh::check`]).
+fn check_parts(parts: &[SolidMesh]) -> Result<(), String> {
+    parts.iter().try_for_each(|p| p.mesh.check())
+}
+
+/// A material: a color, with a picture that replaces its red, green and blue, and the surface's
+/// Roughness and Metallic, written by glTF and USD and omitted by OBJ's MTL.
 #[derive(Clone, Copy, PartialEq)]
 struct Material {
     color: [f32; 4],
     image: Option<usize>,
+    roughness: f64,
+    metallic: f64,
 }
 
-/// The distinct materials of `scene`'s parts in order, and each part's index among them.
-fn materials(scene: &Scene) -> (Vec<Material>, Vec<usize>) {
+/// The distinct materials of `scene`'s parts in order, and each part's index among them. With
+/// `with_factors`, Roughness and Metallic distinguish materials; otherwise only color and picture do.
+fn materials(scene: &Scene, with_factors: bool) -> (Vec<Material>, Vec<usize>) {
     let mut out: Vec<Material> = vec![];
     let index = scene
         .parts
         .iter()
         .enumerate()
         .map(|(k, p)| {
-            let m = Material { color: p.color, image: scene.texture(k).map(|(_, i)| i) };
-            out.iter().position(|c| *c == m).unwrap_or_else(|| {
+            let m = Material {
+                color: p.color,
+                image: scene.texture(k).map(|(_, i)| i),
+                roughness: p.material.roughness(),
+                metallic: p.material.metallic(),
+            };
+            out.iter().position(|c| c.color == m.color && c.image == m.image && (!with_factors || *c == m)).unwrap_or_else(|| {
                 out.push(m);
                 out.len() - 1
             })
@@ -219,7 +275,7 @@ fn num(v: f64) -> String {
 
 fn obj(stem: &str, scene: &Scene) -> (String, String) {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, false);
     let mut o = String::new();
     let _ = writeln!(o, "mtllib {stem}.mtl");
     let _ = writeln!(o, "o {stem}");
@@ -230,7 +286,7 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
     }
     // OBJ's texture coordinates run up from the picture's bottom.
     for k in 0..parts.len() {
-        for uv in scene.texture(k).map(|(uv, _)| uv).unwrap_or_default() {
+        for uv in scene.coords(k).unwrap_or_default() {
             let _ = writeln!(o, "vt {} {}", num(uv[0]), num(1.0 - uv[1]));
         }
     }
@@ -243,9 +299,9 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
     for (k, p) in parts.iter().enumerate() {
         let _ = writeln!(o, "g Solid_{}", k + 1);
         let _ = writeln!(o, "usemtl Material_{}", material.get(k).copied().unwrap_or(0) + 1);
-        let textured = scene.texture(k).filter(|(uv, _)| uv.len() == p.mesh.positions.len()).is_some();
+        let coords = scene.coords(k).is_some();
         for t in &p.mesh.triangles {
-            if textured {
+            if coords {
                 let [a, b, c] = t.map(|i| i as usize);
                 let corner = |i: usize| format!("{}/{}/{}", i + base, i + uv_base, i + base);
                 let _ = writeln!(o, "f {} {} {}", corner(a), corner(b), corner(c));
@@ -255,7 +311,7 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
             }
         }
         base += p.mesh.positions.len();
-        uv_base += scene.texture(k).map_or(0, |(uv, _)| uv.len());
+        uv_base += scene.coords(k).map_or(0, <[_]>::len);
     }
     let mut m = String::new();
     for (k, mat) in materials.iter().enumerate() {
@@ -285,7 +341,7 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
 
 fn gltf(stem: &str, scene: &Scene) -> String {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, true);
     let mut buffer: Vec<u8> = vec![];
     let (mut views, mut accessors, mut primitives) = (vec![], vec![], vec![]);
     let mut view = |buffer: &mut Vec<u8>, bytes: Vec<u8>, target: u32| -> usize {
@@ -313,7 +369,7 @@ fn gltf(stem: &str, scene: &Scene) -> String {
             "material": material.get(k).copied().unwrap_or(0),
         });
         // glTF's texture coordinates run down from the picture's top, as the picture's own do.
-        if let Some((uv, _)) = scene.texture(k).filter(|(uv, _)| uv.len() == count) {
+        if let Some(uv) = scene.coords(k) {
             let bytes = uv.iter().flatten().flat_map(|x| (*x as f32).to_le_bytes()).collect();
             let coords = view(&mut buffer, bytes, 34962);
             primitive["attributes"]["TEXCOORD_0"] = json!(accessors.len());
@@ -330,8 +386,8 @@ fn gltf(stem: &str, scene: &Scene) -> String {
                 "name": format!("Material_{}", k + 1),
                 "pbrMetallicRoughness": {
                     "baseColorFactor": [linear(c[0]), linear(c[1]), linear(c[2]), c[3]],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 1.0,
+                    "metallicFactor": mat.metallic,
+                    "roughnessFactor": mat.roughness,
                 },
                 "doubleSided": true,
             });
@@ -382,7 +438,7 @@ fn prim_name(name: &str) -> String {
 
 fn usda(stem: &str, scene: &Scene) -> String {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, true);
     let root = prim_name(stem);
     let triple = |v: [f64; 3]| format!("({}, {}, {})", num(v[0]), num(v[1]), num(v[2]));
     let list = |items: Vec<String>| items.join(", ");
@@ -415,7 +471,7 @@ fn usda(stem: &str, scene: &Scene) -> String {
         );
         let _ = writeln!(u, "        float[] primvars:displayOpacity = [{}] (\n            interpolation = \"constant\"\n        )", c[3]);
         // USD's texture coordinates run up from the picture's bottom.
-        if let Some((uv, _)) = scene.texture(k).filter(|(uv, _)| uv.len() == p.mesh.positions.len()) {
+        if let Some(uv) = scene.coords(k) {
             let st = list(uv.iter().map(|t| format!("({}, {})", num(t[0]), num(1.0 - t[1]))).collect());
             let _ = writeln!(u, "        texCoord2f[] primvars:st = [{st}] (\n            interpolation = \"vertex\"\n        )");
         }
@@ -444,7 +500,11 @@ fn usda(stem: &str, scene: &Scene) -> String {
                 let _ = writeln!(u, "                float inputs:opacity = {}", c[3]);
             }
         }
-        let _ = writeln!(u, "                float inputs:roughness = 1");
+        // UsdPreviewSurface's metallic is 0 when it is not written.
+        if mat.metallic != 0.0 {
+            let _ = writeln!(u, "                float inputs:metallic = {}", num(mat.metallic));
+        }
+        let _ = writeln!(u, "                float inputs:roughness = {}", num(mat.roughness));
         let _ = writeln!(u, "                token outputs:surface\n            }}");
         if let Some(i) = mat.image {
             let _ = writeln!(u, "\n            def Shader \"Texture\"\n            {{");
@@ -474,12 +534,19 @@ fn usda(stem: &str, scene: &Scene) -> String {
 /// (`None` for a part without graphics, or whose graphics draw nothing): the part's color with its
 /// graphics drawn over it, flat and unshaded ([`vectorcraft_render::effects::mesh_graphics_art`]),
 /// over the bounds of the art points of its corners, `size` pixels along the longer side. Parts with
-/// the same color, face, graphics and bounds share one picture. `pixels` counts the pixels drawn so
-/// far, and every call of one export shares it: an error when it passes [`MAX_TEXTURE_PIXELS`].
-pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &mut u64) -> Result<Vec<Option<Texture>>, String> {
+/// the same color, opacities, bounds and graphics on their face, whose symbols were read alike,
+/// share one picture. `pixels` counts the pixels drawn so far, and every call of one export shares
+/// it: an error when it passes [`MAX_TEXTURE_PIXELS`].
+/// The pictures read their symbols through `reads`, which every call of one export shares too
+/// ([`TextureReads`]).
+pub(crate) fn textures<'a>(
+    doc: &'a Document,
+    parts: &[SolidMesh],
+    size: u32,
+    pixels: &mut u64,
+    reads: &mut TextureReads<'a>,
+) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
-    // Each picture drawn: the part it was drawn for, its bounds, and the PNG with its opacity map
-    // (`None`: nothing drawn).
     let mut drawn: Vec<Drawn> = vec![];
     let mut out = vec![];
     for part in parts {
@@ -494,11 +561,18 @@ pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &
         let scale = f64::from(size) / frame.width().max(frame.height());
         let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
         let (w, h) = (fit(frame.width()), fit(frame.height()));
-        let same = |(p, r, _): &&Drawn| p.color == part.color && *r == frame && p.graphics.as_ref().is_some_and(|o| same_graphics(o, g));
+        // Every face reads its symbols through its effect's reader, a face whose picture was drawn
+        // already included, so the effect's faces stay within one work limit.
+        let read = vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g);
+        let on_face: Vec<&MappedGraphic> = g.graphics.iter().filter(|m| m.face == g.face).collect();
+        let colors = (part.color, g.opacity, g.object);
+        let same = |d: &&Drawn| {
+            d.colors == colors && d.frame == frame && d.center == g.center && d.read == read && d.graphics.iter().eq(on_face.iter().copied())
+        };
         let png = match drawn.iter().find(same) {
-            Some((_, _, png)) => png.clone(),
+            Some(d) => d.picture.clone(),
             None => {
-                let png = match vectorcraft_render::effects::mesh_graphics_art(doc, NodeId(0), g)? {
+                let picture = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g)? {
                     None => None,
                     Some(art) => {
                         *pixels = pixels.saturating_add(u64::from(w) * u64::from(h));
@@ -508,11 +582,12 @@ pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &
                             ));
                         }
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        Some(picture(doc, renderer, (part.color, g.opacity, g.object), art, (frame, scale), (w, h))?)
+                        Some(picture(doc, renderer, colors, art, (frame, scale), (w, h))?)
                     }
                 };
-                drawn.push((part, frame, png.clone()));
-                png
+                let graphics = on_face.into_iter().cloned().collect();
+                drawn.push(Drawn { colors, frame, center: g.center, graphics, read, picture: picture.clone() });
+                picture
             }
         };
         out.push(png.map(|(png, opacity)| {
@@ -524,13 +599,49 @@ pub(crate) fn textures(doc: &Document, parts: &[SolidMesh], size: u32, pixels: &
 }
 
 /// Does [`textures`] draw a picture for one of `parts`: a part with graphics whose corners span an
-/// area and whose graphics draw something? Nothing is rendered.
+/// area and whose graphics draw something? Nothing is rendered, and the parts read their symbols as
+/// [`textures`] reads them.
 pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
+    let mut reads = TextureReads::default();
     parts.iter().any(|p| {
-        p.graphics
-            .as_ref()
-            .is_some_and(|g| texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(doc, NodeId(0), g), Ok(Some(_))))
+        p.graphics.as_ref().is_some_and(|g| {
+            texture_frame(g).is_some() && matches!(vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g), Ok(Some(_)))
+        })
     })
+}
+
+/// The readers [`TextureReads`] keeps: one for each of the 3D effects whose parts were drawn last.
+const KEPT_READERS: usize = 3;
+
+/// The symbol reads of one export's texture pictures: one reader for each effect's list of
+/// graphics, which every face of the effect carries ([`MeshGraphics::graphics`]), so the faces of
+/// one effect read each symbol once within one work limit, as the canvas reads them for the effect.
+/// An effect's parts come one after another, and only the [`KEPT_READERS`] readers used last are
+/// kept, with the art they read: the art read for earlier effects is dropped, so the export holds
+/// at most that many effects' art however many it draws.
+#[derive(Default)]
+pub(crate) struct TextureReads<'a> {
+    /// The readers, the one used last at the end.
+    readers: Vec<(Vec<MappedGraphic>, SymbolArt<'a>)>,
+}
+
+impl<'a> TextureReads<'a> {
+    /// The reader of `g`'s list of graphics, made when that list is not among the readers kept;
+    /// making one drops the reader used longest ago when [`KEPT_READERS`] are kept already.
+    fn reader(&mut self, doc: &'a Document, g: &MeshGraphics) -> &mut SymbolArt<'a> {
+        let reader = match self.readers.iter().position(|(list, _)| *list == g.graphics) {
+            Some(k) => self.readers.remove(k),
+            None => {
+                if self.readers.len() >= KEPT_READERS {
+                    self.readers.remove(0);
+                }
+                (g.graphics.clone(), SymbolArt::new(Some(doc)))
+            }
+        };
+        self.readers.push(reader);
+        let last = self.readers.len() - 1;
+        &mut self.readers[last].1
+    }
 }
 
 /// The part of the art's plane a picture of `g` covers: the bounds of its corners' art points, when
@@ -539,12 +650,20 @@ fn texture_frame(g: &MeshGraphics) -> Option<Rect> {
     g.art_bounds().filter(|r| r.width() > 1e-9 && r.height() > 1e-9 && r.width().is_finite() && r.height().is_finite())
 }
 
-/// A picture [`textures`] drew: the part, the bounds and the PNG with its opacity map.
-type Drawn<'a> = (&'a SolidMesh, Rect, Option<Picture>);
-
-/// Do `a` and `b` draw the same graphics on their face?
-fn same_graphics(a: &MeshGraphics, b: &MeshGraphics) -> bool {
-    a.face == b.face && a.center == b.center && a.graphics == b.graphics && a.opacity == b.opacity && a.object == b.object
+/// A picture [`textures`] drew, and what it was drawn from.
+struct Drawn {
+    /// The part's color, the opacity of its face and the opacity of its object.
+    colors: ([f32; 4], f32, f32),
+    /// The part of the art's plane the picture covers.
+    frame: Rect,
+    /// The center the graphics are placed about ([`MeshGraphics::center`]).
+    center: craft_geom::Point,
+    /// The graphics on the part's face.
+    graphics: Vec<MappedGraphic>,
+    /// Whether the symbol of each of `graphics` was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
+    read: Vec<bool>,
+    /// The PNG with its opacity map; `None` when the graphics draw nothing.
+    picture: Option<Picture>,
 }
 
 /// `art` drawn over `color` as a PNG of `w` × `h` pixels whose top left is `frame`'s top left, at
@@ -564,7 +683,7 @@ fn picture(
     let reach = 2.0 / scale;
     let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
     let fill = Paint::solid(Color::rgb(color[0], color[1], color[2]));
-    let mut ground = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
+    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     ground.opacity = if object > 0.0 { unit(color[3] / object) } else { 0.0 };

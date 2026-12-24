@@ -18,6 +18,10 @@ pub const LIQUIFY: &[&str] = &["warp", "twirl", "pucker", "bloat", "scallop", "c
 pub const SYMBOLISM: &[&str] =
     &["symbolSprayer", "symbolShifter", "symbolScruncher", "symbolSizer", "symbolSpinner", "symbolStainer", "symbolScreener", "symbolStyler"];
 
+/// The store of the graphic style the Symbol Styler and the Symbol Sprayer apply. The desktop app
+/// drops it at start, when the Graphic Styles panel has no style selected.
+pub const SYMBOLISM_STYLE: &str = "symbolismStyle";
+
 const ROWS: &[Row] = &[
     (&["dimension"], None, &["mode", "style"]),
     (&[crate::quickpen::ID], None, &["action", "turn"]),
@@ -45,9 +49,14 @@ const ROWS: &[Row] = &[
             "affectsDensity",
         ],
     ),
+    // The graphic style the Symbol Styler and the Symbol Sprayer's User Defined Style apply, set
+    // from the Graphic Styles panel.
+    (&["symbolSprayer", "symbolStyler"], Some(SYMBOLISM_STYLE), &["style"]),
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
     (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),
+    (&[crate::select_by_path::ID], None, &[crate::select_by_path::IGNORE_FILL_AREAS]),
+    (&[crate::three_point_arc::ID], None, &["direction", "join", "tangentSnap"]),
     (&["spiral"], None, &["decay", "segments", "clockwise"]),
     // The grids' Tool Options: the dividers and switches the drag uses, the Default Size and
     // Reference Point a click's dialog opens with.
@@ -59,7 +68,7 @@ const ROWS: &[Row] = &[
     // Pencil Tool Options' Alt key toggles to Smooth Tool, Live preview and Live curve fitting (the
     // Paintbrush has none of them).
     (&["pencil"], None, &["altSmooth", "livePreview", "liveFit"]),
-    (&["smooth"], None, &["fidelity"]),
+    (&["smooth"], None, &["fidelity", "smoothness"]),
     (&["blobBrush", "eraser"], None, &["size", "sizeMode", "sizeVariation"]),
     (&["blobBrush"], None, &["fidelity", "keepSelected", "mergeOnlySelection"]),
     // Eraser Tool Options' tip shape.
@@ -74,6 +83,15 @@ const ROWS: &[Row] = &[
     (&["star"], None, &["points"]),
     // The Ellipse dialog's Anchors.
     (&["ellipse"], None, &["anchors"]),
+    // Circle Tool Options (`circle::CircleTool`) and the Control bar's From Center, the size typed
+    // from a center and Round Sizes.
+    (
+        &[crate::circle::ID],
+        None,
+        &["center", "radii", "diameter", "color", "standardAnchors", "dragThird", "fromCenter", "centerSize", "roundSizes", "tangentToStartPath"],
+    ),
+    // Curvature Circle Tool Options (`curvature_circle::CurvatureCircleTool`).
+    (&[crate::curvature_circle::ID], None, &["snapTolerance", "snapWithoutGuides", "annotateRadius", "standardAnchors", "constantRadius"]),
     (&["freeTransform"], None, &["constrain"]),
     // Shape Builder Tool Options (`builder::ShapeBuilderOptions`).
     (
@@ -92,6 +110,8 @@ const ROWS: &[Row] = &[
             "highlightColor",
         ],
     ),
+    // Fill Area uses the Shape Builder's Gap Detection and open-filled-path options.
+    (&["fillArea"], Some("shapeBuilder"), &["openFilledAsClosed", "gapDetection", "gapLength"]),
     // Objects on Path Tool Options: the Pivot and Rotate of the objects attached next.
     (&["objectsOnPath"], None, &["pivot", "rotate"]),
     (&["artboard"], None, &["moveArt", "scaleArt"]),
@@ -100,10 +120,15 @@ const ROWS: &[Row] = &[
     (&[crate::addons::extend_path::ID], None, &["mode"]),
     (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
-    (&[crate::addons::tangent_circle::ID], None, &["radius"]),
+    (
+        &[crate::addons::tangent_circle::ID],
+        None,
+        &["radius", "addPoints", "center", "radii", "color", "snapTolerance", "snapWithoutGuides", "askRadius", "autoUpdateDefault"],
+    ),
     (&[crate::addons::smart_pen::ID], None, &["next"]),
+    (&[crate::addons::trim::ID], None, &["join"]),
     // The kind first: a new kind resets the values after it.
-    (&[crate::addons::parametric_shape::ID], None, &["kind", "count", "a", "b", "radius", "width", "height", "rotation"]),
+    (&[crate::addons::parametric_shape::ID], None, &["kind", "count", "a", "b", "radius", "width", "height", "rotation", "sliceStart", "sliceEnd"]),
     // Flare Tool Options (`extra::FLARE_OPTIONS` and the Rays and Rings checkboxes).
     (
         &["flare"],
@@ -127,12 +152,16 @@ const ROWS: &[Row] = &[
     ),
 ];
 
-/// The stores `tool`'s persistent options live in, each with the option keys it holds.
+/// The stores `tool`'s persistent options live in, each with the option keys it holds. A plug-in's
+/// tool ([`crate::plugin_tool`]) has one of its own, with its parameters.
 pub fn stores(tool: &str) -> impl Iterator<Item = (&'static str, &'static [&'static str])> + '_ {
-    ROWS.iter().filter_map(move |(tools, shared, keys)| {
-        let id = tools.iter().find(|t| **t == tool)?;
-        Some((shared.unwrap_or(id), *keys))
-    })
+    let plugin = crate::plugin_tool::plugin_id(tool).map(|id| (crate::plugin_tool::tool_id(id), &[crate::plugin_tool::PARAMS][..]));
+    ROWS.iter()
+        .filter_map(move |(tools, shared, keys)| {
+            let id = tools.iter().find(|t| **t == tool)?;
+            Some((shared.unwrap_or(id), *keys))
+        })
+        .chain(plugin)
 }
 
 #[cfg(test)]

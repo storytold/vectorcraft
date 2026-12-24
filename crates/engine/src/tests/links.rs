@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, NodeKind, StoredRoot};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -14,14 +14,21 @@ use crate::*;
 pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Folder {
+    /// A new empty folder `vectorcraft-links-<name>-<process id>-<n>` in the system temporary
+    /// folder, `n` counting this process's folders so two tests running at once under one name
+    /// don't remove each other's.
     pub(crate) fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+    /// The path of `name` (a relative path written with `/`) in this folder, with the system's own
+    /// separators, as the engine writes the paths it builds.
     pub(crate) fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part)).to_string_lossy().into_owned()
     }
 }
 
@@ -83,6 +90,13 @@ pub(crate) fn write(path: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// Give the file at `path` a modification time older than the file system's time step, which a
+/// link to it keeps (a link read within that step of the file's time keeps none).
+pub(crate) fn settle(path: impl AsRef<Path>) {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
 pub(crate) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -132,11 +146,62 @@ pub(crate) fn open(s: &mut Session, path: &str) -> Value {
 }
 
 #[test]
+fn two_folders_under_one_name_are_apart() {
+    let a = Folder::new("folder-twice");
+    let b = Folder::new("folder-twice");
+    write(&a.file("a.txt"), b"a");
+    drop(b);
+    assert!(a.0.join("a.txt").is_file(), "dropping one folder removed the other");
+}
+
+#[test]
+fn placed_document_metadata_does_not_probe_changed_files() {
+    use crate::cmd::fileio::touched;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("placed-document-metadata");
+    let path = dir.file("flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    write(&path, b"The source PDF changed after it was placed.");
+
+    let reads_source = |seen: &[String]| seen.iter().any(|read| Path::new(read) == Path::new(&path));
+    for params in [json!({"id": id}), json!({"id": id, "metadataOnly": false})] {
+        let (checked, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert_eq!(checked["status"], "modified");
+        assert!(reads_source(&seen), "normal Link Info reads the changed source: {seen:?}");
+    }
+
+    for params in [json!({"id": id, "metadataOnly": true}), json!({"metadataOnly": true})] {
+        let (info, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert!(!reads_source(&seen), "stored metadata must not read the changed source: {seen:?}");
+        assert_eq!(info["id"], id);
+        assert_eq!((info["fileName"].as_str(), info["format"].as_str()), (Some("flyer.pdf"), Some("PDF")));
+        assert_eq!(info["page"], 1);
+        for field in ["status", "path", "link", "location", "fileSize", "modified", "created"] {
+            assert!(info.get(field).is_none(), "{field}: {info}");
+        }
+    }
+    for value in [Value::Null, json!(0), json!("true"), json!([]), json!({})] {
+        let (result, seen) = touched(|| s.execute("links.info", &json!({"id": id, "metadataOnly": value})));
+        assert!(result.is_err());
+        assert!(!reads_source(&seen), "an invalid flag must not read the source: {seen:?}");
+    }
+    let image = dir.file("picture.png");
+    write(&image, &png(8, 8, RED));
+    let image = place(&mut s, &image);
+    assert!(s.execute("links.info", &json!({"id": image.0, "metadataOnly": true})).is_err());
+}
+
+#[test]
 fn a_placed_link_records_the_file_and_the_document_saves_only_a_preview() {
     let dir = Folder::new("record");
     let pic = dir.file("art/photo.png");
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let mut s = session();
     let id = place(&mut s, &pic);
     let im = image(&s, id);
@@ -586,6 +651,331 @@ fn a_symbols_link_without_a_relative_path_follows_the_moved_file() {
     s.doc().unwrap().doc.visit_images(|_, im| paths.push(PathBuf::from(&im.link.as_ref().unwrap().path)));
     let moved = PathBuf::from(b.file("art/photo.png"));
     assert_eq!(paths, [moved.clone(), moved], "the layers' link, then the symbol's");
+}
+
+/// Update Links gives a distorted image its file's new pixels between the same corners: its
+/// Placement Options' fill and clip do not move or clip it. Its transform takes the new pixel size,
+/// and Link Info measures its scale at its middle.
+#[test]
+fn update_links_keeps_a_distorted_images_corners() {
+    let dir = Folder::new("distorted-update");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(20, 10, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("links.placementOptions", &json!({"ids": [id.0], "preserve": "fill", "clip": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let corners = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+    let before = corners(&s);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
+    // The far corner of the pixels as the transform alone places them.
+    let far = |s: &Session| {
+        let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("an image") };
+        im.xf * craft_geom::Point::new(f64::from(im.width), f64::from(im.height))
+    };
+    let far_before = far(&s);
+    // Link Info measures the scale where the effective resolution is measured: at the middle.
+    let scale_matches_ppi = |s: &mut Session| {
+        let info = s.execute("links.info", &json!({"id": id.0})).unwrap();
+        for i in 0..2 {
+            let (scale, ppi, eff) = (info["scale"][i].as_f64().unwrap(), info["ppi"][i].as_f64().unwrap(), info["effectivePpi"][i].as_f64().unwrap());
+            assert!((scale - ppi / eff * 100.0).abs() < 1e-6, "{info}");
+        }
+    };
+    scale_matches_ppi(&mut s);
+    // A copy in a symbol, distorted the same way, shows the same file.
+    let copy = place(&mut s, &photo);
+    s.execute("links.placementOptions", &json!({"ids": [copy.0], "preserve": "fill", "clip": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [copy.0]})).unwrap();
+    let in_symbol = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                out.push((n.is_distorted_image(), (im.width, im.height)));
+            }
+        });
+        out
+    };
+    let symbol_corners = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| out.extend(n.image_corners()));
+        out
+    };
+    assert_eq!(in_symbol(&s), [(true, (20, 10))]);
+    let symbol_before = symbol_corners(&s);
+    assert_eq!(symbol_before.len(), 1);
+    write(&photo, &png(60, 20, BLUE));
+    let u = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!(u["updated"].as_array().unwrap().len(), 2, "{u}");
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(id).unwrap();
+    assert!(n.is_distorted_image());
+    assert_eq!(corners(&s), before);
+    let NodeKind::Image(im) = &n.kind else { panic!("an image") };
+    assert_eq!((im.width, im.height), (60, 20));
+    // The transform takes the new pixel size, so a placement by the transform keeps the old size.
+    assert!(far(&s).distance(far_before) < 1e-9, "{:?} vs {far_before:?}", far(&s));
+    let d = &s.doc().unwrap().doc;
+    assert!(!matches!(d.parent_of(id).and_then(|p| d.node(p)).map(|p| &p.kind), Some(NodeKind::Group { clip: true, .. })), "not clipped");
+    let mut clipped = false;
+    d.symbols[0].art.walk(&mut |n| clipped |= matches!(n.kind, NodeKind::Group { clip: true, .. }));
+    assert!(!clipped, "the symbol's image is not clipped");
+    assert_eq!(in_symbol(&s), [(true, (60, 20))]);
+    assert_eq!(symbol_corners(&s), symbol_before, "the symbol's image keeps its corners");
+    scale_matches_ppi(&mut s);
+}
+
+/// Relink with scope `all` puts the new file's pixels between the corners of the distorted images
+/// in symbols too, and scales each one's transform to the new pixel size, so a placement by the
+/// transform keeps the old size.
+#[test]
+fn relink_of_all_instances_keeps_the_corners_of_distorted_images_in_symbols() {
+    let dir = Folder::new("distorted-relink-all");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let before = s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+    // The far corner of the pixels as the transform alone places them.
+    let far = |s: &Session| {
+        let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("an image") };
+        im.xf * craft_geom::Point::new(f64::from(im.width), f64::from(im.height))
+    };
+    let far_before = far(&s);
+    // A distorted copy in a symbol shows the same file.
+    let copy = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[10, 10], [60, 15], [58, 50], [5, 45]]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [copy.0]})).unwrap();
+    let in_symbol = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                out.push((n.image_quad(), (im.width, im.height)));
+            }
+        });
+        out
+    };
+    let [(Some(symbol_quad), (20, 10))] = in_symbol(&s)[..] else { panic!("one distorted image in the symbol: {:?}", in_symbol(&s)) };
+    let r = s.execute("links.relink", &json!({"ids": [id.0], "path": other, "scope": "all"})).unwrap();
+    let relinked = r["relinked"].as_array().unwrap();
+    assert!(relinked.len() == 2 && relinked.contains(&json!(id.0)), "the image and the symbol's: {r}");
+    assert!(r.get("warnings").is_none(), "no preserve was given: {r}");
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    assert_eq!((n.is_distorted_image(), n.image_corners().unwrap()), (true, before));
+    assert_eq!((image(&s, id).width, image(&s, id).height), (60, 20));
+    assert!(far(&s).distance(far_before) < 1e-9, "{:?} vs {far_before:?}", far(&s));
+    assert_eq!(in_symbol(&s), [(Some(symbol_quad), (60, 20))], "the symbol's image keeps its corners");
+}
+
+/// Relink with scope `all` puts the new file's pixels between the corners of a distorted image in
+/// an opacity mask's art.
+#[test]
+fn relink_of_all_instances_keeps_the_corners_of_a_distorted_image_in_an_opacity_mask() {
+    let dir = Folder::new("distorted-relink-mask");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let masked = super::rect(&mut s, 10.0, 10.0, 60.0, 60.0);
+    let mask = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[10, 10], [60, 15], [58, 50], [5, 45]]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0, mask.0]})).unwrap();
+    // The image in the art of `masked`'s opacity mask: (id, corners, pixel size).
+    let in_mask = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, place| {
+            if let NodeKind::Image(im) = &n.kind
+                && place.mask_of == Some(masked)
+            {
+                out.push((n.id, n.image_quad(), (im.width, im.height)));
+            }
+        });
+        out
+    };
+    let [(mask_id, Some(quad), (20, 10))] = in_mask(&s)[..] else { panic!("one distorted image in the mask: {:?}", in_mask(&s)) };
+    let r = s.execute("links.relink", &json!({"ids": [id.0], "path": other, "scope": "all"})).unwrap();
+    let relinked = r["relinked"].as_array().unwrap();
+    assert!(relinked.len() == 2 && relinked.contains(&json!(mask_id.0)), "the image and the mask's: {r}");
+    assert_eq!(in_mask(&s), [(mask_id, Some(quad), (60, 20))], "the mask's image keeps its corners");
+}
+
+/// Relink, Embed and Unembed keep a distorted image's corners, each in one undo step: Relink puts
+/// the new file's pixels between them whatever `preserve` and the Placement Options say, Embed
+/// keeps the pixels in the document, and Unembed links the image to the file it writes.
+#[test]
+fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
+    let dir = Folder::new("distorted-relink");
+    let (photo, other, written) = (dir.file("photo.png"), dir.file("other.png"), dir.file("written.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("links.placementOptions", &json!({"ids": [id.0], "preserve": "fill", "clip": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    // Around the artboard's center, where `centre_colour` looks.
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let corners = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+    let before = corners(&s);
+    let distorted = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().is_distorted_image();
+    let clipped = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        matches!(d.parent_of(id).and_then(|p| d.node(p)).map(|p| &p.kind), Some(NodeKind::Group { clip: true, .. }))
+    };
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+
+    let undo = undo_len(&s);
+    let r = s.execute("links.relink", &json!({"ids": [id.0], "path": other, "preserve": "fileDimensions"})).unwrap();
+    // The given preserve is reported as not applied.
+    let warning = format!("preserve was not applied to image {}: an image changed by Perspective Distort or Free Distort keeps its corners", id.0);
+    assert_eq!(r, json!({"relinked": [id.0], "notFound": [], "warnings": [warning]}));
+    assert_eq!(undo_len(&s), undo + 1);
+    assert!(distorted(&s));
+    assert_eq!(corners(&s), before);
+    assert!(!clipped(&s), "not clipped by its Placement Options");
+    let im = image(&s, id);
+    assert_eq!((im.width, im.height), (60, 20));
+    assert_eq!(im.link.as_ref().map(|l| l.path.as_str()), Some(other.as_str()));
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+
+    let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["embedded"], json!([id.0]), "{r}");
+    assert_eq!(undo_len(&s), undo + 2);
+    assert!(distorted(&s));
+    assert_eq!(corners(&s), before);
+    assert!(image(&s, id).link.is_none());
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+
+    let r = s.execute("links.unembed", &json!({"id": id.0, "path": written})).unwrap();
+    assert_eq!(r["id"], json!(id.0), "{r}");
+    assert_eq!(undo_len(&s), undo + 3);
+    assert!(distorted(&s));
+    assert_eq!(corners(&s), before);
+    assert!(!clipped(&s));
+    let im = image(&s, id);
+    assert_eq!((im.width, im.height), (60, 20));
+    assert!(im.link.is_some());
+    assert!(Path::new(&written).exists());
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+
+    // Undo takes each back to the same corners, and the first file's pixels in the end.
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(distorted(&s));
+        assert_eq!(corners(&s), before);
+    }
+    assert_eq!((image(&s, id).width, image(&s, id).height), (20, 10));
+    assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+/// Place with Replace of a distorted image by an image file keeps its corners, in one undo step:
+/// the new file's pixels fill them, the new image is linked to that file, and its transform is the
+/// old image's scaled to the new pixel size. Undo brings the old image back between the same
+/// corners.
+#[test]
+fn place_with_replace_keeps_a_distorted_images_corners() {
+    let dir = Folder::new("distorted-place-replace");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    // Around the artboard's center, where `centre_colour` looks.
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).cloned();
+    let before = node(&s, id).unwrap().image_corners().unwrap();
+    let old_xf = image(&s, id).xf;
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    let undo = undo_len(&s);
+
+    let r = s.execute("file.place", &json!({"path": other, "replace": true})).unwrap();
+    let new = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(undo_len(&s), undo + 1);
+    assert!(node(&s, id).is_none(), "the old image is replaced");
+    let n = node(&s, new).unwrap();
+    assert!(n.is_distorted_image());
+    assert_eq!(n.image_corners().unwrap(), before);
+    let im = image(&s, new);
+    assert_eq!((im.width, im.height), (60, 20));
+    assert_eq!(im.link.as_ref().map(|l| l.path.as_str()), Some(other.as_str()));
+    let want = old_xf * craft_geom::Affine::scale_non_uniform(20.0 / 60.0, 10.0 / 20.0);
+    let diffs: Vec<f64> = im.xf.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+    assert_eq!(diffs.len(), 6, "{:?} against {want:?}", im.xf);
+    assert!(diffs.iter().all(|&d| d < 1e-9), "{:?} against {want:?}", im.xf);
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, new).is_none());
+    assert_eq!(node(&s, id).unwrap().image_corners().unwrap(), before);
+    assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+/// Unembed into a folder keeps a distorted image's corners, in one undo step.
+#[test]
+fn unembed_to_a_folder_keeps_a_distorted_images_corners() {
+    let dir = Folder::new("distorted-unembed-folder");
+    let (photo, out) = (dir.file("photo.png"), dir.file("out"));
+    std::fs::create_dir_all(&out).unwrap();
+    write(&photo, &png(20, 10, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let corners = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+    let before = corners(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("links.unembed", &json!({"ids": [id.0], "folder": out})).unwrap();
+    assert_eq!(r["unembedded"][0]["id"], json!(id.0), "{r}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
+    assert_eq!(corners(&s), before);
+    assert!(image(&s, id).link.is_some());
+    assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+/// Embed reads the file of a distorted image that shows its saved preview and keeps the file's
+/// pixels in the document between the image's corners, in one undo step.
+#[test]
+fn embed_reads_a_distorted_images_file_between_its_corners() {
+    let dir = Folder::new("distorted-embed-preview");
+    let photo = dir.file("photo.png");
+    // Large enough that the document saves a smaller preview of it.
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    let corners = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap();
+    let before = corners(&s);
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &doc_path);
+    assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy(), "the preview stands in");
+    assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
+    write(&photo, &png(400, 200, BLUE));
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r, json!({"embedded": [id.0], "missing": []}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    assert!(n.is_distorted_image());
+    assert_eq!(n.image_corners().unwrap(), before);
+    let im = image(&s, id);
+    assert_eq!((im.width, im.height, im.link.is_none()), (400, 200, true));
+    assert!(!s.doc().unwrap().doc.images[&im.key].is_proxy(), "the file's pixels are in the document");
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 }
 
 /// Update Links reads a changed file again for the images inside symbols, patterns and opacity
@@ -1128,6 +1518,47 @@ fn a_missing_link_renders_its_preview_and_relinks() {
     assert!(s.execute("links.relink", &json!({"ids": [id.0]})).is_err(), "path or folder");
 }
 
+/// Crop Image and its trim refuse a linked image that shows its preview: the image, its pixels,
+/// its link and the history stay as they were, and it can be cropped again once its file is back.
+#[test]
+fn crop_and_trim_refuse_a_linked_image_that_shows_its_preview() {
+    let dir = Folder::new("crop-missing");
+    let pic = dir.file("photo.png");
+    // Clear but for a block in the middle, so the trim has something to cut.
+    let full = image::RgbaImage::from_fn(600, 300, |x, y| {
+        let [r, g, b] = RED;
+        if (200..400).contains(&x) && (100..200).contains(&y) { image::Rgba([r, g, b, 255]) } else { image::Rgba([0; 4]) }
+    });
+    let mut bytes = vec![];
+    full.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    write(&pic, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(&pic).unwrap();
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = image(&s, id);
+    assert!(s.doc().unwrap().doc.images[&before.key].is_proxy(), "the preview stands in");
+    let pixels = s.doc().unwrap().doc.images.clone();
+    let b = bounds(&s, id);
+    let half = json!([b.x0, b.y0, b.width() / 2.0, b.height()]);
+    for p in [json!({"rect": half}), json!({"rect": [b.x0 + 0.3, b.y0 + 0.3, 50, 50], "ppi": 36}), json!({"trim": true})] {
+        let e = s.execute("object.cropImage", &p).unwrap_err().to_string();
+        assert!(e.contains("the linked image shows its preview"), "{p}: {e}");
+        assert_eq!((image(&s, id), bounds(&s, id)), (before.clone(), b), "{p}");
+        assert!(s.doc().unwrap().doc.images == pixels, "{p}: the pixels");
+        assert!(s.doc().unwrap().history.undo.is_empty(), "{p}: no undo step");
+    }
+    // The file is back: opened again, the image is trimmed to the block it holds.
+    write(&pic, &bytes);
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
+    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(200), Some(100)), "{r}");
+}
+
 /// The path of the file image `id` links to.
 fn link_path(s: &Session, id: NodeId) -> String {
     image(s, id).link.map(|l| l.path).unwrap_or_default()
@@ -1513,7 +1944,8 @@ fn low_res_proxy_eps_export_uses_full_resolution_from_the_linked_file() {
     assert_eq!((r["modifiedLinks"].clone(), r["updatedLinks"].clone()), (json!([]), json!([])), "{r}");
     let key = image(&s, id).key;
     assert!(s.doc().unwrap().doc.images[&key].is_proxy());
-    let (full, warnings) = cmd::links::full_linked_images(&s.doc().unwrap().doc, Default::default());
+    let doc = &s.doc().unwrap().doc;
+    let (full, warnings) = cmd::links::full_linked_images(doc, doc, Default::default());
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!full.images[&key].is_proxy());
     let dim = craft_image_codecs::decode(full.images[&key].bytes.as_ref()).unwrap().dimensions();
@@ -1559,7 +1991,8 @@ fn export_reads_a_found_svg_link_into_its_own_images_only() {
 
     let bytes = png(20, 20, RED);
     write(&dir.file("a.png"), &bytes);
-    let (full, warnings) = cmd::links::full_linked_images(&s.doc().unwrap().doc, Default::default());
+    let doc = &s.doc().unwrap().doc;
+    let (full, warnings) = cmd::links::full_linked_images(doc, doc, Default::default());
     assert_eq!(warnings.len(), 1, "b.png is still missing: {warnings:?}");
     assert_eq!(*full.images[&a.key].bytes, bytes, "a.png's pixels");
     assert_eq!(full.images[&b.key].bytes, placeholder, "b.png keeps its placeholder");
@@ -1592,10 +2025,56 @@ fn export_reads_a_changed_svg_link_into_its_own_images_only() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.images[&a.key].is_proxy() && doc.images[&b.key].is_proxy(), "previews");
     let preview = doc.images[&a.key].bytes.clone();
-    let (full, warnings) = cmd::links::full_linked_images(doc, Default::default());
+    let (full, warnings) = cmd::links::full_linked_images(doc, doc, Default::default());
     assert_eq!(warnings.len(), 1, "a.png is missing: {warnings:?}");
     assert_eq!(*full.images[&b.key].bytes, blue, "b.png's new pixels");
     assert_eq!(full.images[&a.key].bytes, preview, "a.png keeps its preview");
+}
+
+#[test]
+fn svg_export_keeps_restored_links_that_share_saved_pixels() {
+    let dir = Folder::new("svg-distinct-links-shared-pixels");
+    let (a, b) = (dir.file("a&photo.png"), dir.file("b'photo.png"));
+    let pixels = png(600, 300, RED);
+    write(&a, &pixels);
+    write(&b, &pixels);
+    let mut s = session();
+    let (first, second) = (place(&mut s, &a), place(&mut s, &b));
+    let path = dir.file("art.vectorcraft");
+    save(&mut s, &path);
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    open(&mut s, &path);
+    let key = image(&s, first).key;
+    assert_eq!(image(&s, second).key, key);
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+    write(&a, &pixels);
+    for (second_pixels, changed) in [(&pixels, false), (&png(600, 300, BLUE), true)] {
+        write(&b, second_pixels);
+        let reply = s.execute("document.serialize", &json!({ "format": "svg", "images": "link" })).unwrap();
+        let output = svg_text(&reply);
+        assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
+        assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
+        let warnings = reply["warnings"].to_string();
+        assert_eq!(warnings.contains("changed or unverifiable linked image source"), changed, "{warnings}");
+        assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
+    }
+
+    let moved = dir.file("moved/art.vectorcraft");
+    let relative = dir.file("moved/b'photo.png");
+    write(&moved, &std::fs::read(&path).unwrap());
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    open(&mut s, &moved);
+    assert_eq!(image(&s, first).key, image(&s, second).key);
+    write(&a, &pixels);
+    write(&relative, &png(600, 300, BLUE));
+    let p = json!({"format": "svg", "images": "link"});
+    let output = svg_text(&s.execute("document.serialize", &p).unwrap());
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&a))), "{output}");
+    assert!(output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&relative))), "{output}");
+    assert!(!output.contains(&format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(&b))), "{output}");
 }
 
 /// The half of opening that the desktop app runs on a thread of its own (`read_for_open`) reads
@@ -1642,6 +2121,9 @@ fn a_file_read_for_opening_has_its_links_read_and_its_type_laid_out() {
     }
     .unwrap();
     write(&tif, &tiff);
+    // The two opens compared below read the TIFF and the changed file at different times. With
+    // settled file times, both opens record the same link times however long each one takes.
+    settle(&tif);
     let (gone, changed) = (dir.file("gone.png"), dir.file("changed.png"));
     write(&gone, &png(300, 100, BLUE));
     write(&changed, &png(300, 100, BLUE));
@@ -1657,6 +2139,7 @@ fn a_file_read_for_opening_has_its_links_read_and_its_type_laid_out() {
     save(&mut s, &doc_path);
     std::fs::remove_file(&gone).unwrap();
     write(&changed, &png(200, 200, RED));
+    settle(&changed);
     let bytes = std::fs::read(&doc_path).unwrap();
     let away = dir.file("away.tif");
     for update in ["askWhenModified", "automatically"] {
@@ -1695,7 +2178,7 @@ fn type_read_for_opening_has_the_layout_of_a_font_database_with_no_plans() {
     let mut doc = Document::new(800.0, 600.0);
     let layer = doc.layers[0].id;
     for (text, style) in [("AVAV", &style), ("AVAV", &manual), ("office", &turkish), ("To Wa", &style), ("To Wa", &manual)] {
-        let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(20.0, 120.0), text, style.clone());
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 120.0), text, style.clone());
         let id = doc.alloc_id();
         doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
     }
@@ -1852,6 +2335,7 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     write(&pic, &png(600, 300, RED));
     let r = open(&mut s, &doc_path);
     assert_eq!((&r["missingLinks"], &r["modifiedLinks"], &r["updatedLinks"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview")), "{r}");
     let (b, im) = placed(&s);
     assert!(in_place(b) && (im.width, im.height) == (600, 300) && im.link.as_ref().is_some_and(|l| l.hash.is_some()), "{b:?} {im:?}");
     assert!(!s.doc().unwrap().doc.images[&im.key].is_proxy());
@@ -1862,6 +2346,88 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     s.execute("file.place", &json!({"path": alone, "link": false})).unwrap();
     let (_, im) = placed(&s);
     assert!((im.width, im.height) == (600, 300) && !s.doc().unwrap().doc.images[&im.key].is_proxy(), "{im:?}");
+}
+
+/// An imported pattern containing a linked raster with no saved preview, plus any additional art.
+/// Synthetic legacy Illustrator layer and pattern records.
+fn pattern_with_linked_placeholder(dir: &Folder, name: &str, link: &str, extra: &str) -> String {
+    let path = dir.file(name);
+    let source = format!(
+        "%!PS-Adobe-3.0\n%%Creator: Synthetic fixture\n%AI5_FileFormat 14.0\n%AI3_Cropmarks: 0 0 200 100\n\
+         %AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n\
+         %AI3_BeginPattern: (Raster Tile)\n(Raster Tile) 0 0 20 40\n%_0 A\n%_0 Xw\n%_Ae\n%_u\n%_%AI5_File:\n%_%AI5_BeginRaster\n\
+         %_({link}) 0 XG\n%_[ 10 0 0 10 0 40 ] 0 0 2 2 2 2 8 3 0 0 0 0 XF\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n\
+         %AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(Art) Ln\n0 A\n0 Xw\n\
+         (Raster Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 10 m\n20 90 L\n100 90 L\n100 10 L\n20 10 L\nf\n\
+         {extra}LB\n%AI5_EndLayer--\n%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n"
+    );
+    write(&path, source.as_bytes());
+    path
+}
+
+/// Each import notice follows the linked artwork still showing the corresponding preview or placeholder.
+#[test]
+fn imported_link_placeholder_notice_follows_the_art_that_remains() {
+    let dir = Folder::new("imported-placeholder-notice");
+    let rgb =
+        craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, RED.repeat(4)).unwrap();
+    let tiff = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    write(&dir.file("found.tif"), &tiff);
+    write(&dir.file("corrupt.tif"), b"not a TIFF");
+    write(&dir.file("found-preview.png"), &png(600, 300, RED));
+    write(&dir.file("corrupt-preview.png"), b"not a PNG");
+    let found = pattern_with_linked_placeholder(&dir, "found.ai", "found.tif", "");
+    let missing = pattern_with_linked_placeholder(&dir, "missing.ai", "missing.tif", "");
+    let corrupt = pattern_with_linked_placeholder(&dir, "corrupt.ai", "corrupt.tif", "");
+    let preview = "%AI5_BeginPlace\n[0.1 0 0 -0.1 120 80] 0 0 600 300 4 4 0\n(missing-preview.png)`\n\
+                   %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let mixed = pattern_with_linked_placeholder(&dir, "mixed.ai", "found.tif", preview);
+    let found_preview = preview.replace("missing-preview.png", "found-preview.png");
+    let corrupt_preview = preview.replace("missing-preview.png", "corrupt-preview.png");
+    let opposite = pattern_with_linked_placeholder(&dir, "opposite.ai", "missing.tif", &found_preview);
+    let both_missing = pattern_with_linked_placeholder(&dir, "both-missing.ai", "missing.tif", preview);
+    let both_found = pattern_with_linked_placeholder(&dir, "both-found.ai", "found.tif", &found_preview);
+    let corrupt_saved = pattern_with_linked_placeholder(&dir, "corrupt-saved.ai", "found.tif", &corrupt_preview);
+    let has_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"));
+    let has_preview_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview"));
+    let mut s = session();
+    for (path, want_placeholder, want_preview, want_missing) in [
+        (&found, false, false, 0),
+        (&missing, true, false, 1),
+        (&corrupt, true, false, 1),
+        (&mixed, false, true, 1),
+        (&opposite, true, false, 1),
+        (&both_missing, true, true, 2),
+        (&both_found, false, false, 0),
+        (&corrupt_saved, false, true, 1),
+    ] {
+        let reply = open(&mut s, path);
+        assert_eq!(reply["missingLinks"].as_array().unwrap().len(), want_missing, "{reply}");
+        assert_eq!(has_notice(&reply), want_placeholder, "{path}: {reply}");
+        assert_eq!(has_preview_notice(&reply), want_preview, "{path}: {reply}");
+        let doc = &s.doc().unwrap().doc;
+        let mut linked_pattern = vec![];
+        let mut linked_previews = vec![];
+        doc.visit_images(|_, im| {
+            if im.link.as_ref().is_some_and(|link| link.path.ends_with(".tif")) {
+                linked_pattern.push(doc.images[&im.key].is_proxy());
+            } else if im.link.as_ref().is_some_and(|link| link.path.ends_with(".png")) {
+                linked_previews.push(doc.images[&im.key].is_proxy());
+            }
+        });
+        assert_eq!(linked_pattern, [want_placeholder], "{path}");
+        if ![&found, &missing, &corrupt].contains(&path) {
+            assert_eq!(linked_previews, [want_preview], "{path}");
+        }
+    }
+    let reply = s.execute("file.newFromTemplate", &json!({"path": found})).unwrap();
+    assert_eq!(reply["missingLinks"], json!([]), "{reply}");
+    assert!(!has_notice(&reply), "{reply}");
+    let reply = s.execute("file.newFromTemplate", &json!({"path": opposite})).unwrap();
+    assert_eq!(reply["missingLinks"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(has_notice(&reply) && !has_preview_notice(&reply), "{reply}");
 }
 
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
@@ -1908,6 +2474,7 @@ fn links_of_an_imported_file_are_found_by_their_relative_folder() {
 
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let r = open(&mut s, &native);
     assert_eq!(&r["missingLinks"], &json!([]), "the native copy finds the file: {r}");
     let r = open(&mut s, &doc_path);
@@ -2268,8 +2835,33 @@ fn confined_clipboard_svg_refuses_a_linked_image_file_outside_the_read_roots() {
     assert!(svg.contains(&format!("xlink:href=\"{photo}\"")), "{svg}");
 }
 
+/// A script's Copy, run in the read roots `script.run` came in, decides then whether the clipboard's
+/// SVG names a linked image's file outside them: the report says so with `copySvgRefused`, for the
+/// desktop app to leave the SVG out after the run, when the roots are no longer in force. A run
+/// without roots copies the SVG as it is.
+#[test]
+fn a_scripts_copy_reports_an_svg_that_names_a_file_outside_the_runs_read_roots() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("script-copy-away");
+    let home = Folder::new("script-copy-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let a = place(&mut s, &photo);
+    without_pixels(&mut s, a);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let copy = json!({"source": "vc.run('edit.copy', {});", "name": "t.js"});
+    let r = confine(roots.as_ref(), || s.execute("script.run", &copy)).unwrap();
+    assert_eq!((&r["copied"], &r["copySvgRefused"]), (&json!(true), &json!(true)), "{r}");
+    assert!(!s.clipboard_svg_refused(), "outside the roots the SVG would name the file");
+    let r = s.execute("script.run", &copy).unwrap();
+    assert_eq!((&r["copied"], &r["copySvgRefused"]), (&json!(true), &Value::Null), "{r}");
+}
+
 /// `clipboard.flavours` and the session's flavors leave out the SVG, and its markup as text, that
-/// `clipboard.exportSvg` withholds from a confined caller; the PNG is still listed. The SVG is listed
+/// `clipboard.exportSvg` withholds from a confined caller; the PDF and the PNG are still listed. The SVG is listed
 /// while its image's pixels are held, and for a caller with no read roots.
 #[test]
 fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
@@ -2284,17 +2876,17 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
-    let (text, svg, png) = ("text/plain", "image/svg+xml", "image/png");
+    let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, png]));
+    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
-    assert_eq!(listed(&mut s), json!([png]));
+    assert_eq!(listed(&mut s), json!([pdf, png]));
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
-    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, png]));
+    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush
@@ -2542,6 +3134,37 @@ fn confined_screens_rows_check_the_artboard_each_file_holds() {
     }
 }
 
+/// A confined caller's single-file PDF with Preserve Editing of several artboards carries the art
+/// of every artboard on its pages: an image linked outside the read roots on the second artboard
+/// alone refuses it. A single-file PDF of assets is refused before any link is checked.
+#[test]
+fn confined_single_file_pdf_checks_every_artboard_it_carries() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("single-pdf-away");
+    let home = Folder::new("single-pdf-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let rect: vectorcraft_doc::NodeId = serde_json::from_value(r["id"].clone()).unwrap();
+    s.execute("artboard.new", &json!({"x": 2000, "y": 0, "width": 200, "height": 200})).unwrap();
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let p = |folder: &str| json!({"range": "1-2", "folder": home.file(folder), "pdfs": "single", "formats": [{"format": "pdf", "preserveEditing": true}]});
+    let r = confine(roots.as_ref(), || s.execute("document.exportForScreens", &p("plain"))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(1), "{r}");
+    let r = s.execute("file.place", &json!({"path": photo, "at": [2100, 100]})).unwrap();
+    assert_eq!(r["linked"], true, "{r}");
+    let e = confine(roots.as_ref(), || s.execute("document.exportForScreens", &p("linked"))).expect_err("second artboard links outside").to_string();
+    assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+    assert!(!Path::new(&home.file("linked")).exists(), "the refused export writes no folder");
+    let asset = s.execute("assets.add", &json!({"ids": [rect.0]})).unwrap()["assets"][0].as_u64().unwrap();
+    let assets = json!({"assets": [asset], "folder": home.file("assets"), "pdfs": "single", "formats": [{"format": "pdf", "preserveEditing": true}]});
+    let e = confine(roots.as_ref(), || s.execute("assets.export", &assets)).expect_err("single-file PDF of assets").to_string();
+    assert!(e.contains("pdfs `single` writes artboards as the pages of one PDF"), "{e}");
+    assert!(!Path::new(&home.file("assets")).exists(), "the refused export writes no folder");
+}
+
 /// A confined caller's native outputs (a native file or template, an EPS or `.ai` file, a PDF with
 /// Preserve Editing, a package's document) carry the document without the Export for Screens
 /// folder when it is outside the read roots, with the other export settings and the art; the open
@@ -2670,6 +3293,72 @@ fn confined_svg_output_leaves_hidden_symbol_art_unchecked() {
     }
 }
 
+/// A confined caller's SVG of an instance whose symbol art has a hidden root, with a linked image
+/// outside the read roots in it: the file writes the art and names the image's file, so it is
+/// refused, with hidden layers left out too.
+#[test]
+fn confined_svg_output_checks_symbol_art_whose_root_is_hidden() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-symbol-root-away");
+    let home = Folder::new("svg-symbol-root-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap()["id"].clone();
+    let a = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [r, a.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mixed"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for format in ["svg", "svgz"] {
+        let p = json!({"format": format, "images": "link"});
+        assert!(svg_text(&s.execute("document.serialize", &p).unwrap()).contains(&photo), "{p}");
+        let e = confine(roots.as_ref(), || s.execute("document.serialize", &p)).unwrap_err().to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{p}: {e}");
+    }
+}
+
+/// A confined caller's SVG of a symbol whose art holds a hidden instance of another symbol, which
+/// has a hidden root and a linked image outside the read roots: the file leaves the instance out
+/// with the symbol it shows and is written, unless hidden layers are kept, which writes the image
+/// and refuses the file.
+#[test]
+fn confined_svg_output_leaves_the_symbol_of_a_hidden_instance_unchecked() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-symbol-nested-away");
+    let home = Folder::new("svg-symbol-nested-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let a = place(&mut s, &photo);
+    let inner = s.execute("symbol.new", &json!({"name": "Inner", "ids": [a.0]})).unwrap()["id"].clone();
+    s.execute("object.hide", &json!({"ids": [inner]})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [r, inner]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Outer"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = &mut doc.symbols.iter_mut().find(|d| d.name == "Inner").unwrap().art;
+    std::sync::Arc::make_mut(art).visible = false;
+    let outer = &doc.symbols.iter().find(|d| d.name == "Outer").unwrap().art;
+    let mut hidden = 0;
+    outer.walk(&mut |n| hidden += usize::from(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner") && !n.visible));
+    assert_eq!(hidden, 1, "the outer art holds the hidden instance");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for format in ["svg", "svgz"] {
+        let p = json!({"format": format, "images": "link"});
+        assert!(!svg_text(&s.execute("document.serialize", &p).unwrap()).contains(&photo), "{p}");
+        let text = svg_text(&confine(roots.as_ref(), || s.execute("document.serialize", &p)).unwrap());
+        assert!(!text.contains(&photo), "{p}: {text}");
+        let kept = json!({"format": format, "images": "link", "hiddenLayers": true});
+        assert!(svg_text(&s.execute("document.serialize", &kept).unwrap()).contains(&photo), "{kept}");
+        let e = confine(roots.as_ref(), || s.execute("document.serialize", &kept)).unwrap_err().to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{kept}: {e}");
+    }
+}
+
 /// A confined caller's SVG Tiny 1.2 of an object whose opacity mask is a linked image outside the
 /// read roots: the Tiny file leaves the mask out and is written; SVG 1.1 writes the mask and is
 /// refused.
@@ -2734,4 +3423,414 @@ fn confined_svg_output_checks_the_images_drawn_for_pixel_effects() {
     assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects.is_empty());
     let e = confine(roots.as_ref(), || s.execute("document.serialize", &json!({"format": "svg"}))).unwrap_err().to_string();
     assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+}
+
+#[test]
+fn svg_link_export_finds_a_moved_source_without_recovering_its_pixels() {
+    let dir = Folder::new("svg-moved-single-proxy");
+    let (old, moved) = (dir.file("photo.png"), dir.file("moved/photo.png"));
+    let original = png(600, 300, RED);
+    write(&old, &original);
+    let mut s = session();
+    let id = place(&mut s, &old);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    let moved_doc = dir.file("moved/art.vectorcraft");
+    write(&moved_doc, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&old).unwrap();
+    open(&mut s, &moved_doc);
+    assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy());
+
+    let svg = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let href = |p: &str| format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(p));
+    let missing = svg(&mut s);
+    assert!(svg_text(&missing).contains(&href(&old)), "a missing source keeps the saved link");
+    write(&moved, &png(600, 300, BLUE));
+    let changed = svg(&mut s);
+    let warnings = changed["warnings"].to_string();
+    assert!(warnings.contains("changed or unverifiable linked image source") && !warnings.contains("output as its preview"), "{warnings}");
+    assert!(missing["warnings"].to_string().contains("source that is missing or unreadable"), "{missing}");
+    let embedded = s.execute("document.serialize", &json!({"format": "svg", "images": "embed"})).unwrap();
+    assert!(svg_text(&embedded).contains("data:image") && embedded["warnings"].to_string().contains("output as its preview"));
+    let reply = s.execute("print.preview", &json!({})).unwrap();
+    assert!(reply["warnings"].to_string().contains("linked image output as its preview"), "{reply}");
+    write(&moved, &original);
+    let verified = svg(&mut s);
+    assert!(svg_text(&verified).contains(&href(&moved)), "a verified source also keeps its own href");
+    assert!(verified["warnings"].as_array().is_none_or(Vec::is_empty), "{verified}");
+    let changed = svg_text(&changed);
+    assert!(changed.contains(&href(&moved)) && !changed.contains(&href(&old)), "{changed}");
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_a_saved_image_preview() {
+    let dir = Folder::new("svg-rasterized-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+
+    let export = |s: &mut Session, format| s.execute("document.serialize", &json!({"format": format, "images": "link"})).unwrap();
+    let href = vectorcraft_svg::xml_escape(&photo);
+    let warning = "linked image output as its preview";
+    let direct = export(&mut s, "svg");
+    assert!(svg_text(&direct).contains(&href));
+    assert!(!direct["warnings"].to_string().contains(warning));
+    assert!(direct["warnings"].to_string().contains("source that is missing or unreadable"));
+
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    for format in ["svg", "svgz"] {
+        let rasterized = export(&mut s, format);
+        assert!(!svg_text(&rasterized).contains(&href));
+        assert!(rasterized["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        let warnings = rasterized["warnings"].to_string();
+        assert!(warnings.contains(warning), "{warnings}");
+        assert!(!warnings.contains("source that is missing or unreadable"), "{warnings}");
+    }
+    write(&photo, &original);
+    let recovered = export(&mut s, "svg");
+    assert!(!svg_text(&recovered).contains(&href));
+    assert!(!recovered["warnings"].to_string().contains(warning));
+}
+
+#[test]
+fn svg_link_export_warns_only_for_previews_inside_a_rasterized_clip() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::Node;
+
+    let dir = Folder::new("svg-rasterized-clip-preview");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+
+    let rectangle = |s: &mut Session, x, y, width, height| {
+        let reply = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap();
+        NodeId(reply["id"].as_u64().unwrap())
+    };
+    let clip = rectangle(&mut s, 0, 0, 40, 40);
+    let mark = rectangle(&mut s, 10, 10, 10, 10);
+    let original = bounds(&s, id);
+    let mut group = NodeId(0);
+    s.edit("Clip a vector and linked image", |d, _| {
+        d.node_mut(id).unwrap().transform(Affine::translate((100.0 - original.x0, 20.0 - original.y0)), false);
+        let children = vec![d.remove(clip)?, d.remove(mark)?, d.remove(id)?];
+        group = d.alloc_id();
+        d.insert(d.default_layer(), usize::MAX, Node::new(group, NodeKind::Group { children, clip: true }))?;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group.0], "params": {}})).unwrap();
+
+    for overlaps in [false, true] {
+        if overlaps {
+            s.edit("Move the linked image into the clip", |d, _| {
+                d.node_mut(id).unwrap().transform(Affine::translate((-80.0, 0.0)), false);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let reply = s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+        assert!(reply["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        assert_eq!(reply["warnings"].to_string().contains("linked image output as its preview"), overlaps, "{}", reply["warnings"]);
+    }
+}
+
+#[test]
+fn svg_link_export_warns_about_rasterized_previews_only_on_exported_artboards() {
+    use craft_geom::{Rect, Vec2};
+
+    let dir = Folder::new("svg-artboard-rasterized-preview");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    s.edit("Add an artboard away from the effect", |doc, _| {
+        let mut away = doc.artboards[0].clone();
+        away.id = doc.next_artboard_id();
+        away.name = "Separate Artboard".into();
+        away.rect = Rect::new(0.0, 0.0, 100.0, 100.0) + Vec2::new(10_000.0, 0.0);
+        doc.artboards.push(away);
+        Ok(())
+    })
+    .unwrap();
+
+    for format in ["svg", "svgz"] {
+        for (board, expected) in [(0, true), (1, false)] {
+            let reply = s.execute("document.serialize", &json!({"format": format, "images": "link", "artboards": [board]})).unwrap();
+            assert_eq!(reply["linked"].as_array().is_some_and(|files| !files.is_empty()), expected);
+            assert_eq!(reply["warnings"].to_string().contains("linked image output as its preview"), expected, "{}", reply["warnings"]);
+        }
+    }
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_nested_image_previews() {
+    let dir = Folder::new("svg-nested-rasterized-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut child = session();
+    place(&mut child, &photo);
+    let source = dir.file("child.vectorcraft");
+    save(&mut child, &source);
+    let mut parent = session();
+    let placement = place(&mut parent, &source);
+    let nested = dir.file("nested.vectorcraft");
+    save(&mut parent, &nested);
+
+    std::fs::remove_file(&photo).unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    let mut outer = session();
+    let outer_placement = place(&mut outer, &nested);
+    for (s, id, stage) in [(&mut parent, placement, false), (&mut outer, outer_placement, true)] {
+        assert!(s.doc().unwrap().doc.images.values().all(|blob| !blob.is_proxy()));
+        let direct = export(s);
+        assert!(svg_text(&direct).contains(&vectorcraft_svg::xml_escape(&photo)));
+        assert!(!direct["warnings"].to_string().contains(warning));
+        if stage {
+            s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "params": {"moveH": 10}})).unwrap();
+            let staged = export(s);
+            assert!(staged["warnings"].to_string().contains(warning), "{}", staged["warnings"]);
+            // The containing blur writes a new bitmap and consumes the staged one.
+            let group = s
+                .edit("Wrap staged image", |d, _| {
+                    let child = d.remove(id)?;
+                    let group = d.alloc_id();
+                    d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::group(group, vec![child]))?;
+                    Ok(group)
+                })
+                .unwrap();
+            s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [group.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+        } else {
+            s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+        }
+        let baked = export(s);
+        assert!(!svg_text(&baked).contains(&vectorcraft_svg::xml_escape(&photo)));
+        assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+        assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+        write(&photo, &original);
+        assert!(!export(s)["warnings"].to_string().contains(warning));
+        std::fs::remove_file(&photo).unwrap();
+    }
+}
+
+#[test]
+fn svg_link_export_keeps_verified_relative_paths_in_placements() {
+    let dir = Folder::new("svg-relative-links-in-placement");
+    let a = dir.file("a.png");
+    let b = dir.file("original/b.png");
+    let child = dir.file("original/card.vectorcraft");
+    let moved = dir.file("moved/card.vectorcraft");
+    let relative = dir.file("moved/b.png");
+    let pixels = png(600, 300, RED);
+    write(&a, &pixels);
+    write(&b, &pixels);
+    let mut s = session();
+    let first = place(&mut s, &a);
+    let second = place(&mut s, &b);
+    assert_eq!(image(&s, first).key, image(&s, second).key);
+    save(&mut s, &child);
+    write(&moved, &std::fs::read(&child).unwrap());
+    std::fs::remove_file(&b).unwrap();
+
+    let mut parent = session();
+    place(&mut parent, &moved);
+    let href = |path: &str| format!("xlink:href=\"{}\"", vectorcraft_svg::xml_escape(path));
+    for (replacement, expected) in [(None, false), (Some(png(600, 300, BLUE)), false), (Some(pixels), true)] {
+        if let Some(bytes) = replacement {
+            write(&relative, &bytes);
+        }
+        let svg = svg_text(&parent.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap());
+        assert!(svg.contains(&href(&a)), "{svg}");
+        assert_eq!(svg.contains(&href(&relative)), expected, "{svg}");
+        assert!(!svg.contains(&href(&b)), "{svg}");
+    }
+}
+
+#[test]
+fn svg_link_export_reports_nested_placed_previews_only_when_rasterized_and_written() {
+    let dir = Folder::new("svg-rasterized-nested-placement-preview");
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    let mut child = session();
+    child.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
+    save(&mut child, &leaf);
+    let leaf_bytes = std::fs::read(&leaf).unwrap();
+    let mut inner = session();
+    place(&mut inner, &leaf);
+    save(&mut inner, &card);
+
+    let mut outer = session();
+    let id = place(&mut outer, &card);
+    outer.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "placed document output as its preview";
+    assert!(!export(&mut outer)["warnings"].to_string().contains(warning));
+    std::fs::remove_file(&leaf).unwrap();
+    let baked = export(&mut outer);
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+    outer
+        .edit("Hide the rasterized placement", |d, _| {
+            d.node_mut(id).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!export(&mut outer)["warnings"].to_string().contains(warning));
+    write(&leaf, &leaf_bytes);
+}
+
+#[test]
+fn svg_link_export_reports_a_saved_preview_beside_unreadable_placed_bytes() {
+    let dir = Folder::new("svg-rasterized-held-placement-preview");
+    let source = dir.file("drawing.vectorcraft");
+    let mut child = session();
+    child.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
+    save(&mut child, &source);
+
+    let mut s = session();
+    let id = place(&mut s, &source);
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [id.0]})).unwrap();
+    let params = json!({"format": "svg", "images": "link"});
+    let warning = "placed document output as its preview";
+    assert!(!s.execute("document.serialize", &params).unwrap()["warnings"].to_string().contains(warning));
+
+    std::fs::remove_file(&source).unwrap();
+    s.edit("Damage the held placed artwork", |d, _| {
+        let NodeKind::PlacedDocument(p) = &d.node(id).unwrap().kind else { panic!("expected a placed document") };
+        let key = p.key.clone();
+        let blob = d.images.get_mut(&key).unwrap();
+        assert!(blob.proxy.is_some() && !blob.is_proxy());
+        blob.bytes = std::sync::Arc::new(b"invalid placed document".to_vec());
+        Ok(())
+    })
+    .unwrap();
+    let baked = s.execute("document.serialize", &params).unwrap();
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+}
+
+#[test]
+fn svg_link_export_checks_the_pixels_shown_by_a_color_mask() {
+    let dir = Folder::new("svg-rasterized-color-mask-preview");
+    let photo = dir.file("photo.png");
+    let saved = dir.file("card.vectorcraft");
+    let mut pixels = image::RgbImage::from_pixel(600, 300, image::Rgb(RED));
+    for (x, _, pixel) in pixels.enumerate_pixels_mut() {
+        if x >= 300 {
+            *pixel = image::Rgb([255; 3]);
+        }
+    }
+    pixels.save(&photo).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("addon.image.colorMask", &json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0}))
+        .unwrap();
+    let group = s
+        .edit("Group the Color Mask image", |d, _| {
+            let child = d.remove(id)?;
+            let group = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::group(group, vec![child]))?;
+            Ok(group)
+        })
+        .unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "ids": [group.0]})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let d = &s.doc().unwrap().doc;
+    let original = image(&s, id);
+    assert!(d.images[&original.key].is_proxy());
+    let shown = d.shown_image(d.node(id).unwrap(), &original);
+    assert!(shown.link.is_none() && !d.images[&shown.key].is_proxy());
+
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    let masked = export(&mut s);
+    assert!(masked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(!masked["warnings"].to_string().contains(warning), "{}", masked["warnings"]);
+    s.edit("Remove the Color Mask", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().color_mask = None;
+        Ok(())
+    })
+    .unwrap();
+    assert!(export(&mut s)["warnings"].to_string().contains(warning));
+}
+
+#[test]
+fn svg_link_export_warns_when_effects_rasterize_a_zero_opacity_knockout() {
+    use vectorcraft_doc::{Knockout, Node, NodeId};
+
+    let dir = Folder::new("svg-rasterized-knockout-preview");
+    let photo = dir.file("photo.png");
+    let original = png(600, 300, RED);
+    write(&photo, &original);
+    let mut s = session();
+    let below = s.execute("shape.rectangle", &json!({"x": 190, "y": 140, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let id = place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.edit("Use the linked image as a knockout shape", |d, _| {
+        let below = d.remove(NodeId(below))?;
+        let mut upper = d.remove(id)?;
+        std::sync::Arc::make_mut(&mut upper).opacity = 0.0;
+        let mut group = Node::group(d.alloc_id(), vec![below, upper]);
+        group.knockout = Knockout::On;
+        d.insert(d.default_layer(), usize::MAX, group)?;
+        Ok(())
+    })
+    .unwrap();
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let warning = "linked image output as its preview";
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [id.0], "params": {"amount": 30, "quality": "draft"}})).unwrap();
+    let baked = export(&mut s);
+    let svg = svg_text(&baked);
+    assert!(svg.contains("knockout-art") && !svg.contains(&vectorcraft_svg::xml_escape(&photo)), "{svg}");
+    assert!(baked["linked"].as_array().is_some_and(|files| !files.is_empty()));
+    assert!(baked["warnings"].to_string().contains(warning), "{}", baked["warnings"]);
+    write(&photo, &original);
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+}
+
+#[test]
+fn svg_link_export_warns_when_colorizing_a_saved_image_preview() {
+    let dir = Folder::new("svg-colorized-preview");
+    let photo = dir.file("gray.png");
+    let mut original = std::io::Cursor::new(Vec::new());
+    image::GrayImage::from_fn(600, 300, |x, _| image::Luma([(x % 256) as u8])).write_to(&mut original, image::ImageFormat::Png).unwrap();
+    write(&photo, original.get_ref());
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let export = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "images": "link"})).unwrap();
+    let missing = export(&mut s);
+    assert!(!svg_text(&missing).contains(&vectorcraft_svg::xml_escape(&photo)));
+    let warning = "colorizes a linked image using its saved preview";
+    assert!(missing["warnings"].to_string().contains(warning), "{}", missing["warnings"]);
+    write(&photo, original.get_ref());
+    assert!(!export(&mut s)["warnings"].to_string().contains(warning));
 }

@@ -209,10 +209,65 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
     }
     let all = lookups.lookups();
     let mut reads = MAX_SUBTABLE_READS;
+    let mut contextual_fractions = std::collections::BTreeSet::new();
+    let mut context_reads = 3072;
+    let mut ligature_reads = 4096;
+    if let Some(index) = kinds.iter().position(|kind| *kind == GlyphCategoryKind::Fractions) {
+        for &lookup in &wanted[index] {
+            let Ok(SubstitutionSubtables::ChainContextual(subtables)) = all.get(usize::from(lookup)).and_then(|value| value.subtables()) else {
+                continue;
+            };
+            for subtable in subtables.iter().take(context_reads).inspect(|_| context_reads -= 1).flatten() {
+                let skrifa::raw::tables::layout::ChainedSequenceContext::Format3(context) = subtable else { continue };
+                let input = context.input_coverages();
+                if !(2..=32).contains(&input.len()) {
+                    continue;
+                }
+                let Some(sequence) = input
+                    .iter()
+                    .map(|coverage| {
+                        let coverage = coverage.ok()?;
+                        let mut glyphs = coverage.iter();
+                        let glyph = glyphs.next()?;
+                        glyphs.next().is_none().then_some(glyph)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                for record in context.seq_lookup_records().iter().take(1).filter(|record| record.sequence_index() == 0) {
+                    let Ok(SubstitutionSubtables::Ligature(tables)) =
+                        all.get(usize::from(record.lookup_list_index())).and_then(|value| value.subtables())
+                    else {
+                        continue;
+                    };
+                    let count = MAX_SUBTABLES.min(ligature_reads);
+                    'tables: for table in tables.iter().take(count).inspect(|_| ligature_reads -= 1).flatten() {
+                        let Ok(coverage) = table.coverage() else { continue };
+                        let Some(index) = coverage.get(sequence[0]) else { continue };
+                        let Ok(set) = table.ligature_sets().get(usize::from(index)) else { continue };
+                        for glyph in set.ligatures().iter().take(1024).flatten() {
+                            let components = glyph.component_glyph_ids();
+                            if !components.is_empty()
+                                && let Some(prefix) = sequence.get(1..=components.len())
+                                && components.iter().map(|id| id.get()).eq(prefix.iter().copied())
+                            {
+                                let id = u32::from(glyph.ligature_glyph().to_u16());
+                                if id != 0 && id < glyphs && contextual_fractions.len() < MAX_ENTRIES {
+                                    contextual_fractions.insert(id);
+                                }
+                                break 'tables;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // What each lookup gives, read once when several kinds share it.
     let mut read: HashMap<u16, Vec<u32>> = HashMap::new();
     // The glyphs all the lookups read together may give: at most `MAX_ENTRIES`.
-    let mut left = MAX_ENTRIES;
+    let mut left = MAX_ENTRIES - contextual_fractions.len();
     let mut outputs = |lookup: u16, reads: &mut usize| -> Vec<u32> {
         if let Some(out) = read.get(&lookup) {
             return out.clone();
@@ -279,6 +334,9 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
     let mut categories = vec![];
     for (kind, lookups) in kinds.into_iter().zip(wanted) {
         let mut found: Vec<u32> = vec![];
+        if kind == GlyphCategoryKind::Fractions {
+            found.extend(contextual_fractions.iter().copied());
+        }
         for lookup in lookups {
             let room = MAX_ENTRIES.saturating_sub(found.len());
             found.extend(outputs(lookup, &mut reads).into_iter().filter(|g| *g != 0 && *g < glyphs).take(room));
@@ -589,11 +647,23 @@ impl FontFace {
     }
 
     /// The name of glyph `gid` from the font's `post` or `CFF` table: `None` for a glyph past the
-    /// face's glyphs, or when the font has no names (the ids are then `gid12`).
+    /// face's glyphs, or when the font has no names (the ids are then `gid12`). The names are read
+    /// once for the face, in one pass over the table.
     pub fn glyph_name(&self, gid: u32) -> Option<String> {
-        let font = self.skrifa()?;
-        let name = font.glyph_names().get(skrifa::GlyphId::new(gid))?;
-        (!name.is_synthesized()).then(|| name.as_str().to_string())
+        let names = self.glyph_names.get_or_init(|| {
+            let Some(font) = self.skrifa() else { return Vec::new() };
+            let names = font.glyph_names();
+            let mut out = vec![None; names.num_glyphs() as usize];
+            for (id, name) in names.iter() {
+                if let Some(slot) = out.get_mut(id.to_u32() as usize)
+                    && !name.is_synthesized()
+                {
+                    *slot = Some(Box::from(name.as_str()));
+                }
+            }
+            out
+        });
+        names.get(usize::try_from(gid).ok()?)?.as_deref().map(str::to_string)
     }
 
     /// The kinds of glyph the face's `GSUB` table gives ([`GlyphCategoryKind`]), in the order of
@@ -651,11 +721,35 @@ mod tests {
         assert!(face.glyph_categories().is_empty());
     }
 
+    /// The names read in one pass are the names the font gives each glyph id, for every bundled
+    /// face, and a glyph past the face's glyphs has none.
+    #[test]
+    fn glyph_names_read_once_match_each_glyphs_own_name() {
+        let db = super::super::FontDb::with_font_dirs(vec![]);
+        let mut checked = 0;
+        for family in db.families() {
+            for style in db.styles(&family) {
+                let Some(face) = db.face(&family, &style) else { continue };
+                let Some(font) = face.skrifa() else { continue };
+                let names = font.glyph_names();
+                for gid in 0..face.glyph_count() {
+                    let own = names.get(skrifa::GlyphId::new(gid)).filter(|n| !n.is_synthesized()).map(|n| n.as_str().to_string());
+                    assert_eq!(face.glyph_name(gid), own, "{family} {style}: glyph {gid}");
+                    checked += 1;
+                }
+                assert_eq!(face.glyph_name(face.glyph_count()), None, "{family} {style}");
+            }
+        }
+        assert!(checked > 0, "the bundled faces have glyphs");
+    }
+
     #[test]
     fn kinds_round_trip_through_their_ids() {
-        for kind in GlyphCategoryKind::all() {
-            assert_eq!(GlyphCategoryKind::from_id(&kind.id()), Some(kind));
-        }
+        assert_eq!(GlyphCategoryKind::StylisticSet(3).id(), "ss03");
+        assert_eq!(GlyphCategoryKind::from_id("ss03"), Some(GlyphCategoryKind::StylisticSet(3)));
+        assert_eq!(GlyphCategoryKind::from_id("ss3"), None);
+        assert_eq!(GlyphCategoryKind::from_id("stylisticAlternates"), Some(GlyphCategoryKind::StylisticAlternates));
+        assert_eq!(GlyphCategoryKind::from_id("figures"), Some(GlyphCategoryKind::Figures));
         assert_eq!(GlyphCategoryKind::StylisticSet(7).features(), [*b"ss07"]);
         assert_eq!(GlyphCategoryKind::StylisticSet(20).features(), [*b"ss20"]);
         assert_eq!(GlyphCategoryKind::from_id("ss21"), None);

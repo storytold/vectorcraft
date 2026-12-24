@@ -4,9 +4,9 @@
 //! <https://helpx.adobe.com/illustrator/using/formatting-paragraphs.html>).
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::{CharStyle, Composer, Justify, TextKind};
-use vectorcraft_geom::PathData;
 
 /// The bundled fonts only: what these tests measure doesn't change with the fonts installed.
 fn db() -> &'static FontDb {

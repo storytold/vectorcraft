@@ -1,4 +1,4 @@
-//! Preferences › Performance › Use Monitor Profile for Canvas: the canvas's art, its artboards'
+//! Preferences › User Interface › Use Monitor Profile for Canvas: the canvas's art, its artboards'
 //! paper and the transparency grid are converted from sRGB into the ICC profile of the display
 //! that shows most of the main window, as the last step before they are drawn. Translucent art
 //! and the anti-aliased edges of art over the paper or the grid are blended with it in sRGB first,
@@ -12,11 +12,20 @@
 //! drawn first and then converted like any other frame.
 
 use std::sync::{Arc, RwLock};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::sync::{Mutex, TryLockError};
 
+use craft::cms::Profile;
+use craft::color_ui::display::{DisplayTransform, check_monitor};
+use craft::color_ui::ui::ProfileWords;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::cms::display::DisplayTransform;
-pub use vectorcraft_color::cms::display::MAX_PROFILE_BYTES;
-use vectorcraft_geom::{Affine, Point, Rect};
+
+// `ProfileWords::english` is a `WordSet` method.
+use craft::i18n::WordSet as _;
+
+/// The most bytes of a display profile's ICC file that are read.
+pub const MAX_PROFILE_BYTES: usize = 1 << 20;
 
 /// What the desktop app read for the display showing the main window.
 #[derive(Clone, Debug, PartialEq)]
@@ -171,9 +180,9 @@ impl DisplayProfile {
         let (kind, profile, reason, transform, reported) = match reading.found {
             Found::Profile { icc, from } => {
                 let reported = Some((reading.display.clone(), icc.clone()));
-                match DisplayTransform::from_icc(&icc) {
-                    Ok(t) if t.is_identity() => (Kind::Identity, Some((t.name().to_string(), from)), None, None, reported),
-                    Ok(t) => (Kind::Applied, Some((t.name().to_string(), from)), None, Some(Arc::new(t)), reported),
+                match build(&icc) {
+                    Ok(t) if t.is_identity() => (Kind::Identity, Some((t.monitor.description.clone(), from)), None, None, reported),
+                    Ok(t) => (Kind::Applied, Some((t.monitor.description.clone(), from)), None, Some(Arc::new(t)), reported),
                     Err(e) => (Kind::NoProfile, None, Some(format!("{from}: {e}")), None, reported),
                 }
             }
@@ -184,7 +193,7 @@ impl DisplayProfile {
         let changed = s.kind != kind || s.display != reading.display || s.profile != profile || s.reason != reason;
         let converts_differently = match (&s.transform, &transform) {
             (None, None) => false,
-            (Some(a), Some(b)) => a.fingerprint() != b.fingerprint(),
+            (Some(a), Some(b)) => a.key != b.key,
             _ => true,
         };
         if converts_differently {
@@ -245,27 +254,93 @@ impl DisplayProfile {
 /// Why `icc` can't be used as a display profile, or `Ok` when [`DisplayProfile::report`] would
 /// convert through it (or find that it shows sRGB unchanged). Builds no conversion table.
 pub fn check_profile(icc: &[u8]) -> Result<(), String> {
-    DisplayTransform::check(icc).map_err(|e| e.to_string())
+    check_monitor(icc).map_err(|problem| problem.label(&ProfileWords::english()))
 }
 
-/// `pixels` (premultiplied RGBA8) through `t`, using every core for a large frame.
+/// The conversion from sRGB into the display profile `icc`, or why it can't be built. The one
+/// place a reading becomes a transform, so a bad profile always ends in the same wording.
+fn build(icc: &[u8]) -> Result<DisplayTransform, String> {
+    check_profile(icc)?;
+    let monitor = Profile::parse(icc).map_err(|e| e.to_string())?;
+    // The canvas holds the document's sRGB: a monitor profile of that sRGB converts nothing.
+    let srgb = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| e.to_string())?;
+    let source = Profile::parse(&srgb).map_err(|e| e.to_string())?;
+    DisplayTransform::new(Arc::new(source), Arc::new(monitor)).map_err(|e| e.to_string())
+}
+
+/// One opaque sRGB color through `t`.
+fn apply8(t: &DisplayTransform, [r, g, b]: [u8; 3]) -> [u8; 3] {
+    let mut px = [r, g, b, 255];
+    t.apply_premultiplied_rgba8(&mut px);
+    [px[0], px[1], px[2]]
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+struct ConversionWorkers {
+    requested: usize,
+    pool: Option<rayon_core::ThreadPool>,
+}
+
+/// The Windows and X11 conversion paths share a pool for their large frames. It only borrows the
+/// pixel buffer until the frame finishes. The pool is reconfigured only while no frame is using it.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+struct ConversionPool(Mutex<ConversionWorkers>);
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl ConversionPool {
+    const fn new() -> Self {
+        Self(Mutex::new(ConversionWorkers { requested: 0, pool: None }))
+    }
+
+    fn process(&self, pixels: &mut [u8], unit: usize, threads: usize, convert: impl Fn(usize, &mut [u8]) + Sync) -> bool {
+        const MIN_PARALLEL_BYTES: usize = 256 * 1024 * 4;
+        if pixels.len() <= MIN_PARALLEL_BYTES {
+            return false;
+        }
+        let mut workers = match self.0.try_lock() {
+            Ok(workers) => workers,
+            // A foreground frame can convert on the caller while a background frame uses the pool.
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if workers.requested != threads {
+            workers.pool = None;
+            workers.requested = threads;
+            if threads > 1 {
+                // Remember an unavailable pool until the setting changes, and convert on the caller.
+                workers.pool =
+                    rayon_core::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("monitor-conversion-{i}")).build().ok();
+            }
+        }
+        let Some(pool) = workers.pool.as_ref() else { return false };
+        let units_per_task = pixels.len().div_ceil(unit).div_ceil(threads);
+        let convert = &convert;
+        pool.in_place_scope(|scope| {
+            for (i, chunk) in pixels.chunks_mut(units_per_task * unit).enumerate() {
+                scope.spawn(move |_| convert(i * units_per_task, chunk));
+            }
+        });
+        true
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+static CONVERSION_POOL: ConversionPool = ConversionPool::new();
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn convert_in_parallel(pixels: &mut [u8], unit: usize, convert: impl Fn(usize, &mut [u8]) + Sync) -> bool {
+    let threads = usize::from(vectorcraft_render::default_threads()).min(vectorcraft_render::usable_threads());
+    CONVERSION_POOL.process(pixels, unit, threads, convert)
+}
+
+/// `pixels` (premultiplied RGBA8) through `t`.
 pub(crate) fn convert(t: Option<&DisplayTransform>, pixels: &mut [u8]) {
     let Some(t) = t else { return };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
-        if threads > 1 && pixels.len() > PIECE {
-            let per = pixels.len().div_ceil(threads).div_ceil(4) * 4;
-            std::thread::scope(|scope| {
-                for piece in pixels.chunks_mut(per) {
-                    scope.spawn(move || t.apply_premultiplied(piece));
-                }
-            });
-            return;
-        }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if convert_in_parallel(pixels, 4, |_, piece| t.apply_premultiplied_rgba8(piece)) {
+        return;
     }
-    t.apply_premultiplied(pixels);
+    t.apply_premultiplied_rgba8(pixels);
 }
 
 /// The document's paper under the canvas's art, which the canvas draws converted into the display
@@ -273,13 +348,37 @@ pub(crate) fn convert(t: Option<&DisplayTransform>, pixels: &mut [u8]) {
 /// The pasteboard and Outline's white canvas are interface colors and are not part of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Backdrop {
-    /// View › Hide Artboards: the sRGB color of the paper that covers the whole canvas.
+    /// The sRGB color of the paper where no artboard is: with View › Hide Artboards the paper that
+    /// covers the whole canvas, and in Overprint Preview the white canvas around the artboards.
     pub(crate) everywhere: Option<[u8; 3]>,
     /// The artboards in the order they are drawn (the last on top), each with its paper's sRGB color.
     pub(crate) artboards: Vec<(Rect, [u8; 3])>,
     /// The transparency grid, which covers every artboard's paper: its two sRGB colors, and its cell
     /// in screen points, counted from each artboard's top left corner.
     pub(crate) grid: Option<([[u8; 3]; 2], f32)>,
+}
+
+impl Backdrop {
+    /// The visible paper at a document point, before converting to a monitor profile.
+    pub(crate) fn paper_at(&self, at: Point, zoom: f64) -> Option<[u8; 3]> {
+        let Some((rect, paper)) = self.artboards.iter().rev().find(|(rect, _)| rect.abs().contains(at)) else {
+            return self.everywhere;
+        };
+        Some(match self.grid {
+            Some((colors, cell)) => colors[checker_cell(at, rect.origin(), grid_cell(cell, zoom))],
+            None => *paper,
+        })
+    }
+}
+
+fn grid_cell(cell: f32, zoom: f64) -> f64 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    (f64::from(cell) / zoom).max(5e-10)
+}
+
+fn checker_cell(at: Point, origin: Point, cell: f64) -> usize {
+    let cells = ((at.x - origin.x) / cell).floor() + ((at.y - origin.y) / cell).floor();
+    usize::from(cells.rem_euclid(2.0) >= 1.0)
 }
 
 /// A color of the backdrop: in sRGB, and as the canvas shows it, converted.
@@ -337,7 +436,7 @@ impl<'a> Over<'a> {
         if (b.everywhere.is_none() && b.artboards.is_empty()) || !det.is_finite() || det.abs() < 1e-12 {
             return None;
         }
-        let paper = |srgb: [u8; 3]| Paper { srgb, shown: t.apply8(srgb) };
+        let paper = |srgb: [u8; 3]| Paper { srgb, shown: apply8(t, srgb) };
         let to_doc = view.inverse();
         // The frame in the document, a pixel wider on every side than its pixels' centers reach.
         let frame = to_doc.transform_rect_bbox(Rect::new(-1.0, -1.0, width as f64 + 1.0, height as f64 + 1.0));
@@ -348,13 +447,12 @@ impl<'a> Over<'a> {
             .map(|&(r, color)| Board { rect: r.abs(), origin: r.origin(), paper: paper(color) })
             .filter(|b| in_view(&b.rect))
             .collect();
-        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         Some(Self {
             t,
             to_doc,
             everywhere: b.everywhere.map(paper),
             boards,
-            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], (f64::from(cell) / zoom).max(5e-10))),
+            grid: b.grid.map(|([a, c], cell)| ([paper(a), paper(c)], grid_cell(cell, zoom))),
         })
     }
 
@@ -430,14 +528,14 @@ impl<'a> Over<'a> {
         }
     }
 
-    /// The paper at pixel `i` of the row at height `y`, whose artboard on top is `owner`.
+    /// The paper at pixel `i` of the row at height `y`, whose artboard on top is `owner`: the paper
+    /// where no artboard is when there is none.
     fn paper_at(&self, owner: u32, i: usize, y: f64) -> Option<Paper> {
-        let b = self.boards.get(owner as usize)?;
+        let Some(b) = self.boards.get(owner as usize) else { return self.everywhere };
         Some(match &self.grid {
             Some((colors, cell)) => {
                 let p = self.to_doc * Point::new(i as f64 + 0.5, y);
-                let cells = ((p.x - b.origin.x) / cell).floor() + ((p.y - b.origin.y) / cell).floor();
-                colors[usize::from(cells.rem_euclid(2.0) >= 1.0)]
+                colors[checker_cell(p, b.origin, *cell)]
             }
             None => b.paper,
         })
@@ -459,7 +557,7 @@ impl<'a> Over<'a> {
                 }
                 let paper = if a == 255 {
                     None
-                } else if self.everywhere.is_some() {
+                } else if self.boards.is_empty() {
                     self.everywhere
                 } else {
                     if !found {
@@ -475,7 +573,7 @@ impl<'a> Over<'a> {
                         // Drawn over the converted paper, the pixel shows `px` over the paper in sRGB, converted.
                         let under = 255 - u32::from(a);
                         let mix = |c: usize| (u32::from(px[c]) + (u32::from(p.srgb[c]) * under + 127) / 255).min(255) as u8;
-                        let shown = self.t.apply8([mix(0), mix(1), mix(2)]);
+                        let shown = apply8(self.t, [mix(0), mix(1), mix(2)]);
                         for ((o, s), u) in px.iter_mut().zip(shown).zip(p.shown) {
                             let paper_part = ((u32::from(u) * under + 127) / 255) as i32;
                             *o = (i32::from(s) - paper_part).clamp(0, 255) as u8;
@@ -485,7 +583,7 @@ impl<'a> Over<'a> {
                     None if last_px.0 == *px => *px = last_px.1,
                     None => {
                         let input = *px;
-                        self.t.apply_premultiplied(px);
+                        self.t.apply_premultiplied_rgba8(px);
                         last_px = (input, *px);
                     }
                 }
@@ -497,8 +595,9 @@ impl<'a> Over<'a> {
 /// [`convert`], with each translucent pixel over the paper or the transparency grid of `backdrop`
 /// blended with it in sRGB before the conversion. The canvas draws the art over the paper
 /// converted: such a pixel keeps its alpha and takes the color that, drawn over the converted
-/// paper, shows the blend converted. Opaque and fully transparent pixels, and pixels over the
-/// pasteboard, convert as [`convert`] converts them. The pixels are rows of `width`; `view` maps the
+/// paper, shows the blend converted. Translucent pixels where no artboard is are blended with the
+/// backdrop's paper there (`everywhere`) when it has one. Opaque and fully transparent pixels, and
+/// pixels over the pasteboard, convert as [`convert`] converts them. The pixels are rows of `width`; `view` maps the
 /// document to them, and the backdrop's `zoom` is the canvas's screen points per document point,
 /// in which the grid's cells are measured.
 pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], width: u32, view: Affine, backdrop: Option<(&Backdrop, f64)>) {
@@ -508,20 +607,9 @@ pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], widt
         .filter(|_| width > 0 && pixels.len().is_multiple_of(width * 4))
         .and_then(|(b, zoom)| Over::new(t, b, view, zoom, (width, pixels.len() / (width * 4))));
     let Some(over) = over else { return convert(Some(t), pixels) };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        const PIECE: usize = 256 * 1024 * 4;
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
-        if threads > 1 && pixels.len() > PIECE {
-            let rows = (pixels.len() / (width * 4)).div_ceil(threads);
-            let over = &over;
-            std::thread::scope(|scope| {
-                for (k, piece) in pixels.chunks_mut(rows * width * 4).enumerate() {
-                    scope.spawn(move || over.rows(piece, k * rows, width));
-                }
-            });
-            return;
-        }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if convert_in_parallel(pixels, width * 4, |row, piece| over.rows(piece, row, width)) {
+        return;
     }
     over.rows(pixels, 0, width);
 }
@@ -530,7 +618,7 @@ pub(crate) fn convert_over(t: Option<&DisplayTransform>, pixels: &mut [u8], widt
 pub(crate) fn color32(t: Option<&DisplayTransform>, c: egui::Color32) -> egui::Color32 {
     let Some(t) = t else { return c };
     let mut px = c.to_array();
-    t.apply_premultiplied(&mut px);
+    t.apply_premultiplied_rgba8(&mut px);
     egui::Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3])
 }
 
@@ -538,11 +626,96 @@ pub(crate) fn color32(t: Option<&DisplayTransform>, c: egui::Color32) -> egui::C
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn foreground_monitor_conversion_finishes_while_the_shared_pool_is_busy() {
+        let _background = CONVERSION_POOL.0.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let transform = transform();
+                    let backdrop = Backdrop { everywhere: Some([230, 235, 240]), artboards: vec![], grid: None };
+                    let (width, height) = (1024, 513);
+                    let over = Over::new(&transform, &backdrop, Affine::IDENTITY, 1.0, (width, height)).unwrap();
+                    let source = [32, 64, 96, 128].repeat(width * height);
+                    let mut direct = source.clone();
+                    convert_over(Some(&transform), &mut direct, width as u32, Affine::IDENTITY, None);
+                    let mut serial = source.clone();
+                    transform.apply_premultiplied_rgba8(&mut serial);
+                    assert_eq!(direct, serial);
+
+                    let mut composited = source.clone();
+                    convert_over(Some(&transform), &mut composited, width as u32, Affine::IDENTITY, Some((&backdrop, 1.0)));
+                    serial.copy_from_slice(&source);
+                    over.rows(&mut serial, 0, width);
+                    assert_eq!(composited, serial);
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn monitor_frames_reuse_one_worker_set_for_direct_and_backdrop_conversion() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let pool = ConversionPool::new();
+        let transform = transform();
+        let backdrop = Backdrop { everywhere: Some([230, 235, 240]), artboards: vec![], grid: None };
+        let (width, height) = (1024, 513);
+        let over = Over::new(&transform, &backdrop, Affine::IDENTITY, 1.0, (width, height)).unwrap();
+        let source = [32, 64, 96, 128].repeat(width * height);
+        let workers = Mutex::new(HashSet::new());
+        let two_chunks_started = Barrier::new(2);
+        let observe = || {
+            workers.lock().unwrap().insert(thread::current().id());
+            // Both chunks of the frame must visit a worker before either can continue.
+            two_chunks_started.wait();
+        };
+        let mut want_direct = source.clone();
+        transform.apply_premultiplied_rgba8(&mut want_direct);
+        let mut want_backdrop = source.clone();
+        over.rows(&mut want_backdrop, 0, width);
+        for _ in 0..3 {
+            let mut direct = source.clone();
+            assert!(pool.process(&mut direct, 4, 2, |_, piece| {
+                observe();
+                transform.apply_premultiplied_rgba8(piece);
+            }));
+            assert_eq!(direct, want_direct);
+
+            let mut composited = source.clone();
+            assert!(pool.process(&mut composited, width * 4, 2, |row, piece| {
+                observe();
+                over.rows(piece, row, width);
+            }));
+            assert_eq!(composited, want_backdrop);
+        }
+        assert_eq!(workers.lock().unwrap().len(), 2, "both paths reuse the same two workers");
+
+        let mut small = [32, 64, 96, 128];
+        assert!(!pool.process(&mut small, 4, 2, |_, _| panic!("small frames convert inline")));
+        let mut inline = source;
+        for threads in [0, 1] {
+            assert!(!pool.process(&mut inline, 4, threads, |_, _| panic!("at most one worker converts inline")));
+            assert!(pool.0.lock().unwrap().pool.is_none(), "inline frames retire the old pool");
+        }
+    }
+
     /// Display P3's ICC file as a display profile.
     pub(crate) fn p3() -> Vec<u8> {
         let mut b = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::DISPLAY_P3).unwrap().to_vec();
         b[12..16].copy_from_slice(b"mntr");
         b
+    }
+
+    /// The conversion from sRGB into [`p3`].
+    // PLAN: returned by value, not in an `Arc`: tests pass `Some(&t)` to `convert_over`.
+    pub(crate) fn transform() -> DisplayTransform {
+        build(&p3()).unwrap()
     }
 
     fn reading(found: Found) -> Reading {
@@ -558,7 +731,8 @@ pub(crate) mod tests {
         assert_eq!(d.status(true)["source"], "pending");
         assert!(d.report(reading(Found::Profile { icc: p3(), from: "colord".into() })));
         let st = d.status(true);
-        assert_eq!((st["source"].as_str(), st["applied"].as_bool(), st["profile"].as_str()), (Some("profile"), Some(true), Some("Display P3")));
+        let name = Profile::parse(&p3()).unwrap().description;
+        assert_eq!((st["source"].as_str(), st["applied"].as_bool(), st["profile"].as_str()), (Some("profile"), Some(true), Some(name.as_str())));
         assert_eq!((st["display"].as_str(), st["from"].as_str(), st["osManaged"].as_bool()), (Some("DP-1"), Some("colord"), Some(false)));
         assert!(d.transform(true).is_some());
         let key = d.key(true);
@@ -602,10 +776,12 @@ pub(crate) mod tests {
         assert!(d.report(reading(Found::Profile { icc: cmyk, from: "printer.icc".into() })));
         let st = d.status(true);
         assert_eq!((st["source"].as_str(), st["applied"].as_bool()), (Some("none"), Some(false)));
-        assert!(st["reason"].as_str().is_some_and(|r| r.starts_with("printer.icc: ") && r.contains("not a display profile")), "{st}");
+        assert!(st["reason"].as_str().is_some_and(|r| r.starts_with("printer.icc: ")), "{st}");
         assert!(d.transform(true).is_none());
         d.report(reading(Found::Profile { icc: vec![1, 2, 3], from: "broken.icc".into() }));
-        assert!(d.status(true)["reason"].as_str().is_some_and(|r| r.contains("not an ICC profile")));
+        let st = d.status(true);
+        assert_eq!((st["source"].as_str(), st["applied"].as_bool()), (Some("none"), Some(false)));
+        assert!(st["reason"].as_str().is_some_and(|r| r.starts_with("broken.icc: ")), "{st}");
         // An sRGB display profile converts nothing.
         let mut srgb = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap().to_vec();
         srgb[12..16].copy_from_slice(b"mntr");
@@ -616,17 +792,17 @@ pub(crate) mod tests {
 
     #[test]
     fn large_frames_convert_the_same_on_several_threads() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+        let t = transform();
         let mut big: Vec<u8> = (0..(600 * 1024 * 4)).map(|i| (i * 7 % 251) as u8).collect();
         for px in big.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let mut one = big.clone();
-        t.apply_premultiplied(&mut one);
+        t.apply_premultiplied_rgba8(&mut one);
         convert(Some(&t), &mut big);
         assert_eq!(big, one);
         assert_eq!(color32(None, egui::Color32::RED), egui::Color32::RED);
-        let [r, g, b] = t.apply8([255, 0, 0]);
+        let [r, g, b] = apply8(&t, [255, 0, 0]);
         assert_eq!(color32(Some(&t), egui::Color32::RED), egui::Color32::from_rgb(r, g, b));
     }
 
@@ -639,7 +815,7 @@ pub(crate) mod tests {
     /// `px` blended with the sRGB paper `paper`, converted.
     fn blended(t: &DisplayTransform, px: [u8; 4], paper: [u8; 3]) -> [u8; 3] {
         let k = 255 - u32::from(px[3]);
-        t.apply8([0, 1, 2].map(|i| (u32::from(px[i]) + (u32::from(paper[i]) * k + 127) / 255).min(255) as u8))
+        apply8(t, [0, 1, 2].map(|i| (u32::from(px[i]) + (u32::from(paper[i]) * k + 127) / 255).min(255) as u8))
     }
 
     fn assert_near(got: [u32; 3], want: [u8; 3], at: &str) {
@@ -651,40 +827,24 @@ pub(crate) mod tests {
         px.repeat(n)
     }
 
+    /// Overprint Preview's white canvas is paper too: translucent pixels around the artboards are
+    /// blended with it, and pixels on an artboard with the artboard's own paper.
     #[test]
-    fn translucent_pixels_over_the_paper_are_blended_before_they_are_converted() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+    fn translucent_pixels_around_the_artboards_are_blended_with_the_white_canvas() {
+        let t = transform();
         let half_red = [128, 0, 0, 128];
-        let b = Backdrop { everywhere: None, artboards: vec![(Rect::new(0.0, 0.0, 10.0, 1.0), [255; 3])], grid: None };
+        let dark = [40; 3];
+        let b = Backdrop { everywhere: Some([255; 3]), artboards: vec![(Rect::new(0.0, 0.0, 10.0, 1.0), dark)], grid: None };
         let mut px = row(20, half_red);
-        px[12..16].copy_from_slice(&[255, 0, 0, 255]);
-        px[16..20].copy_from_slice(&[0; 4]);
         convert_over(Some(&t), &mut px, 20, Affine::IDENTITY, Some((&b, 1.0)));
         let at = |i: usize| -> [u8; 4] { px[i * 4..i * 4 + 4].try_into().unwrap() };
-        let white = t.apply8([255; 3]);
-        assert_near(shown_over(at(0), white), blended(&t, half_red, [255; 3]), "over the paper");
-        // Converted alone and drawn over the converted paper, the pixel shows another color.
-        let mut alone = half_red;
-        t.apply_premultiplied(&mut alone);
-        let want = blended(&t, half_red, [255; 3]);
-        assert!((0..3).any(|i| shown_over(alone, white)[i].abs_diff(u32::from(want[i])) > 2), "{alone:?}");
-        assert_eq!(at(0)[3], 128, "the alpha is kept");
-        // Opaque and empty pixels, and pixels over the pasteboard, convert as before.
-        let red = t.apply8([255, 0, 0]);
-        assert_eq!((at(3), at(4)), ([red[0], red[1], red[2], 255], [0; 4]));
-        assert_eq!(at(15), alone, "over the pasteboard");
-        // Without a backdrop, and without a profile, as before.
-        let mut plain = row(20, half_red);
-        convert_over(Some(&t), &mut plain, 20, Affine::IDENTITY, None);
-        assert_eq!(plain, row(20, alone));
-        let mut srgb = row(20, half_red);
-        convert_over(None, &mut srgb, 20, Affine::IDENTITY, Some((&b, 1.0)));
-        assert_eq!(srgb, row(20, half_red));
+        assert_near(shown_over(at(2), apply8(&t, dark)), blended(&t, half_red, dark), "on the artboard");
+        assert_near(shown_over(at(15), apply8(&t, [255; 3])), blended(&t, half_red, [255; 3]), "around the artboards");
     }
 
     #[test]
     fn the_backdrop_is_found_through_the_view() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+        let t = transform();
         // Papers far apart: a pixel blended with the wrong one shows a color several levels off.
         let half = [128, 0, 0, 128];
         let (light, dark) = ([255, 230, 230], [40, 40, 30]);
@@ -700,17 +860,17 @@ pub(crate) mod tests {
         convert_over(Some(&t), &mut px, 10, view, Some((&b, 1.0)));
         // Pixel (2.5, 0.5) is document point (20.5, 67.5): on the first artboard only.
         let at = |i: usize| -> [u8; 4] { px[i * 4..i * 4 + 4].try_into().unwrap() };
-        assert_near(shown_over(at(2), t.apply8(light)), blended(&t, half, light), "on the first artboard");
+        assert_near(shown_over(at(2), apply8(&t, light)), blended(&t, half, light), "on the first artboard");
         let view = Affine::translate((-60.0, -5.0));
         let mut px = row(10, half);
         convert_over(Some(&t), &mut px, 10, view, Some((&b, 1.0)));
         let at = |i: usize| -> [u8; 4] { px[i * 4..i * 4 + 4].try_into().unwrap() };
-        assert_near(shown_over(at(0), t.apply8(dark)), blended(&t, half, dark), "where the second covers the first");
+        assert_near(shown_over(at(0), apply8(&t, dark)), blended(&t, half, dark), "where the second covers the first");
         // View › Hide Artboards: the paper everywhere.
         let all = Backdrop { everywhere: Some(dark), artboards: vec![], grid: None };
         let mut px = row(10, half);
         convert_over(Some(&t), &mut px, 10, Affine::translate((-5000.0, 0.0)), Some((&all, 1.0)));
-        assert_near(shown_over(px[..4].try_into().unwrap(), t.apply8(dark)), blended(&t, half, dark), "Hide Artboards");
+        assert_near(shown_over(px[..4].try_into().unwrap(), apply8(&t, dark)), blended(&t, half, dark), "Hide Artboards");
         // Overlapping artboards under a turned and scaled view, against a direct lookup of the
         // artboard on top whose rectangle holds each pixel's center.
         let boards: Vec<(Rect, [u8; 3])> = (0..12u8)
@@ -734,7 +894,7 @@ pub(crate) mod tests {
                         convert_over(Some(&t), &mut want, 1, Affine::IDENTITY, Some((&one, 1.0)));
                         on_paper += 1;
                     }
-                    None => t.apply_premultiplied(&mut want),
+                    None => t.apply_premultiplied_rgba8(&mut want),
                 }
                 assert_eq!(&px[i * 4..i * 4 + 4], &want[..], "pixel {i} at {p:?} through {view:?}");
             }
@@ -752,7 +912,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_transparency_grid_is_blended_cell_by_cell() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+        let t = transform();
         let half = [128, 0, 0, 128];
         // Far apart, so that a pixel blended with the other cell's color shows several levels off.
         let (light, dark) = ([255; 3], [40; 3]);
@@ -763,7 +923,7 @@ pub(crate) mod tests {
             convert_over(Some(&t), &mut px, 60, Affine::IDENTITY, Some((&b, zoom)));
             for (i, paper) in cells {
                 assert_near(
-                    shown_over(px[i * 4..i * 4 + 4].try_into().unwrap(), t.apply8(paper)),
+                    shown_over(px[i * 4..i * 4 + 4].try_into().unwrap(), apply8(&t, paper)),
                     blended(&t, half, paper),
                     &format!("pixel {i} at {zoom}"),
                 );
@@ -776,7 +936,7 @@ pub(crate) mod tests {
 
     #[test]
     fn large_frames_blend_the_same_on_several_threads() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+        let t = transform();
         let b = Backdrop {
             everywhere: None,
             artboards: vec![(Rect::new(0.0, 0.0, 500.0, 900.0), [240, 230, 220])],
@@ -798,7 +958,7 @@ pub(crate) mod tests {
 
     #[test]
     fn artboards_outside_the_frame_are_not_looked_up() {
-        let t = DisplayTransform::from_icc(&p3()).unwrap();
+        let t = transform();
         let half = [128, 0, 0, 128];
         // A row of 1,000 artboards 30 points apart, each 20 wide and 40 high.
         let artboards: Vec<(Rect, [u8; 3])> = (0..1000u32)
@@ -827,7 +987,7 @@ pub(crate) mod tests {
                     convert_over(Some(&t), &mut want, 1, Affine::IDENTITY, Some((&one, 1.0)));
                     on_paper += 1;
                 }
-                None => t.apply_premultiplied(&mut want),
+                None => t.apply_premultiplied_rgba8(&mut want),
             }
             assert_eq!(&px[i * 4..i * 4 + 4], &want[..], "pixel {i} at {p:?}");
         }

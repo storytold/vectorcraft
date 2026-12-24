@@ -2,7 +2,7 @@
 //! Extrude & Bevel's caps or on a plane goes through, with the same rotation, twist, taper and
 //! perspective as the face itself.
 
-use vectorcraft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 
 use super::build::{Camera, Placing, Turn, check_bounds};
 use super::{Extrude, PlanarFace, V3, View};

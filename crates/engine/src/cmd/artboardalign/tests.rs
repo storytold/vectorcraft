@@ -308,3 +308,32 @@ fn an_artboards_guides_move_with_it() {
     let positions: Vec<f64> = d.ruler_guides().iter().map(|g| g.pos).collect();
     assert_eq!(positions, [10.0], "the guide stays 10 pt inside artboard 1");
 }
+
+/// The outside values put each artboard against the reference artboard from outside, with its art, in one undo
+/// step. The reference artboard stays where it is when it is one of those aligned, and an unknown value is an error.
+#[test]
+fn outside_edges_put_an_artboard_against_the_reference() {
+    let (mut s, [a, b, _]) = three_boards();
+    let steps = undo_steps(&s);
+    let p = json!({"indices": [0, 1], "horizontal": "outsideRight", "vertical": "outsideBottom", "to": "artboard", "artboard": 0});
+    assert_eq!(s.execute("artboard.align", &p).unwrap(), json!({"moved": [1]}));
+    let d = &s.doc().unwrap().doc;
+    let (r, moved) = (d.artboards[0].rect, d.artboards[1].rect);
+    assert_eq!((r.x0, r.y0, corner(&s, a)), (0.0, 0.0, (5.0, 5.0)), "artboard 0 and its square stay");
+    assert!((moved.x0, moved.y0) == (r.x1, r.y1), "artboard 1 starts at artboard 0's bottom-right corner: {moved:?}");
+    assert_eq!(corner(&s, b), (moved.x0 + 5.0, moved.y0 + 5.0), "the square moves with its artboard");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let p = json!({"indices": [0, 1], "horizontal": "outsideLeft", "vertical": "outsideTop", "to": "artboard", "artboard": 1});
+    s.execute("artboard.align", &p).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (moved, r) = (d.artboards[0].rect, d.artboards[1].rect);
+    assert!((r.x0, r.y0) == (150.0, 40.0) && (moved.x1, moved.y1) == (r.x0, r.y0), "artboard 0 ends at artboard 1's top-left: {moved:?}");
+    for (cmd, p) in [
+        ("artboard.align", json!({"index": 1, "horizontal": "outsideTop"})),
+        ("artboard.distribute", json!({"indices": ALL, "horizontal": "outsideLeft"})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("must be one of"), "{cmd} {p}: {e}");
+    }
+}

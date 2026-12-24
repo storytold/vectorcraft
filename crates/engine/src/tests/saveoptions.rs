@@ -153,6 +153,163 @@ fn an_embedded_profile_is_restored() {
 }
 
 #[test]
+fn a_pdfs_own_cmyk_profile_travels_with_a_native_save() {
+    // GUARDS: the CMYK profile a PDF's `ICCBased` colours carry tags the opened document, a native
+    // save embeds it, and the saved file reopens tagged with the bytes it carries.
+    if !super::in_own_process("tests::saveoptions::a_pdfs_own_cmyk_profile_travels_with_a_native_save") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let icc = made_up_cmyk_profile("Carried CMY");
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&icc)], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    assert_eq!(cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+    let mut file = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    assert_eq!(vectorcraft_format::load_file(&file).unwrap().profiles.get(&name), Some(&icc), "the save embeds the profile");
+    // On a machine that has never seen the profile (here: under a label no profile has, of the
+    // same length so the file's layout holds; the identity's digest still names the bytes), the
+    // file opens tagged with the bytes it carries.
+    let moved = name.replacen("Carried CMY", "Carried XYZ", 1);
+    assert!(cms::profile(&moved).is_none());
+    while let Some(at) = file.windows(name.len()).position(|w| w == name.as_bytes()) {
+        file[at..at + name.len()].copy_from_slice(moved.as_bytes());
+    }
+    let r = s.execute("document.open", &json!({"name": "copy.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(s.doc().unwrap().doc.color_profiles.cmyk.as_deref(), Some(moved.as_str()));
+    assert_eq!(cms::icc_bytes(&moved).unwrap().as_ref(), icc.as_slice(), "the saved file carries the profile's bytes");
+}
+
+#[test]
+fn a_cmyk_profile_assigned_from_another_documents_file_stays_after_that_document_closes() {
+    // GUARDS: a document assigned the CMYK profile another document's file carries holds it
+    // itself, so the profile still resolves and a native save embeds it once that document closes.
+    if !super::in_own_process("tests::saveoptions::a_cmyk_profile_assigned_from_another_documents_file_stays_after_that_document_closes") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let icc = made_up_cmyk_profile("Lent CMYK");
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&icc)], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    assert!(cms::profile_is_document_scoped(&name));
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": name})).unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    // Another document in front lets go of what drawing the assigned one held.
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.color_profiles.cmyk.as_deref(), Some(name.as_str()));
+    assert!(cms::icc_bytes(&name).is_ok_and(|b| *b == *icc), "the profile still resolves");
+    let file = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    assert!(vectorcraft_format::load_file(&file).unwrap().profiles.get(&name) == Some(&icc), "the save embeds the profile");
+}
+
+#[test]
+fn a_file_saved_without_its_profile_keeps_the_one_an_open_document_carries() {
+    // GUARDS: a file saved with embedProfiles off, opened while another document carries the
+    // profile it is tagged with, holds that profile itself: it still resolves and a native save
+    // embeds it once the other document closes.
+    if !super::in_own_process("tests::saveoptions::a_file_saved_without_its_profile_keeps_the_one_an_open_document_carries") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let icc = made_up_cmyk_profile("Left Out");
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&icc)], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    // Without drawing it: the drawing caches keep the profiles they last used alive for a while.
+    let undrawn = json!({"compress": false, "preview": false, "pdfCompatible": false, "embedProfiles": false});
+    let bare = s.execute("file.saveCopy", &undrawn).unwrap()["dataBase64"].clone();
+    assert!(vectorcraft_format::load_file(&bytes_of(&bare)).unwrap().profiles.is_empty(), "saved without the profile");
+    s.execute("document.open", &json!({"name": "bare.vectorcraft", "dataBase64": bare})).unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    // Another document in front lets go of what drawing the reopened one held.
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.color_profiles.cmyk.as_deref(), Some(name.as_str()));
+    assert!(cms::icc_bytes(&name).is_ok_and(|b| *b == *icc), "the profile still resolves");
+    let file = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    assert!(vectorcraft_format::load_file(&file).unwrap().profiles.get(&name) == Some(&icc), "the save embeds the profile");
+}
+
+#[test]
+fn a_profile_an_open_document_carries_is_not_a_working_space() {
+    // GUARDS: Color Settings are saved by name for the next start, so they don't take a profile
+    // only an open document's file has; the settings chosen with it stay as they were.
+    if !super::in_own_process("tests::saveoptions::a_profile_an_open_document_carries_is_not_a_working_space") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&made_up_cmyk_profile("Not Working"))], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    let before = cms::working_settings();
+    // With another space chosen in the same call too.
+    for params in [json!({"cmyk": name}), json!({"rgb": cms::DISPLAY_P3, "cmyk": name})] {
+        let e = s.execute("edit.colorSettings", &params).unwrap_err().to_string();
+        assert!(e.contains(&name), "{e}");
+        assert_eq!(cms::working_settings(), before);
+    }
+}
+
+#[test]
+fn a_profile_an_open_document_carries_is_not_a_proof_target() {
+    // GUARDS: the proof setup and its files keep a profile's name and outlive the document, so
+    // they don't take a profile only an open document's file has; the setup stays as it was.
+    if !super::in_own_process("tests::saveoptions::a_profile_an_open_document_carries_is_not_a_proof_target") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&made_up_cmyk_profile("Not Proofed"))], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    let before = s.execute("view.proofSetup", &json!({})).unwrap();
+    let dir = Folder::new("carried-proof");
+    let (saved, target) = (dir.file("saved.vcproof"), format!("cmyk:{name}"));
+    let other = dir.file("other.vcproof");
+    s.execute("view.proofSetup.save", &json!({"path": other, "target": format!("cmyk:{}", cms::working_settings().cmyk)})).unwrap();
+    let text = std::fs::read_to_string(&other).unwrap();
+    std::fs::write(&other, text.replace(&cms::working_settings().cmyk, &name)).unwrap();
+    for (command, params) in [
+        ("view.proofSetup", json!({"target": target})),
+        ("view.proofSetup.save", json!({"path": saved, "target": target})),
+        ("view.proofSetup.load", json!({"path": other})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(&name) && e.contains("color.loadProfile"), "{command}: {e}");
+        assert_eq!(s.execute("view.proofSetup", &json!({})).unwrap(), before, "{command}");
+    }
+    assert!(!std::path::Path::new(&saved).exists());
+}
+
+#[test]
 fn pdf_compatible_files_carry_a_pdf() {
     let mut s = three_boards();
     let file = bytes_of(&s.execute("file.saveCopy", &json!({"pdfCompatible": true})).unwrap()["dataBase64"]);
@@ -227,7 +384,7 @@ fn native_template_saves_keep_the_document_pdf_preference() {
     assert!(vectorcraft_format::pdf_content(&bytes).is_none());
     assert_eq!(
         vectorcraft_format::load_file(&bytes).unwrap().info.version,
-        vectorcraft_format::VERSION,
+        vectorcraft_format::LIVE_STAR_SINCE,
         "unrelated format options are not carried over"
     );
     let r = s.execute("file.saveAsTemplate", &json!({"format": "template", "pdfCompatible": true})).unwrap();
@@ -370,9 +527,12 @@ fn ai_option_errors_name_a_file_saved_without_pdf_content() {
     }
     let e = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false, "artboard": "2"})).unwrap_err().to_string();
     assert!(e.contains("`document.export`") && e.contains("non-PDF-compatible .ai options: invalid type"), "{e}");
-    let p = json!({"format": "ait", "pdfCompatible": false, "includeLinked": "yes"});
-    let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
-    assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{e}");
+    for (key, value) in [("artboard", json!("2")), ("artboards", json!(["2"])), ("range", json!(2)), ("includeLinked", json!("yes"))] {
+        let mut p = json!({"format": "ait", "pdfCompatible": false});
+        p[key] = value;
+        let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
+        assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{p}: {e}");
+    }
     // A template saved without PDF content is written.
     let r = s.execute("file.saveAsTemplate", &json!({"format": "ait", "pdfCompatible": false})).unwrap();
     assert!(r["warnings"].to_string().contains("without PDF content"), "{r}");
@@ -392,6 +552,14 @@ fn refusal(s: &mut Session, cmd: &str, p: &Value) -> String {
         Err(EngineError::BadParams { cmd: c, msg }) if c == cmd => msg,
         other => panic!("{cmd} {p}: {:?}", other.map(|r| r["bytes"].clone())),
     }
+}
+
+#[test]
+fn legacy_ai_save_options_errors_name_the_save_command() {
+    let mut s = three_boards();
+    let params = json!({"format": "ai", "aiVersion": "7", "artboard": "2"});
+    let error = refusal(&mut s, "file.saveCopy", &params);
+    assert!(error.contains("invalid type"), "{error}");
 }
 
 #[test]
@@ -471,6 +639,28 @@ fn a_remembered_artboard_the_document_no_longer_has_is_dropped() {
     assert_eq!(v["options"]["range"]["value"], json!("2"));
     let r = s.execute("document.save", &json!({})).unwrap();
     assert!(r["path"].as_str().is_some_and(|p| p.ends_with("kept.ai")), "{r}");
+}
+
+/// A save with remembered options finds the artboard in the confirmed drawing during a preview reorder.
+#[test]
+fn a_remembered_svg_artboard_uses_the_confirmed_order_during_a_preview() {
+    let dir = Folder::new("remembered-preview-artboard");
+    let path = dir.file("drawing.svg");
+    let mut s = three_boards();
+    s.execute("artboard.setProps", &json!({"index": 2, "width": 150})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "artboard": 2})).unwrap();
+    let view_box = || {
+        let svg = std::fs::read_to_string(&path).unwrap();
+        svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap().to_owned()
+    };
+    let expected = view_box();
+
+    s.begin_interaction("Reorder Artboards").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("artboard.reorder", &json!({"index": 2, "to": 0})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    assert_eq!(view_box(), expected);
 }
 
 #[test]
@@ -581,7 +771,7 @@ fn format_options_list_the_save_options() {
 }
 
 /// The anchors of the first object in the native file at `path`.
-fn saved_anchors(path: &str) -> Vec<vectorcraft_geom::Point> {
+fn saved_anchors(path: &str) -> Vec<craft_geom::Point> {
     let d = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
     let NodeKind::Path { path, .. } = &d.layers[0].children().unwrap()[0].kind else { panic!("not a path") };
     path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect()
@@ -643,6 +833,35 @@ fn precision_is_not_remembered_for_new_documents() {
 }
 
 #[test]
+fn a_new_document_starts_at_the_current_native_version() {
+    let dir = Folder::new("version-preferences");
+    // The version a standard canvas is saved in.
+    let current = json!(vectorcraft_format::LIVE_STAR_SINCE);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let path = dir.file("old.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path, "version": 3, "preview": true})).unwrap();
+    assert!(!s.prefs.native_save_options.contains_key("version"));
+    // The document saved down keeps its version for its next Save.
+    let own = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(own["options"]["version"]["value"], 3);
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 3);
+
+    // A new document gets the other options of that save, at the current version.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
+
+    // Preferences an older release wrote with its version in them.
+    s.prefs.native_save_options = serde_json::from_value(json!({"version": 4, "preview": true})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({"format": "vectorcraft"})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], current);
+    assert_eq!(options["options"]["preview"]["value"], true);
+}
+
+#[test]
 fn a_ai_file_ignores_precision_as_save_does() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -664,7 +883,7 @@ fn a_ai_file_ignores_precision_as_save_does() {
 }
 
 /// The anchors of every path in `n` and the art it holds.
-fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_geom::Point>) {
+fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<craft_geom::Point>) {
     if let NodeKind::Path { path, .. } = &n.kind {
         out.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)));
     }

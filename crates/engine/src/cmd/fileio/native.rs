@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
-use vectorcraft_format::{PREVIEW_MAX, SaveOptions};
+use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::{EngineError, Result, bad};
 use super::{Format, FormatOption};
@@ -26,14 +26,14 @@ pub const OPTIONS: &[FormatOption] = &[
     FormatOption {
         name: "version",
         ty: "integer",
-        default: "4",
-        description: "the format version to write: 4 (current), or 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there)",
+        default: "5",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
     },
     FormatOption {
         name: "preview",
         ty: "boolean",
-        default: "false",
-        description: "embed a PNG preview of the first artboard (at most 256 pixels on its longer side) for file browsers",
+        default: "true",
+        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers; false leaves it out (a smaller file)",
     },
     FormatOption {
         name: "precision",
@@ -133,7 +133,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "outlineText",
         ty: "boolean",
         default: "false",
-        description: "with aiVersion 7, type as its outlines instead of text (which apps reading the file set in the fonts it names: they need them installed); type 8-bit text can't hold (characters outside Windows Latin-1, vertical type, ruby, warichu, inline graphics, gradient or pattern fills) and type with rotated characters are always outlines",
+        description: "with aiVersion 7, type as its outlines instead of text (which apps reading the file set in the fonts it names: they need them installed); type the text can't hold (characters outside Windows Latin-1 and the file's Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, warichu, inline graphics, gradient or pattern fills) and type with rotated characters are always outlines",
     },
 ];
 
@@ -142,7 +142,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
 struct NativeOptions {
     compress: Option<bool>,
     version: Option<u32>,
-    preview: bool,
+    preview: Option<bool>,
     precision: Option<Value>,
     include_linked: bool,
     embed_profiles: Option<bool>,
@@ -162,7 +162,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     // Pretty or compact is decided by [`encode_to`] on the document it writes.
     let mut so = SaveOptions {
         compress: o.compress.unwrap_or(false),
-        version: o.version.unwrap_or(vectorcraft_format::VERSION),
+        version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
         ..SaveOptions::default()
@@ -173,7 +173,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     so.check().map_err(|e| bad(cmd, e.to_string()))?;
     let pdf = o.pdf_compatible.unwrap_or(true);
     so.pdf_compatible = Some(pdf);
-    Ok((so, Extras { preview: o.preview, pdf }))
+    Ok((so, Extras { preview: o.preview.unwrap_or(true), pdf }))
 }
 
 /// The `precision` option `v`: a whole number of decimal places, 0 to
@@ -202,11 +202,12 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<()> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
-    let full = if so.include_linked || so.version < vectorcraft_format::VERSION {
+    let full = if so.include_linked || so.version < vectorcraft_format::PLACED_SINCE {
         crate::cmd::place::document::full_documents(doc).0
     } else {
         std::borrow::Cow::Borrowed(doc)
     };
+    let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
         Some(decimals) if extras.preview || extras.pdf => Cow::Owned(rounded(&full, so.version, decimals)),
@@ -223,7 +224,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     }
     drop(drawn);
     let native = match full {
-        Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::VERSION => {
+        Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
             // Include available bytes without replacing missing, relinkable placed objects.
             let mut original = doc.clone();
             original.images = full.images;
@@ -242,7 +243,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
 /// groups of their art for older versions.
 fn rounded(doc: &Document, version: u32, decimals: u8) -> Document {
     let mut d = doc.clone();
-    if version < vectorcraft_format::VERSION {
+    if version < vectorcraft_format::PLACED_SINCE {
         vectorcraft_format::placed_as_groups(&mut d);
     }
     d.round_geometry(decimals.min(vectorcraft_format::MAX_PRECISION));
@@ -264,17 +265,38 @@ fn embedded_profiles(doc: &Document) -> BTreeMap<String, Vec<u8>> {
 const MAX_PROFILES: usize = 8;
 
 /// Make the profiles a file carries available (those not installed here), named as in the file →
-/// a warning per profile that can't be used.
-pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+/// a warning per profile that can't be used. A profile the document's own file carried
+/// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
+/// and kept with `doc`, as is a carried profile `doc` is tagged with that another open document
+/// has.
+pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
-    profiles
+    let warnings = profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
         .filter_map(|(name, icc)| {
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
+            if cms::document_profile_name(&name).is_some() {
+                return match cms::register_document_icc(&icc, &name) {
+                    Ok((_, owner)) => {
+                        doc.profile_owners.extend(owner);
+                        None
+                    }
+                    Err(e) => Some(cannot(&name, e)),
+                };
+            }
+            if cms::profile(&name).is_some() {
+                return None;
+            }
+            cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
-        .collect()
+        .collect();
+    // A file saved without its profiles may be tagged with one that only another open document
+    // carries. The name holds the digest of the bytes, so it is the same profile.
+    let tags = [doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref()];
+    let owners = super::super::colormgmt::carried_owners(tags);
+    doc.profile_owners.extend(owners);
+    warnings
 }
 
 /// Check AI options even when chosen PDF pages omit the native editing attachment.
@@ -315,15 +337,19 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<V
     vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_MAX`] pixels (`None`: nothing
-/// to show).
+/// The first artboard (else the art) as a PNG fitted into [`PREVIEW_SIDE`] pixels and compressed at
+/// the fast zlib effort (`None`: nothing to show).
 pub(crate) fn preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
-    let Some(r) = doc.artboards.first().map(|a| a.rect).or_else(|| vectorcraft_render::encode::art_bounds(doc)) else { return Ok(None) };
-    let scale = f64::from(PREVIEW_MAX) / r.width().max(r.height());
-    if vectorcraft_render::raster_size(r, scale).is_err() {
-        return Ok(None);
-    }
-    vectorcraft_render::Renderer::new().render_region(doc, r, scale, false).to_png().map(Some).map_err(EngineError::Other)
+    vectorcraft_render::encode::first_artboard(doc, PREVIEW_SIDE)
+        .map(|img| img.to_png_with(craft_image_codecs::PngCompression::Fast))
+        .transpose()
+        .map_err(EngineError::Other)
+}
+
+/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for thumbnails kept
+/// inside other files (library graphics).
+pub(crate) fn small_preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
+    vectorcraft_render::encode::first_artboard_png(doc, vectorcraft_format::PREVIEW_MAX).map_err(EngineError::Other)
 }
 
 /// `p` with `compress` from the Use Compression preference when it doesn't say (saves only;

@@ -2,11 +2,11 @@
 //! hpgl}` and Export As (one plot of an artboard, or one per artboard with Use Artboards), with the
 //! options parsed from the params.
 
+use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MAX_PENS, TOLERANCE_RANGE};
 use vectorcraft_cad::hpgl::{HpglOptions, Origin, Version};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -125,12 +125,14 @@ pub fn automatic_pens(doc: &Document, p: &Value) -> std::result::Result<Vec<Stri
 
 /// Run `f` on the document an export of `doc` with `p` plots and the regions of its plots: with
 /// `useArtboards: false`, a copy of `doc` whose one artboard is the bounds of the visible art.
-/// Like the export, it refuses `rect`, leaves out an opacity-mask or symbol editing layer, and
-/// measures the bounds without the art a plot draws nothing for.
+/// Like the export, it refuses `rect`, leaves out an opacity-mask or symbol editing layer, leaves
+/// template sublayers out of the appearance of the layer that holds them, and measures the bounds
+/// without the art a plot draws nothing for.
 fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect>) -> Result<T>) -> Result<T> {
     let format = super::format("hpgl").ok_or_else(|| bad(C, "no HP-GL format"))?;
     super::encode::page_rect(format, p)?;
     let doc = &*doc.without_edit_modes();
+    let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
     if use_artboards == Some(false)
         && let Some((art, q)) = super::encode::art_page(C, doc, p, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, n))?
@@ -182,7 +184,7 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    let regions: Vec<vectorcraft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
+    let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     Ok(enc)
 }

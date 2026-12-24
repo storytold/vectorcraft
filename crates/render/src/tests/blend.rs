@@ -2,10 +2,10 @@
 //! (see [`tolerance`]), whether it is an object's blend mode, a fill's or a group's.
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::blend::blend_rgb;
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 /// Backdrop / source pairs (8-bit, so the expected values carry no input rounding) that take every
 /// branch of the formulas: dark and light backdrops, sources on both sides of ½, greys, extremes.

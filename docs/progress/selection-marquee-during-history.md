@@ -1,0 +1,1 @@
+Selection, Direct Selection and Group Selection marquees finish after Undo or Redo without recording an edit. Drawing a frame with loaded text still cancels after a successful history step, preserving the steps to redo.

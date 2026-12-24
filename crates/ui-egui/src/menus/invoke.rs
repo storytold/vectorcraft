@@ -1,32 +1,29 @@
-use super::state::{SUBJECT_COMMANDS, enabled, has_subject, waits_for_ime};
+use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
 
 /// What a menu click runs: items whose label ends with "…" and that carry default params open a
 /// generic parameter dialog (fields = the defaults) instead of running immediately. A script of the
-/// Scripts folder runs, whatever its name ends with.
+/// Scripts folder runs, whatever its name ends with, and so does a proof setup saved in the Proof
+/// Setups folder. A plug-in command's item runs its command, which opens the plug-in's own dialog.
 pub fn click_target(label: &str, id: &str, p: &Value) -> (String, Value) {
     let dialog = label.ends_with('…')
         && p.as_object().is_some_and(|o| !o.is_empty())
-        && !matches!(id, "effect.dialog" | "window.panel" | "window.brightness" | "view.screenMode" | "plugin.dialog" | crate::scripts_menu::COMMAND);
+        && !vectorcraft_engine::cmd::plugin::is_command_id(id)
+        && !matches!(
+            id,
+            "effect.dialog"
+                | "edit.preferences"
+                | "window.panel"
+                | "window.brightness"
+                | "view.screenMode"
+                | "plugin.dialog"
+                | crate::scripts_menu::COMMAND
+                | crate::dialogs::proof_setup::LOAD
+        );
     if dialog {
         return ("ui.paramDialog".into(), json!({"command": id, "label": label.trim_end_matches('…'), "params": p}));
     }
     (id.to_string(), if p.is_null() { json!({}) } else { p.clone() })
-}
-
-/// What an in-window menu click on `target` (a [`click_target`]) runs with `held` held: Object ›
-/// Unlock All and Object › Show All chosen with Shift+Alt (Shift+Option) act only inside the groups
-/// that hold the selected objects (`scope: "group"`); Select Linked, Embedded, Missing and Modified
-/// chosen with Shift add to the selection (`add: true`); Object › Expand… chosen with Alt (Option)
-/// expands at once with the choices its dialog last expanded with (`immediate: true`).
-pub(crate) fn with_held_keys(target: (String, Value), held: egui::Modifiers) -> (String, Value) {
-    match target.0.as_str() {
-        "object.unlockAll" | "object.showAll" if held.shift && held.alt => (target.0, json!({"scope": "group"})),
-        "ui.expandDialog" if held.alt => (target.0, json!({"immediate": true})),
-        // Select Linked, Embedded, Missing and Modified with Shift add to the selection.
-        crate::addons::select::link_status::COMMAND if held.shift => (target.0, crate::addons::select::link_status::with_shift(target.1)),
-        _ => target,
-    }
 }
 
 /// The dialog of command `id` that shows the selection's current values (its query): its heading
@@ -42,107 +39,28 @@ fn queried_dialog(id: &str) -> Option<(&'static str, &'static [&'static str])> {
     })
 }
 
-/// The dialog (kind, fields) the menu item of command `id` opens, as the reference app's does.
-pub(super) fn menu_dialog(app: &VectorcraftApp, id: &str) -> Option<(&'static str, Value)> {
-    if let Some(found) = crate::addons::arrange::dialog(app, id) {
-        return Some(found);
+/// Opens the dialog the menu item of command `id` opens, as the reference app's does; `None` when `id`'s
+/// item opens none.
+pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
+    if crate::dialogs::object_dialogs::open_from_menu(app, id) {
+        return Some(Ok(Value::Null));
+    }
+    if let Some(opened) = crate::addons::dialogs::open_from_menu(app, id) {
+        return Some(opened);
+    }
+    if crate::dialogs::variables::opens(id) {
+        crate::dialogs::variables::open(app, id, None);
+        return Some(Ok(Value::Null));
     }
     Some(match id {
-        // Move opens on the offset moved last and the checkboxes it was last confirmed with.
-        "object.move" => ("move", crate::dialogs::transform::move_fields(app)),
-        "object.rotate" => ("rotate", json!({"angle": 0})),
-        "object.scale" => ("scale", json!({"sx": 100, "sy": 100, "uniform": true})),
-        // Transform Each opens on the values it was last confirmed with (#1732).
-        "object.transformEach" => (crate::dialogs::transform_each::KIND, crate::dialogs::transform_each::open_fields(app)),
-        "object.reflect" => ("reflect", json!({"axis": "vertical", "angle": 90})),
-        "object.shear" => ("shear", json!({"angle": 0, "axis": "horizontal", "axisAngle": 0})),
-        "path.average" => ("average", json!({"axis": "both"})),
-        // Average & Join opens on the joined anchor chosen last (Corner the first time).
-        "path.averageJoin" if app.ui.average_join.is_object() => ("averageJoin", app.ui.average_join.clone()),
-        "path.averageJoin" => ("averageJoin", json!({"to": "corner"})),
-        // Offset Path opens on the values it was last confirmed with.
-        "object.path.offsetPath" if app.ui.offset_path.is_object() => ("offsetPath", app.ui.offset_path.clone()),
-        "object.path.offsetPath" => ("offsetPath", json!({"offset": "10 pt", "joins": "miter", "miterLimit": 4})),
-        // Simplify opens its slider, or the dialog on the fields it was last confirmed with when
-        // "Open this dialog with these settings next time" was ticked.
-        "object.path.simplify" if app.ui.simplify.is_object() => ("simplify", app.ui.simplify.clone()),
-        "object.path.simplify" => (crate::dialogs::simplify_slider::KIND, crate::dialogs::simplify_slider::fields(app)),
-        "object.path.smooth" => (crate::dialogs::smooth_slider::KIND, crate::dialogs::smooth_slider::fields()),
-        "object.path.splitIntoGrid" => {
-            // The grid starts at the size of the selection.
-            let size =
-                app.session.active().and_then(|st| st.doc.bounds_of(&st.selection.objects, false)).map_or((0.0, 0.0), |b| (b.width(), b.height()));
-            ("splitIntoGrid", crate::dialogs::path_ops::split_fields(size.0, size.1))
-        }
-        "object.vectorHalftone" => (crate::dialogs::halftone::KIND, crate::dialogs::halftone::fields()),
-        crate::addons::pathtools::set_corners::COMMAND => {
-            (crate::addons::pathtools::set_corners::KIND, crate::addons::pathtools::set_corners::fields(app))
-        }
-        crate::addons::pathtools::dashes::COMMAND => (crate::addons::pathtools::dashes::KIND, crate::addons::pathtools::dashes::fields()),
-        crate::addons::pathtools::bridge::COMMAND => (crate::addons::pathtools::bridge::KIND, crate::addons::pathtools::bridge::fields()),
-        crate::addons::pathtools::tangent_circle::COMMAND => {
-            (crate::addons::pathtools::tangent_circle::KIND, crate::addons::pathtools::tangent_circle::fields(app))
-        }
-        crate::addons::color::nearest::COMMAND => (crate::addons::color::nearest::KIND, crate::addons::color::nearest::fields()),
-        crate::addons::color::legend::COMMAND => (crate::addons::color::legend::KIND, crate::addons::color::legend::fields()),
-        crate::addons::typetools::COMMAND => (crate::addons::typetools::KIND, crate::addons::typetools::fields(app)),
-        crate::addons::select::COMMAND => (crate::addons::select::KIND, crate::addons::select::fields(app)),
-        "artboard.rearrange" => (crate::dialogs::rearrange_artboards::KIND, crate::dialogs::rearrange_artboards::open_fields(app)),
-        "artboard.rename" => (crate::dialogs::rename_artboards::KIND, crate::dialogs::rename_artboards::open_fields(app)),
-        // Smart Punctuation opens on the fields it was last confirmed with.
-        "type.smartPunctuation" => (crate::dialogs::smart_punctuation::KIND, crate::dialogs::smart_punctuation::fields(app)),
+        crate::dialogs::halftone::CMD => crate::dialogs::halftone::open(app),
+        crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
+        crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),
+        crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
+        // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
+        crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
         _ => return None,
     })
-}
-
-/// The event a focused text field takes for Edit-menu command `id` (Select All, Cut, Copy,
-/// Paste), as the same keys would send it.
-pub(super) fn field_event(app: &mut VectorcraftApp, id: &str) -> Option<egui::Event> {
-    Some(match id {
-        "select.all" => egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
-        "edit.copy" => egui::Event::Copy,
-        "edit.cut" => egui::Event::Cut,
-        "edit.paste" | "edit.pasteWithoutFormatting" => egui::Event::Paste(app.written_clipboard_text()?),
-        _ => return None,
-    })
-}
-
-/// Invoke an item clicked in the system menu bar (macOS; its key equivalents come back to egui as
-/// key presses, see [`crate::native_menu`]). While a text field has the keyboard, Select All, Cut,
-/// Copy and Paste act on the field's text, as their keys do. While its keys select every artboard
-/// ([`crate::panels::artboards::selects_all`]), Select All does too. Everything else (and those
-/// commands with no field focused) goes to [`invoke`]. With text selected in a label (a Document
-/// Info value), Copy and Cut copy that text, as their keys do ([`crate::shortcuts::leave_to_labels`]).
-pub fn invoke_from_system_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, p: Value) {
-    let label_event = match id {
-        "edit.copy" => Some(("edit.copy", egui::Event::Copy)),
-        "edit.cut" => Some(("edit.cut", egui::Event::Cut)),
-        _ => None,
-    };
-    match focused_text_field(ctx).and_then(|f| Some((f, field_event(app, id)?))) {
-        Some((field, e)) => to_field(ctx, field, e),
-        None if label_event.as_ref().is_some_and(|(id, _)| crate::shortcuts::leave_to_labels(app, ctx, id)) => {
-            if let Some((_, e)) = label_event {
-                ctx.input_mut(|i| i.events.push(e));
-            }
-            // The labels' text replaces the formats of an earlier Copy or Cut not written yet, even
-            // in a frame whose keys are not this window's.
-            app.drop_unwritten_formats();
-        }
-        None if id == "select.all" && crate::panels::artboards::selects_all(app, ctx) => crate::panels::artboards::select_all(app),
-        None => invoke(app, id, p),
-    }
-}
-
-/// The text field that has the keyboard, if any.
-pub(super) fn focused_text_field(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|&id| egui::TextEdit::load_state(ctx, id).is_some())
-}
-
-/// Give text field `field` the keyboard (back) and event `e`, a [`field_event`], this frame.
-pub(super) fn to_field(ctx: &egui::Context, field: egui::Id, e: egui::Event) {
-    ctx.memory_mut(|m| m.request_focus(field));
-    ctx.input_mut(|i| i.events.push(e));
 }
 
 /// Invoke a menu/command id with UI side effects (dialogs for "…" commands that need input).
@@ -156,7 +74,10 @@ pub(crate) fn graph_dialog(app: &mut VectorcraftApp, id: &str) -> Result<Value, 
     crate::dialogs::graph_type::open(app)
 }
 
+/// Runs a UI action, opening its dialog when it needs input. Menu, shortcut, and palette callers check availability
+/// before dispatch. A panel can edit a covered document and bring it back into view.
 pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
+    let id = if id == "file.recentFiles" { "app.home" } else { id };
     if waits_for_ime(app, id) {
         return;
     }
@@ -165,8 +86,14 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // (Recolor Artwork), opens on the art as the gesture left it.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    // A shortcut or a palette pick on a filter plug-in does nothing while its menu item is dimmed.
-    if id == "plugin.dialog" && !enabled(app, id) {
+    // So do the plug-ins the launch is still loading, for a command chosen meanwhile that the
+    // engine holds until they install (a plug-in's own command, one that may edit); view commands
+    // and queries go ahead.
+    if vectorcraft_engine::waits_for_plugin_loads(id) {
+        app.session.finish_plugin_loads();
+    }
+    // A filter plug-in needs an active document.
+    if id == "plugin.dialog" && app.session.active().is_none() {
         return;
     }
     if SUBJECT_COMMANDS.contains(&id)
@@ -176,18 +103,29 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     {
         return;
     }
+    // The Artboard tool's Rearrange (its canvas menu) opens Rearrange for the artboards it lists,
+    // whose OK waits for a click on the canvas.
+    if id == "artboard.rearrange"
+        && let Some(indices) = crate::dialogs::rearrange_artboards::menu_indices(&p)
+    {
+        crate::dialogs::rearrange_artboards::open_selected(app, &indices);
+        return;
+    }
     // Params first: some dialogs' fields take a look through the session (Move's last move).
     if p.as_object().is_none_or(|o| o.is_empty())
-        && let Some((kind, fields)) = menu_dialog(app, id)
+        && let Some(opened) = open_menu_dialog(app, id)
     {
-        app.ui.dialog = Some(crate::state::Dialog::new(kind, fields));
+        if let Err(e) = opened {
+            app.status(e);
+        }
         return;
     }
-    // A plug-in command with parameters asks for them, from its menu item or its shortcut.
-    if p.as_object().is_none_or(|o| o.is_empty()) && crate::dialogs::plugin::open_command(app, id) {
+    // A plug-in command with parameters asks for them, from its menu item, its shortcut or a
+    // context menu (which gives only `ids`).
+    if crate::dialogs::plugin::open_command(app, id, &p) {
         return;
     }
-    if open_view_dialog(app, id, &p) || open_object_dialog(app, id, &p) {
+    if open_view_dialog(app, id, &p) || open_repeat_dialog(app, id, &p) || open_object_dialog(app, id, &p) {
         return;
     }
     // Help links: the command returns the URL; a menu click opens it (agents just get the URL).
@@ -198,10 +136,45 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // Object → Align aligns to what the align buttons align to, unless the call names `to`. With
     // anchors selected (Direct Selection) it sends its params unchanged, and the points align to
     // their own bounds.
-    let p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    let mut p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    // Change Case changes the characters the Type tool selects, not its whole object (#8521).
+    let mut case_selection = None;
+    if id == "type.changeCase" && p.is_object() && ["id", "ids", "start", "end"].iter().all(|k| p.get(k).is_none()) {
+        match crate::panels::character::text_editing_kept(app) {
+            // After Select All in threaded text the Type tool selects the whole story: every frame
+            // changes, in thread order (#8521).
+            Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
+                p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+            }
+            Ok(Some((text, a, b))) if a != b => {
+                p["id"] = json!(text.0);
+                p["start"] = json!(a.min(b));
+                p["end"] = json!(a.max(b));
+                let before = app.session.active().map_or(0, |st| story_start(crate::panels::character::command_text_doc(st), text));
+                case_selection = Some((text, a.min(b), before));
+            }
+            Ok(_) => {}
+            Err(e) => return app.status(e),
+        }
+    }
     // Image Trace traces off the UI thread, with its progress (#3098).
     if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
         if let Err(e) = crate::trace_runs::start(app, id, p, false) {
+            app.status(e);
+        }
+        return;
+    }
+    // Retype and Find Matching Fonts read the installed fonts off the UI thread, with their
+    // progress; Find more font matches lists what the last search found at once, and before any
+    // search it is a new one.
+    let new_search = match p.get("more") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::Bool(true)) => !app.ui.retype.searched,
+        Some(_) => false,
+    };
+    if id == "type.retype" || (id == "retype.find" && new_search) {
+        let r = if id == "type.retype" { crate::retype_runs::start(app, id, p, false) } else { crate::panels::retype::find_in_background(app, &p) };
+        if let Err(e) = r {
             app.status(e);
         }
         return;
@@ -221,14 +194,122 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     app.placing.for_user = id.starts_with("edit.paste");
     let r = app.run(id, p);
     app.placing.for_user = false;
+    if let (Ok(done), Some(selected)) = (&r, case_selection) {
+        keep_case_selection(app, selected, done);
+    }
     if let Err(e) = r {
-        app.status(e);
+        // The command runner records the status update for Use Profile Defaults.
+        if id != "file.newProfiles.applyDefaults" {
+            app.status(e);
+        }
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, Repeat, type, graph and View commands open when called without
+/// After Change Case on the characters the Type tool selects in `text`, from `start`, the Type tool
+/// keeps those characters selected, up to the `end` the command `done` gives: a case can be longer or
+/// shorter in bytes (`ſ` upper case is `S`), and in threaded text characters after the selection
+/// flow into or out of the frame, so the old end would cover other characters. `before` is the
+/// bytes of the story's text in the frames before `text` before the change. The changed characters
+/// are found again from their place in the story, since the change can also flow them, or the
+/// characters before them, into another frame: the Type tool then edits the frame that holds the
+/// first of them, and selects them up to that frame's end. The anchor stays at the end of the
+/// selection it was at (#8521). In the same frame it moves only the selection (`select`, from the
+/// anchor to the caret), so the tool still knows the text it edits and Undo leaves a caret, as after
+/// any change.
+fn keep_case_selection(app: &mut VectorcraftApp, (text, start, before): (vectorcraft_doc::NodeId, usize, usize), done: &Value) {
+    let Some(end) = done.get("end").and_then(Value::as_u64).and_then(|e| usize::try_from(e).ok()) else { return };
+    let end = end.max(start);
+    let o = app.session.tool_options();
+    if o.get("editing").and_then(Value::as_u64) != Some(text.0) {
+        return;
+    }
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    select_in_story(app, text, before + start, end - start, backward);
+}
+
+/// The Type tool, editing frame `text`, selects the `bytes` bytes of its story's text from byte
+/// `at_story`, up to the end of the frame that holds the first of them, with the anchor at the end
+/// when `backward`. It edits that frame when it can enter it.
+pub(crate) fn select_in_story(app: &mut VectorcraftApp, text: vectorcraft_doc::NodeId, at_story: usize, bytes: usize, backward: bool) {
+    let Some((frame, at, len)) = app.session.active().and_then(|st| story_place(&st.doc, text, at_story)) else { return };
+    let (start, end) = (at, (at + bytes).min(len));
+    let (anchor, caret) = if backward { (end, start) } else { (start, end) };
+    if frame == text {
+        app.session.set_tool_option("select", &json!({"start": anchor, "end": caret}));
+        return;
+    }
+    let Some(st) = app.session.active() else { return };
+    let in_selection =
+        |st: &vectorcraft_engine::DocState| std::iter::successors(Some(frame), |f| st.doc.parent_of(*f)).any(|f| st.selection.contains(f));
+    let selected = in_selection(st);
+    // A frame the Type tool cannot enter (hidden, locked, on a locked artboard, or outside the group
+    // in isolation mode) is not edited: the tool keeps a caret in `text`, at the side the
+    // characters flowed out of.
+    let side = match st.doc.node(text).map(|n| &n.kind) {
+        Some(vectorcraft_doc::NodeKind::Text(t)) if at_story >= story_start(&st.doc, text) => t.plain_text().len(),
+        _ => 0,
+    };
+    let enterable = st.doc.is_editable_with(&st.doc.locked_artboards(), frame)
+        && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)));
+    if !enterable {
+        app.session.set_tool_option("select", &json!({"start": side, "end": side}));
+        return;
+    }
+    // Another frame: the Type tool edits it, and it is selected, as a click in it selects it, with
+    // `select.set`, so an action being recorded selects it too. When it is selected already, the
+    // selection stays as it is (its key object too), and the query `text.getRange` of no
+    // characters runs instead. After either command the Type tool takes the frame's text, so Undo
+    // leaves a caret in it.
+    app.session.set_tool_option("textSelection", &json!({"editing": frame.0, "anchor": anchor, "caret": caret}));
+    let r = if selected {
+        app.run("text.getRange", json!({"id": frame.0, "start": start, "end": start}))
+    } else {
+        app.run("select.set", json!({"ids": [frame.0]}))
+    };
+    if r.is_err() || !app.session.active().is_some_and(in_selection) {
+        // The selection could not change (an action being recorded is full): the Type tool goes
+        // back to `text`, with the caret where the characters left it.
+        app.session.set_tool_option("textSelection", &json!({"editing": text.0, "anchor": side, "caret": side}));
+    }
+    if let Err(e) = r {
+        app.status(e.to_string());
+    }
+}
+
+/// The bytes of the text of the frames before frame `id` in its story ([`Document::story_of`]).
+///
+/// [`Document::story_of`]: vectorcraft_doc::Document::story_of
+pub(crate) fn story_start(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> usize {
+    doc.story_of(id)
+        .into_iter()
+        .take_while(|f| *f != id)
+        .filter_map(|f| match doc.node(f).map(|n| &n.kind) {
+            Some(vectorcraft_doc::NodeKind::Text(t)) => Some(t.plain_text().len()),
+            _ => None,
+        })
+        .sum()
+}
+
+/// The frame of the story of text `id` that holds byte `at` of the story's text, with that byte in
+/// the frame and the length of the frame's text; at the end of the story, the last frame and its end.
+fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at: usize) -> Option<(vectorcraft_doc::NodeId, usize, usize)> {
+    let mut start = 0;
+    let mut last = None;
+    for f in doc.story_of(id) {
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = doc.node(f).map(|n| &n.kind) else { continue };
+        let len = t.plain_text().len();
+        if at < start + len {
+            return Some((f, at - start, len));
+        }
+        start += len;
+        last = Some((f, len, len));
+    }
+    last.filter(|_| at == start)
+}
+
+/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when called without
 /// params; whether `id` was one of them.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
@@ -253,19 +334,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         crate::dialogs::pixel_snap_options::open(app);
         return true;
     }
-    // Repeat Options: a dialog with the selected repeat's current values.
-    if id == "object.repeat.options"
-        && p.as_object().is_none_or(|o| o.is_empty())
-        && let Some(fields) = crate::panels::pattern_options::repeat_fields(app)
-    {
-        let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields}));
-        return true;
-    }
     // Area Type Options and Type on a Path Options: dialogs with the selected type's current
-    // values (the command's query), less those the dialog leaves alone.
+    // values (the command's query), less those the dialog leaves alone. The open dialog's preview goes
+    // first, so the values are the type's own; when the query fails, that dialog previews again.
     if let Some((label, hidden)) = queried_dialog(id)
         && p.as_object().is_none_or(|o| o.is_empty())
     {
+        crate::dialogs::command::cancel_open_preview(app);
         match app.session.execute(id, &json!({})) {
             Ok(mut fields) => {
                 if let Some(o) = fields.as_object_mut() {
@@ -361,9 +436,71 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == "view.rotate" && p.as_object().is_none_or(|o| o.is_empty()) {
         match app.view_mut().map(|v| v.rotation) {
             Some(angle) => {
-                app.ui.dialog = Some(crate::state::Dialog::new("command", json!({"__command": id, "__label": "Rotate View", "angle": angle})));
+                let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Rotate View", "params": {"angle": angle}}));
             }
             None => app.status("no document"),
+        }
+        return true;
+    }
+    false
+}
+
+/// The dialogs the Repeat commands open when called without params, Repeater Style included; whether `id` was one of
+/// them. Repeat Options checks its opening selection in the dialog and applies through the selection-based
+/// command.
+fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    // Radial, Grid and Mirror with Preferences › General › Repeat › Open Repeat Options After Making
+    // a Repeat: the repeat is made, then Repeat Options opens on it. Cancel undoes a standalone make.
+    // The Nest Repeat menu also makes a repeat with defaults. Other explicit params go to the command as before.
+    if matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
+        && app.session.prefs.repeat_options_on_make
+        && (p.is_null() || p.as_object().is_some_and(|o| o.is_empty() || (o.len() == 1 && o.get("nest").and_then(Value::as_bool) == Some(true))))
+    {
+        crate::dialogs::command::cancel_open_preview(app);
+        let before = crate::dialogs::command::standalone_undo_step(app);
+        let journal_start = app.session.journal.len();
+        let made = match app.run(id, if p.is_null() { json!({}) } else { p.clone() }) {
+            Ok(result) => result["id"].as_u64(),
+            Err(e) => {
+                app.status(e);
+                return true;
+            }
+        };
+        let after = crate::dialogs::command::standalone_undo_step(app);
+        let make_journal = journal_start..app.session.journal.len();
+        if let Some(repeat) = made
+            && let Some(uid) = app.session.active().map(|st| st.uid)
+            && let Some(mut fields) = crate::panels::pattern_options::repeat_fields_for(app, vectorcraft_doc::NodeId(repeat))
+        {
+            fields["__doc"] = json!(uid);
+            match app.run("ui.paramDialog", json!({"command": "object.repeat.options", "label": "Repeat Options", "params": fields})) {
+                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, make_journal, id),
+                Err(e) => app.status(e),
+            }
+        }
+        return true;
+    }
+    if id != "object.repeat.options" || p.as_object().is_some_and(|o| !o.is_empty()) {
+        return false;
+    }
+    // Repeat Options on a Repeater opens its style.
+    if crate::panels::repeater::any_selected(app) {
+        if let Err(e) = crate::dialogs::repeater_style::open(app) {
+            app.status(e);
+        }
+        return true;
+    }
+    // Repeat Options opens with the first repeat's values and checks that the selected targets stay the same. With a
+    // repeat selected, the open dialog's preview goes first, so the values read are the repeat's own.
+    if crate::panels::pattern_options::repeat_fields(app).is_some() {
+        crate::dialogs::command::cancel_open_preview(app);
+    }
+    if let Some(uid) = app.session.active().map(|st| st.uid)
+        && let Some((_, mut fields)) = crate::panels::pattern_options::repeat_fields(app)
+    {
+        fields["__doc"] = json!(uid);
+        if let Err(e) = app.run("ui.paramDialog", json!({"command": id, "label": "Repeat Options", "params": fields})) {
+            app.status(e);
         }
         return true;
     }
@@ -415,6 +552,13 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         }
         return true;
     }
+    // Make (Blend): Blend Options on the blend it makes, previewed live; OK makes it.
+    if id == crate::dialogs::blend_options::MAKE_CMD && p.as_object().is_none_or(|o| o.is_empty()) {
+        if let Err(e) = crate::dialogs::blend_options::open_make(app) {
+            app.status(e);
+        }
+        return true;
+    }
     // Blend Options…: its dialog, on the selected blend's options.
     if id == "object.blend.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         if let Err(e) = crate::dialogs::blend_options::open(app) {
@@ -441,4 +585,165 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The labels of Object › Repeat's Radial, Grid and Mirror end in "…" only while they open Repeat Options after
+    /// the make.
+    #[test]
+    fn repeat_make_labels_end_in_an_ellipsis_only_while_they_open_options() {
+        let labels = |on: bool| -> Vec<String> {
+            let listed = crate::menus::Listed { repeat_options_on_make: on, ..Default::default() };
+            let tree = crate::menus::menu_tree_named(true, &listed);
+            let repeat = tree
+                .iter()
+                .filter(|(title, _)| *title == "Object")
+                .flat_map(|(_, nodes)| nodes)
+                .find_map(|n| match n {
+                    crate::menus::Node::Submenu { label, children, .. } if label.as_str() == "Repeat" => Some(children),
+                    _ => None,
+                })
+                .expect("Object › Repeat");
+            repeat
+                .iter()
+                .filter_map(|n| match n {
+                    crate::menus::Node::Item(item) if item.command.id.starts_with("object.repeat") => Some(item.label.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(labels(false)[..3], ["Radial", "Grid", "Mirror"]);
+        assert_eq!(labels(true)[..3], ["Radial…", "Grid…", "Mirror…"]);
+        assert_eq!(labels(true)[3..], labels(false)[3..], "the other items keep their labels");
+
+        // In another language each shows its plain label's translation followed by "…".
+        use crate::i18n::LangExt as _;
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fr").unwrap());
+        let shown = |label: &str| crate::menus::shown_label(&app, "object.repeat.grid", &Value::Null, label);
+        let (plain, dotted) = (shown("Grid"), shown("Grid…"));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_ne!(plain, "Grid", "French translates Grid");
+        assert_eq!(dotted, format!("{plain}…"));
+    }
+
+    #[test]
+    fn repeat_options_reports_a_missing_window() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [grid["id"]]})).unwrap();
+
+        invoke(&mut app, "object.repeat.options", json!({}));
+
+        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
+    }
+
+    /// When Repeat Options cannot open after a successful make, the repeat stays and the status bar reports the error.
+    #[test]
+    fn repeat_make_keeps_the_repeat_when_options_have_no_window() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+
+        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
+        assert_eq!(targets.len(), 1);
+        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
+        assert!(matches!(&node.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(&spec.kind, vectorcraft_doc::RepeatKind::Grid { .. })));
+        assert!(app.ui.status.contains("no window"), "{}", app.ui.status);
+        assert!(app.command_dialog.label().is_none());
+    }
+
+    /// Repeat commands with params make the repeat without opening options, even with the preference on.
+    #[test]
+    fn repeat_make_with_params_skips_options() {
+        for (command, field, value, params) in [
+            ("object.repeat.grid", "cols", json!(4), json!({"cols": 4})),
+            ("object.repeat.radial", "instances", json!(5), json!({"instances": 5})),
+            ("object.repeat.mirror", "angle", json!(30.0), json!({"angle": 30})),
+        ] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+            app.run("file.new", json!({})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+
+            crate::menus::invoke(&mut app, command, params);
+
+            assert!(app.command_dialog.label().is_none(), "{command}");
+            let (targets, fields) = crate::panels::pattern_options::repeat_fields(&app).unwrap();
+            assert_eq!(targets.len(), 1);
+            assert_eq!(fields[field], value, "{command}");
+        }
+    }
+
+    #[test]
+    fn nest_repeat_menu_wraps_the_existing_repeat_and_opens_options() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+        let nest = json!({"nest": true});
+        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(false));
+        let radial = app.run("object.repeat.radial", json!({"instances": 3})).unwrap();
+        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(true));
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", nest);
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
+        assert_eq!(targets.len(), 1);
+        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
+        let vectorcraft_doc::NodeKind::Repeat(spec) = &node.kind else { panic!("the outer repeat is live") };
+        assert!(matches!(spec.kind, vectorcraft_doc::RepeatKind::Grid { .. }));
+        assert_eq!(spec.source[0].id.0, radial["id"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn repeat_options_opens_repeater_style_when_invoked_without_params() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let steps = app.session.active().unwrap().history.undo.len();
+        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
+        let host = app.dialogs().unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(host.with(|host| host.open_serial(style).is_some()));
+        host.with(|host| host.cancel_by_id(&ctx, style));
+        invoke(&mut app, "object.repeat.options", json!({"hSpacing": 5}));
+        assert!(host.with(|host| host.open_serial(style).is_none()));
+        assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    }
+
+    /// The two Repeat Options preferences leave Options… on a Repeater as it is: Repeater Style opens.
+    #[test]
+    fn repeat_preferences_keep_repeater_style_for_a_repeater() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        for key in ["repeatOptionsOnMake", "repeatPreviewRadialMirror"] {
+            app.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        }
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
+        assert!(app.dialogs().unwrap().with(|host| host.open_serial(style).is_some()));
+        assert!(app.command_dialog.label().is_none());
+    }
 }

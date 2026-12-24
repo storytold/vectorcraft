@@ -10,9 +10,9 @@ mod tests;
 
 use std::collections::VecDeque;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::super::super::edit::selected_roots_to_transform;
@@ -198,7 +198,7 @@ fn pack(boxes: &[Sizes], width: f64, height: f64) -> Vec<Option<(f64, f64, bool)
 
 /// A quarter turn clockwise on the page about `c`.
 fn quarter_turn(c: Point) -> Affine {
-    Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(90.0) * Affine::translate(-c.to_vec2())
+    Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(90.0) * Affine::translate(-c.to_vec2())
 }
 
 fn finite(r: &Rect) -> bool {
@@ -386,16 +386,18 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     if moves.iter().all(|(_, xf, dv)| xf.is_none() && dv.x.abs() <= EPS && dv.y.abs() <= EPS) {
         return Ok(result);
     }
-    s.edit("Nest Shapes", |d, _| {
+    s.edit_with_mesh_transforms("Nest Shapes", |d, _, record| {
         for (id, xf, dv) in &moves {
             // The turn is the one the object was measured with in the copy, and the shift after it
             // is whole points for an object on the pixel grid.
-            for step in xf.iter().copied().chain([Affine::translate(*dv)]) {
+            let shift = Affine::translate(*dv);
+            for step in xf.iter().copied().chain([shift]) {
                 if let Some(n) = d.node_mut(*id) {
                     transform_node(n, step, sc, true);
                 }
                 keep_compound_aligned(d, *id, sc);
             }
+            record(*id, shift * xf.unwrap_or(Affine::IDENTITY), sc);
         }
         Ok(())
     })?;

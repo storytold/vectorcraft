@@ -5,7 +5,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "64b181977a0488e4d1e167bc5cc8cfededc2ed4b";
+/// The craft-libs repository and commit the workspace pins (Cargo.toml).
+const REPO: &str = "https://github.com/storytold/craft-libs";
+const REV: &str = "7c594bb2609874ccf8b600443abe91d324d8c0e4";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -18,7 +20,7 @@ const PACKAGES: &[(&str, &str, &str)] = &[
 
 /// The resolved source of a craft-libs package at `rev`.
 fn source(rev: &str) -> String {
-    format!("git+https://github.com/storytold/craft-libs?rev={rev}#{rev}")
+    format!("git+{REPO}?rev={rev}#{rev}")
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
@@ -32,7 +34,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
     validate(&metadata)?;
-    println!("PDF: shared crate and patched backends resolve once to {REV}");
+    println!("PDF: shared crate and patched backends match their pinned sources");
     Ok(())
 }
 

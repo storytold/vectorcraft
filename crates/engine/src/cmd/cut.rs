@@ -1,18 +1,18 @@
 //! Cutting tools' commands: Mirror & Cut, Line Cut and Rectangle Cut.
 //!
 //! They work on the selected paths and compound paths (inside groups too; a compound path is cut
-//! as one shape): filled shapes through `vectorcraft-pathops` booleans against a half-plane or a
+//! as one shape): filled shapes through `craft-pathops` booleans against a half-plane or a
 //! rectangle, open paths by splitting them where they cross the line or the rectangle's edge (the
 //! Knife and Path Eraser helpers). Each command is one undo step; the tools in
 //! `vectorcraft_tools::cut` preview it live while dragging.
 
+use craft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::BoolOp;
 
-use super::draw2::{components, erase_outline, ids_json, replace_with_pieces};
+use super::draw2::{components, erase_outline, erase_outline_within, ids_json, replace_cut_pieces};
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
 use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Cut",
             [],
             None,
-            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross; as one undo step → {ids, removed: 0}",
+            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend stays one object with the pieces as its subpaths; as one undo step → {ids, removed: 0}",
             has_selection,
             line_cut
         ),
@@ -49,8 +49,14 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Largest coordinate the cut commands accept (keeps the half-plane polygons finite).
+/// Largest coordinate the cut commands accept on a standard canvas (keeps the half-plane polygons
+/// finite); an infinite canvas takes coordinates up to its own limit ([`max_coord`]).
 const MAX_COORD: f64 = 1e7;
+
+/// Largest coordinate the cut commands accept in the document they act on.
+fn max_coord() -> f64 {
+    crate::coord_limit().max(MAX_COORD)
+}
 /// How close an open path's end must be to the axis to be joined to its reflection.
 const AXIS_TOL: f64 = 1e-3;
 
@@ -102,10 +108,10 @@ fn polygon(pts: &[Point]) -> PathData {
     PathData::single(SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
 }
 
-/// A point param that must be finite and within [`MAX_COORD`].
+/// A point param that must be finite and within [`max_coord`].
 fn point_req(p: &Value, key: &str, cmd: &str) -> Result<Point> {
     let q = point_param(p, key).ok_or_else(|| bad(cmd, format!("missing point `{key}` ([x, y])")))?;
-    if q.x.abs() > MAX_COORD || q.y.abs() > MAX_COORD {
+    if q.x.abs() > max_coord() || q.y.abs() > max_coord() {
         return Err(bad(cmd, format!("`{key}` is out of range")));
     }
     Ok(q)
@@ -171,8 +177,9 @@ fn apply(s: &mut Session, label: &str, plan: Plan) -> Result<Value> {
         let (mut all, mut removed) = (vec![], 0);
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            removed += pieces.is_empty() as usize;
-            all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
+            let made = replace_cut_pieces(d, &mut cut, id, pieces)?;
+            removed += made.is_empty() as usize;
+            all.extend(made);
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());
@@ -237,7 +244,7 @@ fn rect_cut(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => Rect::from_points(point_req(p, "from", C)?, point_req(p, "to", C)?),
     };
-    let finite = [rect.x0, rect.y0, rect.x1, rect.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD);
+    let finite = [rect.x0, rect.y0, rect.x1, rect.y1].iter().all(|v| v.is_finite() && v.abs() <= max_coord());
     if !finite || rect.width() <= 1e-9 || rect.height() <= 1e-9 {
         return Err(bad(C, "the rectangle must have a width and a height"));
     }
@@ -263,9 +270,13 @@ fn crop(pd: &PathData, rule: FillRule, rect: Rect) -> Cut {
         return Ok(Some(if r.is_empty() { vec![] } else { vec![r] }));
     }
     let inside = rect.inflate(1e-9, 1e-9);
-    // Sampled at least every half of the rectangle's shorter side, so a line through it is found.
+    // Aim for samples every half of the rectangle's shorter side. Segments exceeding the sampling
+    // limit also use edge crossings and their midpoints to find narrow retained pieces.
     let step = rect.width().min(rect.height()) / 2.0;
-    let Some(pieces) = erase_outline(pd, step, &|q| !(q.x >= inside.x0 && q.x <= inside.x1 && q.y >= inside.y0 && q.y <= inside.y1)) else {
+    let corners = [rect.origin(), Point::new(rect.x1, rect.y0), Point::new(rect.x1, rect.y1), Point::new(rect.x0, rect.y1)];
+    let edges: Vec<kurbo::Line> = (0..4).map(|k| kurbo::Line::new(corners[k], corners[(k + 1) % 4])).collect();
+    let outside = |q: Point| !(q.x >= inside.x0 && q.x <= inside.x1 && q.y >= inside.y0 && q.y <= inside.y1);
+    let Some(pieces) = erase_outline_within(pd, step, &outside, &edges) else {
         return Ok(None);
     };
     Ok(Some(if pd.subpaths.len() == 1 || pieces.is_empty() {

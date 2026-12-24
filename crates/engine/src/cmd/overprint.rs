@@ -5,10 +5,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::overprint::OverprintBlack;
 use vectorcraft_doc::{Document, ImageMap, Node, NodeId, NodeKind};
-use vectorcraft_geom::FillRule;
 
 use super::appearance::{ItemTarget, item_target};
 use super::edit::selected_roots;
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint",
             [],
             None,
-            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too). Without item and ids, the Appearance panel's active item stands in when it is of that kind → {changed: objects}",
+            "{fill?: bool, stroke?: bool, item?: appearance item index|null, ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs → {changed: objects}",
             has_doc,
             set_overprint
         ),
@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attributes",
             [],
             None,
-            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30]} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path)",
+            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30], symbolPart: bool} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path). While an object of a dynamic symbol instance's art is selected, without ids or id, symbolPart is true, ids is the instance, imageMap, url and note are the instance's (attributes.set changes them), and overprintFill, overprintStroke, showCenter, fillRule and reversed are null",
             has_doc,
             |s, p| Ok(attributes(s, p)?.to_json())
         ),
@@ -57,6 +57,10 @@ pub struct AttributesInfo {
     pub reversed: Option<bool>,
     /// [`Session::recent_urls`].
     pub recent_urls: Vec<String>,
+    /// An object of a dynamic symbol instance's art is selected ([`super::brushsym::selected_part`]): the targets
+    /// are its instance, whose image map, URL and note these are, and the values that belong to the selected
+    /// object itself (overprint, Show Center, the fill rule and the path direction) are `None`.
+    pub symbol_part: bool,
 }
 
 impl AttributesInfo {
@@ -72,6 +76,7 @@ impl AttributesInfo {
             "fillRule": self.fill_rule.map(super::attributes::rule_name),
             "reversed": self.reversed,
             "recentUrls": self.recent_urls,
+            "symbolPart": self.symbol_part,
         })
     }
 }
@@ -97,7 +102,16 @@ fn flags(n: &Node, fill: bool, index: Option<usize>) -> Vec<bool> {
     if let (None, NodeKind::Text(t)) = (index, &n.kind) {
         v.extend(t.runs.iter().map(|r| if fill { r.style.overprint_fill } else { r.style.overprint_stroke }));
     }
+    if fill && index.is_none() && colorized(n) {
+        v.push(n.extras().colorize_overprint);
+    }
     v
+}
+
+/// Is `n` an image colorized with a color, whose fill overprint is its color's
+/// ([`vectorcraft_doc::NodeExtras::colorize_overprint`])?
+fn colorized(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.as_deref().is_some_and(|p| !p.is_none())
 }
 
 /// [`flags`], to change.
@@ -126,18 +140,31 @@ fn kinds(p: &Value, cmd: &str, keys: [&str; 2]) -> Result<Vec<(bool, bool)>> {
         .collect()
 }
 
-/// Each kind's item target and objects: (fill?, item, ids). With `edit`, the art of graph designs drawn in graph series
+/// Each kind's objects and resolved item targets. With `edit`, the art of graph designs drawn in graph series
 /// is left out, and an explicit item that the art left out has no row of that kind for is an error, as when the edit
 /// resolves it on the other objects. Without it, the art is read with the other objects.
-fn aims(s: &Session, p: &Value, cmd: &str, kinds: impl IntoIterator<Item = bool>, edit: bool) -> Result<Vec<(bool, ItemTarget, Vec<NodeId>)>> {
+type OverprintTargets = (bool, Vec<(NodeId, ItemTarget)>);
+
+fn aims(s: &Session, p: &Value, cmd: &str, kinds: impl IntoIterator<Item = bool>, edit: bool) -> Result<Vec<OverprintTargets>> {
     let item = item_target(s, p, cmd)?;
     kinds
         .into_iter()
         .map(|fill| {
             let it = item.of_kind(s, fill);
-            let ids = it.targets(s, p)?;
-            let ids = if edit { super::appearance::drop_design_art_rows(s, ids, it, fill, cmd)? } else { ids };
-            Ok((fill, it, ids))
+            let ids = it.targets_for(s, p, fill)?;
+            let rows = it.per_target(s, &ids);
+            let kept = if edit {
+                Some(super::appearance::drop_design_art_rows(s, ids.clone(), it, fill, cmd)?.into_iter().collect::<BTreeSet<_>>())
+            } else {
+                None
+            };
+            let targets = ids
+                .into_iter()
+                .zip(rows)
+                .filter(|(id, _)| kept.as_ref().is_none_or(|kept| kept.contains(id)))
+                .filter_map(|(id, row)| Some((id, row?)))
+                .collect();
+            Ok((fill, targets))
         })
         .collect()
 }
@@ -156,8 +183,8 @@ pub(super) fn edit_counted(s: &mut Session, label: &str, f: impl FnOnce(&mut Doc
     Ok(n)
 }
 
-/// One overprint edit: (fill?, item, objects), on.
-pub(super) type OverprintJob = ((bool, ItemTarget, Vec<NodeId>), bool);
+/// One overprint edit with its desired flag.
+pub(super) type OverprintJob = (OverprintTargets, bool);
 
 /// The overprint edits `p` asks for under `keys` (the fill's and the stroke's), aimed as
 /// `object.setOverprint` aims, leaving out the art of graph designs drawn in graph series.
@@ -168,8 +195,8 @@ pub(super) fn overprint_jobs(s: &Session, p: &Value, cmd: &str, keys: [&str; 2])
 
 /// Apply `jobs` to `d`, adding the objects changed to `changed`.
 pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str, changed: &mut BTreeSet<NodeId>) -> Result<()> {
-    for ((fill, item, ids), on) in jobs {
-        for id in ids {
+    for ((fill, targets), on) in jobs {
+        for (id, item) in targets {
             let Some(n) = d.node_mut(*id) else { continue };
             let index = item.resolve(&n.appearance, *fill, cmd)?;
             for f in flags_mut(n, *fill, index) {
@@ -177,6 +204,10 @@ pub(super) fn apply_overprint(d: &mut Document, jobs: &[OverprintJob], cmd: &str
                     *f = *on;
                     changed.insert(*id);
                 }
+            }
+            if *fill && index.is_none() && colorized(n) && n.extras().colorize_overprint != *on {
+                n.extras_mut().colorize_overprint = *on;
+                changed.insert(*id);
             }
         }
     }
@@ -200,11 +231,22 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
 fn attributes(s: &Session, p: &Value) -> Result<AttributesInfo> {
     const C: &str = "attributes.info";
     let d = &s.doc()?.doc;
+    if let Some(instance) = super::attributes::picked_instance(s, p, C)? {
+        let mut info = AttributesInfo { ids: vec![instance], recent_urls: s.recent_urls.clone(), symbol_part: true, ..Default::default() };
+        super::attributes::fill_info(d, &mut info);
+        (info.show_center, info.fill_rule, info.reversed) = (None, None, None);
+        return Ok(info);
+    }
     let mut info = AttributesInfo { ids: targets(s, p)?, recent_urls: s.recent_urls.clone(), ..Default::default() };
     super::attributes::fill_info(d, &mut info);
-    for (fill, item, ids) in aims(s, p, C, [true, false], false)? {
-        let mut all =
-            ids.iter().filter_map(|id| d.node(*id)).filter_map(|n| Some(flags(n, fill, item.resolve(&n.appearance, fill, C).ok()?))).flatten();
+    for (fill, targets) in aims(s, p, C, [true, false], false)? {
+        let mut all = targets
+            .into_iter()
+            .filter_map(|(id, item)| {
+                let n = d.node(id)?;
+                Some(flags(n, fill, item.resolve(&n.appearance, fill, C).ok()?))
+            })
+            .flatten();
         let same = all.next().and_then(|first| all.all(|b| b == first).then_some(first));
         if fill {
             info.overprint_fill = same;

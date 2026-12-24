@@ -1,86 +1,141 @@
 //! The VectorCraft brand mark: the app icon (the engraved dragon, `assets/app-icon/`, see its
-//! README). The PNG carries the icon's rounded corners; it is decoded once per context into a
-//! mipmapped texture, so it stays crisp from the 18 pt app-bar mark to the About box.
+//! README). The PNG carries the icon's rounded corners; it is decoded once and shared by the app
+//! bar's `Picture` and the About box, which upload and mipmap it themselves.
+//!
+//! The ArtCraft mark (`docs/brand/`) is a trademark that is shown only as supplied, in blue or in
+//! black. [`ArtcraftMark`] draws it.
 
-use egui::{Color32, Context, Id, Rect, TextureHandle, TextureOptions, Ui, pos2};
+use std::sync::{Arc, OnceLock};
 
-/// 128 px: sharp at 44 pt on a 2× display, and the mipmaps keep 22 pt clean.
+use craft::theme::{Contrast, Rgba, contrast_ratio, non_text_contrast_min};
+use craft::ui::contract::MemoProps;
+use craft::ui::primitives::{Glyph, Revision, TextureStore, TextureStoreOptions};
+use craft::ui::style::UiTokens;
+use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2};
+
+/// 128 px: sharp at 44 pt on a 2× display.
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.vectorcraft.png");
 
-/// The icon's pixels (one transparent pixel if it couldn't be decoded, which a test rules out).
-fn decode() -> egui::ColorImage {
-    match craft_image_codecs::decode_as(craft_image_codecs::Format::Png, ICON_PNG) {
-        Ok(img) => egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img.to_rgba8()),
-        Err(_) => egui::ColorImage::filled([1, 1], Color32::TRANSPARENT),
+/// The key a `Picture` stores the brand mark's texture under.
+pub(crate) const BRAND_KEY: u64 = 0x5643_4252_414e_4421;
+
+/// The store that holds the ArtCraft mark's texture for each color and size it is drawn at.
+const ARTCRAFT_MARK_STORE: &str = "artcraft-mark";
+
+/// The colors the ArtCraft mark is supplied in, each 1024 px square on a transparent ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MarkColor {
+    Blue,
+    Black,
+}
+
+impl MarkColor {
+    /// Blue, or black on a ground where blue has too little contrast for a control and black has more. On a dark gray
+    /// ground neither reaches that contrast, and blue is the better of the two.
+    fn on(ground: Rgba) -> MarkColor {
+        let contrast = |mark: MarkColor| contrast_ratio(mark.ink(), ground);
+        let blue = contrast(MarkColor::Blue);
+        if blue < non_text_contrast_min(Contrast::Standard) && contrast(MarkColor::Black) > blue { MarkColor::Black } else { MarkColor::Blue }
+    }
+
+    /// The color of the file's solid pixels.
+    fn ink(self) -> Rgba {
+        match self {
+            MarkColor::Blue => Rgba::rgb(0x4e, 0x7b, 0xfb),
+            MarkColor::Black => Rgba::rgb(0x0b, 0x0b, 0x0c),
+        }
+    }
+
+    fn png(self) -> &'static [u8] {
+        match self {
+            MarkColor::Blue => include_bytes!("../../../docs/brand/artcraft-mark.png"),
+            MarkColor::Black => include_bytes!("../../../docs/brand/artcraft-mark-black.png"),
+        }
     }
 }
 
-/// The icon texture, uploaded on first use and kept in the context.
-fn texture(ctx: &Context) -> TextureHandle {
-    let id = Id::unique("vectorcraft-brand-mark");
-    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
-        return tex;
+/// The pixels of a PNG (one transparent pixel if it couldn't be decoded, which tests rule out).
+fn decode(png: &[u8]) -> ColorImage {
+    match craft_image_codecs::decode_as(craft_image_codecs::Format::Png, png) {
+        Ok(img) => ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img.to_rgba8()),
+        Err(_) => ColorImage::filled([1, 1], Color32::TRANSPARENT),
     }
-    let options = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
-    let tex = ctx.load_texture("vectorcraft-brand-mark", decode(), options);
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
-    tex
 }
 
-/// Paint the mark into `r` (square).
-pub fn paint_mark(ui: &Ui, r: Rect) {
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    ui.painter().image(texture(ui.ctx()).id(), r, uv, Color32::WHITE);
+/// The brand mark's image, decoded on first use.
+pub(crate) fn image() -> Arc<ColorImage> {
+    static IMAGE: OnceLock<Arc<ColorImage>> = OnceLock::new();
+    IMAGE.get_or_init(|| Arc::new(decode(ICON_PNG))).clone()
 }
 
-/// The mark's texture id (tests: find the painted marks among the shapes).
-#[cfg(test)]
-pub fn texture_id(ctx: &Context) -> egui::TextureId {
-    texture(ctx).id()
+/// The square `image` scaled to `side` pixels a side, each pixel a weighted average of the area around it.
+fn scaled(image: &ColorImage, side: u32) -> ColorImage {
+    let [w, h] = image.size;
+    let Some(source) = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec()) else { return image.clone() };
+    // The pixels are premultiplied, so the transparent ground does not darken the edges.
+    let small = image::imageops::resize(&source, side, side, image::imageops::FilterType::Triangle);
+    ColorImage::from_rgba_premultiplied([side as usize, side as usize], &small)
+}
+
+/// The ArtCraft mark as the icon of a button on the title bar. The bar's color picks the supplied
+/// mark; hover and press leave it as it is, and it never flips. Its texture has one texel for each pixel it covers, because textures have no mipmaps.
+#[derive(MemoProps)]
+pub(crate) struct ArtcraftMark;
+
+/// The mark the title bar's button shows.
+pub(crate) static ARTCRAFT_MARK: ArtcraftMark = ArtcraftMark;
+
+impl Glyph for ArtcraftMark {
+    fn paint(&self, painter: &Painter, tokens: &UiTokens, rect: Rect, _color: Color32, _mirrored: bool) {
+        let per_point = painter.pixels_per_point();
+        let side = (rect.width().min(rect.height()) * per_point).round().max(1.0);
+        let corner = (rect.center() * per_point - Vec2::splat(side / 2.0)).round();
+        let place = Rect::from_min_size(Pos2::new(corner.x / per_point, corner.y / per_point), Vec2::splat(side / per_point));
+        let color = MarkColor::on(tokens.color.surface.background);
+        let store = TextureStore::<(MarkColor, u32)>::in_context(painter.ctx(), ARTCRAFT_MARK_STORE, TextureStoreOptions::default());
+        let texture = store.get_or_put(painter.ctx(), (color, side as u32), Revision::default(), || scaled(&decode(color.png()), side as u32));
+        painter.image(texture.id, place, texture.uv(), Color32::WHITE);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VectorcraftApp;
 
+    /// A broken or replaced asset falls back to one transparent pixel, and the bar and About lose
+    /// their mark.
     #[test]
-    fn the_icon_decodes_to_a_rounded_128_px_tile() {
-        let img = decode();
-        assert_eq!(img.size, [128, 128]);
-        // Rounded corners: the corner pixel is transparent, the centre opaque.
-        assert_eq!(img.pixels[0].a(), 0);
-        assert_eq!(img.pixels[64 * 128 + 64].a(), 255);
+    fn the_icon_is_not_the_transparent_fallback() {
+        let img = image();
+        let [w, h] = img.size;
+        assert!(w > 1 && h > 1, "{:?}", img.size);
+        let centre = img.pixels[(h / 2) * w + w / 2].a();
+        assert_eq!(centre, 255, "the centre is opaque");
+        assert!(img.pixels[0].a() < centre, "the rounded corner is more transparent than the centre");
     }
 
+    /// At a size the title bar draws, each supplied mark is still a solid shape in its own color on a clear ground: not
+    /// the transparent fallback, and not faded by the scaling.
     #[test]
-    fn the_app_bar_paints_the_icon_from_one_cached_texture() {
-        let ctx = Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        // The system title bar hides the in-app mark (the OS draws its own icon), so paint the
-        // app-drawn bar here.
-        app.custom_titlebar = true;
-        let mut frame = || {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chrome::app_bar(&mut app, ui));
-            let uploads = out.textures_delta.set.values().flat_map(|d| d.iter()).filter(|d| d.image.size() == [128, 128]).count();
-            out.textures_delta.clear();
-            let marks: Vec<Rect> = out
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Mesh(m) if m.texture_id == texture(&ctx).id() => Some(m.calc_bounds()),
-                    _ => None,
-                })
-                .collect();
-            (uploads, marks)
-        };
-        let (uploads, marks) = frame();
-        assert_eq!(uploads, 1);
-        assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].size(), egui::vec2(18.0, 18.0));
-        // Later frames reuse the texture.
-        let (uploads, marks) = frame();
-        assert_eq!((uploads, marks.len()), (0, 1));
+    fn the_scaled_artcraft_mark_keeps_its_color_and_clear_ground() {
+        for color in [MarkColor::Blue, MarkColor::Black] {
+            let small = scaled(&decode(color.png()), 40);
+            assert_eq!(small.size, [40, 40]);
+            assert_eq!(small.pixels[0].a(), 0, "the corner is clear");
+            let ink = color.ink();
+            let near = |p: &Color32| p.a() == 255 && p.to_array().iter().zip(ink.0).all(|(a, b)| a.abs_diff(b) <= 2);
+            assert!(small.pixels.iter().any(near), "{color:?}: no solid pixel in {ink:?}");
+        }
+    }
+
+    /// The mark is blue on dark and near-white bars, and black on the light gray bars where blue is hard to see. On a
+    /// mid gray, where neither reaches a control's contrast, it is the one that contrasts more.
+    #[test]
+    fn the_artcraft_mark_turns_black_where_blue_is_hard_to_see() {
+        let gray = |level| MarkColor::on(Rgba::rgb(level, level, level));
+        assert_eq!(gray(0x1e), MarkColor::Blue);
+        assert_eq!(gray(0xf4), MarkColor::Blue);
+        assert_eq!(gray(0xa8), MarkColor::Black);
+        assert_eq!(gray(0x42), MarkColor::Blue);
     }
 }

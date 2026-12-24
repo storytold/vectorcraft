@@ -9,8 +9,10 @@
 //!
 //! Frames (`TextKind::Area`) and paths (`TextKind::OnPath`) are interpreted in text space.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod bitmap;
+mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
@@ -18,7 +20,9 @@ pub mod craft_fonts;
 pub mod edit;
 pub mod embed;
 mod features;
-mod fontconfig;
+mod file_font;
+#[cfg(not(target_arch = "wasm32"))]
+mod font_folder;
 mod fontdb;
 mod harakat;
 pub mod hyphen;
@@ -26,6 +30,7 @@ mod justify;
 mod kashida;
 mod kept;
 mod layout;
+pub mod letter_shapes;
 pub mod retype;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,33 +41,81 @@ pub mod test_fonts;
 pub mod thread;
 
 pub use bitmap::GlyphImage;
+pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
-pub use craft_fonts::{CRAFT_FONTS, CraftFont, WEB_FONTS, WebFont};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
+#[cfg(target_arch = "wasm32")]
+pub use craft_fonts::{SERVED_FONTS, ServedFace};
+/// The shared craft-fonts manifest reader, also used by the web font loader.
+pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 pub use features::{
-    EXTRA_FEATURES, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES, OtFeatures, explicit_ligatures, ligatures_suppressed_by,
+    EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
+    OtFeatures, explicit_ligatures, ligatures_suppressed_by,
+};
+pub use file_font::{
+    FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
+    build_merged_file_font, can_write_file_glyph,
 };
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, GlyphAlternate,
-    GlyphCategory, GlyphCategoryKind, GlyphOrigin, IcfMargins, JoiningPosition, LentCompositeFonts, OutlineFormat, PlatformFontFiles,
-    RECENTLY_ADDED_WITHIN, RecentlyAdded, StylisticSet, Substitution, SubstitutionKind, WantedFont, WantedFonts, app_font_dir, is_font_file,
-    is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files, set_user_font_dirs, set_user_font_dirs_confined, style_weight,
-    system_font_dirs, user_font_dirs,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
+    FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
+    JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts,
+    UnloadedFile, WantedFont, WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
+    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
+    user_font_dirs, with_deep_stack,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
-pub use layout::{envelope_ink, layout_inputs, register_envelope_ink};
+pub use justify::is_format_control;
+pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
 pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
-pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
+pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
-pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
-pub use shape::{aki_space, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
+pub use layout::{
+    decorations, drawn, fit_first_line, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+};
+pub use shape::{
+    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
+    repeat_base, shaped_texts, spacing_scale,
+};
 pub use vectorcraft_doc::TextObject;
 
 pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
 
 /// Paragraph composer; stored per text object in [`vectorcraft_doc::ParaStyle::composer`].
 pub use vectorcraft_doc::Composer;
+
+/// The problems found so far with the `fonts` folder that desktop builds read most fonts from: no
+/// folder found, an `id.txt` that is missing or holds another build's id, or a listed file that is
+/// missing, can't be opened, has the wrong size, or contains an unreadable face. Each one is also
+/// logged. Empty before the first font lookup, in builds that compile every face in
+/// (`VECTORCRAFT_EMBED_FONTS=1`), and on the web.
+pub fn font_folder_warnings() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warnings()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+/// The number of warnings in [`font_folder_warnings`], without allocating or locking. Zero before
+/// the first font lookup, in builds that compile every face in (`VECTORCRAFT_EMBED_FONTS=1`), and on
+/// the web.
+pub fn font_folder_warning_count() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        font_folder::warning_count()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
 
 /// Layout parameters that the document model doesn't store per object (Area Type Options,
 /// composer, OpenType features). [`layout`] takes rows/columns/inset/first baseline from the object.
@@ -92,6 +145,8 @@ pub struct LayoutOptions {
     /// Overrides the object's paragraph composer (`None` = use `ParaStyle::composer`).
     pub composer: Option<Composer>,
     pub features: OtFeatures,
+    /// Keep foreground ink links in generated color glyphs for separation previews.
+    pub color_glyph_ink_links: bool,
 }
 
 impl Default for LayoutOptions {
@@ -109,6 +164,7 @@ impl Default for LayoutOptions {
             fit: AreaFit::None,
             composer: None,
             features: OtFeatures::default(),
+            color_glyph_ink_links: false,
         }
     }
 }
@@ -309,10 +365,13 @@ pub struct LineInfo {
     /// The tracking after the line's last character (in `x1` and in its glyph's advance) that the
     /// line's alignment leaves out: the line is aligned as if it ended this much before `x1` (a
     /// centred line is centred and a right-aligned one, or the text after the last tab of
-    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway). 0
-    /// when spaces or a tab typed before a paragraph's end or a forced line break end the line,
-    /// when a hyphen ends it or its last character hangs, in justified lines and lines that push
-    /// characters in, in vertical and right-to-left lines, and in type on a path.
+    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway).
+    /// When spaces typed before a paragraph's end or a forced line break end the line, they count
+    /// less the tracking after the last one (in area type, as far as the frame has room), so this
+    /// is that tracking less their width: usually negative, the line is aligned as if it ended past
+    /// `x1`. 0 when a tab is among those spaces, on a line of only spaces, when a hyphen ends the
+    /// line or its last character hangs, in justified lines and lines that push characters in, in
+    /// vertical and right-to-left lines, and in type on a path.
     pub trailing: f64,
     pub ascent: f64,
     pub descent: f64,
@@ -384,9 +443,15 @@ pub struct TextLayout {
     pub lines: Vec<LineInfo>,
     /// Ink/advance bounds in text space.
     pub bounds: Rect,
+    /// Ink bounds per text run when layout completed, excluding decorations. These bounds do
+    /// not update when glyph geometry changes; [`Self::ink_bounds`] measures the current geometry.
+    pub run_ink_bounds: Vec<Option<Rect>>,
     /// True if area text did not fit its frame (the red overflow "+" marker), or on-path text ran
     /// past the end of the path.
     pub overflow: bool,
+    /// True if Ruby annotations were omitted because their layout work exceeded the safety bound.
+    /// The base text and stored annotations remain available.
+    pub ruby_omitted: bool,
     /// True for type on a path (glyphs have individual `angle`s).
     pub on_path: bool,
     /// Area type: the frame cells text flowed into (one per row/column).
@@ -399,6 +464,10 @@ pub struct TextLayout {
     /// span between the brackets with what hangs outside them ([`Self::fit_scale`]'s first guess
     /// for Dynamic Text). `None` for other type and for a path with no length.
     pub path_fill: Option<(f64, f64)>,
+    /// Type on a path: how far along its path the first glyph starts, as the line is aligned (a
+    /// centred or right-aligned line without the tracking after its last character). `None` for
+    /// other type and for a path with no length.
+    pub path_start: Option<f64>,
     /// Inline graphics, in text order.
     pub inlines: Vec<InlineGlyph>,
     /// List markers, in text order.
@@ -418,11 +487,14 @@ impl Default for TextLayout {
             ruby: Vec::new(),
             lines: Vec::new(),
             bounds: Rect::ZERO,
+            run_ink_bounds: Vec::new(),
             overflow: false,
+            ruby_omitted: false,
             on_path: false,
             frames: Vec::new(),
             fit_scale: 1.0,
             path_fill: None,
+            path_start: None,
             inlines: Vec::new(),
             markers: Vec::new(),
             repeat_marks: Vec::new(),
@@ -473,16 +545,34 @@ impl TextLayout {
     /// inline graphics included, without the lines' em boxes that [`Self::bounds`] also covers.
     /// What Align to Glyph Bounds aligns. `None` when nothing draws (only spaces, or no text).
     pub fn ink_bounds(&self) -> Option<Rect> {
-        let outlined = |g: &PositionedGlyph| (!g.outline.elements().is_empty()).then(|| g.outline.bounding_box());
-        let glyphs = self.glyphs.iter().flat_map(|g| {
+        let mut bounds: Option<Rect> = None;
+        self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
+        bounds
+    }
+    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
+        let outlined = |g: &PositionedGlyph| {
+            (!g.outline.elements().is_empty()).then(|| {
+                #[cfg(any(test, feature = "test-fonts"))]
+                test_fonts::count_ink_outline();
+                g.outline.bounding_box()
+            })
+        };
+        for g in &self.glyphs {
             let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
             let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            [outlined(g), image, colour]
-        });
+            for ink in [outlined(g), image, colour].into_iter().flatten() {
+                add(g.run, ink);
+            }
+        }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
-        let ruby = self.ruby.iter().map(outlined);
-        let inlines = self.inlines.iter().map(|i| Some(i.bounds));
-        glyphs.chain(ruby).chain(inlines).flatten().reduce(|a, b| a.union(b))
+        for g in &self.ruby {
+            if let Some(ink) = outlined(g) {
+                add(g.run, ink);
+            }
+        }
+        for inline in &self.inlines {
+            add(inline.run, inline.bounds);
+        }
     }
     /// The box of [`Self::ink_bounds`]' ink with text space mapped by `m`: the glyph and ruby
     /// outlines are mapped point by point, so a rotated or sheared `m` gives the outlines' own
@@ -599,6 +689,35 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     let d = dir(angle);
     let up = Vec2::new(d.y, -d.x);
     (pos + up * line.ascent, pos - up * line.descent)
+}
+
+/// At a horizontal bidirectional run boundary, the logical insertion offset has two physical positions.
+/// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
+/// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
+/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
+pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
+    if layout.vertical || layout.on_path {
+        return None;
+    }
+    let line = layout.lines.get(layout.line_of(byte))?;
+    let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
+    let after = glyphs.iter().find(|g| g.len > 0 && g.byte == byte)?;
+    let before_index = glyphs.iter().position(|g| g.len > 0 && g.byte + g.len == byte)?;
+    let before = &glyphs[before_index];
+    if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
+        return None;
+    }
+    let (left, right) = cluster_extent(layout, glyphs, before_index)?;
+    let d = dir(before.angle);
+    let up = Vec2::new(d.y, -d.x);
+    let pos = Point::new(left, before.origin.y) + d * if before.rtl { 0.0 } else { right - left };
+    let top = pos + up * line.ascent;
+    let bottom = pos - up * line.descent;
+    let (primary, _) = caret_position(layout, byte);
+    if (primary - top).hypot2() < 1e-12 {
+        return None;
+    }
+    Some((top, bottom, after.rtl))
 }
 
 /// Byte offset nearest to the text-space point `p` (for clicking/dragging with the Type tool).

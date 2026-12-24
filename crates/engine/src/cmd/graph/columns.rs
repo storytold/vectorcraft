@@ -1,5 +1,5 @@
 use super::data::fmt_value;
-use super::designs::design_names;
+use super::designs::{bring_in_for, design_names, from_library, libraries_json};
 use super::edit::{regenerate, spec_of, target};
 use super::generate::generate_with;
 use super::markers::{design_frame, fit_affine};
@@ -30,7 +30,7 @@ pub(super) struct ColumnArt {
 impl ColumnArt {
     /// A copy of `art` with the design's frame fitted to `cell`, as [`fit_design`] fits it. Fresh ids.
     pub(super) fn fit(&self, d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-        let art = crate::cmd::place::transformed(art.clone(), fit_affine(self.frame?, cell));
+        let art = crate::cmd::place::placed(art.clone(), fit_affine(self.frame?, cell));
         Some(Arc::new(d.reid(&art)))
     }
 }
@@ -269,7 +269,7 @@ pub(super) fn column_art(
     // by `a` and clipped to what it paints, cut at `at` (an x when `along_x`, else a y) with the side below `at` kept when
     // `keep_low` (two objects more).
     let copy = |d: &mut Document, a: Affine| {
-        let mut art = d.reid(&crate::cmd::place::transformed(c.art.clone(), a));
+        let mut art = d.reid(&crate::cmd::place::placed(c.art.clone(), a));
         if c.in_place {
             fill_in_place(&mut art, value);
         }
@@ -283,7 +283,7 @@ pub(super) fn column_art(
         let mut b = vectorcraft_render::painted_bounds(d, &art);
         art.walk(&mut |n| {
             if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-                b = vectorcraft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
+                b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
             }
         });
         // A copy that draws nothing (a design of totals alone) needs no clip.
@@ -326,9 +326,11 @@ pub(super) fn column_art(
                 fill_totals(text, value);
                 by = Affine::translate(a * p - p);
             }
-            parts.push(Arc::new(d.reid(&crate::cmd::place::transformed(n, by))));
+            parts.push(Arc::new(d.reid(&crate::cmd::place::placed(n, by))));
         }
-        Some(Arc::new(Node::group(d.alloc_id(), parts)))
+        let mut n = Node::group(d.alloc_id(), parts);
+        n.extras_mut().graph_design_art = true;
+        Some(Arc::new(n))
     };
     let mut parts = vec![];
     let (mut label, mut sliding) = (fit_affine(frame, rect), None);
@@ -347,7 +349,8 @@ pub(super) fn column_art(
         ColumnType::Repeating => {
             // When the value per copy is unusable, too small to draw or makes one copy longer than the canvas, the design
             // is drawn vertically scaled.
-            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::MAX_COORD) else {
+            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::coord_limit())
+            else {
                 parts.push(fit(d, rect, left)?);
                 return group(d, parts, label, None, left);
             };
@@ -437,7 +440,7 @@ pub(super) fn set_column(s: &mut Session, p: &Value) -> Result<Value> {
     let mut spec = spec_of(s, id)?;
     let count = spec.rows.iter().map(Vec::len).max().unwrap_or(0).min(vectorcraft_doc::MAX_GRAPH_SERIES);
     let picked = picked_series(s, p, id, count, C)?;
-    let names = design_names(&s.doc()?.doc);
+    let mut names = design_names(&s.doc()?.doc);
     let all: Vec<usize> = if picked.is_empty() { (0..count).collect() } else { picked.clone() };
     // The column design the picked series (all of them with none picked) share; a design deleted since doesn't count,
     // as those series draw plain columns.
@@ -446,14 +449,21 @@ pub(super) fn set_column(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = used.first().copied().flatten().filter(|c| used.iter().all(|x| *x == Some(*c))).cloned();
     let Some(v) = p.get("design") else {
         let options = shared.clone().unwrap_or_default();
-        return Ok(json!({
+        let mut out = json!({
             "designs": names,
             "design": shared.map(|c| c.design),
             "columnType": options.column_type.id(),
             "each": options.each,
             "fractions": options.fractions.id(),
-        }));
+        });
+        if let Some(libs) = libraries_json(s) {
+            out["libraries"] = libs;
+        }
+        return Ok(out);
     };
+    // A design of a loaded library comes into the document in the same undo step.
+    let library = from_library(s, p, C)?;
+    names.extend(library.as_ref().map(|(_, n)| n.clone()));
     let design = match v {
         Value::Null => None,
         Value::String(n) if names.contains(n) => Some(n.clone()),
@@ -485,11 +495,17 @@ pub(super) fn set_column(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Drawn once on a copy of the document, to refuse designs past the budget before the edit.
     let mut probe = (*s.doc()?.doc).clone();
+    if let Some((lib, name)) = &library {
+        bring_in_for(&mut probe, lib, name, id, &mut spec)?;
+    }
     let looks = column_designs(&probe, &spec);
     if generate_with(&mut probe, &spec, &looks).is_none() {
         return Err(bad(C, "the design is too big to draw in every column of this graph"));
     }
     s.edit("Graph Column", |d, sel| {
+        if let Some((lib, name)) = &library {
+            bring_in_for(d, lib, name, id, &mut spec)?;
+        }
         regenerate(d, id, spec)?;
         if !reselect.is_empty() {
             reselect_series(d, sel, id, &reselect);

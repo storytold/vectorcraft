@@ -4,30 +4,81 @@
 //! Each filter has a thumbnail, and the dialog has its own preview, as the
 //! [Filter Gallery](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html)
 //! describes. Both are an original drawing made for VectorCraft (a small landscape), passed through
-//! the filter. The thumbnails use each filter's defaults. The preview uses the visible stack, or
-//! the filter being browsed when the stack is empty. The canvas preview and the one-undo OK are
-//! unchanged.
+//! the filter. The thumbnails use each filter's defaults. The preview uses the visible layers of the
+//! stack. The canvas preview and the one-undo OK are the same batch: [`pump`] previews it through
+//! the dialog's [`LivePreview`] and OK commits it there.
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
 
-use egui;
+use craft::imaging::ui::filter_gallery::{
+    EffectChange, EffectLayer, EffectParameters, EffectStack, FilterCatalog, FilterCategory, FilterGallerySession, FilterIndex, FilterTree,
+    GalleryFilter, GalleryThumb, LayerId, SessionField,
+};
+use craft::theme::Srgba;
+use craft::theme::variant::Tone;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, LeastWidth, Props as _, Sampler as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::{
+    Dialog, DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id,
+};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::notices::{Notice, NoticeLayout};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamKind, set_color_field};
+use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::requests::ColorRequest;
+use craft::ui::runtime::words::CommonWords;
+use craft::ui::sections::{DialogRole, FooterButton};
+use craft_geom::{Affine, Point};
+use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::Selection;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
-use vectorcraft_geom::{Affine, Point};
 
-use super::{DialogSpec, effect, form};
-use crate::state::Dialog;
-use crate::theme::Tokens;
-use crate::{VectorcraftApp, widgets};
+use super::effect;
+use super::effect_params::{EffectCx, color_numbers, effect_params};
+use super::form::json_of;
+use super::host::{HeldOptions, open_held_with, preview_canvas};
+use super::preview::LivePreview;
+use crate::VectorcraftApp;
+use crate::file_asks::Owner;
 
-/// Thumbnail of one filter, in pixels. The drawing is original; the filter is this app's.
+/// Thumbnail of one filter, in pixels at most. The drawing is original; the filter is this app's.
 const THUMB: usize = 36;
-/// In-dialog preview, in pixels, drawn at twice this size.
-const PREVIEW_W: usize = 120;
-const PREVIEW_H: usize = 84;
+/// The preview's height over its width.
+const PREVIEW_ASPECT: (usize, usize) = (10, 7);
 
-/// Dialog kind for the Effect Gallery.
-pub const KIND: &str = "effectGallery";
+/// The preview's raster: `width` points wide at the screen's density, one device pixel to a texel, with `px`
+/// document points to a pixel so the filters draw the same at every density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewSample {
+    width: usize,
+    height: usize,
+    px: f64,
+}
+
+impl PreviewSample {
+    /// A sample `points` wide at `pixels_per_point`; a degenerate width or density gives one pixel.
+    fn new(points: f32, pixels_per_point: f32) -> Self {
+        let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
+        let pixels = f64::from(points * ppp);
+        let width = if pixels.is_finite() { pixels.round().max(1.0) as usize } else { 1 };
+        let (wide, high) = PREVIEW_ASPECT;
+        PreviewSample { width, height: (width * high / wide).max(1), px: 1.0 / f64::from(ppp) }
+    }
+}
+
+/// The command the preview and OK run: the whole stack as one undo step.
+const COMMAND: &str = "command.batch";
+/// The undo step the batch makes.
+const LABEL: &str = "Effect Gallery";
+
+/// The dialog's key: its id and the name automation reaches it by.
+const KEY: &str = "effectGallery";
 
 /// Raster effect submenus in the gallery (the six raster filter folders it holds).
 const CATEGORIES: [(&str, &[&str]); 6] = [
@@ -39,45 +90,193 @@ const CATEGORIES: [(&str, &[&str]); 6] = [
     ("Texture", &["Effect", "Texture"]),
 ];
 
-pub(super) const SPEC: DialogSpec = DialogSpec {
-    heading: |_| tl!("Effect Gallery").into(),
-    body,
-    confirm,
-    preview: true,
-    min_width: 720.0,
-    max_width: Some(820.0),
-    inputs: |_| &["browseEffect", "browseParams"],
-    ..DialogSpec::FORM
-};
-
+/// One layer as the engine's batch applies it.
 #[derive(Clone)]
 struct StackEntry {
-    /// The row's own number, kept while the row moves (a file dialog's late answer finds it).
-    id: u64,
     effect: String,
     visible: bool,
     params: Map<String, Value>,
 }
 
-/// Open the gallery on the current selection.
-pub fn open(app: &mut VectorcraftApp, _p: &Value) -> Result<Value, String> {
-    if app.session.active().is_none_or(|s| s.selection.is_empty()) {
-        return Err(tl!("Select artwork to apply effects").into());
+/// What the app keeps of the open gallery and the canvas preview it runs.
+pub(crate) struct Open {
+    id: DialogId,
+    opening: Arc<()>,
+    source: (u64, u64),
+    preview: LivePreview,
+    preview_owner: Option<PreviewOwner>,
+}
+
+/// The interaction and batch preview last written by this gallery.
+struct PreviewOwner {
+    selection: Weak<Selection>,
+    batch: Option<(String, Value)>,
+}
+
+impl Open {
+    pub(crate) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.source.0)
     }
-    let selected = effects_in_category(0).first().map(|e| e.id).unwrap_or("");
-    // Each gallery opened has a number of its own, so a file dialog's late answer for one that
-    // closed never reaches the next.
-    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    app.ui.dialog = Some(Dialog::new(
-        KIND,
-        json!({ "category": 0, "selected": selected, "stack": [], "stackSelected": 0, "stackFocus": false, "preview": true, OPENED_FIELD: opened }),
-    ));
+
+    fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
+        let Some(doc) = app.session.active().filter(|doc| doc.uid == self.source.0) else {
+            return Err(tl!("Return to the original drawing to apply these effects").into());
+        };
+        if doc.reverts != self.source.1 {
+            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        }
+        Ok(())
+    }
+
+    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
+        app.session.active().filter(|doc| (doc.uid, doc.reverts) == self.source).and_then(|doc| doc.interaction.as_ref()).is_some_and(|interaction| {
+            self.preview_owner.as_ref().is_some_and(|owner| {
+                owner.selection.upgrade().is_some_and(|selection| Arc::ptr_eq(&selection, &interaction.selection))
+                    && owner.batch == interaction.preview
+            })
+        })
+    }
+
+    fn cancel_preview(self, app: &mut VectorcraftApp) {
+        if self.owns_preview(app) {
+            self.preview.cancel(app);
+        }
+    }
+
+    fn ready_to_edit(&mut self, app: &mut VectorcraftApp) -> Result<bool, String> {
+        if self.owns_preview(app) {
+            return Ok(true);
+        }
+        self.preview = LivePreview::default();
+        self.preview_owner = None;
+        if app.session.in_interaction() {
+            app.keep_typing()?;
+        }
+        Ok(!app.session.in_interaction())
+    }
+
+    fn run_preview(&mut self, app: &mut VectorcraftApp, on: bool, batch: &Value) -> Result<(), String> {
+        if (on || self.owns_preview(app)) && self.ready_to_edit(app)? {
+            let ran = self.preview.run(app, on, LABEL, COMMAND, batch);
+            if !on {
+                self.preview_owner = None;
+            } else if ran.is_some() {
+                self.preview_owner = app
+                    .session
+                    .active()
+                    .and_then(|doc| doc.interaction.as_ref())
+                    .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), batch: interaction.preview.clone() });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Opens the gallery on the current Appearance subject. OK is held: [`commit`] keeps the previewed stack, and a refusal
+/// keeps the dialog open with its reason; Cancel takes the canvas preview away.
+pub fn open(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
+    let Some(doc) = app.session.active().filter(|doc| !doc.selection.subjects().is_empty()) else {
+        return Err(tl!("Select artwork to apply effects").into());
+    };
+    let source = (doc.uid, doc.reverts);
+    let dialog = EffectGalleryDialog::new(app);
+    let opening = Arc::clone(&dialog.opening);
+    let cancelled = Arc::clone(&opening);
+    let rollback = move |app: &mut VectorcraftApp| {
+        if app.effect_dialogs.gallery.as_ref().is_some_and(|open| Arc::ptr_eq(&cancelled, &open.opening))
+            && let Some(open) = app.effect_dialogs.gallery.take()
+        {
+            open.cancel_preview(app);
+        }
+    };
+    let options = HeldOptions { cancel: Some(Box::new(rollback)), ..HeldOptions::default() };
+    let id = open_held_with(app, dialog, commit, options).ok_or("no window")?;
+    if let Some(old) = app.effect_dialogs.gallery.take() {
+        old.cancel_preview(app);
+    }
+    app.effect_dialogs.gallery = Some(Open { id, opening, source, preview: LivePreview::default(), preview_owner: None });
     Ok(Value::Null)
 }
 
-/// Field of the gallery holding the number it was opened with.
-const OPENED_FIELD: &str = "opened";
+/// The held OK: keeps the previewed stack as one undo step. A refused batch leaves the gallery and its preview open.
+fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String> {
+    let Some(mut open) = app.effect_dialogs.gallery.take() else {
+        return Err(tl!("The Effect Gallery is closed").into());
+    };
+    if !Arc::ptr_eq(&answer.opening, &open.opening) {
+        app.effect_dialogs.gallery = Some(open);
+        return Err(tl!("The Effect Gallery is closed").into());
+    }
+    let ready = open
+        .check_source(app)
+        .and_then(|()| if open.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effects").into()) });
+    if let Err(why) = ready {
+        app.effect_dialogs.gallery = Some(open);
+        return Err(why);
+    }
+    let committed = std::mem::take(&mut open.preview).commit(app, COMMAND, answer.batch.clone()).map(drop);
+    if committed.is_err() {
+        open.preview_owner = None;
+        app.effect_dialogs.gallery = Some(open);
+    }
+    committed
+}
+
+/// Runs the gallery's part of one frame: shows the visible layers on the canvas and starts a Browse press's file
+/// dialog. A closed gallery's preview is the held OK's to keep or its cancel's to take away.
+pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let Some(mut open) = app.effect_dialogs.gallery.take() else { return };
+    let id = open.id;
+    let shown = dialogs.with(|host| {
+        host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&open.opening, &dialog.opening)).map(|dialog| {
+            let visible = dialog.entries(true);
+            let asked = dialog.asked.take().filter(|asker| dialog.asker_at(asker).is_some()).map(|asker| {
+                let number = dialog.next_texture_request;
+                dialog.next_texture_request += 1;
+                dialog.texturing.push((number, asker));
+                (Arc::clone(&dialog.opening), number)
+            });
+            (dialog.preview_on && !visible.is_empty(), stack_batch_params(&visible), asked)
+        })
+    });
+    let Some((on, batch, asked)) = shown else {
+        app.effect_dialogs.gallery = Some(open);
+        return;
+    };
+    if open.check_source(app).is_ok()
+        && let Err(why) = open.run_preview(app, on, &batch)
+    {
+        app.status(why);
+    }
+    app.effect_dialogs.gallery = Some(open);
+    if let Some((opening, number)) = asked {
+        ask_texture(app, id, opening, number);
+    }
+}
+
+/// Load Texture follows the layer within its gallery opening while it keeps the filter that asked.
+fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, number: u64) {
+    let current = move |app: &VectorcraftApp| {
+        let live = app.effect_dialogs.gallery.as_ref().is_some_and(|open| {
+            Arc::ptr_eq(&opening, &open.opening) && app.session.documents().iter().any(|doc| (doc.uid, doc.reverts) == open.source)
+        });
+        live && app.dialogs().is_some_and(|dialogs| {
+            dialogs.with(|host| {
+                host.get_by_id::<EffectGalleryDialog>(id)
+                    .is_some_and(|dialog| Arc::ptr_eq(&opening, &dialog.opening) && dialog.texturing.iter().any(|(waiting, _)| *waiting == number))
+            })
+        })
+    };
+    effect::pick_texture_while(app, Owner::Free, current, move |app, _, fields| {
+        let Some(dialogs) = app.dialogs() else { return };
+        dialogs.with(|host| {
+            if let Some(dialog) = host.get_mut_by_id::<EffectGalleryDialog>(id) {
+                dialog.answer_texture(number, fields);
+            }
+        });
+    });
+}
 
 fn effects_in_category(cat: usize) -> Vec<EffectInfo> {
     let path = CATEGORIES.get(cat).map(|(_, p)| *p).unwrap_or(CATEGORIES[0].1);
@@ -94,205 +293,426 @@ fn default_params(id: &str) -> Map<String, Value> {
     }
 }
 
-fn merged_params(id: &str, stored: &Map<String, Value>) -> Map<String, Value> {
-    match vectorcraft_effects::merged_params(id, &Value::Object(stored.clone())) {
-        Value::Object(m) => m,
-        _ => default_params(id),
+/// The raster filters of the gallery: the six folders and each filter's parameters at its defaults.
+///
+/// Built once when the gallery opens: the framework asks the catalog for every filter whenever it builds an index.
+struct Catalog {
+    categories: Vec<FilterCategory>,
+    filters: Vec<GalleryFilter>,
+}
+
+impl Catalog {
+    fn new(app: &VectorcraftApp) -> Self {
+        let mut categories = Vec::new();
+        let mut filters = Vec::new();
+        for (at, (name, _)) in CATEGORIES.iter().enumerate() {
+            let ids: Vec<&str> = effects_in_category(at).into_iter().map(|e| e.id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for id in &ids {
+                // The rows do not depend on the values: a texture row reads the loaded texture each pass.
+                let cx = EffectCx::new(app, id, false);
+                filters.push(GalleryFilter::new(*id, Label::from(effect_label(id)), *name, effect_params(&cx, &DialogFields::new())));
+            }
+            categories.push(FilterCategory::new(*name, Label::from(tl!(name).to_string()), ids.into_iter().map(str::to_owned).collect()));
+        }
+        Catalog { categories, filters }
     }
 }
 
-/// The stack's rows. A row without a number of its own, or with one an earlier row has, gets the
-/// next number after the highest one.
-fn stack_of(d: &Dialog) -> Vec<StackEntry> {
-    let rows = d.fields.get("stack").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let mut next = rows.iter().filter_map(|row| row.get("id").and_then(Value::as_u64)).max().map_or(0, |m| m.saturating_add(1));
-    next = next.max(d.fields.get(NEXT_ROW).and_then(Value::as_u64).unwrap_or(0));
-    let mut seen = std::collections::HashSet::new();
-    rows.iter()
-        .filter_map(|row| {
-            let effect = row.get("effect").and_then(Value::as_str)?;
-            let visible = row.get("visible").and_then(Value::as_bool).unwrap_or(true);
-            let params =
-                row.get("params").and_then(Value::as_object).cloned().map(|m| merged_params(effect, &m)).unwrap_or_else(|| default_params(effect));
-            let id = match row.get("id").and_then(Value::as_u64) {
-                Some(id) if seen.insert(id) => id,
-                _ => {
-                    let id = next;
-                    next = next.saturating_add(1);
-                    seen.insert(id);
-                    id
-                }
+impl FilterCatalog for Catalog {
+    fn categories(&self) -> Vec<FilterCategory> {
+        self.categories.clone()
+    }
+
+    fn filter(&self, key: &str) -> Option<GalleryFilter> {
+        self.filters.iter().find(|filter| filter.key == key).cloned()
+    }
+}
+
+/// The filter thumbnails: each filter at its defaults over the gallery's drawing.
+struct Thumbs;
+
+impl ThumbSource<GalleryThumb> for Thumbs {
+    fn revision(&self, _: &GalleryThumb, _: &ThumbRequest) -> Revision {
+        // The filter at its defaults over the fixed drawing never changes.
+        Revision::default()
+    }
+
+    fn render(&self, key: &GalleryThumb, request: &ThumbRequest) -> ThumbRender {
+        let side = (request.side as usize).clamp(1, THUMB);
+        ThumbRender::Ready(color_image(&filtered(&key.filter, &default_params(&key.filter), side, side), side, side))
+    }
+}
+
+/// The layers as the engine's batch takes them, bottom first; with `visible_only` the hidden layers are left out.
+/// A layer whose filter the catalog lacks is left out too.
+fn entries_of(layers: &[EffectLayer], index: &FilterIndex, visible_only: bool) -> Vec<StackEntry> {
+    layers
+        .iter()
+        .filter(|layer| layer.visible || !visible_only)
+        .filter_map(|layer| {
+            let filter = index.filter(&layer.filter)?;
+            let Value::Object(params) = vectorcraft_effects::upgrade_params(&layer.filter, &Value::Object(json_of(&filter.params, &layer.fields)))
+            else {
+                return None;
             };
-            Some(StackEntry { id, effect: effect.to_string(), visible, params })
+            Some(StackEntry { effect: layer.filter.clone(), visible: layer.visible, params })
         })
         .collect()
 }
 
-/// Field of the gallery holding the number the next new row takes.
-const NEXT_ROW: &str = "nextRowId";
+/// The layer and filter that asked.
+type Asker = (LayerId, String);
 
-/// A number for a new row of `stack` in `d`: after the highest one, and never one that a removed
-/// row had.
-fn next_row_id(d: &Dialog, stack: &[StackEntry]) -> u64 {
-    let after = stack.iter().map(|e| e.id).max().map_or(0, |m| m.saturating_add(1));
-    after.max(d.fields.get(NEXT_ROW).and_then(Value::as_u64).unwrap_or(0))
+/// The Effect Gallery on the dialog host: the framework's filter tree, settings and effect-layer stack over one
+/// [`FilterGallerySession`], with a preview of the visible layers and OK held for [`commit`].
+pub(crate) struct EffectGalleryDialog {
+    id: DialogId,
+    /// Dialog IDs and layer IDs can both be reused when the gallery opens again.
+    opening: Arc<()>,
+    open: bool,
+    catalog: Catalog,
+    index: FilterIndex,
+    session: FilterGallerySession,
+    selected: usize,
+    preview_on: bool,
+    /// The batch OK filed; the app commits it and answers.
+    held: HeldAnswer<Value>,
+    /// A Browse press waiting for the app's file dialog, with the layer and filter that asked.
+    asked: Option<Asker>,
+    /// Numbered texture requests with their layers and filters. A canceled file dialog may leave an entry here.
+    texturing: Vec<(u64, Asker)>,
+    /// The number of the next texture request; it never goes back.
+    next_texture_request: u64,
+    /// A color swatch press waiting for the app's color picker, with the layer and filter that asked.
+    color_request: Option<(Asker, ColorRequest)>,
+    /// The layer the open color picker answers, and the filter whose color it picks.
+    coloring: Option<Asker>,
+    /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
+    /// layer.
+    canvas: Option<egui::Id>,
+    drawn_colors: Option<DrawnColors>,
 }
 
-fn write_stack(d: &mut Dialog, stack: &[StackEntry]) {
-    let rows: Vec<Value> = stack.iter().map(|e| json!({ "id": e.id, "effect": e.effect, "visible": e.visible, "params": e.params })).collect();
-    d.fields.insert("stack".into(), Value::Array(rows));
-    let next = next_row_id(d, stack);
-    d.fields.insert(NEXT_ROW.into(), json!(next));
-}
-
-fn category_ix(d: &Dialog) -> usize {
-    d.fields.get("category").and_then(Value::as_u64).unwrap_or(0) as usize
-}
-
-fn selected_id(d: &Dialog) -> String {
-    d.str("selected")
-}
-
-fn set_selected(d: &mut Dialog, id: &str) {
-    d.fields.insert("selected".into(), json!(id));
-}
-
-fn stack_focus(d: &Dialog) -> bool {
-    d.fields.get("stackFocus").and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn set_stack_focus(d: &mut Dialog, on: bool) {
-    d.fields.insert("stackFocus".into(), json!(on));
-}
-
-fn browse_params(d: &Dialog) -> Map<String, Value> {
-    let effect = d.fields.get("browseEffect").and_then(Value::as_str).unwrap_or("");
-    let stored = d.fields.get("browseParams").and_then(Value::as_object).cloned().unwrap_or_default();
-    if effect.is_empty() { stored } else { merged_params(effect, &stored) }
-}
-
-fn set_browse_params(d: &mut Dialog, effect: &str, params: Map<String, Value>) {
-    d.fields.insert("browseEffect".into(), json!(effect));
-    d.fields.insert("browseParams".into(), Value::Object(params));
-}
-
-/// The effect whose parameters the panel edits, and its values.
-fn param_target(d: &Dialog, stack: &[StackEntry], stack_sel: usize, browse: &str) -> (String, Map<String, Value>) {
-    if stack_focus(d) {
-        let entry = stack.get(stack_sel);
-        if let Some(e) = entry {
-            return (e.effect.clone(), e.params.clone());
+impl EffectGalleryDialog {
+    /// A gallery on one layer of the first Artistic filter, previewing.
+    fn new(app: &VectorcraftApp) -> Self {
+        let catalog = Catalog::new(app);
+        let first = catalog.categories.first().and_then(|category| category.filters.first()).cloned().unwrap_or_default();
+        let index = FilterIndex::of(&catalog);
+        let session = FilterGallerySession::new(&first, &catalog);
+        EffectGalleryDialog {
+            id: dialog_id(KEY),
+            opening: Arc::new(()),
+            open: true,
+            catalog,
+            index,
+            session,
+            selected: 0,
+            preview_on: true,
+            held: HeldAnswer::new(),
+            asked: None,
+            texturing: Vec::new(),
+            next_texture_request: 0,
+            color_request: None,
+            coloring: None,
+            canvas: preview_canvas(app),
+            drawn_colors: None,
         }
     }
-    let id = browse.to_string();
-    let params = if d.fields.get("browseEffect").and_then(Value::as_str) == Some(browse) { browse_params(d) } else { default_params(browse) };
-    (id, params)
-}
 
-fn write_param_target(d: &mut Dialog, stack: &mut [StackEntry], stack_sel: usize, browse: &str, effect: &str, params: Map<String, Value>) {
-    if stack_focus(d) {
-        if let Some(e) = stack.get_mut(stack_sel)
-            && e.effect == effect
-        {
-            e.params = params;
-        }
-        return;
+    /// The layers as the batch takes them.
+    fn entries(&self, visible_only: bool) -> Vec<StackEntry> {
+        entries_of(&self.session.effects, &self.index, visible_only)
     }
-    if browse == effect {
-        set_browse_params(d, effect, params);
+
+    /// Writes the picked texture into the layer that asked while it still has its filter.
+    fn answer_texture(&mut self, number: u64, fields: [(&'static str, FieldValue); 2]) {
+        let Some(pending) = self.texturing.iter().position(|(waiting, _)| *waiting == number) else { return };
+        let (_, asker) = self.texturing.remove(pending);
+        let Some(at) = self.asker_at(&asker) else { return };
+        let Some(mut values) = self.session.effects.get(at).map(|effect| effect.fields.clone()) else { return };
+        for (key, value) in fields {
+            values.set(key, value);
+        }
+        self.apply(EffectChange::with_fields(at, values));
+    }
+
+    /// Applies `change` to the stack. A changed stack clears the refusal of the one before it.
+    fn apply(&mut self, change: EffectChange) {
+        if self.session.apply(change, &self.catalog, &mut self.selected) {
+            self.held.clear_refusal();
+        }
+        // A filter picked again later starts from its defaults, so a layer that lost its filter stops waiting.
+        self.coloring = self.coloring.take().filter(|asker| self.asker_at(asker).is_some());
+        self.asked = self.asked.take().filter(|asker| self.asker_at(asker).is_some());
+        self.color_request = self.color_request.take().filter(|(asker, _)| self.asker_at(asker).is_some());
+        let mut texturing = std::mem::take(&mut self.texturing);
+        texturing.retain(|(_, asker)| self.asker_at(asker).is_some());
+        self.texturing = texturing;
+    }
+
+    /// Reads the text of a color parameter of `effect` (`#rrggbb`, `#rgb` or a name) as the color its row shows. Hex text
+    /// with alpha, which a row cannot hold, and text that names no color stay as they are.
+    fn type_colors(&self, effect: &mut EffectLayer) {
+        let Some(filter) = self.index.filter(&effect.filter) else { return };
+        for param in filter.params.iter().filter(|param| matches!(param.kind, ParamKind::Color { .. })) {
+            let text = effect.fields.text(&param.key).filter(|text| text.trim().trim_start_matches('#').len() != 8);
+            if let Some(color) = text.and_then(|text| color_numbers(&json!(text))) {
+                effect.fields.set(param.key.clone(), FieldValue::Color(color));
+            }
+        }
+    }
+
+    /// The index of the layer while it still has the filter that asked.
+    fn asker_at(&self, (layer, filter): &Asker) -> Option<usize> {
+        let at = self.session.position(*layer)?;
+        self.session.effects.get(at).is_some_and(|effect| effect.filter == *filter).then_some(at)
+    }
+
+    /// The index of the layer the open color picker answers, while its filter still matches.
+    fn coloring_at(&self) -> Option<usize> {
+        self.asker_at(self.coloring.as_ref()?)
+    }
+
+    /// Whether the gallery still takes the color of the picker it opened last: not once the layer that asked was
+    /// deleted or took another filter.
+    pub(crate) fn takes_color(&self) -> bool {
+        self.coloring_at().is_some()
     }
 }
 
-/// Field of the effect dialog the gallery's Settings draw in ([`effect_param_fields`]): which
-/// values they edit ([`settings_key`]).
-pub(super) const SETTINGS: &str = "__gallerySettings";
-
-/// Field of the stand-in dialog [`load_texture`] asks the file dialog with.
-const ASKING: &str = "__asking";
-
-/// The stack row the Settings of `d` edit when the stack has the focus, of `rows` rows.
-fn settings_row(d: &Dialog, rows: usize) -> Option<usize> {
-    let row = (d.fields.get("stackSelected").and_then(Value::as_u64).unwrap_or(0) as usize).min(rows.saturating_sub(1));
-    stack_focus(d).then_some(row)
+/// The stack filed for OK and the opening that supplied it.
+#[derive(Clone)]
+pub(crate) struct GalleryAnswer {
+    opening: Arc<()>,
+    batch: Value,
 }
 
-/// Which values the Settings of gallery `d` edit: `{opened, row}`, the gallery's number and the
-/// number of the stack row, or `null` for the row when they edit the filter being browsed.
-fn settings_key(d: &Dialog, stack: &[StackEntry]) -> Value {
-    let row = settings_row(d, stack.len()).and_then(|row| stack.get(row)).map(|e| e.id);
-    json!({ "opened": d.fields.get(OPENED_FIELD), "row": row })
+impl HoldsOk for EffectGalleryDialog {
+    type Answer = GalleryAnswer;
+
+    fn held_ok(self) -> Self {
+        self
+    }
+
+    fn take_ok(&mut self) -> Option<GalleryAnswer> {
+        Some(GalleryAnswer { opening: Arc::clone(&self.opening), batch: self.held.take()? })
+    }
+
+    fn answer_ok(&mut self, answer: Result<(), Label>) {
+        self.held.answer(answer);
+    }
 }
 
-/// Load Texture… in the gallery's Settings (`temp`, for Glass, Texturizer or Rough Pastels): the
-/// image picked goes into `temp` when the file dialog answers at once. When it answers later
-/// (shown off the UI thread) it goes into the values that asked: the stack row of that number
-/// wherever it moved, or the filter being browsed. An answer for a row that was removed, or for a
-/// filter no longer browsed, or for a gallery that closed, is dropped.
-pub(super) fn load_texture(app: &mut VectorcraftApp, temp: &mut Dialog) -> Result<(), String> {
-    use vectorcraft_effects::pixel::TEXTURE_IMAGE;
-    let effect = temp.str("__effect");
-    let key = temp.fields.get(SETTINGS).cloned().unwrap_or(Value::Null);
-    let opened = key.get("opened").cloned().unwrap_or(Value::Null);
-    let row = key.get("row").and_then(Value::as_u64);
-    let mut asking = Dialog::new(KIND, json!({ ASKING: true }));
-    crate::picks::in_dialog(app, &mut asking, move |app, d| {
-        if d.fields.contains_key(ASKING) {
-            return effect::load_texture(app, d);
+impl StackDialog for EffectGalleryDialog {
+    type Result = Value;
+
+    fn id(&self) -> DialogId {
+        self.id
+    }
+
+    fn key(&self) -> Option<&str> {
+        Some(KEY)
+    }
+
+    fn drawn_colors(&mut self, drawn: Option<DrawnColors>) {
+        self.drawn_colors = drawn;
+    }
+
+    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
+        let words = Env::of(ui).words::<CommonWords>();
+        let EffectGalleryDialog { open, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
+        let canvas = *canvas;
+        // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
+        let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
+        // A refusal is cleared once the stack changes, so one still held is for the stack shown.
+        let refusal = held.refusal().map(|(reason, _)| reason.clone());
+        let current = (*selected).min(session.effects.len().saturating_sub(1));
+        let visible = entries_of(&session.effects, index, true);
+        let sample = PreviewSample::new(LeastWidth::SideMenu.points(Env::of(ui).tokens.tokens()), ui.ctx().pixels_per_point());
+        let key = {
+            let mut hasher = DefaultHasher::new();
+            serde_json::to_string(&stack_batch_params(&visible)).unwrap_or_default().hash(&mut hasher);
+            (sample.width, sample.height).hash(&mut hasher);
+            hasher.finish()
+        };
+        let thumbs = Thumbnails::<GalleryThumb>::in_context(ui.ctx(), "effectGallery.thumbs", ThumbnailOptions::new());
+        // The body may run twice in a pass: what it reports is the last run's.
+        let mut changes: Vec<EffectChange> = Vec::new();
+        let mut picked_layer = None;
+        let mut pressed = None;
+        let mut picking = None;
+        let effects = &session.effects;
+        let mut on = *preview_on;
+        let buttons = [
+            FooterButton::new(words.ok.clone(), DialogRole::Accept).stays_open(true).enabled(!held.is_waiting()),
+            FooterButton::new(words.cancel.clone(), DialogRole::Cancel),
+        ];
+        let dialog = Dialog::new(tl!("Effect Gallery")).opened(Bind::bound(open)).buttons(buttons).close_on_enter(true).footer(|ui, _| {
+            Checkbox::new(Bind::bound(&mut on)).label(tl!("Preview")).show(ui);
+        });
+        let shown = dialog.show(ui, |ui, cx| {
+            changes.clear();
+            picked_layer = None;
+            pressed = None;
+            picking = None;
+            if finish {
+                cx.request_close_as(CloseReason::Activated);
+            }
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
+            }
+            let Some(layer) = effects.get(current) else { return };
+            let image = || color_image(&preview_rgba(&visible, sample.width, sample.height, sample.px), sample.width, sample.height);
+            // The preview at the start, the category folders in the middle and the settings with the effect layers at
+            // the end, as the Filter Gallery page lays them out.
+            Stack::new().show(ui, |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    Picture::new(tl!("Preview"), key, image).extent(PictureSize::DevicePixels).show(ui);
+                    let tree = FilterTree::new(index, &layer.filter, &thumbs, &Thumbs).show(ui);
+                    if let Some(filter) = tree.picked {
+                        changes.push(EffectChange::set_filter(current, filter));
+                    }
+                    Stack::new().least_width(LeastWidth::SideMenu).show(ui, |ui, _| {
+                        let params = EffectParameters::new(current, layer, index);
+                        let params = match drawn_colors.as_ref() {
+                            Some(drawn) => params.drawn_colors(drawn),
+                            None => params,
+                        }
+                        .show(ui);
+                        changes.extend(params.change);
+                        if params.path.is_some() {
+                            pressed = Some((layer.id, layer.filter.clone()));
+                        }
+                        picking = params.pick_color.map(|request| ((layer.id, layer.filter.clone()), request));
+                        let stack = EffectStack::new(effects, current, index).show(ui);
+                        picked_layer = stack.selected;
+                        changes.extend(stack.change);
+                    });
+                });
+                if let Some(reason) = &refusal {
+                    Notice::new(Tone::Bad, reason.clone()).layout(NoticeLayout::Inline).show(ui);
+                }
+            });
+        });
+        *preview_on = on;
+        // A pass applies the changes its own input made; a second pass of the frame reports none.
+        if let Some(at) = picked_layer {
+            *selected = at;
         }
-        let mut picked = Dialog::new(KIND, json!({}));
-        effect::load_texture(app, &mut picked)?;
-        if d.fields.get(OPENED_FIELD).unwrap_or(&Value::Null) != &opened {
+        if asked.is_none() {
+            *asked = pressed;
+        }
+        // A second pass of the frame has no press: only a request replaces what the first pass asked for.
+        if picking.is_some() {
+            *color_request = picking;
+        }
+        let changed = !changes.is_empty();
+        for change in changes {
+            self.apply(change);
+        }
+        if changed {
+            self.held.clear_refusal();
+        }
+        // OK files the batch for the app, which commits it before the dialog closes.
+        if shown.output.picked == Some(0) && !self.held.is_waiting() {
+            self.held.file(stack_batch_params(&self.entries(false)));
+        }
+        if finish && shown.output.closed == Some(CloseReason::Activated) {
+            return Some(self.held.finish().map_or(DialogResult::Cancel, DialogResult::Ok));
+        }
+        shown.output.closed.map(|_| DialogResult::Cancel)
+    }
+
+    /// OK as the button: files the batch and answers none; once the app accepted it, answers it.
+    fn confirm(&mut self, _: &Context) -> Option<Value> {
+        if self.held.is_accepted() {
+            return self.held.finish();
+        }
+        if !self.held.is_waiting() {
+            self.held.file(stack_batch_params(&self.entries(false)));
+        }
+        None
+    }
+
+    fn held_state(&self) -> Option<HeldOk> {
+        self.held.state()
+    }
+
+    /// Takes the swatch press if the layer that asked is still in the stack with the same filter.
+    fn take_color_request(&mut self) -> Option<ColorRequest> {
+        let (target, request) = self.color_request.take()?;
+        self.asker_at(&target)?;
+        self.coloring = Some(target);
+        Some(request)
+    }
+
+    /// Writes the picked color into the layer that asked, wherever it is now. The app asks
+    /// [`takes_color`](EffectGalleryDialog::takes_color) first.
+    fn answer_color(&mut self, key: &str, color: Srgba) {
+        let Some(at) = self.coloring_at() else { return };
+        self.coloring = None;
+        let Some(effect) = self.session.effects.get(at) else { return };
+        let Some(filter) = self.index.filter(&effect.filter) else { return };
+        let mut values = effect.fields.clone();
+        set_color_field(&filter.params, &mut values, key, color);
+        self.apply(EffectChange::with_fields(at, values));
+    }
+
+    /// `effects`, `select` (the session's) and `preview`.
+    fn json_fields(&self) -> Option<Value> {
+        let mut fields = self.session.json_fields(self.selected);
+        fields.as_object_mut()?.insert("preview".to_owned(), Value::Bool(self.preview_on));
+        Some(fields)
+    }
+
+    /// Sets `preview` here and every other field through the session.
+    fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
+        if field == "preview" {
+            self.preview_on = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
             return Ok(());
         }
-        match row {
-            Some(row) => {
-                let mut stack = stack_of(d);
-                if let Some(e) = stack.iter_mut().find(|e| e.id == row && e.effect == effect) {
-                    e.params.extend(picked.fields);
-                    write_stack(d, &stack);
+        match self.session.field_change(&self.catalog, self.selected, field, &value)? {
+            Some(SessionField::Change(mut change)) => {
+                if let EffectChange::Replace { effects, .. } = &mut change {
+                    effects.iter_mut().for_each(|effect| self.type_colors(effect));
                 }
+                self.apply(change);
+                self.held.clear_refusal();
             }
-            None if selected_id(d) == effect => {
-                let mut params = if d.fields.get("browseEffect").and_then(Value::as_str) == Some(effect.as_str()) {
-                    browse_params(d)
-                } else {
-                    default_params(&effect)
-                };
-                params.extend(picked.fields);
-                set_browse_params(d, &effect, params);
-            }
-            None => {}
+            Some(SessionField::Select(at)) => self.selected = at.min(self.session.effects.len().saturating_sub(1)),
+            _ => {}
         }
         Ok(())
-    })?;
-    for key in [TEXTURE_IMAGE, "texture"] {
-        if let Some(v) = asking.fields.remove(key) {
-            temp.fields.insert(key.into(), v);
-        }
     }
-    Ok(())
-}
 
-/// Reuse the live effect dialog's fields for `effect_id` and `params`, the values `key` names
-/// ([`settings_key`]).
-fn effect_param_fields(app: &mut VectorcraftApp, ui: &mut egui::Ui, effect_id: &str, params: &mut Map<String, Value>, key: Value) {
-    if effect_id.is_empty() {
-        return;
-    }
-    let label =
-        vectorcraft_effects::effect_info(effect_id).map(|e| e.label.trim_end_matches('…').to_string()).unwrap_or_else(|| effect_id.to_string());
-    let mut fields = params.clone();
-    fields.insert("__effect".into(), json!(effect_id));
-    fields.insert("__label".into(), json!(label));
-    fields.insert("preview".into(), json!(false));
-    fields.insert(SETTINGS.into(), key);
-    let mut temp = Dialog::new("effect", Value::Object(fields));
-    (effect::SPEC.body)(app, ui, &mut temp);
-    if let Value::Object(m) = form::params(&temp) {
-        *params = m;
-    }
-    if let Value::Object(m) = vectorcraft_effects::upgrade_params(effect_id, &Value::Object(params.clone())) {
-        *params = m;
+    fn set_json_fields(&mut self, ctx: &Context, fields: &[(String, Value)]) -> Result<(), String> {
+        // Restore the session directly so open pickers keep their layer IDs.
+        let session = self.session.clone();
+        let selected = self.selected;
+        let preview_on = self.preview_on;
+        let asked = self.asked.clone();
+        let color_request = self.color_request.clone();
+        let coloring = self.coloring.clone();
+        let texturing = self.texturing.clone();
+        let held = self.held.clone();
+        for (field, value) in fields {
+            if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
+                self.session = session;
+                self.selected = selected;
+                self.preview_on = preview_on;
+                self.asked = asked;
+                self.color_request = color_request;
+                self.coloring = coloring;
+                self.texturing = texturing;
+                self.held = held;
+                return Err(refusal);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -309,76 +729,21 @@ fn stack_batch_commands(stack: &[StackEntry]) -> Vec<Value> {
 }
 
 fn stack_batch_params(stack: &[StackEntry]) -> Value {
-    json!({ "label": "Effect Gallery", "commands": stack_batch_commands(stack) })
-}
-
-/// Live canvas preview of the stack (`command.batch` would settle the dialog interaction each frame).
-/// Typing in progress is kept as its own undo step first; only the gallery's own earlier preview is
-/// canceled.
-fn preview_stack_on_canvas(app: &mut VectorcraftApp, stack: &[StackEntry]) {
-    if let Err(e) = app.keep_typing() {
-        app.status(e);
-        return;
-    }
-    if app.session.in_interaction() {
-        let _ = app.session.cancel_interaction();
-    }
-    if let Err(e) = app.begin_interaction("Effect Gallery") {
-        app.status(e);
-        return;
-    }
-    for (i, entry) in stack.iter().enumerate() {
-        let params = Value::Object(entry.params.clone());
-        if app.run("effect.apply", json!({ "effect": entry.effect, "params": params })).is_err() {
-            let _ = app.session.cancel_interaction();
-            return;
-        }
-        if !entry.visible && app.run("effect.setParams", json!({ "index": i, "visible": false })).is_err() {
-            let _ = app.session.cancel_interaction();
-            return;
-        }
-    }
-}
-
-fn stack_preview_row(app: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog, stack: &[StackEntry]) {
-    const LAST: &str = super::form::PREVIEWED;
-    ui.add_space(8.0);
-    let mut on = d.bool("preview");
-    if widgets::check(ui, tl!("Preview"), on, true) {
-        on = !on;
-        d.fields.insert("preview".into(), json!(on));
-    }
-    if !on {
-        if d.fields.remove(LAST).is_some() {
-            let _ = app.session.cancel_interaction();
-        }
-        return;
-    }
-    if stack.is_empty() {
-        if d.fields.remove(LAST).is_some() {
-            let _ = app.session.cancel_interaction();
-        }
-        return;
-    }
-    let batch = stack_batch_params(stack);
-    if d.fields.get(LAST) != Some(&batch) || !app.session.in_interaction() {
-        preview_stack_on_canvas(app, stack);
-        d.fields.insert(LAST.into(), batch);
-    }
+    json!({ "label": LABEL, "commands": stack_batch_commands(stack) })
 }
 
 fn effect_label(id: &str) -> String {
-    vectorcraft_effects::effect_info(id).map(|e| tl!(e.label).trim_end_matches('…').to_string()).unwrap_or_else(|| id.to_string())
+    crate::i18n::effect_name(crate::i18n::current(), id).unwrap_or_else(|| id.to_string())
 }
 
-/// Where the preview rasters sit: one document point per pixel, origin at the top-left.
-fn preview_space(w: usize, h: usize) -> PixelSpace {
-    let (wf, hf) = (w as f64, h as f64);
+/// Where the preview rasters sit: `px` document points per pixel, origin at the top-left.
+fn preview_space(w: usize, h: usize, px: f64) -> PixelSpace {
+    let (wf, hf) = (w as f64 * px, h as f64 * px);
     PixelSpace {
-        to_doc: Affine::IDENTITY,
-        px: 1.0,
+        to_doc: Affine::scale(px),
+        px,
         center: Point::new(wf / 2.0, hf / 2.0),
-        size: vectorcraft_geom::Vec2::new(wf, hf),
+        size: craft_geom::Vec2::new(wf, hf),
         channels: vectorcraft_effects::pixel::Channels::Rgb,
         line: 1.0,
         extent: 0.5 * wf.hypot(hf),
@@ -434,9 +799,9 @@ fn sample_drawing(w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// Run one raster filter on a premultiplied RGBA buffer. Leaves it unchanged when `id`
-/// is not one of those filters or the buffer is the wrong size.
-fn apply_pixel(id: &str, params: &Map<String, Value>, data: &mut [u8], w: usize, h: usize) {
+/// Run one raster filter on a premultiplied RGBA buffer of `px` document points to a pixel. Leaves it unchanged when
+/// `id` is not one of those filters or the buffer is the wrong size.
+fn apply_pixel(id: &str, params: &Map<String, Value>, data: &mut [u8], w: usize, h: usize, px: f64) {
     let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else { return };
     if n != data.len() || w == 0 || h == 0 {
         return;
@@ -445,35 +810,23 @@ fn apply_pixel(id: &str, params: &Map<String, Value>, data: &mut [u8], w: usize,
     let Some(vectorcraft_effects::RasterFx::Pixel(fx)) = vectorcraft_effects::raster_effects(std::slice::from_ref(&effect)).into_iter().next() else {
         return;
     };
-    fx.apply(data, w, h, &preview_space(w, h));
+    fx.apply(data, w, h, &preview_space(w, h, px));
 }
 
+/// A filter's thumbnail: the drawing at one point to a pixel with the filter applied.
 fn filtered(id: &str, params: &Map<String, Value>, w: usize, h: usize) -> Vec<u8> {
     let mut data = sample_drawing(w, h);
-    apply_pixel(id, params, &mut data, w, h);
+    apply_pixel(id, params, &mut data, w, h, 1.0);
     data
 }
 
-/// The drawing with `jobs` applied in order (the visible stack, or the filter being browsed).
-fn preview_rgba(jobs: &[(String, Map<String, Value>)], w: usize, h: usize) -> Vec<u8> {
+/// The drawing at `px` document points to a pixel with `layers` applied in order.
+fn preview_rgba(layers: &[StackEntry], w: usize, h: usize, px: f64) -> Vec<u8> {
     let mut data = sample_drawing(w, h);
-    for (id, params) in jobs {
-        apply_pixel(id, params, &mut data, w, h);
+    for layer in layers {
+        apply_pixel(&layer.effect, &layer.params, &mut data, w, h, px);
     }
     data
-}
-
-fn thumb_pixels(id: &str) -> Vec<u8> {
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some(px) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() {
-        return px;
-    }
-    // The filter runs outside the lock: a thumbnail is a few thousand pixels, and two threads
-    // computing the same one just keep one copy.
-    let px = filtered(id, &default_params(id), THUMB, THUMB);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), px.clone());
-    px
 }
 
 /// Straight RGBA for egui, from the filters' premultiplied bytes.
@@ -498,393 +851,377 @@ fn color_image(data: &[u8], w: usize, h: usize) -> egui::ColorImage {
     egui::ColorImage::new([w, h], pixels)
 }
 
-fn thumb_tex(ctx: &egui::Context, id: &str) -> egui::TextureHandle {
-    let key = egui::Id::unique("effect-gallery-thumbs");
-    if let Some(tex) = ctx.data(|d| d.get_temp::<HashMap<String, egui::TextureHandle>>(key).and_then(|m| m.get(id).cloned())) {
-        return tex;
-    }
-    let tex = ctx.load_texture(format!("effect-gallery-thumb-{id}"), color_image(&thumb_pixels(id), THUMB, THUMB), egui::TextureOptions::NEAREST);
-    ctx.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(key, HashMap::new).insert(id.to_string(), tex.clone());
-    });
-    tex
-}
-
-/// What the in-dialog preview shows: the visible stack, or the browsed filter when nothing is stacked.
-fn preview_jobs(d: &Dialog, stack: &[StackEntry], browse: &str) -> Vec<(String, Map<String, Value>)> {
-    if !stack.is_empty() {
-        return stack.iter().filter(|e| e.visible).map(|e| (e.effect.clone(), e.params.clone())).collect();
-    }
-    if browse.is_empty() {
-        return Vec::new();
-    }
-    let params = if d.fields.get("browseEffect").and_then(Value::as_str) == Some(browse) { browse_params(d) } else { default_params(browse) };
-    vec![(browse.to_string(), params)]
-}
-
-fn preview_key(jobs: &[(String, Map<String, Value>)]) -> String {
-    let rows: Vec<Value> = jobs.iter().map(|(id, params)| json!({ "effect": id, "params": params })).collect();
-    serde_json::to_string(&Value::Array(rows)).unwrap_or_default()
-}
-
-fn preview_tex(ctx: &egui::Context, key: &str, rgba: &[u8]) -> egui::TextureHandle {
-    let id = egui::Id::unique("effect-gallery-preview");
-    if let Some(tex) = ctx.data(|d| d.get_temp::<(String, egui::TextureHandle)>(id).filter(|(k, _)| k == key).map(|(_, tex)| tex)) {
-        return tex;
-    }
-    let tex = ctx.load_texture("effect-gallery-preview", color_image(rgba, PREVIEW_W, PREVIEW_H), egui::TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, (key.to_string(), tex.clone())));
-    tex
-}
-
-fn preview_area(ui: &mut egui::Ui, d: &Dialog, stack: &[StackEntry], browse: &str) {
-    let t = Tokens::get(ui.ctx());
-    widgets::subheader(ui, tl!("Preview"));
-    let jobs = preview_jobs(d, stack, browse);
-    let key = preview_key(&jobs);
-    let rgba = preview_rgba(&jobs, PREVIEW_W, PREVIEW_H);
-    let tex = preview_tex(ui.ctx(), &key, &rgba);
-    #[cfg(test)]
-    PREVIEWS_PAINTED.with(|c| c.set(c.get() + 1));
-    let (img_w, img_h) = (PREVIEW_W as f32 * 2.0, PREVIEW_H as f32 * 2.0);
-    ui.horizontal(|ui| {
-        let spare = (ui.available_width() - img_w).max(0.0);
-        ui.add_space(spare / 2.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(img_w, img_h), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, t.panel_darker);
-        let inner = rect.shrink(4.0);
-        ui.painter().image(tex.id(), inner, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-    });
-    let caption = jobs.iter().map(|(id, _)| effect_label(id)).collect::<Vec<_>>().join(", ");
-    if !caption.is_empty() {
-        ui.label(egui::RichText::new(caption).color(t.text_dim));
-    }
-    ui.add_space(8.0);
-}
-
-fn body(app: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let cat = category_ix(d);
-    let effects = effects_in_category(cat);
-    let mut sel = selected_id(d);
-    if !effects.iter().any(|e| e.id == sel) {
-        sel = effects.first().map(|e| e.id.to_string()).unwrap_or_default();
-        set_selected(d, &sel);
-    }
-
-    let mut stack = stack_of(d);
-    let mut stack_sel = d.fields.get("stackSelected").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if stack_sel >= stack.len() && !stack.is_empty() {
-        stack_sel = stack.len() - 1;
-    }
-    preview_area(ui, d, &stack, &sel);
-
-    let (param_effect, mut param_values) = param_target(d, &stack, stack_sel, &sel);
-    if !param_effect.is_empty() {
-        widgets::subheader(ui, tl!("Settings"));
-        let key = settings_key(d, &stack);
-        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-            effect_param_fields(app, ui, &param_effect, &mut param_values, key);
-        });
-        write_param_target(d, &mut stack, stack_sel, &sel, &param_effect, param_values);
-    }
-
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            widgets::subheader(ui, tl!("Categories"));
-            ui.set_width(120.0);
-            for (i, (name, _)) in CATEGORIES.iter().enumerate() {
-                let count = effects_in_category(i).len();
-                if count == 0 {
-                    continue;
-                }
-                let label = tl!(name);
-                if ui.add(egui::Button::selectable(cat == i, label)).clicked() {
-                    d.fields.insert("category".into(), json!(i));
-                    let first = effects_in_category(i).first().map(|e| e.id).unwrap_or("");
-                    set_selected(d, first);
-                    set_stack_focus(d, false);
-                }
-            }
-        });
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            widgets::subheader(ui, tl!("Filters"));
-            ui.set_width(248.0);
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for e in &effects {
-                    let picked = e.id == sel;
-                    let name = tl!(e.label).trim_end_matches('…').to_string();
-                    let image = egui::Image::from_texture(&thumb_tex(ui.ctx(), e.id)).fit_to_exact_size(egui::vec2(THUMB as f32, THUMB as f32));
-                    #[cfg(test)]
-                    THUMBS_PAINTED.with(|c| c.set(c.get() + 1));
-                    let resp = ui.add(egui::Button::selectable(picked, (image, name)).min_size(egui::vec2(200.0, THUMB as f32 + 4.0)));
-                    if resp.clicked() {
-                        set_selected(d, e.id);
-                        set_stack_focus(d, false);
-                    }
-                    if resp.double_clicked() {
-                        set_selected(d, e.id);
-                        set_stack_focus(d, false);
-                        add_selected(d, e.id);
-                        stack = stack_of(d);
-                    }
-                }
-            });
-            if widgets::flat_button(ui, tl!("Add to Stack"), 120.0).clicked() && !sel.is_empty() {
-                add_selected(d, &sel);
-                stack = stack_of(d);
-            }
-        });
-    });
-
-    ui.add_space(10.0);
-    widgets::subheader(ui, tl!("Applied Filters"));
-    let mut stack_sel = d.fields.get("stackSelected").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if stack_sel >= stack.len() && !stack.is_empty() {
-        stack_sel = stack.len() - 1;
-    }
-    enum StackOp {
-        Toggle(usize),
-        Up(usize),
-        Down(usize),
-        Remove(usize),
-        Select(usize),
-    }
-    let mut op = None;
-    let stack_len = stack.len();
-    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-        if stack.is_empty() {
-            ui.label(egui::RichText::new(tl!("Add filters from the list above")).color(t.text_dim));
-            return;
-        }
-        for (i, entry) in stack.iter().enumerate().take(stack_len) {
-            ui.horizontal(|ui| {
-                let eye = if entry.visible { "eye" } else { "eye-off" };
-                if widgets::icon_button(ui, eye, tl!("Click to toggle visibility"), false, 22.0).clicked() {
-                    op = Some(StackOp::Toggle(i));
-                }
-                let name = effect_label(&entry.effect);
-                if ui.add(egui::Button::selectable(stack_sel == i, name)).clicked() {
-                    op = Some(StackOp::Select(i));
-                }
-                if widgets::icon_button_enabled(ui, "dc-arrow-up", tl!("Move Up"), false, i > 0, 22.0).clicked() {
-                    op = Some(StackOp::Up(i));
-                }
-                if widgets::icon_button_enabled(ui, "dc-arrow-down", tl!("Move Down"), false, i + 1 < stack_len, 22.0).clicked() {
-                    op = Some(StackOp::Down(i));
-                }
-                if widgets::flat_button(ui, tl!("Remove"), 64.0).clicked() {
-                    op = Some(StackOp::Remove(i));
-                }
-            });
-        }
-    });
-    match op {
-        Some(StackOp::Toggle(i)) if stack.get(i).is_some() => stack[i].visible = !stack[i].visible,
-        Some(StackOp::Select(i)) => {
-            stack_sel = i;
-            set_stack_focus(d, true);
-        }
-        Some(StackOp::Up(i)) if i > 0 => {
-            stack.swap(i, i - 1);
-            stack_sel = i - 1;
-        }
-        Some(StackOp::Down(i)) if i + 1 < stack.len() => {
-            stack.swap(i, i + 1);
-            stack_sel = i + 1;
-        }
-        Some(StackOp::Remove(i)) if i < stack.len() => {
-            stack.remove(i);
-            if stack_sel >= stack.len() && !stack.is_empty() {
-                stack_sel = stack.len() - 1;
-            }
-        }
-        _ => {}
-    }
-    write_stack(d, &stack);
-    d.fields.insert("stackSelected".into(), json!(stack_sel));
-    stack_preview_row(app, ui, d, &stack);
-    false
-}
-
-fn add_selected(d: &mut Dialog, id: &str) {
-    let params =
-        if !stack_focus(d) && d.fields.get("browseEffect").and_then(Value::as_str) == Some(id) { browse_params(d) } else { default_params(id) };
-    let mut stack = stack_of(d);
-    stack.push(StackEntry { id: next_row_id(d, &stack), effect: id.to_string(), visible: true, params });
-    write_stack(d, &stack);
-    d.fields.insert("stackSelected".into(), json!(stack.len().saturating_sub(1)));
-    set_stack_focus(d, true);
-}
-
-fn confirm(app: &mut VectorcraftApp, d: &Dialog) -> Result<Value, String> {
-    let stack = stack_of(d);
-    if stack.is_empty() {
-        if app.session.in_interaction() {
-            let _ = app.session.cancel_interaction();
-        }
-        app.ui.dialog = None;
-        return Ok(Value::Null);
-    }
-    let batch = stack_batch_params(&stack);
-    if d.bool("preview") && app.session.in_interaction() {
-        return super::form::commit_preview(app, "command.batch", batch);
-    }
-    let r = app.run("command.batch", batch);
-    if r.is_ok() {
-        app.ui.dialog = None;
-    }
-    r
-}
-
-#[cfg(test)]
-thread_local! {
-    static THUMBS_PAINTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static PREVIEWS_PAINTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use craft::ui::dialog::{DialogId, StackDialog as _, dialog_id};
+    use serde_json::{Value, json};
+    use vectorcraft_doc::NodeId;
     use vectorcraft_engine::Session;
 
+    use super::EffectGalleryDialog;
     use crate::VectorcraftApp;
 
-    fn frame(app: &mut VectorcraftApp) {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        crate::theme::apply(&ctx, Default::default());
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| crate::dialogs::show(app, ui.ctx()));
-        out.textures_delta.clear();
+    /// An app with a window context and a 40 pt square, and the gallery open on it. Returns the square's id.
+    fn drawing() -> (VectorcraftApp, egui::Context, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        super::open(&mut app, &json!({})).unwrap();
+        (app, ctx, id)
+    }
+
+    fn id() -> DialogId {
+        dialog_id(super::KEY)
+    }
+
+    /// `ui.dialog.set` on the gallery.
+    fn set(app: &VectorcraftApp, ctx: &egui::Context, field: &str, value: Value) {
+        app.dialogs().unwrap().with(|host| host.set_json_field(ctx, id(), field, value)).unwrap();
+    }
+
+    /// The pump of one frame: the canvas preview, the held OK and the file asks.
+    fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
+        crate::dialogs::host::pump(app, ctx);
+    }
+
+    fn effects(app: &VectorcraftApp, node: u64) -> Vec<vectorcraft_doc::Effect> {
+        app.session.active().unwrap().doc.node(NodeId(node)).unwrap().appearance.effects.clone()
+    }
+
+    #[test]
+    fn localized_compact_gallery_pointer_applies_and_cancels() {
+        use egui::accesskit::Role;
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, TouchPhase, pos2, vec2};
+
+        // The Japanese pass measures OK when the dialog opens and clicks it after other edits.
+        crate::testing::wait_for_cjk_fonts();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+        let mut preview_heights = Vec::new();
+        for language in ["en", "de", "ja"] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.interface_language = language.to_owned();
+            let lang = app.ui_language();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let time = std::cell::Cell::new(0.0);
+            let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+                ctx.enable_accesskit();
+                time.set(time.get() + 0.1);
+                crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time.get()), screen_rect: Some(viewport), ..Default::default() })
+            };
+            let locate = |app: &mut VectorcraftApp, label: &str, role: Option<Role>| {
+                frame(app, vec![]);
+                let nodes = frame(app, vec![]).platform_output.accesskit_update?.nodes;
+                let node = nodes.iter().map(|(_, node)| node).find(|node| {
+                    let named = node.label() == Some(label)
+                        || node.labelled_by().iter().any(|id| nodes.iter().any(|(key, name)| key == id && name.label() == Some(label)));
+                    named && role.is_none_or(|role| node.role() == role) && node.bounds().is_some()
+                })?;
+                let bounds = node.bounds()?;
+                Some(Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32)))
+            };
+            let click = |app: &mut VectorcraftApp, at: Pos2| {
+                assert!(viewport.contains(at), "{language}: pointer target is outside the actual 800 × 500 viewport: {at:?}");
+                frame(app, vec![Event::PointerMoved(at)]);
+                for pressed in [true, false] {
+                    frame(app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+                }
+                frame(app, vec![]);
+                frame(app, vec![]);
+            };
+            let reach = |app: &mut VectorcraftApp, name: &str, role: Option<Role>, x: f32| {
+                let mut found = None;
+                for _ in 0..7 {
+                    found = locate(app, name, role);
+                    if let Some(rect) = found.filter(|rect| viewport.contains(rect.center())) {
+                        return rect;
+                    }
+                    frame(app, vec![Event::PointerMoved(pos2(x, 310.0))]);
+                    frame(
+                        app,
+                        vec![Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -110.0),
+                            phase: TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                            source: MouseWheelSource::Unknown,
+                        }],
+                    );
+                }
+                panic!("{language}: {name} cannot be reached in the actual viewport: {found:?}");
+            };
+            let label = |name: &'static str| crate::i18n::tr(lang, name);
+
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            let history = app.session.active().unwrap().history.undo.len();
+            frame(&mut app, vec![]);
+            assert_eq!(ctx.content_rect(), viewport);
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            let gallery = locate(&mut app, label("Effect Gallery"), Some(Role::Dialog)).expect("localized Effect Gallery");
+            let picture = locate(&mut app, label("Preview"), Some(Role::Image)).expect("localized preview image");
+            let ok = locate(&mut app, label("OK"), Some(Role::Button)).expect("localized OK button");
+            eprintln!("{language}: window {viewport:?}, Gallery {gallery:?}, picture {picture:?}, OK {ok:?}");
+            preview_heights.push((language, picture.height()));
+            assert!(app.session.in_interaction(), "{language}: initial live preview is active");
+
+            let cutout_label = crate::i18n::effect_name(lang, "artistic.cutout").unwrap();
+            let cutout = reach(&mut app, &cutout_label, None, 330.0);
+            click(&mut app, cutout.center());
+            assert_eq!(
+                effects(&app, node).first().map(|effect| effect.id.as_str()),
+                Some("artistic.cutout"),
+                "{language}: filter click updates preview"
+            );
+
+            let levels_label = label("Levels");
+            let levels = if let Some(rect) = locate(&mut app, levels_label, None) {
+                rect
+            } else {
+                let rect = reach(&mut app, "Levels", None, 550.0);
+                eprintln!("{language}: generic setting shown as Levels instead of {levels_label}");
+                rect
+            };
+            let preview = reach(&mut app, label("Preview"), Some(Role::CheckBox), 550.0);
+            eprintln!("{language}: Cutout {cutout:?}, Levels {levels:?}, Preview checkbox {preview:?}");
+            assert!(viewport.contains(levels.center()), "{language}: Levels numeric field is reachable");
+            click(&mut app, preview.center());
+            assert!(effects(&app, node).is_empty(), "{language}: turning Preview off restores the original");
+            click(&mut app, ok.center());
+            let applied = effects(&app, node);
+            assert_eq!(applied.len(), 1, "{language}: pointer OK applies one effect");
+            assert_eq!(applied[0].id, "artistic.cutout");
+            assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+            assert!(!app.session.in_interaction());
+
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            let cancel = locate(&mut app, label("Cancel"), Some(Role::Button)).expect("localized Cancel button");
+            assert!(app.session.in_interaction(), "{language}: reopening starts another preview");
+            click(&mut app, cancel.center());
+            let after_cancel = effects(&app, node);
+            assert_eq!(after_cancel.len(), 1, "{language}: pointer Cancel discards only the second preview");
+            assert_eq!(after_cancel[0].id, "artistic.cutout");
+            assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+            assert!(!app.session.in_interaction());
+        }
+        assert!(preview_heights.iter().all(|(_, height)| *height >= 64.0), "the preview is an artwork sample: {preview_heights:?}");
+    }
+
+    #[test]
+    fn the_narrow_filter_gallery_elides_a_long_word_and_shows_it_on_hover() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::tooltip::DELAY;
+
+        const NAME: &str = "Underpainting";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        panel.room(egui::vec2(800.0, 600.0)).frame();
+        panel.app().run("ui.effectGalleryDialog", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+
+        let start = panel.painted("Cutout").into_iter().next().expect("the Artistic category opens with Cutout");
+        let caption = (0..8)
+            .find_map(|_| {
+                if let Some((rect, _, elided)) = panel.painted_runs(NAME).into_iter().find(|(rect, clip, _)| clip.contains(rect.center())) {
+                    assert!(elided, "the gallery cuts the word at the end of the line");
+                    return Some(rect);
+                }
+                panel.scroll_at(start.center(), -90.0);
+                None
+            })
+            .expect("Underpainting can scroll into view in the Artistic grid");
+
+        let whole = |panel: &Panel| panel.painted_runs(NAME).iter().filter(|(_, _, elided)| !elided).count();
+        let before = whole(&panel);
+        panel.frame_with(vec![egui::Event::PointerMoved(caption.center())]);
+        panel.advance(DELAY + 0.1);
+        panel.frame();
+        panel.frame();
+        assert!(whole(&panel) > before, "hovering the elided caption shows the full word");
+    }
+
+    /// The bounds of the first accessibility node named `label` (and of `role`, when given), in `window` points, at
+    /// `scale` pixels to a point.
+    fn bounds(app: &mut VectorcraftApp, window: egui::Rect, scale: f32, label: &str, role: Option<egui::accesskit::Role>) -> Option<egui::Rect> {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            ctx.enable_accesskit();
+            let mut input = egui::RawInput { screen_rect: Some(window), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+            nodes = crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+        }
+        let node = nodes.iter().map(|(_, node)| node).find(|node| {
+            let named = node.label() == Some(label)
+                || node.labelled_by().iter().any(|id| nodes.iter().any(|(key, name)| key == id && name.label() == Some(label)));
+            named && role.is_none_or(|role| node.role() == role) && node.bounds().is_some()
+        })?;
+        let b = node.bounds()?;
+        Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+    }
+
+    /// The preview stands at the start beside the category folders and the settings, side by side, and is larger
+    /// than a filter's thumbnail; in a short window the dialog still fits, and at twice the density the preview keeps
+    /// its size in points. Brazilian Portuguese has the longest labels of the reported layout.
+    #[test]
+    fn gallery_layout_puts_preview_folders_and_settings_side_by_side() {
+        use egui::accesskit::Role;
+        use egui::{Pos2, Rect, vec2};
+
+        let cases = [
+            ("en", vec2(1280.0, 800.0), 1.0),
+            ("en", vec2(1280.0, 800.0), 2.0),
+            ("pt-br", vec2(1280.0, 800.0), 1.0),
+            ("pt-br", vec2(900.0, 560.0), 1.0),
+        ];
+        let mut widths = Vec::new();
+        for (language, size, scale) in cases {
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            let bounds = |app: &mut VectorcraftApp, label: &str, role| bounds(app, window, scale, label, role);
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.interface_language = language.to_owned();
+            let lang = app.ui_language();
+            let label = |name: &'static str| crate::i18n::tr(lang, name);
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            bounds(&mut app, "", None);
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            let at = format!("{language} at {size:?} scale {scale}");
+            let gallery = bounds(&mut app, label("Effect Gallery"), Some(Role::Dialog)).expect("the gallery");
+            let preview = bounds(&mut app, label("Preview"), Some(Role::Image)).expect("the preview");
+            // A filter of the folder that opens with the gallery; the stack's one layer is another filter.
+            let cutout = crate::i18n::effect_name(lang, "artistic.cutout").unwrap();
+            let tile = bounds(&mut app, &cutout, None).expect("the Cutout tile");
+            // The settings' Filter select is named by the framework's own words, which this check reads in English.
+            let filter = bounds(&mut app, "Filter", None);
+            assert!(filter.is_some() || language != "en", "{at}: the settings' Filter select");
+            let ok = bounds(&mut app, label("OK"), Some(Role::Button)).expect("OK");
+            assert_eq!(app.ui_ctx.as_ref().unwrap().pixels_per_point(), scale, "{at}: the window's density");
+            if language == "en" {
+                widths.push(preview.width());
+            }
+            eprintln!("{at}: gallery {gallery:?}, preview {preview:?}, tile {tile:?}, filter {filter:?}, OK {ok:?}");
+            assert!(window.contains_rect(gallery), "{at}: the gallery fits the window: {gallery:?}");
+            assert!(gallery.contains_rect(preview) && gallery.contains_rect(ok), "{at}: the preview and OK are inside the gallery");
+            assert!(preview.right() <= tile.left(), "{at}: the folders stand after the preview: {preview:?} {tile:?}");
+            assert!(preview.top() < tile.bottom() && tile.top() < preview.bottom(), "{at}: the preview and the folders share a line");
+            assert!(preview.width() > 2.0 * tile.width(), "{at}: the preview is larger than a thumbnail: {preview:?} {tile:?}");
+            if let Some(filter) = filter {
+                assert!(tile.right() <= filter.left(), "{at}: the settings stand after the folders: {tile:?} {filter:?}");
+            }
+        }
+        assert!((widths[0] - widths[1]).abs() <= 1.0, "the preview keeps its size in points at twice the density: {widths:?}");
+    }
+
+    /// The preview's raster has a texel per device pixel and draws its filters at document size whatever the
+    /// density; a density that is not a positive number counts as one pixel to a point.
+    #[test]
+    fn preview_sample_follows_the_density() {
+        use super::PreviewSample;
+        let one = PreviewSample::new(200.0, 1.0);
+        let two = PreviewSample::new(200.0, 2.0);
+        assert_eq!((two.width, two.height), (2 * one.width, 2 * one.height));
+        assert_eq!(two.width as f64 * two.px, one.width as f64 * one.px, "the same document width at both densities");
+        assert!(one.height < one.width, "the preview is wider than it is high");
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(PreviewSample::new(200.0, bad), one, "density {bad}");
+        }
+        let empty = PreviewSample::new(0.0, 1.0);
+        assert!(empty.width >= 1 && empty.height >= 1, "{empty:?}");
     }
 
     #[test]
     fn stack_preview_is_one_interaction() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        app.run("ui.effectGalleryDialog", json!({})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        d.fields.insert("stack".into(), json!([{ "effect": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]));
-        frame(&mut app);
+        let (mut app, ctx, node) = drawing();
+        set(&app, &ctx, "effects", json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]));
+        frame(&mut app, &ctx);
         assert!(app.session.in_interaction(), "the stack previews on the canvas");
-        crate::dialogs::cancel(&mut app);
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id())));
+        frame(&mut app, &ctx);
         assert!(!app.session.in_interaction());
-        assert!(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects.is_empty());
+        assert!(effects(&app, node).is_empty());
     }
 
-    /// With Real-time Drawing off, typing in progress when the stack previews is kept as a step of
-    /// its own, not canceled with the gallery's earlier preview.
     #[test]
-    fn stack_preview_keeps_typing_in_progress() {
-        use vectorcraft_tools::{PointerEvent, PointerKind};
+    fn gallery_previews_and_applies_to_a_targeted_layer_without_selected_art() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
-        let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap()["id"].as_u64().unwrap();
-        let id = vectorcraft_doc::NodeId(id);
-        let v = vectorcraft_engine::ViewInfo::default();
-        app.session.select_tool("type", v).unwrap();
-        let b = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
-        for k in [PointerKind::Down, PointerKind::Up] {
-            app.session.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let layer = app.run("layer.new", json!({"name": "Gallery target"})).unwrap()["id"].as_u64().unwrap();
+        let art = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.lock", json!({"ids": [art]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert!(app.run("ui.effectGalleryDialog", json!({})).is_err());
+        app.run("layer.target", json!({"id": layer})).unwrap();
+        assert!(app.session.doc().unwrap().selection.objects.is_empty());
+
+        let stack = json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]);
+        let steps = app.session.doc().unwrap().history.undo.len();
+        for confirm in [false, true] {
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            set(&app, &ctx, "effects", stack.clone());
+            frame(&mut app, &ctx);
+            assert!(app.session.in_interaction());
+            assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+            assert!(effects(&app, art).is_empty());
+
+            let dialogs = app.dialogs().unwrap();
+            if confirm {
+                assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+                assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+                app.run("edit.undo", json!({})).unwrap();
+            } else {
+                assert!(dialogs.with(|host| host.cancel_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+            }
+            assert!(!app.session.in_interaction());
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
+            assert!(effects(&app, layer).is_empty());
+            assert!(effects(&app, art).is_empty());
         }
-        app.session.tool_text(" world", v).unwrap();
-        let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
-            vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
-            _ => panic!("not text"),
-        };
-        assert_eq!(plain(&app), "Hello", "the typing waits");
-        let steps = app.session.active().unwrap().history.undo.len();
-        app.run("ui.effectGalleryDialog", json!({})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        d.fields.insert("stack".into(), json!([{ "effect": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]));
-        frame(&mut app);
-        let st = app.session.active().unwrap();
-        assert_eq!(st.interaction.as_ref().map(|it| it.label.as_str()), Some("Effect Gallery"));
-        assert_eq!(st.history.undo.len(), steps + 1, "the typing is a step of its own");
-        assert_eq!(plain(&app), "Hello world");
     }
 
     #[test]
     fn stack_ok_is_one_undo_step() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-        app.run("ui.effectGalleryDialog", json!({})).unwrap();
-        assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(super::KIND));
-        let d = app.ui.dialog.as_mut().unwrap();
-        d.fields.insert(
-            "stack".into(),
+        let (mut app, ctx, node) = drawing();
+        set(
+            &app,
+            &ctx,
+            "effects",
             json!([
-                { "effect": "artistic.cutout", "visible": true, "params": { "levels": 3 } },
-                { "effect": "stylize.glowingEdges", "visible": false, "params": { "edgeWidth": 2 } }
+                { "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } },
+                { "filter": "stylize.glowingEdges", "visible": false, "params": { "edgeWidth": 2 } }
             ]),
         );
-        frame(&mut app);
+        frame(&mut app, &ctx);
         let steps = app.session.active().unwrap().history.undo.len();
-        crate::dialogs::confirm(&mut app).unwrap();
-        let st = app.session.active().unwrap();
-        let n = st.doc.node(vectorcraft_doc::NodeId(id)).unwrap();
-        assert_eq!(n.appearance.effects.len(), 2);
-        assert_eq!(n.appearance.effects[0].id, "artistic.cutout");
-        assert_eq!(n.appearance.effects[0].params.get("levels").and_then(|v| v.as_i64()), Some(3));
-        assert_eq!(n.appearance.effects[1].id, "stylize.glowingEdges");
-        assert!(!n.appearance.effects[1].visible);
-        assert_eq!(st.history.undo.len(), steps + 1);
+        // OK is held: the first answer files the batch, the pump commits it, the second closes the dialog.
+        let dialogs = app.dialogs().unwrap();
+        assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+        frame(&mut app, &ctx);
+        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+        let applied = effects(&app, node);
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].id, "artistic.cutout");
+        assert_eq!(applied[0].params.get("levels").and_then(Value::as_i64), Some(3));
+        assert_eq!(applied[1].id, "stylize.glowingEdges");
+        assert!(!applied[1].visible);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
     }
 
-    #[test]
-    fn gallery_shows_thumbnails_and_an_in_dialog_preview() {
-        let plain = super::sample_drawing(super::THUMB, super::THUMB);
-        let mut seen = Vec::new();
-        for cat in 0..super::CATEGORIES.len() {
-            for e in super::effects_in_category(cat) {
-                let thumb = super::thumb_pixels(e.id);
-                assert_eq!(thumb.len(), super::THUMB * super::THUMB * 4, "{}", e.id);
-                assert_ne!(thumb, plain, "{} thumbnail is the untouched drawing", e.id);
-                seen.push(thumb);
-            }
-        }
-        assert!(seen.len() > 2);
-        assert_ne!(seen[0], seen[1], "two filters share one thumbnail");
-
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        app.run("ui.effectGalleryDialog", json!({})).unwrap();
-        super::THUMBS_PAINTED.with(|c| c.set(0));
-        super::PREVIEWS_PAINTED.with(|c| c.set(0));
-        frame(&mut app);
-        let thumbs = super::THUMBS_PAINTED.with(|c| c.get());
-        let previews = super::PREVIEWS_PAINTED.with(|c| c.get());
-        let artistic = super::effects_in_category(0).len() as u32;
-        assert!(thumbs >= artistic, "painted {thumbs} thumbnails, Artistic has {artistic}");
-        assert!(previews >= 1, "the dialog has a preview area");
-
-        let d = app.ui.dialog.as_ref().unwrap();
-        let stack = super::stack_of(d);
-        let jobs = super::preview_jobs(d, &stack, &super::selected_id(d));
-        assert_eq!(jobs.len(), 1, "an empty stack previews the filter being browsed");
-        let shown = super::preview_rgba(&jobs, super::PREVIEW_W, super::PREVIEW_H);
-        assert_ne!(shown, super::sample_drawing(super::PREVIEW_W, super::PREVIEW_H));
-
-        let soft = super::filtered("artistic.cutout", &super::default_params("artistic.cutout"), super::PREVIEW_W, super::PREVIEW_H);
-        let hard = super::filtered(
-            "artistic.cutout",
-            &serde_json::from_value(json!({"levels": 8, "edgeSimplicity": 0, "edgeFidelity": 3})).unwrap(),
-            super::PREVIEW_W,
-            super::PREVIEW_H,
-        );
-        assert_ne!(soft, hard, "the preview follows the filter's settings");
-    }
-
-    /// Load Texture… in the Settings, with the file dialog shown off the UI thread: the image
-    /// goes into the values whose Settings asked (the filter browsed, or a stack row wherever it
-    /// moved) when the dialog answers, and an answer for a removed row, or for a filter no longer
-    /// browsed, is dropped.
+    /// A delayed Load Texture… reply follows its layer when it moves. Deleting the layer, changing its filter, or
+    /// closing the gallery drops the reply.
     #[test]
     fn settings_load_texture_answers_into_the_gallery() {
         use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
@@ -893,75 +1230,620 @@ mod tests {
         let path = dir.join("texture.png");
         image::RgbaImage::from_fn(6, 4, |x, y| image::Rgba([(x * 40) as u8, (y * 60) as u8, 90, 255])).save(&path).unwrap();
         let picked = path.to_string_lossy().into_owned();
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        let (shown, _) = crate::tests_picks::off_the_ui_thread(&mut app.services);
+        let (mut app, ctx, _) = drawing();
         app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        app.run("ui.effectGalleryDialog", json!({})).unwrap();
-        let effect = "artistic.roughPastels";
-        let loaded = |params: &serde_json::Map<String, serde_json::Value>| {
-            params.get(TEXTURE_IMAGE).and_then(serde_json::Value::as_str).and_then(texture).map(|t| t.size()) == Some((6, 4))
-                && params.get("texture") == Some(&json!("loaded"))
+        let picker = crate::tests::picks::scripted(&mut app);
+        let loaded_rows = |app: &VectorcraftApp| -> Vec<bool> {
+            let fields = app.dialogs().unwrap().with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+            fields["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|layer| {
+                    let params = &layer["params"];
+                    params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()) == Some((6, 4)) && params["texture"] == json!("loaded")
+                })
+                .collect()
         };
-        // Asks from the Settings of `row` (None: the filter browsed), then `meanwhile` changes the
-        // gallery before the dialog answers.
-        let ask = |app: &mut VectorcraftApp, row: Option<usize>, meanwhile: &dyn Fn(&mut crate::state::Dialog)| {
-            let gallery = app.ui.dialog.as_mut().unwrap();
-            gallery.fields.remove("browseEffect");
-            gallery.fields.remove("browseParams");
-            gallery.fields.insert("selected".into(), json!(effect));
-            gallery.fields.remove(super::NEXT_ROW);
-            gallery.fields.insert("stack".into(), json!([{"effect": effect, "params": {}}, {"effect": effect, "params": {}}]));
-            let rows = super::stack_of(gallery);
-            super::write_stack(gallery, &rows);
-            gallery.fields.insert("stackFocus".into(), json!(row.is_some()));
-            gallery.fields.insert("stackSelected".into(), json!(row.unwrap_or(0)));
-            let key = super::settings_key(gallery, &super::stack_of(gallery));
-            let mut temp = crate::state::Dialog::new("effect", json!({"__effect": effect, super::SETTINGS: key, "texture": "canvas"}));
-            assert_eq!(super::load_texture(app, &mut temp), Err("cancelled".to_string()), "asked, not answered yet");
-            assert!(temp.fields.get(TEXTURE_IMAGE).is_none());
-            meanwhile(app.ui.dialog.as_mut().unwrap());
-            shown.answer(&[picked.as_str()]);
-            crate::picks::poll(app, &egui::Context::default());
-            let d = app.ui.dialog.as_ref().expect("the gallery stays open");
-            (super::browse_params(d), super::stack_of(d).into_iter().map(|e| loaded(&e.params)).collect::<Vec<_>>())
+        let rough_pastels = || {
+            let layer = json!({ "filter": "artistic.roughPastels", "visible": true, "params": {} });
+            json!([layer, layer])
         };
-        // The filter browsed gets it, and so does the stack row whose Settings asked.
-        let (browsed, rows) = ask(&mut app, None, &|_| {});
-        assert!(loaded(&browsed) && rows == [false, false], "{browsed:?}");
-        let (browsed, rows) = ask(&mut app, Some(1), &|_| {});
-        assert!(!loaded(&browsed) && rows == [false, true], "{rows:?}");
-        // The row that asked gets it after it moved, or after another row was selected.
-        let (_, rows) = ask(&mut app, Some(0), &|d| {
-            let mut stack = super::stack_of(d);
-            stack.swap(0, 1);
-            super::write_stack(d, &stack);
+        // Selects `row`, presses Browse of its Texture row, and lets `meanwhile` change the gallery before the answer.
+        let ask = |app: &mut VectorcraftApp, row: usize, meanwhile: &dyn Fn(&mut VectorcraftApp)| {
+            set(app, &ctx, "effects", rough_pastels());
+            set(app, &ctx, "select", json!(row));
+            // The Texture row's Browse press, as the dialog's pass records it.
+            app.dialogs().unwrap().with(|host| {
+                let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+                let layer = &dialog.session.effects[dialog.selected];
+                dialog.asked = Some((layer.id, layer.filter.clone()));
+            });
+            frame(app, &ctx);
+            meanwhile(app);
+            picker.answer(&[picked.as_str()]);
+            crate::file_asks::poll(app);
+            loaded_rows(app)
+        };
+        assert_eq!(ask(&mut app, 1, &|_| {}), [false, true], "the selected layer asked");
+        assert_eq!(ask(&mut app, 0, &|app| set(app, &ctx, "move", json!({"from": 0, "to": 1}))), [false, true], "the layer that asked moved");
+        assert_eq!(ask(&mut app, 1, &|app| set(app, &ctx, "delete", json!(true))), [false], "the layer that asked was deleted");
+        assert_eq!(
+            ask(&mut app, 1, &|app| set(app, &ctx, "filter", json!("distort.glass"))),
+            [false, false],
+            "the layer that asked has another filter"
+        );
+        assert_eq!(
+            ask(&mut app, 1, &|app| {
+                set(app, &ctx, "filter", json!("distort.glass"));
+                set(app, &ctx, "filter", json!("artistic.roughPastels"));
+            }),
+            [false, false],
+            "the layer that asked returned to its original filter"
+        );
+        let reopen = |app: &mut VectorcraftApp| {
+            assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id())));
+            frame(app, &ctx);
+            super::open(app, &json!({})).unwrap();
+        };
+        // Both openings start with identical stacks, which gives their corresponding layers the same session-local IDs.
+        reopen(&mut app);
+        let answers = ask(&mut app, 0, &|app| {
+            reopen(app);
+            set(app, &ctx, "effects", rough_pastels());
         });
-        assert_eq!(rows, [false, true], "moved down");
-        let (_, rows) = ask(&mut app, Some(0), &|d| {
-            d.fields.insert("stackSelected".into(), json!(1));
-        });
-        assert_eq!(rows, [true, false], "another row selected");
-        // A row removed (and another of the same effect added in its place), or a filter no
-        // longer browsed: dropped.
-        let (browsed, rows) = ask(&mut app, Some(1), &|d| {
-            let mut stack = super::stack_of(d);
-            stack.pop();
-            super::write_stack(d, &stack);
-            super::add_selected(d, effect);
-        });
-        assert!(!loaded(&browsed) && rows == [false, false], "{rows:?}");
-        let (browsed, rows) = ask(&mut app, None, &|d| {
-            d.fields.insert("selected".into(), json!("artistic.cutout"));
-        });
-        assert!(!loaded(&browsed) && rows == [false, false], "{browsed:?}");
-        // The gallery that asked closed and another one opened.
-        let (browsed, rows) = ask(&mut app, Some(1), &|d| {
-            let next = d.fields.get(super::OPENED_FIELD).and_then(serde_json::Value::as_u64).unwrap() + 1;
-            d.fields.insert(super::OPENED_FIELD.into(), json!(next));
-        });
-        assert!(!loaded(&browsed) && rows == [false, false], "{rows:?}");
+        assert_eq!(answers, [false, false], "a reopened gallery keeps its own textures");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn texture_png(width: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, 4, image::Rgba([40, 60, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn texture_replies_go_to_their_own_layers() {
+        use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
+
+        let (mut app, ctx, _) = drawing();
+        let picker = crate::tests::picks::scripted(&mut app);
+        let layer = json!({ "filter": "artistic.roughPastels", "visible": true, "params": {} });
+        set(&app, &ctx, "effects", json!([layer, layer]));
+        let dialogs = app.dialogs().unwrap();
+        let ask = |app: &mut VectorcraftApp, row: usize| {
+            dialogs.with(|host| {
+                let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+                let layer = &dialog.session.effects[row];
+                dialog.asked = Some((layer.id, layer.filter.clone()));
+            });
+            frame(app, &ctx);
+            dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().texturing.last().unwrap().0)
+        };
+        for row in 0..2 {
+            ask(&mut app, row);
+        }
+        assert_eq!(picker.requests().len(), 2);
+
+        let read_fields = || dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let before = read_fields();
+        // The newest request is answered first.
+        picker.answer_contents(&[("second.png", &texture_png(8))]);
+        crate::file_asks::poll(&mut app);
+        let after_second = read_fields();
+        assert_eq!(after_second["effects"][0], before["effects"][0]);
+        let params = &after_second["effects"][1]["params"];
+        assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((8, 4)));
+        assert_eq!(params["texture"], "loaded");
+
+        picker.answer_contents(&[("first.png", &texture_png(6))]);
+        crate::file_asks::poll(&mut app);
+
+        let fields = read_fields();
+        for (row, width) in [6, 8].into_iter().enumerate() {
+            let params = &fields["effects"][row]["params"];
+            assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((width, 4)));
+            assert_eq!(params["texture"], "loaded");
+        }
+
+        set(&app, &ctx, "select", json!(0));
+        let first = ask(&mut app, 0);
+        set(&app, &ctx, "filter", json!("distort.glass"));
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        let second = ask(&mut app, 0);
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            let before = dialog.json_fields().unwrap();
+            dialog.answer_texture(first, super::effect::texture_fields(&texture_png(6)).unwrap());
+            assert_eq!(dialog.json_fields().unwrap(), before);
+            dialog.answer_texture(second, super::effect::texture_fields(&texture_png(8)).unwrap());
+            let fields = dialog.json_fields().unwrap();
+            let params = &fields["effects"][0]["params"];
+            assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((8, 4)));
+            assert_eq!(params["texture"], "loaded");
+        });
+    }
+
+    #[test]
+    fn gallery_color_row_draws_the_printable_color_and_keeps_its_value() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use vectorcraft_color::Color;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 700.0));
+        let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+        {
+            let mut app = panel.app();
+            super::open(&mut app, &json!({})).unwrap();
+            let ctx = app.ui_ctx.as_ref().unwrap();
+            set(&app, ctx, "filter", json!("artistic.neonGlow"));
+            set(&app, ctx, "params", json!({"color": picked}));
+            set(&app, ctx, "preview", json!(false));
+        }
+        panel.frame();
+        panel.frame();
+        assert_shown_printable(&mut panel, Color::rgb8(3, 7, 250), 1);
+
+        let app = panel.app();
+        let fields = app.dialogs().unwrap().with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().session.effects[0].fields.clone());
+        assert_eq!(fields.color("color"), Some(picked));
+    }
+
+    /// The gallery over a window, with two Neon Glow layers in their default color and the lower one selected. Returns
+    /// the square's id too.
+    fn two_neon_glows() -> (crate::tests::panel_harness::Panel, u64) {
+        two_neon_glows_in(vectorcraft_color::cms::SRGB)
+    }
+
+    /// [`two_neon_glows`] over a drawing in the RGB space `profile`.
+    fn two_neon_glows_in(profile: &str) -> (crate::tests::panel_harness::Panel, u64) {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 700.0));
+        let node = open_over_new_drawing(&mut panel, profile);
+        (panel, node)
+    }
+
+    /// Opens the gallery with two Neon Glow layers over a rectangle of a new drawing in the RGB space `profile`, and gives
+    /// the rectangle's id.
+    fn open_over_new_drawing(panel: &mut crate::tests::panel_harness::Panel, profile: &str) -> u64 {
+        let node = {
+            let mut app = panel.app();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            if profile != vectorcraft_color::cms::SRGB {
+                app.run("edit.assignProfile", json!({"rgb": profile})).unwrap();
+            }
+            let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            super::open(&mut app, &json!({})).unwrap();
+            node["id"].as_u64().unwrap()
+        };
+        set_in(panel, "filter", json!("artistic.neonGlow"));
+        set_in(panel, "add", json!(true));
+        set_in(panel, "select", json!(0));
+        panel.frame();
+        node
+    }
+
+    /// [`set`] on the gallery of `panel`, then a frame.
+    fn set_in(panel: &mut crate::tests::panel_harness::Panel, field: &str, value: Value) {
+        let ctx = panel.ctx().clone();
+        set(&panel.app(), &ctx, field, value);
+        panel.frame();
+    }
+
+    /// Presses the settings' color swatch and returns the color picker it opens over the gallery.
+    fn press_swatch(panel: &mut crate::tests::panel_harness::Panel) -> DialogId {
+        panel.click_role("Color", craft::ui::contract::Role::COLOR_WELL);
+        panel.frame();
+        let open = crate::tests::picks::open_dialogs(&panel.app());
+        open.iter().find(|dialog| dialog.parent == Some(id())).expect("the swatch opens a color picker over the gallery").id
+    }
+
+    /// Picks `hex` in the open `picker` and presses its OK.
+    fn pick(panel: &mut crate::tests::panel_harness::Panel, picker: DialogId, hex: &str) {
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
+        panel.frame();
+    }
+
+    /// The color of each layer, bottom first, as hex; `None` for a layer that holds no color.
+    fn layer_colors(panel: &crate::tests::panel_harness::Panel) -> Vec<Option<String>> {
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            let color = |effect: &super::EffectLayer| effect.fields.color("color").map(|rgb| super::Srgba::from_rgb_array(rgb).to_hex());
+            dialog.session.effects.iter().map(color).collect()
+        })
+    }
+
+    /// A press of a color swatch in the settings opens the color picker, and its OK colors the selected layer only: the
+    /// canvas previews the color, a refusal of the earlier stack is cleared, and the gallery's OK applies it in one
+    /// undo step. The picker's Cancel changes nothing.
+    #[test]
+    fn settings_color_swatch_opens_the_color_picker_and_takes_its_color() {
+        let (mut panel, node) = two_neon_glows();
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        let before = layer_colors(&panel);
+        assert_eq!(before, [Some("#4da6ff".to_owned()), Some("#4da6ff".to_owned())]);
+
+        let picker = press_swatch(&mut panel);
+        let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
+        assert_eq!(opened.fields.unwrap()["color"], "#4da6ff");
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
+        assert!(dialogs.with(|host| host.cancel_by_id(&ctx, picker)));
+        panel.frame();
+        assert_eq!(layer_colors(&panel), before, "Cancel keeps the layer's color");
+
+        dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().held.refuse("Refused".into(), Value::Null));
+        let picker = press_swatch(&mut panel);
+        pick(&mut panel, picker, "#204060");
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
+        assert!(dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().held.refusal().is_none()), "the stack changed");
+        panel.frame();
+        assert_eq!(effects(&panel.app(), node)[0].params["color"], "#204060", "the canvas previews the picked color");
+
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        hold_ok(&panel.app(), &ctx);
+        panel.frame();
+        panel.frame();
+        assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty(), "OK closes the gallery");
+        assert_eq!(effects(&panel.app(), node)[0].params["color"], "#204060");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+
+    /// A color picker opened over the gallery once its drawing has closed gives a color the RGB numbers of that drawing's
+    /// profile, as one opened before did.
+    #[test]
+    fn the_color_picker_keeps_the_closed_drawings_profile() {
+        use craft::ui::contract::Role;
+        use vectorcraft_color::{Color, cms};
+
+        if !crate::testing::in_own_process("dialogs::effect_gallery::tests::the_color_picker_keeps_the_closed_drawings_profile") {
+            return;
+        }
+        let (mut panel, _) = two_neon_glows_in(cms::DISPLAY_P3);
+        let numbers = |panel: &mut crate::tests::panel_harness::Panel| {
+            let picker = press_swatch(panel);
+            let (ctx, dialogs) = (panel.ctx().clone(), panel.app().dialogs().unwrap());
+            dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#2a7b9d"))).unwrap();
+            panel.frame();
+            panel.frame();
+            let numbers = ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).expect("an RGB field"));
+            dialogs.with(|host| host.cancel_by_id(&ctx, picker));
+            panel.frame();
+            panel.frame();
+            numbers
+        };
+        let own = numbers(&mut panel);
+        assert_ne!(own, ["42", "123", "157"], "the drawing's space gives the color other numbers than sRGB");
+        crate::tests::panel_harness::behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#2a7b9d").unwrap());
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        assert_eq!(numbers(&mut panel), own);
+
+        // Opened again over another drawing, the gallery keeps that one's profile, not that of its first drawing.
+        let (mut panel, _) = two_neon_glows();
+        open_over_new_drawing(&mut panel, cms::DISPLAY_P3);
+        panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        panel.frame();
+        panel.app().session.execute("file.close", &json!({"index": 1})).unwrap();
+        panel.frame();
+        assert_eq!(numbers(&mut panel), own, "opened again");
+    }
+
+    /// A stack set whole with color text opens the picker at the layer's color. Hex text with alpha stays as it is.
+    #[test]
+    fn a_hex_color_in_a_replaced_stack_opens_the_picker_at_that_color() {
+        let (mut panel, _) = two_neon_glows();
+        let layer = |color: &str| json!({"filter": "artistic.neonGlow", "visible": true, "params": {"color": color}});
+        set_in(&mut panel, "effects", json!([layer("#204060"), layer("#20406080"), layer("#246")]));
+        set_in(&mut panel, "select", json!(0));
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), None, Some("#224466".to_owned())]);
+
+        let picker = press_swatch(&mut panel);
+        let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
+        assert_eq!(opened.fields.unwrap()["color"], "#204060");
+        let dialogs = panel.app().dialogs().unwrap();
+        let fields = dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        assert_eq!(fields["effects"][1]["params"]["color"], "#20406080");
+    }
+
+    #[test]
+    fn a_failed_field_batch_keeps_the_color_picker_target() {
+        let (mut panel, _) = two_neon_glows();
+        let before = layer_colors(&panel);
+        let picker = press_swatch(&mut panel);
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        let before_preview = dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            dialog.held.refuse("Refused".into(), json!({"answer": "before"}));
+            dialog.preview_on
+        });
+        let fields = [
+            ("filter".to_owned(), json!("artistic.roughPastels")),
+            ("select".to_owned(), json!(1)),
+            ("preview".to_owned(), json!(!before_preview)),
+            ("unknown".to_owned(), json!(true)),
+        ];
+
+        let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
+        assert_eq!(refusal, "unknown field `unknown`");
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            assert_eq!(dialog.selected, 0);
+            assert_eq!(dialog.preview_on, before_preview);
+            assert!(dialog.held.refusal_blocks());
+            let (reason, answer) = dialog.held.refusal().expect("the held refusal survives");
+            assert_eq!(reason, &super::Label::from("Refused"));
+            assert_eq!(answer, &json!({"answer": "before"}));
+        });
+
+        pick(&mut panel, picker, "#204060");
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
+    }
+
+    #[test]
+    fn a_failed_field_batch_keeps_the_texture_request() {
+        use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
+
+        let (mut app, ctx, _) = drawing();
+        let picker = crate::tests::picks::scripted(&mut app);
+        let dialogs = app.dialogs().unwrap();
+        let browse = || {
+            dialogs.with(|host| {
+                let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+                let layer = &dialog.session.effects[dialog.selected];
+                dialog.asked = Some((layer.id, layer.filter.clone()));
+            });
+        };
+
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        let requests = picker.requests().len();
+        browse();
+        set(&app, &ctx, "filter", json!("distort.glass"));
+        frame(&mut app, &ctx);
+        assert_eq!(picker.requests().len(), requests);
+
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        browse();
+        frame(&mut app, &ctx);
+        assert_eq!(picker.requests().len(), requests + 1);
+        picker.fail("Could not open the file.");
+        crate::file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Could not open the file.");
+        browse();
+        frame(&mut app, &ctx);
+
+        let fields = [("filter".to_owned(), json!("distort.glass")), ("unknown".to_owned(), json!(true))];
+        let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
+        assert_eq!(refusal, "unknown field `unknown`");
+
+        picker.answer_contents(&[("texture.png", &texture_png(6))]);
+        crate::file_asks::poll(&mut app);
+        let fields = dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let params = &fields["effects"][0]["params"];
+        assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((6, 4)));
+        assert_eq!(params["texture"], "loaded");
+    }
+
+    #[test]
+    fn pending_color_request_requires_the_filter_that_asked() {
+        let (app, ctx, _) = drawing();
+        app.dialogs().unwrap().with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            let target = (layer.id, layer.filter.clone());
+            let request = super::ColorRequest::new("color", None);
+
+            dialog.color_request = Some((target.clone(), request.clone()));
+            assert_eq!(dialog.take_color_request(), Some(request.clone()));
+
+            dialog.color_request = Some((target, request.clone()));
+            dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
+            assert!(dialog.take_color_request().is_none());
+
+            // A press before the filter went away and came back asks for nothing, and one before a refused batch still asks.
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            let target = (layer.id, layer.filter.clone());
+            dialog.asked = Some(target.clone());
+            dialog.color_request = Some((target, request.clone()));
+            let away = ("filter".to_owned(), json!("artistic.roughPastels"));
+            dialog.set_json_fields(&ctx, &[away, ("unknown".to_owned(), json!(true))]).unwrap_err();
+            assert!(dialog.asked.is_some() && dialog.color_request.is_some());
+            dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            assert!(dialog.asked.is_none());
+            assert!(dialog.take_color_request().is_none());
+
+            dialog.set_json_field(&ctx, "add", json!(true)).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            dialog.color_request = Some(((layer.id, layer.filter.clone()), request));
+            dialog.set_json_field(&ctx, "delete", json!(true)).unwrap();
+            assert!(dialog.take_color_request().is_none());
+        });
+    }
+
+    /// The picked color follows the layer that asked when it moves while the picker is open. When the layer was deleted
+    /// or had another filter meanwhile, `ui.dialog.confirm` refuses the picker, and its OK colors nothing and says why.
+    #[test]
+    fn a_picked_color_follows_the_layer_that_asked() {
+        let picked = Some("#204060".to_owned());
+        // The layers' colors and the filter's own color after `edits` under the picker.
+        let answer = |edits: &[(&str, Value)], refuses: bool| {
+            let (mut panel, _) = two_neon_glows();
+            let default = layer_colors(&panel)[1].clone();
+            let picker = press_swatch(&mut panel);
+            for (field, value) in edits {
+                set_in(&mut panel, field, value.clone());
+            }
+            let changed = "effect layer changed";
+            if refuses {
+                let picker_color = |panel: &crate::tests::panel_harness::Panel| {
+                    crate::tests::picks::open_dialogs(&panel.app())
+                        .into_iter()
+                        .find(|dialog| dialog.id == picker)
+                        .expect("the color picker stays open")
+                        .fields
+                        .expect("the picker has fields")["color"]
+                        .clone()
+                };
+                let before = picker_color(&panel);
+                assert_ne!(before, "#204060");
+                let picker_id = picker.value().to_string();
+                for (method, params) in [
+                    ("ui.dialog.confirm", json!({"dialog": picker_id})),
+                    ("ui.dialog.set", json!({"dialog": picker_id, "action": "confirm", "color": "#204060"})),
+                ] {
+                    let reply = crate::testing::control_reply(&mut panel.app(), method, params);
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert!(reply["error"].as_str().is_some_and(|error| error.contains(changed)), "{reply}");
+                    assert_eq!(picker_color(&panel), before);
+                }
+            }
+            pick(&mut panel, picker, "#204060");
+            assert_eq!(panel.app().ui.status.contains(changed), refuses, "{}", panel.app().ui.status);
+            (layer_colors(&panel), default)
+        };
+        let filter = |key: &str| ("filter", json!(key));
+
+        let (colors, default) = answer(&[("move", json!({"from": 0, "to": 1})), ("select", json!(0))], false);
+        assert_eq!(colors, [default, picked], "the layer that asked moved");
+        let (colors, default) = answer(&[("delete", json!(true))], true);
+        assert_eq!(colors, [default], "the layer that asked was deleted");
+        let (colors, default) = answer(&[filter("artistic.roughPastels")], true);
+        assert_eq!(colors, [None, default], "the layer that asked has another filter");
+        let (colors, default) = answer(&[filter("artistic.roughPastels"), filter("artistic.neonGlow")], true);
+        assert_eq!(colors, [default.clone(), default], "the layer that asked was reset");
+    }
+
+    fn ownership_stack(app: &VectorcraftApp, ctx: &egui::Context) {
+        set(app, ctx, "effects", json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]));
+    }
+
+    fn second_drawing(app: &mut VectorcraftApp) -> u64 {
+        app.run("file.new", json!({"width": 220, "height": 220})).unwrap();
+        app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    fn hold_ok(app: &VectorcraftApp, ctx: &egui::Context) {
+        assert!(!app.dialogs().unwrap().with(|host| host.confirm_by_id(ctx, id())));
+    }
+
+    #[test]
+    fn gallery_ownership_preview_resumes_in_the_opening_drawing() {
+        let (mut app, ctx, original) = drawing();
+        ownership_stack(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, original)[0].id, "artistic.cutout");
+        let other = second_drawing(&mut app);
+        frame(&mut app, &ctx);
+        assert!(effects(&app, other).is_empty(), "gallery preview reached the other drawing");
+        assert!(!app.session.in_interaction());
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, original)[0].id, "artistic.cutout");
+    }
+
+    #[test]
+    fn gallery_ownership_ok_refuses_the_other_drawing_and_can_retry() {
+        let (mut app, ctx, original) = drawing();
+        ownership_stack(&app, &ctx);
+        hold_ok(&app, &ctx);
+        let other = second_drawing(&mut app);
+        let history = app.session.active().unwrap().history.undo.len();
+        frame(&mut app, &ctx);
+        assert!(effects(&app, other).is_empty(), "gallery OK reached the other drawing");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history);
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let history = app.session.active().unwrap().history.undo.len();
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, original)[0].id, "artistic.cutout");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+    }
+
+    #[test]
+    fn gallery_ownership_cancel_preserves_the_other_drawings_edit() {
+        let (mut app, ctx, _) = drawing();
+        ownership_stack(&app, &ctx);
+        frame(&mut app, &ctx);
+        second_drawing(&mut app);
+        app.session.begin_interaction("Other drawing's edit").unwrap();
+        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id())));
+        frame(&mut app, &ctx);
+        assert!(app.session.in_interaction(), "gallery Cancel ended the other drawing's edit");
+        assert!(app.session.active().unwrap().doc == before);
+    }
+
+    #[test]
+    fn gallery_ownership_cancel_preserves_a_replaced_preview_in_the_same_drawing() {
+        let (mut app, ctx, _) = drawing();
+        ownership_stack(&app, &ctx);
+        frame(&mut app, &ctx);
+        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id())));
+        frame(&mut app, &ctx);
+        assert!(app.session.in_interaction(), "gallery Cancel ended another preview on the same interaction");
+        assert!(app.session.active().unwrap().doc == before);
+    }
+
+    #[test]
+    fn gallery_ownership_replacement_keeps_its_own_preview_and_answer() {
+        let (mut app, ctx, original) = drawing();
+        ownership_stack(&app, &ctx);
+        frame(&mut app, &ctx);
+        super::open(&mut app, &json!({})).unwrap();
+        set(&app, &ctx, "effects", json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 5 } }]));
+        frame(&mut app, &ctx);
+        assert!(app.effect_dialogs.gallery.is_some(), "a replaced gallery's Cancel removed the new opening");
+        assert_eq!(effects(&app, original)[0].params["levels"], 5);
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, original)[0].params["levels"], 5);
+    }
+
+    #[test]
+    fn gallery_ownership_ok_refuses_a_reloaded_drawing() {
+        let (mut app, ctx, original) = drawing();
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        let folder = vectorcraft_testkit::TempDir::new("effect-gallery-opening-revert");
+        let path = folder.join("drawing.vectorcraft");
+        app.run("file.saveAs", json!({"path": path})).unwrap();
+        app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 30, "height": 30})).unwrap();
+        app.run("select.set", json!({"ids": [original]})).unwrap();
+        let source = app.session.active().unwrap();
+        let (uid, generation) = (source.uid, source.reverts);
+        ownership_stack(&app, &ctx);
+        hold_ok(&app, &ctx);
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let reloaded = app.session.active().unwrap();
+        assert_eq!(reloaded.uid, uid);
+        assert_ne!(reloaded.reverts, generation);
+        app.run("select.set", json!({"ids": [original]})).unwrap();
+        let history = app.session.active().unwrap().history.undo.len();
+        frame(&mut app, &ctx);
+        assert!(effects(&app, original).is_empty(), "gallery OK reached the reloaded drawing");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history);
+        super::open(&mut app, &json!({})).unwrap();
+        ownership_stack(&app, &ctx);
+        hold_ok(&app, &ctx);
+        frame(&mut app, &ctx);
+        assert_eq!(effects(&app, original)[0].id, "artistic.cutout");
     }
 }

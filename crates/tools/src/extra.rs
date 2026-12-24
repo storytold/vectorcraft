@@ -13,8 +13,8 @@
 //! a drag from a focal point moves them all; the engine's `path.reshape` stretches the selected
 //! anchors between them and the anchors that stay.
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::distort::{BLUE, ellipse_path};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -263,6 +263,23 @@ impl FlareTool {
         }
     }
 
+    /// Update the center gesture with this pointer sample, including a moved release.
+    fn drag_center(&mut self, cx: &ToolContext, ev: &PointerEvent, mut c: Point, p: Point) -> (Point, bool) {
+        // Space held moves the center with the pointer, so the size and the turn stay.
+        let before = p.distance(c);
+        let dy = ev.pos.y - self.last.y;
+        crate::shape::space_moves(&mut c, &mut self.last, ev, self.began);
+        if !ev.mods.space {
+            self.turn = ray_turn(self.turn, dy, ev.mods.shift);
+        }
+        let dist = ev.pos.distance(c);
+        let begins = !self.began && dist >= cx.tol(3.0);
+        self.began |= begins;
+        // With the key held from the start, the center keeps the first size the flare shows.
+        self.hold_center(if begins { dist } else { before }, dist, ev.mods.cmd);
+        (c, begins)
+    }
+
     /// The center's diameter with the pointer `dist` from it: twice that, unless Ctrl/Cmd holds it.
     fn center_diameter(&self, dist: f64) -> f64 {
         self.held.map_or(2.0 * dist, |(d, ..)| d)
@@ -349,21 +366,10 @@ impl Tool for FlareTool {
                 vec![]
             }
             PointerKind::Drag => {
-                if let Some((mut c, p)) = self.drag {
-                    // Space held moves the center with the pointer, so the size and the turn stay.
-                    let before = p.distance(c);
-                    let dy = ev.pos.y - self.last.y;
-                    crate::shape::space_moves(&mut c, &mut self.last, ev, self.began);
+                if let Some((c, p)) = self.drag {
+                    let (c, begins) = self.drag_center(cx, ev, c, p);
                     self.drag = Some((c, ev.pos));
-                    if !ev.mods.space {
-                        self.turn = ray_turn(self.turn, dy, ev.mods.shift);
-                    }
-                    let dist = ev.pos.distance(c);
-                    let begins = !self.began && dist >= cx.tol(3.0);
-                    self.began |= begins;
-                    // With the key held from the start, the center keeps the first size the flare shows.
-                    self.hold_center(if begins { dist } else { before }, dist, ev.mods.cmd);
-                    let preview = Action::Preview("shape.flare".into(), self.params(c, self.center_diameter(dist), None));
+                    let preview = Action::Preview("shape.flare".into(), self.params(c, self.center_diameter(ev.pos.distance(c)), None));
                     if begins {
                         return vec![Action::Begin("Flare".into()), preview];
                     }
@@ -387,9 +393,12 @@ impl Tool for FlareTool {
                 let Some((c, p)) = self.drag.take() else { return vec![] };
                 if self.began {
                     // Keep the interaction open: the next click places the end point.
-                    self.placed = Some((c, self.center_diameter(p.distance(c))));
+                    let moved = p != ev.pos;
+                    let (c, p) = if moved { (self.drag_center(cx, ev, c, p).0, ev.pos) } else { (c, p) };
+                    let diameter = self.center_diameter(p.distance(c));
+                    self.placed = Some((c, diameter));
                     self.held = None;
-                    vec![]
+                    if moved { vec![Action::Preview("shape.flare".into(), self.params(c, diameter, None))] } else { vec![] }
                 } else if std::mem::take(&mut self.alt_press) {
                     self.click_flare(cx, c)
                 } else {
@@ -660,7 +669,7 @@ impl Tool for ReshapeTool {
                 let Some(at) = self.press.as_ref().map(|p| p.at) else { return vec![] };
                 let mut d: Vec2 = ev.pos - at;
                 if ev.mods.shift {
-                    d = vectorcraft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
+                    d = craft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
                 }
                 let mut out = vec![];
                 if !self.began {
@@ -769,13 +778,9 @@ impl Tool for ShaperTool {
         !self.points.is_empty()
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        use vectorcraft_geom::recognize::{Recognized, recognize};
+        use craft_geom::recognize::{Recognized, recognize};
         match ev.kind {
             PointerKind::Down => {
-                if let Some(a) = crate::shaperwidget::click(cx, ev.pos) {
-                    self.points.clear();
-                    return vec![a];
-                }
                 self.points = vec![ev.pos];
                 vec![]
             }
@@ -802,7 +807,7 @@ impl Tool for ShaperTool {
                     }
                     return vec![Action::Exec("shaper.select".into(), params)];
                 }
-                let r = |x: vectorcraft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
+                let r = |x: craft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
                 match recognize(&pts) {
                     Some(Recognized::Line { a, b }) => vec![Action::Exec("shape.line".into(), json!({ "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y }))],
                     Some(Recognized::Rectangle { rect, rotation }) => vec![Action::Exec("shape.rectangle".into(), r(rect, rotation))],
@@ -820,8 +825,6 @@ impl Tool for ShaperTool {
                     None => vec![],
                 }
             }
-            // The mode widget answers each click of a double-click on it.
-            PointerKind::DoubleClick if crate::shaperwidget::over_widget(cx, ev.pos) => vec![],
             PointerKind::DoubleClick => vec![
                 Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true})),
                 Action::SwitchTool("selection".into()),
@@ -865,13 +868,13 @@ impl GraphTool {
         vectorcraft_doc::GraphKind::parse(self.id).unwrap_or_default().id()
     }
     /// The plot rectangle a drag from `s` to `p` draws (Shift = square, Alt = from the centre).
-    fn plot_rect(s: Point, p: Point, m: Mods) -> vectorcraft_geom::Rect {
+    fn plot_rect(s: Point, p: Point, m: Mods) -> craft_geom::Rect {
         let mut d = p - s;
         if m.shift {
             let k = d.x.abs().max(d.y.abs());
             d = Vec2::new(k * d.x.signum(), k * d.y.signum());
         }
-        if m.alt { vectorcraft_geom::Rect::from_points(s - d, s + d) } else { vectorcraft_geom::Rect::from_points(s, s + d) }
+        if m.alt { craft_geom::Rect::from_points(s - d, s + d) } else { craft_geom::Rect::from_points(s, s + d) }
     }
     fn params(&self, s: Point, p: Point, m: Mods) -> Value {
         let r = Self::plot_rect(s, p, m);
@@ -1122,7 +1125,7 @@ mod tests {
         let v = json!({ "cx": 100.0, "cy": 100.0, "x2": 300.0, "y2": 100.0, "rays": 3, "rings": 2, "seed": 5, "diameter": 30.0,
             "opacity": 50.0, "brightness": 30.0, "growth": 20.0, "fuzziness": 50.0, "longest": 300.0, "rayFuzziness": 100.0,
             "rotation": 0.0, "largest": 50.0 });
-        let xf = vectorcraft_geom::Affine::translate((10.0, 20.0));
+        let xf = craft_geom::Affine::translate((10.0, 20.0));
         let children: Vec<_> = parts(&v).into_iter().map(|part| std::sync::Arc::new(part_node(d.alloc_id(), part, xf, false))).collect();
         let edited = children[0].id;
         let mut g = Node::group(gid, children);
@@ -1218,6 +1221,39 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 320.0, 300.0));
         let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 340.0, 310.0).with_mods(space)));
         assert_eq!((v["cx"].as_f64(), v["cy"].as_f64(), v["x2"].as_f64()), (Some(120.0), Some(110.0), Some(340.0)));
+    }
+
+    /// The release may carry a final position before the second-stage placement begins.
+    #[test]
+    fn flare_center_release_uses_final_drag_sample() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        for (mods, center_y, diameter, rotation) in [
+            (Mods::default(), 100.0, 100.0, 50.0),
+            (Mods { space: true, ..Default::default() }, 120.0, 60.0, 30.0),
+            (Mods { shift: true, ..Default::default() }, 100.0, 100.0, 30.0),
+            (Mods { cmd: true, ..Default::default() }, 100.0, 60.0, 50.0),
+        ] {
+            let mut t = FlareTool::default();
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 100.0, 130.0));
+            let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 100.0, 150.0).with_mods(mods));
+            let released = flare_preview(&actions);
+            assert_eq!(actions.len(), 1, "the center release keeps the interaction open");
+            assert_eq!(
+                (released["cy"].as_f64(), released["diameter"].as_f64(), released["rotation"].as_f64()),
+                (Some(center_y), Some(diameter), Some(rotation))
+            );
+            let placed = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 300.0, 300.0)));
+            for key in ["cx", "cy", "diameter", "rotation", "growth"] {
+                assert_eq!(placed[key], released[key], "the rings placement keeps the final center: {key}");
+            }
+        }
     }
 
     /// ↑/↓ change the rays in the center drag and the rings while the rings' end point is placed,

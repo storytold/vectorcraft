@@ -533,7 +533,8 @@ fn seams_against_supersampled(d: &Document, image: &vectorcraft_render::Rendered
 /// opacity once over the surface. Inflate seen straight on, one layer of facets, has no alpha off, and
 /// in opaque fills no RGB channel more than 3 levels off. Inflate turned so facets narrow to slivers
 /// at the edges, and Revolve with a cap over its body, draw facets over other facets, and have no
-/// alpha off.
+/// alpha off. In the turned Inflate's opaque solid fill, each facet and its seam cover an edge pixel
+/// once together, so at most one RGB channel is more than 3 levels off, by no more than 4.
 #[test]
 fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
     let lights = json!([
@@ -556,20 +557,21 @@ fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
         let (mut s, _) = setup("threeD.inflate");
         let change = json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights,"rotationX":rotation.0,"rotationY":rotation.1}});
         s.execute("effect.setParams", &change).unwrap();
-        cases.push((format!("inflate {rotation:?}"), s, fills([100, 150], [200, 150]), rotation == (0, 0)));
+        cases.push((format!("inflate {rotation:?}"), s, fills([100, 150], [200, 150]), rotation == (0, 0), rotation == (50, 35)));
     }
     let (mut s, _) = capped_profile();
     s.execute("effect.setParams", &json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights}})).unwrap();
-    cases.push(("revolve".into(), s, fills([80, 200], [240, 200]), false));
+    cases.push(("revolve".into(), s, fills([80, 200], [240, 200]), false, false));
     let mut failures = vec![];
-    for (name, mut s, fills, one_layer) in cases {
+    for (name, mut s, fills, one_layer, turned) in cases {
         for fill in fills {
             s.execute("paint.setFill", &fill).unwrap();
             let image = render(doc(&s));
             let (measured, color, max, holes, worst) = seams_against_supersampled(doc(&s), &image);
             assert!(measured > 2_000, "{name} {fill}: {measured} pixels inside");
             let opaque = !fill.to_string().contains("opacity");
-            if holes > 0 || (one_layer && opaque && color > 0) {
+            let edges_once = turned && fill.get("color").is_some();
+            if holes > 0 || (one_layer && opaque && color > 0) || (edges_once && (color > 1 || max > 4)) {
                 failures.push(format!(
                     "{name} {fill}: of {measured} pixels, {color} channels off by more than 3 (at most {max}), {holes} alphas off: {worst:?}"
                 ));
@@ -577,29 +579,6 @@ fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-/// Inflate turned so its facets narrow to slivers at the edges, in an opaque solid fill under two
-/// colored lights, against 3x averaged down ([`seams_against_supersampled`]): each facet and its
-/// seam cover an edge pixel once together, so at most one RGB channel is more than 3 levels off, by
-/// no more than 4, and no alpha is off.
-#[test]
-fn turned_colored_inflate_facets_and_seams_cover_their_edges_once() {
-    let lights = json!([
-        {"color":"#ff0000","rotation":135,"height":35,"intensity":70},
-        {"color":"#0000ff","rotation":-35,"height":25,"intensity":65}
-    ]);
-    let (mut s, _) = setup("threeD.inflate");
-    let change = json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights,"rotationX":50,"rotationY":35}});
-    s.execute("effect.setParams", &change).unwrap();
-    s.execute("paint.setFill", &json!({"color":"#ffcc66"})).unwrap();
-    let image = render(doc(&s));
-    let (measured, color, max, holes, worst) = seams_against_supersampled(doc(&s), &image);
-    assert!(measured > 2_000, "{measured} pixels inside");
-    assert!(
-        holes == 0 && color <= 1 && max <= 4,
-        "of {measured} pixels, {color} channels off by more than 3 (at most {max}), {holes} alphas off: {worst:?}"
-    );
 }
 
 /// The closed facet edges of colored-light surfaces survive SVG and PDF, read back and drawn at
@@ -719,7 +698,9 @@ fn alpha_against_supersampled(d: &Document) -> (usize, usize, u8, usize, Vec<Str
 /// underlay of its faces clipped to the surface's outline: at 1:1, no pixel inside the art lets the
 /// background through where a 3x render averaged down is opaque, none paints past the outline, and
 /// a surface's opacity, its gradient's transparent stops and its blending mode apply once. The same
-/// holds for the art read back from SVG and PDF and for Expand Appearance.
+/// holds for the art read back from SVG and PDF and for Expand Appearance. Inside the body, the alpha
+/// is 153 within 3 levels with a fill opacity of 60%, 214 within 3 levels with 60% gradient stops
+/// (front and back faces at 60% each), and 255 when opaque.
 #[test]
 fn colored_revolve_faces_leave_no_alpha_holes_at_one_to_one() {
     let gradient = |opacity: f64| {
@@ -764,6 +745,21 @@ fn colored_revolve_faces_leave_no_alpha_holes_at_one_to_one() {
         ] {
             let (measured, off, worst, past, first) = alpha_against_supersampled(&d);
             assert!(measured > 10_000, "{name} {of}: {measured} pixels inside");
+            // The 3x comparison passes when an opacity is lost or doubled at both scales, so the
+            // surface's alpha is also checked against the value it should have.
+            // With 60% gradient stops, each face takes the stops' opacity, so where the front and
+            // back of the body overlap the alpha is 1 - 0.4 * 0.4 of 255.
+            let alpha = render(&d).pixel(150, 200)[3];
+            let expected = if name.ends_with("fill at 60%") {
+                150..=156
+            } else if name.ends_with("gradient at 60%") {
+                211..=217
+            } else {
+                255..=255
+            };
+            if !expected.contains(&alpha) {
+                failures.push(format!("{name} {of}: surface alpha {alpha}, expected {expected:?}"));
+            }
             if off > 0 || past > 0 {
                 failures.push(format!("{name} {of}: of {measured} pixels, {off} off (at most {worst}), {past} past the outline: {first:?}"));
             }

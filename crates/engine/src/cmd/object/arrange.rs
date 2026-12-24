@@ -32,16 +32,24 @@ pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
             }
         }
         for (par, mut group) in by_parent {
-            // In a clip group or a clipping layer the bottom child is the clipping path: it stays
-            // there, and the art above it never goes below it (#3188).
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(vectorcraft_doc::Node::clips));
+            // In a clip group or a clipping layer the bottom child is the clipping path, and in a
+            // Shaper Group it is the group's original shapes: it stays there, and the art above it
+            // never goes below it (#3188).
+            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(|n| n.clips() || n.extras().shaper.is_some()));
             if floor > 0 {
                 group.retain(|id| d.position(*id).is_some_and(|(_, idx, _)| idx >= floor));
             }
+            // The boundary stays last and never consumes a selected source's destination slot.
+            let boundary = par.and_then(|p| d.node(p)).and_then(|n| match &n.kind {
+                NodeKind::Repeat(r) => r.boundary().map(|b| b.id),
+                _ => None,
+            });
+            // The parent's art, without the ruler guides that stay above it.
+            let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
+            let len = len.saturating_sub(usize::from(boundary.is_some()));
+            group.retain(|id| Some(*id) != boundary && d.position(*id).is_some_and(|(_, idx, _)| idx < len));
             for (k, id) in group.iter().enumerate() {
                 let Some((_, idx, _)) = d.position(*id) else { continue };
-                // The parent's art, without the ruler guides that stay above it.
-                let len = d.children(par).map_or(0, |ch| Node::guide_run_start(ch));
                 if len <= floor {
                     continue;
                 }
@@ -83,12 +91,14 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     let placed: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|i| (*i, st.doc.parent_of(*i))).collect();
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
     s.edit("Send to Current Layer", |d, sel| {
-        let moved = d.remove_many(&ids)?;
-        let ch = d.children_mut(Some(layer))?;
-        let at = Node::guide_run_start(ch);
-        ch.splice(at..at, moved);
-        // Members sent out of an Intertwine group leave it as ordinary art.
-        crate::cmd::intertwine::settle_members(d, &placed, &left)?;
+        d.keep_template_sources(&ids, |d| -> Result<()> {
+            let moved = d.remove_many(&ids)?;
+            let ch = d.children_mut(Some(layer))?;
+            let at = Node::guide_run_start(ch);
+            ch.splice(at..at, moved);
+            // Members sent out of an Intertwine group leave it as ordinary art.
+            crate::cmd::intertwine::settle_members(d, &placed, &left)
+        })?;
         sel.prune(d);
         Ok(())
     })?;
@@ -105,6 +115,57 @@ pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "id": gid.0 }))
 }
 
+/// `object.newGroup`: an empty group, or with `compound` an empty compound path, in a layer or a
+/// group (default: the current layer), on top of its contents or at `index` (0 = bottom; refused
+/// in an Image Trace object, whose source image stays at the bottom). The selection stays as it is.
+pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.newGroup";
+    // Only an omitted key takes its default; `null` is refused like any other bad value.
+    let compound = match p.get("compound") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "compound must be true or false"))?,
+    };
+    let st = s.doc()?;
+    let parent = match p.get("parent") {
+        None => st.current_layer().or_else(|| st.doc.default_layer()).ok_or_else(|| bad(C, "the document has no layer"))?,
+        Some(v) => NodeId(v.as_u64().ok_or_else(|| bad(C, "parent must be a layer or group id"))?),
+    };
+    let index = match p.get("index") {
+        None => usize::MAX,
+        Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "index must be a whole number"))?,
+    };
+    let d = &st.doc;
+    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
+        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
+    }
+    // A Shaper group rebuilds its contents from the source art it holds first.
+    if n.extras().shaper.is_some() {
+        return Err(bad(C, format!("{} is a Shaper group, whose contents are made from its source art", parent.0)));
+    }
+    if !d.is_editable(parent) {
+        return Err(bad(C, "the layer or group is hidden or locked"));
+    }
+    // An Image Trace object keeps its source image first; a group below it would end the tracing.
+    if index == 0 && crate::cmd::is_trace_group(n) {
+        return Err(bad(C, "index 0 of an Image Trace object is its source image; use index 1 or more"));
+    }
+    let label = if compound { "Compound Path" } else { "Group" };
+    let gid = s.edit(label, |d, _| {
+        let gid = d.alloc_id();
+        let clips = d.node(parent).is_some_and(Node::clips);
+        let index = if clips { index.max(1) } else { index };
+        let node = if compound {
+            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
+        } else {
+            Node::group(gid, Vec::new())
+        };
+        d.insert(Some(parent), index, node)?;
+        Ok(gid)
+    })?;
+    Ok(json!({ "id": gid.0 }))
+}
+
 /// Put `ids` (top-level objects, in paint order) in a new group where the front-most one was.
 pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     if ids.is_empty() {
@@ -114,11 +175,65 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
+/// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
+/// clipping path of one.
+const UNGROUP_KEEPS_CLIP_GROUPS: &str =
+    "Ungroup leaves clipping masks whole: select the clip group and use Object › Clipping Mask › Release to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole because each is the clipping path of a
+/// clipping layer.
+const UNGROUP_KEEPS_LAYER_CLIPS: &str =
+    "Ungroup leaves clipping masks whole: use Make/Release Clipping Mask in the Layers panel on the layer to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole when the selection holds both kinds.
+const UNGROUP_KEEPS_BOTH_CLIPS: &str = "Ungroup leaves clipping masks whole: select a clip group and use Object › Clipping Mask › Release, \
+     or use Make/Release Clipping Mask in the Layers panel on a clipping layer, to remove its mask";
+
+/// Is `id` the clipping path of a clipping layer?
+fn is_layer_clipping_path(d: &Document, id: NodeId) -> bool {
+    d.position(id)
+        .is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Layer { .. }) && p.clips()))
+}
+
+/// Is `id` a group that Ungroup leaves whole when it keeps clipping masks: a clip group, or a group that is
+/// the clipping path of the clip group or clipping layer that holds it?
+fn is_mask_group(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Group { .. })
+            && (n.clips() || d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
+    })
+}
+
+/// Is `id` a group that Ungroup takes apart (`clips`: clip groups and groups used as clipping paths too)?
+fn ungroup_takes(d: &Document, id: NodeId, clips: bool) -> bool {
+    d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })) && (clips || !is_mask_group(d, id))
+}
+
+/// Whether Ungroup can take apart an outermost selected object, with General › Ungroup Keeps Clipping Masks
+/// as it is set.
+pub fn selection_has_ungroup_target(s: &Session) -> bool {
+    let clips = !s.prefs.ungroup_keeps_clipping_masks;
+    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| ungroup_takes(&st.doc, id, clips))))
+}
+
+pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
+    let clips = ungroups_clip_groups(s, p)?;
     let ids = selected_roots(s)?;
-    // With no group selected, the document, the selection and the undo history stay as they are.
+    // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }))) {
+    if !ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
+        let masks: Vec<NodeId> = ids.iter().copied().filter(|id| is_mask_group(d, *id)).collect();
+        if !masks.is_empty() {
+            // A clip group that is also the clipping path of a clipping layer holds both masks.
+            let layer = masks.iter().any(|id| is_layer_clipping_path(d, *id));
+            let group = masks.iter().any(|id| !is_layer_clipping_path(d, *id) || d.node(*id).is_some_and(Node::clips));
+            let warning = match (layer, group) {
+                (true, true) => UNGROUP_KEEPS_BOTH_CLIPS,
+                (true, false) => UNGROUP_KEEPS_LAYER_CLIPS,
+                _ => UNGROUP_KEEPS_CLIP_GROUPS,
+            };
+            return Ok(json!({ "warning": warning }));
+        }
         return ok();
     }
     s.edit("Ungroup", |d, sel| {
@@ -130,19 +245,27 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 new_sel.push(*id);
                 continue;
             };
+            if !clips && is_mask_group(d, *id) {
+                new_sel.push(*id);
+                continue;
+            }
             let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
+            for c in children {
                 let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
+                // The clipping path keeps its paint (none, unless painted after Make) and loses the
+                // mark only a clip holds.
+                if *clip {
+                    c.set_clipping_path(false);
                 }
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);
                 out.push(c);
+            }
+            if let Some(parent) = d.parent_of(*id).and_then(|parent| d.node_mut(parent))
+                && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
+                && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
+            {
+                bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
             }
             ungrouped.push((*id, out));
         }
@@ -151,6 +274,21 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// Does Ungroup take clip groups apart (`includeClipGroups` param, else General › Ungroup Keeps Clipping
+/// Masks off)? Noted in the journal, so a replay ungroups the same way whatever the preference is at the
+/// time. A saved step without `includeClipGroups` was recorded before the preference existed, so it takes
+/// clip groups apart as it did then. Outside a replay, params that are not an object are refused, since
+/// the journal could not note the value in them.
+fn ungroups_clip_groups(s: &mut Session, p: &Value) -> Result<bool> {
+    if !s.replaying() && !matches!(p, Value::Null | Value::Object(_)) {
+        return Err(bad("object.ungroup", "params must be an object"));
+    }
+    let default = s.replaying() || !s.prefs.ungroup_keeps_clipping_masks;
+    let on = crate::cmd::switch_or(p, "includeClipGroups", default, "object.ungroup")?;
+    s.note_journal("includeClipGroups", json!(on));
+    Ok(on)
 }
 
 pub(super) fn lock(s: &mut Session, _: &Value) -> Result<Value> {
@@ -365,7 +503,7 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, prev);
     }
     let st = s.doc_mut()?;
-    st.isolation = Some(isolation);
+    st.choose_isolation(Some(isolation));
     st.selection.clear();
     // New art on a locked artboard, now deselected, is protected.
     st.sync_new_art();
@@ -408,8 +546,9 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         let left = add_drawn_live_paint(s, inner, Some(layer))?.unwrap_or(inner);
         let st = s.doc_mut()?;
         crate::cmd::distortcmds::finish_edit_text(st, inner);
-        st.isolation = Some(layer);
+        st.choose_isolation(Some(layer));
         st.selection.set([left]);
+        st.selections = st.selections.wrapping_add(1);
         st.revision += 1;
         return ok();
     }
@@ -447,12 +586,14 @@ pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::distortcmds::finish_edit_text(st, i);
         let target = st.doc.parent_of(left).filter(|p| st.doc.node(*p).is_some_and(|n| n.extras().shaper.is_some())).unwrap_or(left);
         st.selection.set([target]);
+        st.selections = st.selections.wrapping_add(1);
         // A guide path isolated while Lock Guides is on isn't selected (#1534).
         crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
         // The art on a locked artboard can't be selected.
         st.protect_locked_artboards(&[], &Default::default(), None);
     }
     let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     ok()
 }

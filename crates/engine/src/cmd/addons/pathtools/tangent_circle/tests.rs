@@ -1,9 +1,9 @@
 //! Tangent Circle: circles drawn for two shapes and a radius or three shapes, one undo step, the
 //! current paint, compound paths, one circle picked, and the errors that leave the document as it was.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::Point;
 
 use super::COMMAND;
 use crate::Session;

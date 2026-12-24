@@ -1,9 +1,9 @@
 //! Strokes on type keep every stroke option in PDF: the characters' cap, join, miter limit and
 //! dash array, and the alignment of the object's own strokes.
 
+use craft_geom::Point;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextObject};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -53,6 +53,37 @@ fn an_aligned_character_stroke_is_clipped_to_its_side_of_the_glyphs() {
         assert!(ops.windows(2).any(|w| w == ["3", "w"]), "{align:?}: twice the weight");
         assert!(ops.contains(&"BT"), "{align:?}: the type stays text");
         assert!(ops.contains(&if clip { "W*" } else { "W" }), "{align:?}: clipped to its side");
+    }
+}
+
+/// Type whose own brushed stroke has no paint is written without its brush art, for each kind of
+/// brush that draws art of its own.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art_on_type() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter, store};
+    use vectorcraft_doc::{Appearance, ColorMode, NodeId};
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    let colorization = Colorization::None;
+    for (name, kind) in [
+        ("scatter", BrushKind::Scatter(Scatter { art: art.clone(), colorization, ..Default::default() })),
+        ("art", BrushKind::Art(ArtBrush { art: art.clone(), colorization, ..Default::default() })),
+        ("pattern", BrushKind::Pattern(PatternBrush { side: art.clone(), colorization, ..Default::default() })),
+    ] {
+        for (paint, drawn) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+            let mut d = Document::new_with_mode(240.0, 100.0, ColorMode::Cmyk);
+            store(&mut d, &[Brush { name: "Brush".into(), kind: kind.clone() }]);
+            let style = CharStyle { size: 48.0, ..Default::default() };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 70.0), "Wave", style))));
+            let mut own = StrokeLayer::new(paint, 1.0);
+            own.brush = Some("Brush".into());
+            n.appearance.items.push(AppearanceItem::Stroke(own));
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let pdf = String::from_utf8_lossy(&export(&d, &PdfOptions::uncompressed()).unwrap()).into_owned();
+            assert_eq!(pdf.contains("1 0 0 0 k"), drawn, "{name} brush, painted: {drawn}");
+        }
     }
 }
 
@@ -556,6 +587,25 @@ fn a_glyph_stroked_again_where_it_was_drawn_stays_one_type_object() {
     }
 }
 
+/// The last glyph of a run stroked again where it was drawn, in another stroke color, splits off
+/// into its own run with that stroke; the glyphs before it keep theirs.
+#[test]
+fn the_last_glyph_stroked_again_in_another_color_splits_off_with_that_stroke() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // Helvetica's A is 667 units wide, so in 48-point type B stands at 20 + 32.016.
+    let content = "0 0 0 RG 1 1 0.8 rg 3 w BT /F1 48 Tf 1 0 0 1 20 80 Tm 2 Tr (AB) Tj 1 0 0 RG 1 Tr 1 0 0 1 52.016 80 Tm (B) Tj 0 Tr ET";
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let d = import(&pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None)).unwrap();
+    let mut types = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            types.push(t.runs.iter().map(|r| (r.text.clone(), !r.style.fill.is_none(), r.style.stroke.color())).collect::<Vec<_>>());
+        }
+    });
+    let want = [vec![("A".to_string(), true, Some(Color::BLACK)), ("B".to_string(), true, Some(Color::rgb(1.0, 0.0, 0.0)))]];
+    assert_eq!(types, want);
+}
+
 /// A stroke pass longer than the importer holds at once ([`MAX_HELD`] strokes) goes over its own
 /// operator's glyphs, filled right before it, also when an operator before it filled the same
 /// glyphs at the same places: `A` and 4,095 `B`s filled, then `A` and 4,096 `B`s filled and
@@ -571,8 +621,9 @@ fn a_long_stroke_pass_does_not_take_the_same_glyphs_filled_by_an_operator_before
 
 /// A page drawing `first`, then `lines` lines of type filled only, each of `glyphs` `A`s, then
 /// `Title` filled and stroked by one `Tj` (mode 2) at 40, 150 in 24-point type, after `between`.
+/// Each line starts right of the one before it, so that they don't make one type object.
 fn dense_then_title(first: &str, lines: usize, glyphs: usize, between: &str) -> String {
-    let line = format!("({}) Tj 0 -1 Td", "A".repeat(glyphs));
+    let line = format!("({}) Tj 0.1 -1 Td", "A".repeat(glyphs));
     let dense = vec![line; lines].join(" ");
     let title = "/F1 24 Tf 1 0 0 1 40 150 Tm (Title) Tj";
     format!("BT 0 Tr {first} /F1 1 Tf 1 0 0 1 10 190 Tm {dense} ET {between} BT 2 Tr {title} 0 Tr ET").replace("{title}", title)

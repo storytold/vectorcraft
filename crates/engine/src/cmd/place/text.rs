@@ -100,7 +100,7 @@ impl TextOptions {
         if !t.is_object() {
             return Err(bad(cmd, "text must be {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}"));
         }
-        // The index of `text[key]` in `values`; 0 when it is omitted or null.
+        // The index of `text[key]` in `values`; 0 when it is omitted.
         let choice = |key: &str, values: &[&str]| -> Result<usize> {
             let Some(v) = text_param(t, key, cmd)? else { return Ok(0) };
             values.iter().position(|x| *x == v).ok_or_else(|| {
@@ -108,8 +108,8 @@ impl TextOptions {
                 bad(cmd, format!("text.{key} `{v}`: use \"{}\" or \"{}\"", rest.join("\", \""), last))
             })
         };
-        let spaces_to_tab = match t.get("replaceSpaces") {
-            None | Some(Value::Null) => None,
+        let spaces_to_tab = match crate::cmd::given(t, "replaceSpaces") {
+            None => None,
             Some(v) => Some(
                 v.as_u64().filter(|n| (2..=100).contains(n)).ok_or_else(|| bad(cmd, "text.replaceSpaces must be a whole number from 2 to 100"))?
                     as usize,
@@ -185,20 +185,7 @@ pub(in crate::cmd) fn windows_1252(b: u8) -> char {
 
 /// Byte `b` of Mac Roman.
 pub(in crate::cmd) fn mac_roman(b: u8) -> char {
-    const HIGH: [char; 128] = [
-        'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è', //
-        'ê', 'ë', 'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü', //
-        '†', '°', '¢', '£', '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø', //
-        '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø', //
-        '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', '\u{A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ', //
-        '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ', //
-        '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô', //
-        '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
-    ];
-    match b {
-        0x80.. => HIGH.get(usize::from(b - 0x80)).copied().unwrap_or(char::REPLACEMENT_CHARACTER),
-        _ => char::from(b),
-    }
+    craft_codepage::windows_byte(craft_codepage::MAC_ROMAN_CODE_PAGE, b)
 }
 
 /// `text` with its line breaks (CR LF, CR or LF) as paragraph breaks, cleaned up as `o` says:
@@ -344,7 +331,7 @@ mod tests {
         let ansi = TextOptions { character_set: CharacterSet::Ansi, ..TextOptions::default() };
         assert_eq!(decode(&[0x93, b'q', 0x94, 0xE9], ansi), "“q”é");
         let mac = TextOptions { character_set: CharacterSet::Ansi, mac: true, ..TextOptions::default() };
-        assert_eq!(decode(&[0xD2, b'q', 0xD3, 0x8E, 0xA5, 0xDB], mac), "“q”é•€");
+        assert_eq!(decode(&[0xD2, b'q', 0xD3, 0x8E, 0xCA, 0xA5, 0xDB, 0xDE, 0xF0], mac), "“q”é\u{a0}•€ﬁ\u{f8ff}");
     }
 
     /// The other character sets decode by their Encoding Standard decoders: the platform matters
@@ -407,10 +394,9 @@ mod tests {
             serde_json::json!({"text": {"platform": true}}),
             serde_json::json!({"text": {"removeLineReturns": "yes"}}),
             serde_json::json!({"text": {"removeParagraphReturns": 1}}),
+            serde_json::json!({"text": {"characterSet": null}}),
         ] {
             assert!(TextOptions::parse(&bad, "file.place").is_err(), "{bad}");
         }
-        let null = serde_json::json!({"text": {"characterSet": null, "platform": null, "removeLineReturns": null}});
-        assert_eq!(TextOptions::parse(&null, "file.place").unwrap(), TextOptions::default(), "null leaves the default");
     }
 }

@@ -39,6 +39,7 @@ mod ai;
 mod ate;
 mod cid;
 mod data;
+mod file_fonts;
 mod graphics;
 mod interp;
 mod lex;
@@ -68,6 +69,8 @@ mod tests_images;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
+mod tests_page_fonts;
+#[cfg(test)]
 mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
@@ -79,42 +82,45 @@ mod tests_type42;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
-pub use ai::NameEncoding;
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
 pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
 pub(crate) use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
-    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle,
-    blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright, mesh_reads, parse_art_style, parsed_moves_with,
-    read_brush_object, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
+    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
+    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
+    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
+    turn_brush_art_over, warp_number,
 };
+pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
-pub use native::{AiLayers, ai_alone, ai_alone_on_page, ai_alone_with, ai_layers_alone, ai_opened_artboard, is_loss, layered_ai, layered_ai_from};
+pub use file_fonts::PageFonts;
+pub use native::{
+    AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
+    layered_ai, layered_ai_from,
+};
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub use text::family_style;
-pub(crate) use text::{document_font, postscript_face};
+pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
+pub(crate) use text::{document_font, document_font_kept, postscript_face, postscript_form, postscript_word};
+pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
 const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
 /// Largest page side read (points).
 const MAX_SIDE: f64 = 1e5;
-
-/// The start of the warning that type was set in fonts that aren't available, before ": " and
-/// their families: PDF import's words, as type in those fonts comes in the same way.
-pub(crate) const MISSING_FONTS_NOTE: &str = "fonts that aren't available show in the fallback font until they are";
-/// Most families named in that warning.
-const MAX_MISSING_FONTS: usize = 64;
 
 /// A read file.
 #[derive(Debug)]
@@ -123,6 +129,12 @@ pub struct Imported {
     pub warnings: Vec<String>,
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
+}
+
+/// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
+pub(crate) fn png(img: &craft_image_codecs::Image) -> Option<Vec<u8>> {
+    let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    craft_image_codecs::encode(img, craft_image_codecs::Format::Png, &opts).ok()
 }
 
 /// The DSC comments the reader uses.
@@ -139,7 +151,8 @@ struct Dsc {
     own_legacy: bool,
 }
 
-/// The four numbers of a bounding box comment's value, when it has them and they make a box.
+/// The four numbers of a bounding box comment's value, when it has them and they make a box
+/// within [`MAX_SIDE`].
 fn box_of(v: &str) -> Option<[f64; 4]> {
     let n: Vec<f64> = v.split_whitespace().map_while(|w| w.parse::<f64>().ok()).collect();
     let [x0, y0, x1, y1] = n.as_slice() else { return None };
@@ -148,50 +161,53 @@ fn box_of(v: &str) -> Option<[f64; 4]> {
 }
 
 impl Dsc {
-    /// The comments of `ps`: from the header, or (`(atend)`) the last ones in the file.
+    /// The comments of `ps`: from the header, or (`(atend)`) the last ones in the file, bounded by
+    /// `craft_eps::MAX_EXTENDED_HEADER` / `craft_eps::MAX_TRAILER`. Preserves the last in-range
+    /// header box within [`MAX_SIDE`].
     fn read(ps: &[u8]) -> Self {
-        let mut d = Dsc::default();
-        let (mut bbox, mut hires, mut atend) = (None, None, false);
-        let mut header = true;
-        for raw in ps.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
-            // Past the header only comments can matter.
-            if !header && !raw.starts_with(b"%%") {
-                continue;
-            }
+        let shared = craft_eps::Comments::read_with_header_limit(ps, craft_eps::MAX_EXTENDED_HEADER);
+        let head = &ps[..ps.len().min(craft_eps::MAX_EXTENDED_HEADER)];
+        let (mut bbox, mut hires, mut atend, mut own_legacy) = (None, None, false, false);
+        for raw in head.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end();
-            if header && (line.starts_with("%%EndComments") || !line.starts_with('%')) {
-                header = false;
-                if !atend {
-                    break;
-                }
+            if line.starts_with("%%EndComments") || !line.starts_with('%') {
+                break;
             }
             let value = |key: &str| line.strip_prefix(key).map(str::trim);
-            let creator = value("%%Creator:").is_some_and(|v| v.contains("Illustrator")); // brand-ok: the creator its files name
-            if header && (line.starts_with("%AI") || line.starts_with("%%AI") || creator) {
-                d.illustrator = true;
-            }
-            if header && value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
-                d.own_legacy = true;
+            if value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
+                own_legacy = true;
             }
             if let Some(v) = value("%%HiResBoundingBox:") {
-                if header || atend {
+                if v.starts_with("(atend)") {
+                    atend = true;
+                } else {
                     hires = box_of(v).or(hires);
                 }
             } else if let Some(v) = value("%%BoundingBox:") {
                 if v.starts_with("(atend)") {
                     atend = true;
-                } else if header || atend {
+                } else {
                     bbox = box_of(v).or(bbox);
                 }
-            } else if let Some(v) = value("%%Pages:")
-                && header
-            {
-                d.pages = v.split_whitespace().next().and_then(|n| n.parse().ok());
             }
         }
-        d.bbox = hires.or(bbox);
-        d
+        if atend {
+            let tail = &ps[ps.len().saturating_sub(craft_eps::MAX_TRAILER)..];
+            for raw in tail.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
+                if !raw.starts_with(b"%%") {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(raw);
+                let line = line.trim_end();
+                if let Some(v) = line.strip_prefix("%%HiResBoundingBox:").map(str::trim) {
+                    hires = box_of(v).or(hires);
+                } else if let Some(v) = line.strip_prefix("%%BoundingBox:").map(str::trim) {
+                    bbox = box_of(v).or(bbox);
+                }
+            }
+        }
+        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy }
     }
 }
 
@@ -269,6 +285,12 @@ pub fn page(bytes: &[u8]) -> Result<Rect, String> {
     Ok(Rect::new(0.0, 0.0, urx - llx, ury - lly))
 }
 
+/// An EPS or PostScript file's bounding box (`%%HiResBoundingBox` when it has one) in its own
+/// space, as `[llx, lly, urx, ury]`, read from its comments; `None` without one.
+pub(crate) fn bounding_box(bytes: &[u8]) -> Option<[f64; 4]> {
+    Dsc::read(program(bytes).ok()?).bbox
+}
+
 /// [`import`], an Illustrator EPS through the editing copy of its art only when `editing_data`
 /// (else what its page prints, as any EPS).
 pub fn import_with(bytes: &[u8], editing_data: bool) -> Result<Imported, String> {
@@ -286,7 +308,7 @@ pub fn import_trusting(bytes: &[u8], editing_data: bool, trust: bool) -> Result<
 /// and data sets) read in `names`. The type of the document it gives that is set in families that
 /// aren't available shows in the fallback font, and a warning names them.
 pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
-    read_checked(bytes, editing_data, trust, names, false)
+    read_checked(bytes, editing_data, trust, names, false).map(|read| *read)
 }
 
 /// [`import_names`] for a `.ai` (or `.ait`) in PostScript form: a program in the legacy format
@@ -294,48 +316,28 @@ pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEn
 /// where an EPS comes in on its page, its art's box. A `.ai` of versions 3 and 4, which doesn't
 /// give its artboard's size, has a US Letter artboard around its template box's center.
 pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
-    read_checked(bytes, editing_data, trust, names, true)
+    read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
 }
 
-/// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
-    let mut r = read_names(bytes, editing_data, trust, names, ai_file)?;
-    let missing = missing_fonts(&r.document);
-    if !missing.is_empty() {
-        r.warnings.push(format!("{MISSING_FONTS_NOTE}: {}", missing.join(", ")));
-    }
+/// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]). An EPS file can include others,
+/// each read while the read of the one around it waits: what is read is kept on the heap, and the
+/// steps that don't read an included file are functions of their own, so that a level takes little
+/// stack.
+fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
+    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    // The PostScript reader can fall back to the page or preview when the editing data fails.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    let mut r = read?;
+    r.document.limit_depth_noting(&mut r.warnings);
+    r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
+    // The fonts of the document's type, whether it came from the page or from an editing copy: none
+    // for type only measured or outlined.
+    r.warnings.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&r.document).notes());
     Ok(r)
 }
 
-/// The families of the type in `d` (its layers and its symbols) that aren't available, each once
-/// in the order the type comes, at most [`MAX_MISSING_FONTS`]: the document's, whether its type
-/// came from the page or from an editing copy, and none for type only measured or outlined.
-fn missing_fonts(d: &Document) -> Vec<String> {
-    let db = vectorcraft_text::FontDb::global();
-    let mut checked: HashSet<String> = HashSet::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut add = |n: &Node| {
-        let NodeKind::Text(t) = &n.kind else { return };
-        for run in &t.runs {
-            let family = run.style.font_family.as_str();
-            if missing.len() >= MAX_MISSING_FONTS || family.is_empty() || checked.contains(family) {
-                continue;
-            }
-            checked.insert(family.to_string());
-            if db.find_family(family).is_none() {
-                missing.push(family.to_string());
-            }
-        }
-    };
-    d.walk(&mut add);
-    for s in &d.symbols {
-        s.art.walk(&mut add);
-    }
-    missing
-}
-
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
+fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
     let ps = program(bytes)?;
     let dsc = Dsc::read(ps);
     // A legacy `.ai` VectorCraft wrote: its prolog prints the art plainly (gradients flat, no
@@ -343,15 +345,54 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     // printed).
     if editing_data
         && dsc.own_legacy
-        && let Some(Ok((document, warnings))) = native::program_alone(ps, dsc.illustrator, ai_file, names)
+        && let Some(Ok(read)) = native::program_alone(ps, dsc.illustrator, ai_file, names)
     {
-        return Ok(Imported { document, warnings, preview: false });
+        return Ok(read);
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
+    let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
+    let ran = run_program(ps, &dsc, page, frame);
+    let drew = !ran.out.drawn.is_empty();
+    let why = match (&ran.result, drew) {
+        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, dsc.illustrator, ai_file, names),
+        (Ok(()), true) => return Ok(ran.finish()),
+        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
+        (Err(e), _) => reason(e, ran.fault.as_ref()),
+    };
+    // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
+    // prolog defining its operators without including it): its layers, which the program has, or
+    // its art on one layer when it has none (Illustrator 3).
+    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
+        Some(Ok(read)) => return Ok(read),
+        Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
+        None => why,
+    };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    preview_or_drawn(bytes, ps, frame, ran, &why)
+}
+
+/// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
+struct Ran {
+    result: Result<(), PsError>,
+    fault: Option<Fault>,
+    out: Out,
+}
+
+impl Ran {
+    /// The document of what the program drew ([`finish`]).
+    #[inline(never)]
+    fn finish(self: Box<Self>) -> Box<Imported> {
+        Box::new(finish(self.out))
+    }
+}
+
+/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`.
+#[inline(never)]
+fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
-    let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
     let result = it.run();
@@ -361,33 +402,25 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    let drew = !out.drawn.is_empty();
-    let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), trust, dsc.illustrator, ai_file, names)),
-        (Ok(()), true) => return Ok(finish(out)),
-        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
-        (Err(e), _) => reason(e, fault.as_ref()),
-    };
-    // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
-    // prolog defining its operators without including it): its layers, which the program has, or
-    // its art on one layer when it has none (Illustrator 3).
-    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
-        Some(Ok((document, warnings))) => return Ok(Imported { document, warnings, preview: false }),
-        Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
-        None => why,
-    };
+    Box::new(Ran { result, fault, out })
+}
+
+/// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
+/// preview, else what the program drew (`ran`).
+#[inline(never)]
+fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
-        return Ok(Imported { document: p.document, warnings, preview: true });
+        return Ok(Box::new(Imported { document: p.document, warnings, preview: true }));
     }
-    if drew {
-        out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
-        return Ok(finish(out));
+    if !ran.out.drawn.is_empty() {
+        ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
+        return Ok(ran.finish());
     }
-    match result {
+    match ran.result {
         Ok(()) => {
-            out.warn("the file draws nothing");
-            Ok(finish(out))
+            ran.out.warn("the file draws nothing");
+            Ok(ran.finish())
         }
         Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
     }
@@ -402,11 +435,23 @@ fn finish(mut out: Out) -> Imported {
     if !out.shadings.is_empty() {
         graphics::collapse(&mut children, &out.shadings);
     }
+    // The fonts made of the glyphs of fonts the file carries, for their type.
+    let kept = std::mem::take(&mut out.file_glyphs).keep(&mut out.doc.images);
+    file_fonts::keep_file_fonts(&mut children, &kept, &out.doc.images);
     let mut layer = Node::layer(out.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
     if let Some(c) = layer.children_mut() {
         *c = children;
     }
     finish_with(out, vec![Arc::new(layer)])
+}
+
+pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
+pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
+
+/// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
+pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
+    warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when

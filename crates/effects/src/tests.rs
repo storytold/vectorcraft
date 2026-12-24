@@ -1,11 +1,12 @@
+use craft_geom::{Affine, PathData, Point, Rect, Shape, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Shape, SubPath, shapes};
 
 use super::*;
 
 mod clipfx;
 mod imageoutline;
+mod loneanchor;
 mod painted;
 mod rasterfollow;
 mod scale;
@@ -148,6 +149,14 @@ fn nine_slice_painted_effects_are_raster_effects() {
     }
 }
 
+/// The effects that leave a colorized image overprinting as a whole are the geometry effects.
+#[test]
+fn image_overprint_reshaping_effects_are_the_geometry_effects() {
+    for id in crate::catalog::catalog_index().keys() {
+        assert_eq!(vectorcraft_doc::overprint::reshapes_only(id), is_geometry(id), "{id}");
+    }
+}
+
 #[test]
 fn open_paths_stay_open() {
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 20.0), Point::new(100.0, 0.0)], false));
@@ -238,15 +247,14 @@ fn a_warp_draws_with_the_map_its_version_names() {
 fn a_warp_bends_a_flat_box_as_the_middle_of_its_patch() {
     let anchors = |p: &PathData| p.subpaths.iter().flat_map(|s| s.anchors.clone()).collect::<Vec<_>>();
     let vertical = shapes::line(Point::new(100.0, 0.0), Point::new(100.0, 100.0));
-    let out = run("warp.arc", json!({"bend": 50, "version": 1}), &vertical);
-    assert!(anchors(&out).iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
+    let out = anchors(&run("warp.arc", json!({"bend": 50, "version": 1}), &vertical));
+    assert!(out.len() >= 2, "{out:?}");
+    assert!(out.iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
     let horizontal = shapes::line(Point::new(0.0, 50.0), Point::new(200.0, 50.0));
     for style in ["bulge", "fisheye", "inflate", "squeeze"] {
-        let out = run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal);
-        assert!(
-            anchors(&out).iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)),
-            "{style}: {out:?}"
-        );
+        let out = anchors(&run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal));
+        assert!(out.len() >= 2, "{style}: {out:?}");
+        assert!(out.iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)), "{style}: {out:?}");
     }
 }
 
@@ -416,13 +424,13 @@ fn warped_images_stay_within_the_object_budget() {
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 1);
     let max = art.count() + cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(!crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (2, k()));
     // With room for both, each is cut into 200 pieces once, however many warps it took.
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 3);
     let max = art.count() + 2 * cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
@@ -444,6 +452,69 @@ fn warped_images_stay_within_the_object_budget() {
     assert_eq!(at, 4);
     crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
     assert_eq!(warp_test_images(&art), (203, k()));
+}
+
+/// A projected type node for tests that supply its outline art directly.
+fn projected_type_for_warp() -> Node {
+    use vectorcraft_doc::{NodeId, PerspectiveAttachment, text::TextObject};
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "A", Default::default()))));
+    let mut attachment = PerspectiveAttachment::new("right", 0.0);
+    attachment.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(attachment));
+    n
+}
+
+/// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
+#[test]
+fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
+    let mut type_node = projected_type_for_warp();
+    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
+    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+}
+
+/// A Warp refused because a supplied image has a linked mask is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_warp_that_leaves_a_linked_mask() {
+    let mut type_node = projected_type_for_warp();
+    let mut image = (*warp_test_image(2)).clone();
+    let mask = Node::path(image.id, square(), Appearance::default());
+    image.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(image)]);
+    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
+}
+
+/// An Outline Stroke effect whose stroke is too complex to outline completely is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_a_stroke_too_complex_to_outline() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_doc::color::{Color, Paint};
+    for (subpaths, fits) in [(1, true), (2048, false)] {
+        let mut type_node = projected_type_for_warp();
+        let mut path = craft_geom::BezPath::new();
+        for _ in 0..subpaths {
+            path.move_to((0.0, 0.0));
+            path.line_to((1.0, 0.0));
+            path.line_to((1.0, 1.0));
+        }
+        let mut letter = Node::path(type_node.id, PathData::from_bezpath(&path), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+        letter.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(letter)]);
+        type_node.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        assert_eq!(reshape_type_checked(None, &type_node, &outlines).is_some(), fits, "{subpaths} subpaths");
+    }
+}
+
+/// Bitmap-only outlines have no path on which a missing plug-in run could report failure.
+#[test]
+fn checked_bitmap_type_outlines_refuse_a_missing_plugin() {
+    let mut type_node = projected_type_for_warp();
+    let outlines = Node::group(type_node.id, vec![warp_test_image(2)]);
+    type_node.appearance.effects.push(fx("plugin.test.effects.absentbitmap", json!({})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
 }
 
 /// An image key from the document that looks like a key of the table is not read as one, and a
@@ -502,6 +573,38 @@ fn warped_images_keep_document_keys_and_hidden_images_apart() {
         crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
         assert_eq!(warp_test_images(&art).0, pieces, "{scale}");
     }
+}
+
+/// A distorted image that a later effect leaves with no area after its warp is not cut, and its
+/// corners stay finite.
+#[test]
+fn a_distorted_image_left_with_no_area_after_its_warp_keeps_finite_corners() {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+    let lift: crate::reshape::WarpMap = Rc::new(|p: Point| Point::new(p.x, p.y - p.x * 0.1));
+    let mut image = (*warp_test_image(2)).clone();
+    image.set_image_corners([(10.0, 0.0), (30.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    let mut art = Node::group(NodeId(1), vec![Arc::new(image)]);
+    let mut warped = crate::reshape::WarpedImages::new();
+    warped.reserve(&art);
+    crate::reshape::mark_warped_images(&mut art, &lift, &std::collections::HashSet::new(), false, &mut 0, &mut warped);
+    // A later effect squeezes the placement flat.
+    if let Some(c) = art.children_mut()
+        && let NodeKind::Image(im) = &mut Arc::make_mut(&mut c[0]).kind
+    {
+        im.xf = Affine::scale_non_uniform(1.0, 0.0);
+    }
+    crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
+    let mut finite = true;
+    art.walk(&mut |c| {
+        if let Some(q) = c.extras().image_quad.as_deref() {
+            finite &= q.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+        }
+    });
+    assert!(finite);
+    assert_eq!(warp_test_images(&art).0, 1, "not cut");
 }
 
 /// An image whose frame keeps its shape because the warp would pass the anchor budget keeps its
@@ -594,7 +697,7 @@ fn effects_after_a_warp_reshape_an_images_frame_and_not_its_pieces() {
     for (art, by) in [(&art, 0.0), (&moved, 100.0)] {
         let piece = first_image(art).unwrap();
         for p in [Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 4.0)] {
-            let want = f2(f1(p)) + vectorcraft_geom::Vec2::new(by, 0.0);
+            let want = f2(f1(p)) + craft_geom::Vec2::new(by, 0.0);
             assert!((piece.xf * p).distance(want) < 1e-6, "{p:?}: {:?} {want:?}", piece.xf * p);
         }
     }
@@ -669,21 +772,111 @@ fn a_nested_groups_gradient_follows_its_warped_image() {
 }
 
 /// An image under a geometry effect other than a Warp draws as the image does: colorized by
-/// a grayscale image's fill color, and smoothed or not.
+/// a grayscale image's fill color, overprinting as it does, and smoothed or not.
 #[test]
 fn an_image_under_a_geometry_effect_keeps_its_color_and_smoothing() {
     let mut n = (*warp_test_image(1)).clone();
     n.appearance.effects = vec![fx("distort.roughen", json!({"size": 5, "detail": 10}))];
     n.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))));
+    n.extras_mut().colorize_overprint = true;
     n.extras_mut().pixelated = true;
     let art = crate::reshape::reshape(None, &n, None).unwrap();
     let mut seen = vec![];
     art.walk(&mut |c| {
         if matches!(c.kind, NodeKind::Image(_)) {
-            seen.push((c.extras().colorize.clone(), c.extras().pixelated));
+            seen.push((c.extras().colorize.clone(), c.colorize_overprints(), c.extras().pixelated));
         }
     });
-    assert_eq!(seen, vec![(n.extras().colorize.clone(), true)]);
+    assert_eq!(seen, vec![(n.extras().colorize.clone(), true, true)]);
+}
+
+/// Standard base64 of `bytes`, with padding: the form a live effect gives its overlay's data in.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0_u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            let sextet = ((n >> (18 - 6 * i)) & 63) as usize;
+            out.push(if i <= chunk.len() { char::from(ALPHABET[sextet]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// A live effect's overlay shows only with its geometry. Geometry past the chain's budget is left
+/// out, as drawing leaves it out, and the canvas then shows no overlay for it (#3807's review).
+#[test]
+fn an_overlay_is_left_out_with_geometry_past_the_budget() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.budget";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 2.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    // The plug-in answers any path with one of 8 anchors, and shows a line.
+    let corners: Vec<Point> = (0..8).map(|i| Point::new(f64::from(i), f64::from(i % 2) * 5.0)).collect();
+    let eight = PathData::single(SubPath::polyline(&corners, true));
+    let output = json!({"objects": [{"path": eight}], "overlay": {"format": FORMAT, "data": base64(&overlay.encode())}});
+    install_showing(ID, &output);
+    let effects = [fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let shown = |budget: Budget| {
+        let mut overlays = Vec::new();
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
+        (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
+    };
+    // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
+    assert_eq!(within(&effects, &square, Budget::EFFECTS), eight, "the plug-in's geometry, within the budget");
+    assert_eq!(shown(Budget::EFFECTS), (Some(eight.clone()), vec![overlay.clone()]), "the geometry fits: its overlay shows");
+    // A budget of the square's own 4 anchors: the plug-in's 8 don't fit, and the square stays.
+    let tight = Budget { anchors: 4, lines: usize::MAX };
+    assert_eq!(within(&effects, &square, tight), square, "drawing leaves the geometry out");
+    assert_eq!(shown(tight), (Some(square.clone()), vec![]), "and the canvas shows no overlay for it");
+    vectorcraft_plugins::registry::remove(ID);
+}
+
+/// Installs live-effect plug-in `id` at the level that shows overlays, answering any run with
+/// `output`.
+fn install_showing(id: &str, output: &Value) {
+    let manifest = vectorcraft_plugins::wat::showing_effect(id);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output.to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+}
+
+/// While a plug-in's result isn't in its cache, looking for an object's overlays again (when the
+/// cache changes) repeats only the plug-in's lookup: the Offset Path before it ran once, and its
+/// result comes from the object's steps. Without them it runs on every look (#3807's review).
+#[test]
+fn looking_again_repeats_only_the_plug_in_lookup() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.steps";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 0.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    install_showing(ID, &json!({"overlay": {"format": FORMAT, "data": base64(&overlay.encode())}}));
+    let effects = [fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"})), fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let offsets = || crate::geometry::OFFSET_SUBPATHS.with(std::cell::Cell::get);
+    let look = |steps: &mut Steps| {
+        let mut overlays = Vec::new();
+        let found = apply_geometry_bez_showing(&effects, &square.to_bezpath(), bounds, &ctx, (&mut overlays, steps)).is_some();
+        (found, overlays.len())
+    };
+    let mut steps = Steps::default();
+    let first = offsets();
+    assert_eq!(look(&mut steps), (false, 0), "the plug-in hasn't run");
+    let once = offsets();
+    assert!(once > first, "the first look offsets the square");
+    assert_eq!(look(&mut steps), (false, 0));
+    assert_eq!(offsets(), once, "looking again doesn't offset it again");
+    // Drawing runs the plug-in: the next look finds its result and its overlay, still without
+    // offsetting the square again.
+    apply_geometry(&effects, &square, bounds);
+    let drawn = offsets();
+    assert_eq!(look(&mut steps), (true, 1));
+    assert_eq!(offsets(), drawn);
+    // A look without the object's steps offsets the square again.
+    assert_eq!(look(&mut Steps::default()), (true, 1));
+    assert!(offsets() > drawn);
+    vectorcraft_plugins::registry::remove(ID);
 }
 
 /// What `effects` make of `path` within `budget`.
@@ -694,6 +887,54 @@ fn within(effects: &[Effect], path: &PathData, budget: Budget) -> PathData {
 /// What `effects` make of `path` within a budget of `max` anchors (and any number of lines).
 fn anchors_within(effects: &[Effect], path: &PathData, max: usize) -> PathData {
     within(effects, path, Budget { anchors: max, lines: usize::MAX })
+}
+
+/// An evaluation that requires whole effects fails when one does not fit its budget, makes fewer
+/// copies than it asks for, can't work on the path or is a missing plug-in, and passes when the
+/// same effect fits.
+#[test]
+fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let zigzag: Vec<Point> = (0..50_001).map(|i| Point::new(f64::from(i), f64::from(i % 2))).collect();
+    let long = PathData::single(SubPath::polyline(&zigzag, false));
+    let far = square.transformed(Affine::translate((1e13, 0.0)));
+    let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
+    for (effect, path, budget, whole) in [
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
+        (fx("convertToShape.ellipse", json!({})), &square, Budget { anchors: 0, lines: 4 }, false),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 1})), &square, few, true),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 5})), &square, few, false),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &square, all, true),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &long, all, false),
+        (fx(crate::addons::path::REVERSE, json!({})), &far, all, false),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 2, "gap1": 1})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 0, "gap1": 0})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 1, "gap1": 1})), &endless, all, false),
+        (fx("plugin.test.effects.absent", json!({})), &square, all, false),
+    ] {
+        let drawn = within(std::slice::from_ref(&effect), path, budget);
+        let got = crate::try_whole_effects(|| within(std::slice::from_ref(&effect), path, budget));
+        assert_eq!(got, if whole { Ok(drawn) } else { Err(crate::IncompleteEffect) }, "{effect:?} within {budget:?}");
+    }
+}
+
+/// An incomplete effect in a trial, or in an evaluation of whole effects inside another, does not
+/// fail the evaluation around it.
+#[test]
+fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let draw = || within(&absent, &square, Budget::EFFECTS);
+    let outer = crate::try_whole_effects(|| {
+        assert_eq!(crate::trial_effects(draw), (square.clone(), true));
+        assert_eq!(crate::try_whole_effects(draw), Err(crate::IncompleteEffect));
+    });
+    assert_eq!(outer, Ok(()));
+    assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
+    assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
 }
 
 /// #3578: stacked Roughens multiply their points (up to 2000 a segment); the anchors they make
@@ -1076,10 +1317,10 @@ fn transform_copies_before_offset_path_evaluates_without_ram_spike() {
         fx("path.offsetPath", json!({"offset": 10.0, "joins": "round"})),
     ];
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     let out = apply_geometry(&effects, &path, path.bounds().unwrap());
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "elapsed: {:?}", elapsed);
+    // Offset Path offsets the one rectangle, not the 31 overlapping copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), path.subpaths.len());
     assert_eq!(out.subpaths.len(), 31);
 }
 
@@ -1094,10 +1335,10 @@ fn reshape_leaves_within_optimizes_transform_before_terminal_offset_path() {
     let transform = fx("distort.transform", json!({"moveH": 2.0, "moveV": 2.0, "copies": 10}));
     let offset = fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"}));
 
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     crate::reshape::reshape_leaves_within(&mut art, &[&transform, &offset], Budget::EFFECTS, None);
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2));
+    // Offset Path offsets each leaf's one rectangle, not its 11 copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), 5);
 
     let children = art.children().unwrap();
     assert_eq!(children.len(), 5);
@@ -1239,6 +1480,32 @@ fn transform_on_a_group_moves_and_copies_its_symbol_instances() {
     assert_eq!(xs(&evaluate_container(None, &g).unwrap()), [75.0]);
 }
 
+/// The art a geometry effect makes of an image or a symbol instance is hidden and locked as the
+/// object is, and the copies in it that each carry a shadow are shown and unlocked.
+#[test]
+fn art_of_an_image_or_instance_keeps_its_visibility_and_lock() {
+    use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
+    let symbol_art = Node::group(NodeId(1), vec![std::sync::Arc::new(Node::path(NodeId(2), square(), Appearance::default()))]);
+    let image = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut image = Node::new(NodeId(9), NodeKind::Image(Box::new(image)));
+    let mut n = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    for (object, symbol_art) in [(&mut image, None), (&mut n, Some(&symbol_art))] {
+        object.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        for state in [(true, false), (false, false), (true, true)] {
+            (object.visible, object.locked) = state;
+            let art = crate::expand_outlined(None, object, symbol_art).unwrap();
+            assert_eq!((art.visible, art.locked), state, "{}", object.kind_label());
+        }
+    }
+    n.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 70, "copies": 2}))];
+    (n.visible, n.locked) = (false, true);
+    let art = crate::expand_outlined(None, &n, Some(&symbol_art)).unwrap();
+    assert_eq!((art.visible, art.locked), (false, true));
+    let copies = art.children().unwrap();
+    assert_eq!(copies.len(), 3);
+    assert!(copies.iter().all(|c| c.visible && !c.locked), "unlocking the art unlocks its copies");
+}
+
 /// Images and symbol instances share the copy budget: copies of one leave less room for the other.
 #[test]
 fn images_and_symbol_instances_share_the_copy_budget() {
@@ -1301,10 +1568,11 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
     let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
     let a = bloat.subpaths[0].anchors[0].p;
-    assert!(a.x > 0.0 && a.y > 0.0, "bloat pulls corners in: {a:?}");
+    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
+    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
     let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
     let a = pucker.subpaths[0].anchors[0].p;
-    assert!(a.x < 0.0 && a.y < 0.0, "pucker pushes corners out: {a:?}");
+    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
 }
 
@@ -1361,14 +1629,11 @@ fn roughen_smooth_makes_no_cusps() {
 
 #[test]
 fn roughen_at_size_0_keeps_the_outline_and_spaces_its_points_evenly() {
-    use vectorcraft_geom::AnchorKind;
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
+    use craft_geom::AnchorKind;
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
     let (a, b) = (Point::new(0.0, 0.0), Point::new(300.0, 0.0));
     let curve = PathData::single(SubPath::new(
-        vec![
-            vectorcraft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)),
-            vectorcraft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b),
-        ],
+        vec![craft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)), craft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b)],
         false,
     ));
     let ellipse = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
@@ -1378,17 +1643,17 @@ fn roughen_at_size_0_keeps_the_outline_and_spaces_its_points_evenly() {
     let mixed = PathData::new(vec![
         SubPath::new(
             vec![
-                vectorcraft_geom::Anchor::corner(a),
-                vectorcraft_geom::Anchor::with_handles(Point::new(100.0, 0.0), Point::new(100.0, 0.0), Point::new(160.0, 20.0)),
-                vectorcraft_geom::Anchor::with_handles(c, Point::new(160.0, 80.0), c),
+                craft_geom::Anchor::corner(a),
+                craft_geom::Anchor::with_handles(Point::new(100.0, 0.0), Point::new(100.0, 0.0), Point::new(160.0, 20.0)),
+                craft_geom::Anchor::with_handles(c, Point::new(160.0, 80.0), c),
             ],
             true,
         ),
         SubPath::new(
             vec![
-                vectorcraft_geom::Anchor::with_handles(d, d, Point::new(220.0, 60.0)),
-                vectorcraft_geom::Anchor::with_handles(e, Point::new(280.0, 60.0), e),
-                vectorcraft_geom::Anchor::corner(f),
+                craft_geom::Anchor::with_handles(d, d, Point::new(220.0, 60.0)),
+                craft_geom::Anchor::with_handles(e, Point::new(280.0, 60.0), e),
+                craft_geom::Anchor::corner(f),
             ],
             false,
         ),
@@ -1478,7 +1743,7 @@ fn zigzag_spaces_ridges_evenly_along_a_straight_line() {
 /// follows a cosine, even where the ridges are much taller than they are apart.
 #[test]
 fn zigzag_smooth_is_a_wave() {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
     for size in [3.0, 30.0] {
         let out = run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": size}), &line);
@@ -1519,13 +1784,10 @@ fn zigzag_on_a_circle_is_regular() {
 /// #1554 on an uneven curve: the ridges divide its length, not its parameter, into equal parts.
 #[test]
 fn zigzag_spaces_ridges_by_length_on_an_uneven_curve() {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
     let (a, b) = (Point::new(0.0, 0.0), Point::new(300.0, 0.0));
     let curve = PathData::single(SubPath::new(
-        vec![
-            vectorcraft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)),
-            vectorcraft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b),
-        ],
+        vec![craft_geom::Anchor::with_handles(a, a, Point::new(10.0, 40.0)), craft_geom::Anchor::with_handles(b, Point::new(100.0, 200.0), b)],
         false,
     ));
     let c = curve.subpaths[0].segment(0);
@@ -1618,7 +1880,7 @@ fn round_corners_replaces_corners() {
 /// A D: a straight back, a curved bowl, and two corners where the bowl meets the straight
 /// sides (the anchors there carry the bowl's handles).
 fn d_shape() -> PathData {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
     let p = Point::new;
     PathData::new(vec![SubPath::new(
         vec![
@@ -1639,7 +1901,7 @@ fn round_corners_also_rounds_where_a_curve_meets_a_line() {
     assert_eq!(out.anchor_count(), 8);
     assert!(all_finite(&out));
     // Every cut leaves both sides smoothly: no corner is left anywhere.
-    assert!(vectorcraft_geom::corners::path_corners(&out).is_empty(), "{out:?}");
+    assert!(craft_geom::corners::path_corners(&out).is_empty(), "{out:?}");
     let (before, after) = (d.to_bezpath().area().abs(), out.to_bezpath().area().abs());
     assert!(after < before && after > before - 4.0 * 8.0 * 8.0, "{before} -> {after}");
     // The cut at a curve-line corner meets the straight side 8 from the corner.
@@ -1651,7 +1913,7 @@ fn round_corners_also_rounds_where_a_curve_meets_a_line() {
 fn round_corners_keeps_straight_corners_as_they_were() {
     // The D's straight corners are rounded as before, next to the new cuts: same anchors, same
     // quarter-circle handles, and the path still starts at its first corner's rounding.
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
     let p = Point::new;
     let k = 8.0 * shapes::KAPPA;
     let out = stylize::round_corners(&d_shape(), 8.0);
@@ -1720,8 +1982,8 @@ fn twist_boundary_handles_follow_the_inward_tangent() {
         assert_eq!(start.p, Point::new(40.0, 30.0));
         assert_eq!(end.p, Point::new(60.0, 30.0));
         for (actual, expected) in [
-            (start.h_out - start.p, vectorcraft_geom::Vec2::new(1.0, -angle.to_radians())),
-            (end.h_in - end.p, vectorcraft_geom::Vec2::new(-1.0, angle.to_radians())),
+            (start.h_out - start.p, craft_geom::Vec2::new(1.0, -angle.to_radians())),
+            (end.h_in - end.p, craft_geom::Vec2::new(-1.0, angle.to_radians())),
         ] {
             assert!(actual.hypot() > 1e-9);
             let error = (actual.x * expected.y - actual.y * expected.x).atan2(actual.dot(expected)).to_degrees().abs();
@@ -1732,7 +1994,7 @@ fn twist_boundary_handles_follow_the_inward_tangent() {
 
 #[test]
 fn twist_large_coordinate_joins_preserve_boundary_sides() {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
 
     let center = 1e16;
     for offset in [32.0, 64.0] {
@@ -1750,7 +2012,7 @@ fn twist_large_coordinate_joins_preserve_boundary_sides() {
         if offset == 64.0 {
             assert_eq!(join.h_out, Point::new(p.x + 6.0, 0.0));
             let actual = join.h_in - join.p;
-            let expected = vectorcraft_geom::Vec2::new(-1.0, std::f64::consts::FRAC_PI_2);
+            let expected = craft_geom::Vec2::new(-1.0, std::f64::consts::FRAC_PI_2);
             let error = actual.cross(expected).atan2(actual.dot(expected)).abs();
             assert!(error < 1e-9, "{actual:?}");
         } else {
@@ -1764,7 +2026,7 @@ fn twist_large_coordinate_joins_preserve_boundary_sides() {
 
 #[test]
 fn twist_fractional_boundary_handles_use_each_sides_derivative() {
-    use vectorcraft_geom::Anchor;
+    use craft_geom::Anchor;
 
     for (bounds, step) in [(Rect::new(40.1, 30.0, 60.3, 30.0), 1.0), (Rect::new(-60.3, 30.0, -40.1, 30.0), 1.0)] {
         for x in [bounds.x0, bounds.x1] {
@@ -1789,7 +2051,7 @@ fn twist_fractional_boundary_handles_use_each_sides_derivative() {
                 let a = angle.to_radians();
                 let expected = if x == bounds.x0 { [(-1.0, 0.0), (1.0, -a)] } else { [(-1.0, a), (1.0, 0.0)] };
                 for (actual, (dx, dy)) in [join.h_in - join.p, join.h_out - join.p].into_iter().zip(expected) {
-                    let expected = vectorcraft_geom::Vec2::new(dx, dy);
+                    let expected = craft_geom::Vec2::new(dx, dy);
                     let error = actual.cross(expected).atan2(actual.dot(expected)).abs();
                     assert!(error < 1e-9, "x={x} angle={angle}: {actual:?}, join={join:?}, source={:?}", line.subpaths[0].anchors[1]);
                 }
@@ -1837,11 +2099,46 @@ fn scribble_does_not_cross_holes() {
     let out = run("stylize.scribble", params, &u).to_bezpath();
     for x in [40.0, 50.0, 60.0] {
         for y in [12.5, 32.5, 52.5] {
-            assert_eq!(vectorcraft_geom::kurbo::Shape::winding(&out, Point::new(x, y)), 0, "scribble covers the notch at ({x}, {y})");
+            assert_eq!(craft_geom::kurbo::Shape::winding(&out, Point::new(x, y)), 0, "scribble covers the notch at ({x}, {y})");
         }
     }
     // The bar below the notch is still hatched.
-    assert_ne!(vectorcraft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+    assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+}
+
+#[test]
+fn scribble_join_coverage_survives_either_fill_rule() {
+    let params = json!({
+        "angle": 0, "spacing": 20, "strokeWidth": 10, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &square()).to_bezpath();
+    // Inner corners overlap their adjacent bands, but inherited EvenOdd fill must still paint them.
+    for p in [(99.0, 11.0), (1.0, 31.0), (50.0, 10.0), (100.0, 20.0)] {
+        let winding = out.winding(Point::from(p));
+        assert_ne!(winding, 0, "bare corner or band at {p:?}");
+        assert_ne!(winding % 2, 0, "EvenOdd hole at {p:?}");
+    }
+    for p in [(50.0, 20.0), (110.0, 20.0), (50.0, -10.0)] {
+        assert_eq!(out.winding(Point::from(p)), 0, "paint outside bands at {p:?}");
+    }
+}
+
+#[test]
+fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+    let params = json!({
+        "angle": 0, "spacing": 0.1, "strokeWidth": 1000, "curviness": 0,
+        "overlapVariation": 0, "spacingVariation": 0, "curvinessVariation": 0
+    });
+    let out = run("stylize.scribble", params, &path);
+    assert!(!out.is_empty(), "normalization must not discard a dense scribble");
+    assert!(all_finite(&out));
+    let outline = out.to_bezpath();
+    for p in [(100.0, 100.0), (-200.0, 100.0), (400.0, 100.0)] {
+        assert_ne!(outline.winding(Point::from(p)), 0, "missing wide stroke at {p:?}");
+    }
+    assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
 }
 
 #[test]
@@ -1953,8 +2250,8 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, vectorcraft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
-    assert_eq!(outset(&[], vectorcraft_geom::Rect::ZERO), 0.0);
+    assert!(close(outset(&list, craft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
+    assert_eq!(outset(&[], craft_geom::Rect::ZERO), 0.0);
 }
 
 #[test]
@@ -1981,7 +2278,7 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(1.0, 1.0),
-        size: vectorcraft_geom::Vec2::new(2.0, 2.0),
+        size: craft_geom::Vec2::new(2.0, 2.0),
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::SQRT_2,
@@ -2016,6 +2313,142 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// A turned raster pixel takes about one point an image pixel of the image it is given, whatever
+/// resolution the effect has: a 2 × 2 image over one point, drawn into one 72 ppi raster pixel
+/// turned a quarter, reads all four image pixels.
+#[test]
+fn rasterize_compose_samples_the_grid_it_is_given() {
+    let r = match raster_effects(&[fx(RASTERIZE, json!({"useDocumentResolution": false, "resolution": 72}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let turn = Affine::translate((0.5, 0.5)) * Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::translate((-0.5, -0.5));
+    let space = PixelSpace {
+        to_doc: turn,
+        px: 1.0,
+        center: Point::new(0.5, 0.5),
+        size: craft_geom::Vec2::new(1.0, 1.0),
+        channels: pixel::Channels::Rgb,
+        line: 1.0,
+        extent: std::f64::consts::FRAC_1_SQRT_2,
+    };
+    // Opaque white with the bottom-right pixel clear.
+    let image = [[255; 4], [255; 4], [255; 4], [0; 4]].concat();
+    let mut data = vec![0; 4];
+    r.compose(&mut data, 1, 1, &space, &image, 2, 2, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(data, [191; 4], "three of the four image pixels are opaque white");
+    // A part outside the image, or rows past the last one a usize counts, leave the raster alone.
+    let rect = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for (name, first_row, at, whole) in
+        [("columns", 0, (1, 0), (rect, 2, 2)), ("rows", 0, (0, 1), (rect, 2, 2)), ("last row", usize::MAX, (0, 0), (rect, 2, 2))]
+    {
+        let mut data = vec![7; 8];
+        r.compose_part(&mut data, 1, 2, first_row, &space, &image, (2, 2), at, whole);
+        assert_eq!(data, [7; 8], "{name}");
+    }
+}
+
+/// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
+/// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
+/// black that covers it.
+#[test]
+fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
+    const K: [u8; 4] = [0, 0, 0, 255];
+    const W: [u8; 4] = [255; 4];
+    const O: [u8; 4] = [0; 4];
+    // `art` has rows of `w` raster pixels `px` points wide. The view transform is `to_doc`.
+    let apply = |params: Value, art: &[[u8; 4]], w: usize, px: f64, to_doc: Affine, bounds: Rect, source_anti_alias: bool| {
+        let mut p = json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let r = match raster_effects(&[fx(RASTERIZE, p)]).as_slice() {
+            [RasterFx::Rasterize(r)] => *r,
+            other => panic!("{other:?}"),
+        };
+        let space = PixelSpace {
+            to_doc,
+            px,
+            center: bounds.center(),
+            size: bounds.size().to_vec2(),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::SQRT_2,
+        };
+        let mut data = art.concat();
+        r.apply(&mut data, w, art.len() / w, &space, bounds, source_anti_alias);
+        data.as_chunks::<4>().0.to_vec()
+    };
+    // Two by two raster pixels to an image pixel: white, black, half black and a quarter black.
+    let art = [W, W, K, K, W, W, K, K, K, K, K, O, O, O, O, O];
+    let area = Rect::new(0.0, 0.0, 2.0, 2.0);
+    let zoomed = apply(json!({}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(zoomed, [O, O, K, K, O, O, K, K, K, K, O, O, K, K, O, O], "200%");
+    // Without anti-aliasing, the raster pixel at the image pixel's center.
+    let hard = apply(json!({"antiAlias": "none"}), &art, 4, 0.5, Affine::scale(0.5), area, false);
+    assert_eq!(hard, [O, O, K, K, O, O, K, K, O, O, O, O, O, O, O, O], "200%, hard edges");
+    // A view turned a quarter of a circle: raster rows are image columns, from the right.
+    let turned = Affine::new([0.0, 0.5, -0.5, 0.0, 2.0, 0.0]);
+    let quarter = apply(json!({}), &art, 4, 0.5, turned, area, true);
+    assert!(quarter.iter().all(|p| [K, O].contains(p)), "{quarter:?}");
+    assert!(quarter.iter().filter(|p| **p == K).count() == 8, "{quarter:?}");
+    // At 100%, a black pixel with at least 50% alpha becomes opaque.
+    let half = [0, 0, 0, 128];
+    let quarter_black = [0, 0, 0, 64];
+    let row = [W, K, half, quarter_black];
+    let wide = Rect::new(0.0, 0.0, 4.0, 1.0);
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, wide, true), [O, K, K, O], "100%");
+    // At 50%, a raster pixel is two image pixels wide: black keeps its coverage and white goes.
+    let small = Rect::new(0.0, 0.0, 8.0, 2.0);
+    let white_half = [128; 4];
+    let row = [W, K, quarter_black, white_half];
+    assert_eq!(apply(json!({}), &row, 4, 2.0, Affine::scale(2.0), small, true), [O, K, quarter_black, O], "50%");
+    // The image covers a quarter of the last raster pixel, as black does.
+    let edge = Rect::new(0.25, 0.0, 2.25, 1.0);
+    let row = [[0, 0, 0, 191], K, quarter_black, O];
+    assert_eq!(apply(json!({}), &row, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges");
+    // Image-edge coverage follows the cutoff for translucent black art.
+    let faint = [[0, 0, 0, 48], quarter_black, [0, 0, 0, 16], O];
+    assert_eq!(apply(json!({}), &faint, 4, 1.0, Affine::IDENTITY, edge, true), [O; 4], "the image's edges, 25% black");
+    let dark = [[0, 0, 0, 143], [0, 0, 0, 191], [0, 0, 0, 48], O];
+    assert_eq!(apply(json!({}), &dark, 4, 1.0, Affine::IDENTITY, edge, true), row, "the image's edges, 75% black");
+    // A two-unit image pixel starts at x = 0.25; partial raster edges weight the cutoff.
+    let strip_area = Rect::new(0.25, 0.0, 2.25, 2.0);
+    for (end, alpha, expected) in [(1.20, 51, [O; 6]), (1.45, 115, [[0, 0, 0, 191], K, quarter_black, [0, 0, 0, 191], K, quarter_black])] {
+        let strip = [[0, 0, 0, 191], [0, 0, 0, alpha], O].repeat(2);
+        let got = apply(json!({"resolution": 36, "antiAlias": "art"}), &strip, 3, 1.0, Affine::IDENTITY, strip_area, true);
+        assert_eq!(got, expected, "black strip from x = 0.25 to {end}");
+    }
+    // Hard-edged art holds its own opacity before the cutoff, then takes the image's share.
+    let faint = [[0, 0, 0, 102], O, O, O];
+    assert_eq!(apply(json!({"antiAlias": "none"}), &faint, 4, 1.0, Affine::IDENTITY, edge, false), [O; 4], "the image's edges, hard 40% black");
+    assert_eq!(
+        apply(json!({"antiAlias": "none"}), &[K, O, O, O], 4, 1.0, Affine::IDENTITY, edge, false),
+        [[0, 0, 0, 191], O, O, O],
+        "the image's edges, hard opaque black"
+    );
+    // Hard-edged 40% black stays clear with smooth effect edges and 60% image overlap.
+    let overlap = Rect::new(0.4, 0.0, 1.4, 1.0);
+    for resolution in [72, 36] {
+        assert_eq!(
+            apply(json!({"antiAlias": "art", "resolution": resolution}), &[[0, 0, 0, 102]], 1, 1.0, Affine::IDENTITY, overlap, false),
+            [O],
+            "smooth effect edges, hard 40% black, {resolution} ppi"
+        );
+    }
+    // An image pixel slightly wider than a raster pixel keeps black at a partially covered corner.
+    // Anti-aliased art includes the image's share of each raster pixel; hard-edged art holds its own
+    // opacity.
+    let corner = Rect::new(0.48, 0.48, 1.48, 1.48);
+    let shares = |a: [u8; 4]| a.map(|a| [0, 0, 0, a]);
+    for (anti_alias, drawn) in [("art", shares([69, 64, 64, 59])), ("none", [K, K, K, K])] {
+        let params = json!({"resolution": 72.0 / 1.01, "antiAlias": anti_alias});
+        let got = apply(params, &drawn, 2, 1.0, Affine::IDENTITY, corner, anti_alias != "none");
+        assert_eq!(got[0], [0, 0, 0, 69], "the image's corner, {anti_alias}");
+    }
+    // On white, the image is black and white.
+    let white = apply(json!({"background": "white"}), &art, 4, 0.5, Affine::scale(0.5), area, true);
+    assert_eq!(white, [W, W, K, K, W, W, K, K, K, K, W, W, K, K, W, W], "white, 200%");
+}
+
 #[test]
 fn blend_mode_names() {
     use vectorcraft_doc::color::BlendMode;
@@ -2039,18 +2472,6 @@ fn bad_params_fall_back_to_defaults() {
     assert_eq!(out, run("distort.roughen", json!({}), &square()));
     let out = run("path.offsetPath", json!({"offset": "12 pt"}), &square());
     assert!(close(out.bounds().unwrap().width(), 124.0, 0.1));
-}
-
-#[test]
-#[ignore]
-fn bench_catalog_lookup() {
-    let t = std::time::Instant::now();
-    let mut n = 0;
-    for _ in 0..10_000 {
-        n += crate::is_geometry("distort.roughen") as usize;
-        n += crate::merged_params("stylize.dropShadow", &serde_json::Value::Null).as_object().unwrap().len();
-    }
-    eprintln!("10k lookups: {:?} ({n})", t.elapsed());
 }
 
 #[test]
@@ -2120,4 +2541,85 @@ fn color_halftones_radius_is_in_raster_pixels_not_a_distance() {
     let mut e = crate::new_effect("pixelate.colorHalftone", &json!({"maxRadius": 10})).unwrap();
     crate::scale_effect(&mut e, 2.0);
     assert_eq!((e.params["maxRadius"].as_f64(), e.params["channel1"].as_f64()), (Some(20.0), Some(108.0)));
+}
+
+#[test]
+fn a_pathfinder_effects_precision_is_a_distance_that_scales_with_the_object() {
+    for (id, _, _) in PATHFINDER_EFFECTS {
+        assert!(is_length(id, "precision", false), "{id}");
+        assert_eq!(length_range(id, "precision"), Some(PATHFINDER_EFFECT_PRECISION), "{id}");
+        assert!(!is_length(id, "removeRedundantPoints", false) && !is_length(id, "removeUnpainted", false), "{id}");
+        // Scale Strokes & Effects scales the tolerance with the geometry it is refit to.
+        let mut e = crate::new_effect(id, &json!({"precision": 0.5, "removeUnpainted": true})).unwrap();
+        crate::scale_effect(&mut e, 4.0);
+        assert_eq!(e.params["precision"].as_f64(), Some(2.0), "{id}");
+        assert_eq!(e.params["removeUnpainted"], json!(true), "{id}");
+        // An effect saved without the options scales the precision it evaluates with.
+        let mut e = crate::new_effect(id, &json!({})).unwrap();
+        crate::scale_effect(&mut e, 3.0);
+        let scaled = e.params["precision"].as_f64().unwrap_or(f64::NAN);
+        assert!((scaled - PathfinderEffectOptions::default().precision * 3.0).abs() < 1e-12, "{id}: {scaled}");
+        // A scale past the range and its inverse restore the precision, as with other distances.
+        let mut e = crate::new_effect(id, &json!({"precision": 8.0})).unwrap();
+        crate::scale_effect(&mut e, 2.0);
+        crate::scale_effect(&mut e, 0.5);
+        assert_eq!(e.params["precision"].as_f64(), Some(8.0), "{id}");
+    }
+}
+
+#[test]
+fn a_pathfinder_effects_stored_precision_that_is_not_a_number_is_the_default() {
+    let d = PathfinderEffectOptions::default().precision;
+    for v in [json!(true), json!(false), json!("1abc"), json!("5 pt"), json!(null), json!([2.0])] {
+        assert_eq!(PathfinderEffectOptions::from_params(&json!({ "precision": v })).precision, d, "{v}");
+    }
+    // A number out of range takes its nearest bound.
+    assert_eq!(PathfinderEffectOptions::from_params(&json!({"precision": 50.0})).precision, *PATHFINDER_EFFECT_PRECISION.end());
+    assert_eq!(PathfinderEffectOptions::from_params(&json!({"precision": 0})).precision, *PATHFINDER_EFFECT_PRECISION.start());
+    // Scale Strokes & Effects scales the precision such an effect evaluates with.
+    for (id, _, _) in PATHFINDER_EFFECTS {
+        for v in [json!(true), json!("1abc")] {
+            let mut e = crate::new_effect(id, &json!({ "precision": v })).unwrap();
+            crate::scale_effect(&mut e, 3.0);
+            let scaled = e.params["precision"].as_f64().unwrap_or(f64::NAN);
+            assert!((scaled - d * 3.0).abs() < 1e-12, "{id} {v}: {scaled}");
+        }
+    }
+}
+
+#[test]
+fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+    let kind = vectorcraft_doc::RepeatKind::Grid {
+        h_spacing: 2.0,
+        v_spacing: 2.0,
+        rows: 10,
+        cols: 10,
+        grid_type: vectorcraft_doc::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    let repeat = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+    let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(repeat, true)));
+    let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+    // The Repeat hook reserves two nodes for each of the 100 copies: 200 of the 250 allowed.
+    let left = std::cell::Cell::new(250_usize);
+    let charged = std::cell::Cell::new(0_usize);
+    let reserve = |nodes: usize| {
+        charged.set(charged.get() + nodes);
+        left.get().checked_sub(nodes).is_some_and(|rest| {
+            left.set(rest);
+            true
+        })
+    };
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "charged {}", charged.get());
+    assert_eq!(charged.get(), 200);
+    let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
+    assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
 }

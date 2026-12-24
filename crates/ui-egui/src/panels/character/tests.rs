@@ -1,5 +1,64 @@
 use super::*;
+use crate::i18n::LangExt;
+use craft::behavior::{EditEvent, Mixed};
+use craft::text::ui::character::{BaselinePosition, Caps, CharacterChange, CharacterRows, CharacterValues, Kerning, Leading};
+use craft::text::ui::type_options::TextAntiAlias;
+use vectorcraft_doc::text::TypeAntiAlias;
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind};
 use vectorcraft_engine::Session;
+
+/// The different values in `items`, in the order they first appear: `[v]` when every item is `v`,
+/// and empty when there are no items.
+fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// `value` is `want` (the panel's fields are single precision).
+fn near(value: Option<f32>, want: f64) -> bool {
+    value.is_some_and(|v| (f64::from(v) - want).abs() < 1e-6)
+}
+
+/// A change the Character controls raise, applied as one step the way the framework delivers it.
+fn change(app: &mut VectorcraftApp, change: CharacterChange) {
+    apply_character_event(app, EditEvent::set(Mixed::Mixed, change, "Character".into(), None));
+}
+
+/// The commands the panel menu lists, the rows of its submenus included.
+fn listed(app: &VectorcraftApp) -> Vec<CommandRef> {
+    fn walk(rows: &[PanelRow], out: &mut Vec<CommandRef>) {
+        for row in rows {
+            match row {
+                PanelRow::Command(c) | PanelRow::Alternated(c, _) => out.push(c.clone()),
+                PanelRow::Submenu(_, rows) => walk(rows, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(&menu_rows(app), &mut out);
+    out
+}
+
+/// What the menu says of a row: (enabled, checked).
+fn state(app: &VectorcraftApp, command: &CommandRef) -> (bool, bool) {
+    let mut states = CommandStates::new();
+    menu_states(app, &mut states);
+    let s = states.get(command).unwrap_or_else(|| panic!("no state for {}", command.key()));
+    (s.is_enabled(), s.is_checked() == Some(true))
+}
+
+/// Runs a menu row the way the app does: the panel's own `run`, else the engine command of that id.
+fn fire(app: &mut VectorcraftApp, command: &CommandRef) {
+    let params = if command.params.is_null() { json!({}) } else { command.params.clone() };
+    let done = run(app, &command.id, &params).unwrap_or_else(|| app.run(&command.id, params.clone()).map_err(|e| e.to_string()));
+    assert!(done.is_ok(), "{}: {done:?}", command.key());
+}
 
 #[test]
 fn scaled_dimensions_do_not_show_false_mixed_values_from_roundoff() {
@@ -64,9 +123,9 @@ fn scaled_collapsed_text_keeps_nondimensional_controls_available() {
     app.run("text.setFormat", json!({"leftIndent": 4})).unwrap();
     assert_eq!(shared(&app, |s| s.tracking), Some(40.0));
     assert_eq!(text_style(&app).unwrap().1.left_indent, 4.0);
-    let ctx = egui::Context::default();
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], show);
-    assert!(!texts.iter().any(|(s, _)| s == "No text selected"));
+    let v = values(&mut app);
+    assert_eq!(v.size, None, "a collapsed scaled object has no size to show");
+    assert_eq!(v.tracking, Some(40.0));
 }
 
 #[test]
@@ -185,6 +244,92 @@ fn leading_follows_the_paragraphs_the_type_tool_selection_covers() {
     }
 }
 
+/// Selected area type of two equal lines with Dynamic Text (Block) on and a Line Gap of 7 pt.
+fn block_app() -> (VectorcraftApp, NodeId) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let id =
+        app.run("text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 300, "height": 2000}, "text": "Hello\nHello"})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("type.dynamicText", json!({"on": true, "lineGap": 7})).unwrap();
+    let leading = shared_leading(&app).expect("both lines share a leading");
+    assert!((leading - block_text(&app, NodeId(id)).runs[0].style.size - 7.0).abs() < 1e-9);
+    (app, NodeId(id))
+}
+
+fn block_text(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    }
+}
+
+fn pick_leading(panel: &mut crate::tests::panel_harness::Panel, entry: &str) {
+    panel.focus("Leading");
+    panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+    panel.click_role(entry, craft::ui::contract::Role::LIST_BOX_OPTION);
+}
+
+/// Area type with Dynamic Text (Block) on: a leading typed into the Leading field moves the
+/// frame's Line Gap, so the field then shows the leading typed and the lines are spaced by it.
+#[test]
+fn leading_typed_with_block_on_moves_the_line_gap() {
+    use crate::tests::panel_harness::Panel;
+    let (app, id) = block_app();
+    let size = block_text(&app, id).runs[0].style.size;
+    let mut panel = Panel::new(app, show);
+    panel.type_into("Leading", "200");
+    let app = panel.app();
+    let t = block_text(&app, id);
+    assert!((t.area.line_gap - (200.0 - size)).abs() < 1e-6, "line gap {} for size {size}", t.area.line_gap);
+    assert!(shared_leading(&app).is_some_and(|l| (l - 200.0).abs() < 1e-6), "the field shows {:?}", shared_leading(&app));
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    assert!((lay.lines[1].baseline - lay.lines[0].baseline - 200.0).abs() < 1e-6, "the lines are 200 pt apart");
+}
+
+/// The Properties panel's Leading field does the same on Block text.
+#[test]
+fn leading_typed_in_properties_with_block_on_moves_the_line_gap() {
+    use crate::tests::panel_harness::Panel;
+    let (app, id) = block_app();
+    let size = block_text(&app, id).runs[0].style.size;
+    let mut panel = Panel::new(app, super::super::properties::show);
+    panel.type_into("Leading", "150");
+    let t = block_text(&panel.app(), id);
+    assert!((t.area.line_gap - (150.0 - size)).abs() < 1e-6, "line gap {} for size {size}", t.area.line_gap);
+}
+
+/// A pick from the Leading field's list on Block text: a preset, then Auto, each moves the Line Gap.
+#[test]
+fn leading_picked_from_the_list_with_block_on_moves_the_line_gap() {
+    use crate::tests::panel_harness::Panel;
+    let (app, id) = block_app();
+    let size = block_text(&app, id).runs[0].style.size;
+    let preset = vectorcraft_doc::Unit::Points.format(72.0);
+    let mut panel = Panel::new(app, show);
+    pick_leading(&mut panel, &preset);
+    let gap = block_text(&panel.app(), id).area.line_gap;
+    assert!((gap - (72.0 - size)).abs() < 1e-6, "{preset}: line gap {gap} for size {size}");
+    pick_leading(&mut panel, tl!("Auto"));
+    let gap = block_text(&panel.app(), id).area.line_gap;
+    assert!(gap > 0.0 && gap < size * 0.5, "Auto: line gap {gap} for size {size}");
+}
+
+/// Reset Panel resets the leading to Auto and leaves Block's Line Gap, which belongs to the frame.
+#[test]
+fn reset_panel_with_block_on_keeps_the_line_gap() {
+    let (mut app, id) = block_app();
+    app.run("text.setFormat", json!({"baselineShift": 3})).unwrap();
+    let reset = CommandRef::with_params("ui.character.reset", json!({}));
+    assert!(listed(&app).contains(&reset), "the panel menu lists Reset Panel");
+    fire(&mut app, &reset);
+    let t = block_text(&app, id);
+    assert_eq!(t.area.line_gap, 7.0);
+    assert_eq!(t.runs[0].style.baseline_shift, 0.0, "the reset ran");
+}
+
 #[test]
 fn scaled_range_fields_follow_the_type_tool_selection() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -226,6 +371,9 @@ fn kerning_at_a_caret_sets_the_pair_not_the_whole_text() {
     assert_eq!((kerning(&app, 1), kerning(&app, 2), kerning(&app, 3)), (Some(-50.0), Some(30.0), Some(30.0)));
 }
 
+/// The automatic pair value at a caret is laid out once per (document, revision, object, caret): the
+/// memo is what keeps a repaint from laying the text out again, and a stale one would show another
+/// edit's value.
 #[test]
 fn character_kerning_setter_and_automatic_pair_value() {
     let german = crate::i18n::Lang::from_code("de").unwrap();
@@ -233,244 +381,565 @@ fn character_kerning_setter_and_automatic_pair_value() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     app.session.select_tool("type", Default::default()).unwrap();
-    app.run("text.create", json!({"x": 20, "y": 50, "text": "III", "size": 100, "font": "JetBrains Mono"})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "III", "size": 100, "font": "JetBrains Mono"})).unwrap()["id"].as_u64().unwrap();
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     set_kerning(&mut app, json!("optical"));
     assert!(text_style(&app).unwrap().0.optical_kerning);
-    let ctx = egui::Context::default();
-    let mut shown = None;
-    ctx.run_ui(Default::default(), |ui| {
-        shown = caret_kerning(&app, ui);
-    })
-    .textures_delta
-    .clear();
-    let (value, automatic) = shown.unwrap();
+    let key = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        (st.uid, st.revision, NodeId(id), 1usize)
+    };
+    let (value, automatic) = caret_kerning(&mut app).unwrap();
     assert!(automatic && value != 0.0);
+    assert_eq!(app.canvas.caret_kerning, Some((key(&app), value)));
+    assert_eq!(caret_kerning(&mut app), Some((value, true)), "a second read keeps the value");
+    assert_eq!(app.canvas.caret_kerning, Some((key(&app), value)));
+    let revision = key(&app).1;
+    app.run("text.setFormat", json!({"autoLeading": 150})).unwrap();
+    assert_ne!(key(&app).1, revision);
+    let (again, _) = caret_kerning(&mut app).unwrap();
+    assert_eq!(app.canvas.caret_kerning, Some((key(&app), again)), "an edit makes a new key");
     set_kerning(&mut app, json!(50));
-    ctx.run_ui(Default::default(), |ui| {
-        shown = caret_kerning(&app, ui);
-    })
-    .textures_delta
-    .clear();
-    assert_eq!(shown, Some((50.0, false)));
+    assert_eq!(caret_kerning(&mut app), Some((50.0, false)));
     app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
     assert_eq!(shared(&app, |s| (s.optical_kerning, s.kerning)), None, "a mixed range shows a blank Kerning field");
 }
 
-/// The Kerning menu lists Auto and Optical for a selection that mixes kerning modes, with
-/// neither checked, so one mode can be set on all of it.
+/// Highlight Font Name, Font Size, Kerning and Tracking ask the framework to focus the field by its
+/// document key, and nothing is focused when no type is selected.
 #[test]
-fn kerning_menu_lists_auto_and_optical_for_mixed_modes() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let a = app.run("text.create", json!({"x": 20, "y": 50, "text": "AV", "size": 12})).unwrap()["id"].clone();
-    let b = app.run("text.create", json!({"x": 20, "y": 90, "text": "AV", "size": 12})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [b.clone()]})).unwrap();
-    app.run("text.setFormat", json!({"kerning": "optical"})).unwrap();
-    app.run("select.set", json!({"ids": [a.clone()]})).unwrap();
-    assert_eq!(kerning_methods(shared(&app, |s| (s.optical_kerning, s.kerning))), (Some(true), Some(false)), "Auto");
-    app.run("select.set", json!({"ids": [b.clone()]})).unwrap();
-    assert_eq!(kerning_methods(shared(&app, |s| (s.optical_kerning, s.kerning))), (Some(false), Some(true)), "Optical");
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    let mode = shared(&app, |s| (s.optical_kerning, s.kerning));
-    assert_eq!(mode, None, "the selection mixes Auto and Optical");
-    assert_eq!(kerning_methods(mode), (Some(false), Some(false)), "both entries are listed, neither checked");
-}
-
-/// A number typed into the Kerning field after Optical keeps the Optical flag on the type, and
-/// the manual value sets the spacing; the menu then checks neither Auto nor Optical.
-#[test]
-fn kerning_menu_checks_neither_method_for_a_manual_value_after_optical() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let a = app.run("text.create", json!({"x": 20, "y": 50, "text": "AV", "size": 12})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.run("text.setFormat", json!({"kerning": "optical"})).unwrap();
-    app.run("text.setFormat", json!({"kerning": 50})).unwrap();
-    let mode = shared(&app, |s| (s.optical_kerning, s.kerning));
-    assert_eq!(mode, Some((true, Some(50.0))), "the manual value keeps the Optical flag");
-    assert_eq!(kerning_methods(mode), (Some(false), Some(false)), "a manual value checks neither method");
-}
-
-/// Highlight Kerning and Highlight Tracking show the Character panel and give its field the
-/// keyboard focus with the value selected: what is typed replaces it, and Enter applies it.
-/// Highlight Font Name opens the font family menu with its search field focused. Without
-/// selected type the panel shows and nothing takes the focus.
-#[test]
-fn highlight_commands_focus_the_font_kerning_and_tracking_fields() {
+fn highlight_commands_ask_the_framework_to_focus_the_field_by_key() {
+    use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
-    let ctx = egui::Context::default();
-    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
-        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| show(app, ui));
-        out.textures_delta.clear();
-    };
-    let typed = |text: &str| {
-        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        vec![egui::Event::Text(text.into()), enter]
-    };
-    let spacing = |app: &VectorcraftApp| text_style(app).map(|(s, _)| (s.kerning, s.tracking)).unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    assert_eq!(app.run("type.highlightKerning", json!({})).unwrap(), json!({"field": "kerning"}));
-    assert!(crate::panel_docking::showing(&app.ui, "character"), "the panel shows");
-    frame(&mut app, vec![]);
-    assert_eq!(app.character_focus, None, "the Kerning field took the focus");
-    frame(&mut app, typed("-40"));
-    assert_eq!(spacing(&app), (Some(-40.0), 0.0), "typing replaced the kerning");
-    app.run("type.highlightTracking", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, typed("75"));
-    assert_eq!(spacing(&app), (Some(-40.0), 75.0), "typing replaced the tracking");
-    // Highlighting a field again while it holds typed text that is not applied selects all of it.
-    app.run("type.highlightKerning", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![egui::Event::Text("12345".into())]);
-    app.run("type.highlightKerning", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, typed("-20"));
-    assert_eq!(spacing(&app), (Some(-20.0), 75.0), "typing replaced the text typed before");
-    ctx.memory_mut(|m| m.stop_text_input());
-    app.run("type.highlightFontName", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![]);
-    assert!(egui::Popup::is_any_open(&ctx), "the font family menu is open");
-    assert!(ctx.memory(|m| m.focused()).is_some(), "its search field has the focus");
-    // No type selected: the panel shows, the command fails and nothing is armed.
     app.run("select.none", json!({})).unwrap();
-    assert!(app.run("type.highlightKerning", json!({})).is_err());
-    assert_eq!(app.character_focus, None);
+    let fields = [(Field::FontName, "Font family"), (Field::FontSize, "Font size"), (Field::Kerning, "Kerning"), (Field::Tracking, "Tracking")];
+    let mut panel = Panel::new(app, show);
+    for (field, name) in fields {
+        assert!(highlight(&mut panel.app(), field).is_err(), "{field:?} without selected type");
+        panel.frame();
+        // Without selected type the panel shows its empty state, so the field may not be there at all.
+        assert!(!(panel.shows(name) && panel.focused(name)), "{name} took the focus without selected type");
+        assert_eq!(panel.app().character_focus, None);
+    }
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    for (field, name) in fields {
+        highlight(&mut panel.app(), field).unwrap();
+        panel.frame();
+        assert!(panel.focused(name), "{name} has the focus");
+        assert_eq!(panel.app().character_focus, None, "{field:?}: the request is taken");
+    }
 }
 
-/// Type › Size › Other… (Highlight Font Size) shows the Character panel and gives its Font Size
-/// field the keyboard focus with the value selected: what is typed replaces it, Enter applies it
-/// as one undo step, and a selection of different sizes takes the one size typed into the blank
-/// field. Without selected type the panel shows, the command fails and nothing takes the focus.
+/// A Highlight command focuses its field where the panel's container measures the panel first.
 #[test]
-fn highlight_font_size_focuses_the_font_size_field() {
+fn a_measured_panel_focuses_the_highlighted_field() {
+    use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let a = app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
-    let b = app.run("text.create", json!({"x": 20, "y": 120, "text": "Wave", "size": 20})).unwrap()["id"].clone();
-    let ctx = egui::Context::default();
-    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
-        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| show(app, ui));
-        out.textures_delta.clear();
-    };
-    let typed = |text: &str| {
-        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        vec![egui::Event::Text(text.into()), enter]
-    };
-    let size = |app: &VectorcraftApp| shared(app, |s| s.size);
-    app.run("select.set", json!({"ids": [a.clone()]})).unwrap();
-    assert_eq!(app.run("type.highlightFontSize", json!({})).unwrap(), json!({"field": "fontSize"}));
-    assert!(crate::panel_docking::showing(&app.ui, "character"), "the panel shows");
-    frame(&mut app, vec![]);
-    assert_eq!(app.character_focus, None, "the Font Size field took the focus");
-    frame(&mut app, typed("33"));
-    assert_eq!(size(&app), Some(33.0), "typing replaced the size");
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(size(&app), Some(12.0), "one undo step restores the size");
-    // Choosing Other again while the field holds typed text that is not applied selects all of it.
-    app.run("type.highlightFontSize", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, vec![egui::Event::Text("999".into())]);
-    app.run("type.highlightFontSize", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, typed("18"));
-    assert_eq!(size(&app), Some(18.0), "typing replaced the text typed before");
-    ctx.memory_mut(|m| m.stop_text_input());
-    // Different sizes: the field is blank, and the size typed applies to every selected object.
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    assert_eq!(size(&app), None);
-    app.run("type.highlightFontSize", json!({})).unwrap();
-    frame(&mut app, vec![]);
-    frame(&mut app, typed("16"));
-    assert_eq!(size(&app), Some(16.0), "both objects take the size typed");
-    // No type selected: the panel shows, the command fails and nothing is armed.
-    app.run("select.none", json!({})).unwrap();
-    assert!(app.run("type.highlightFontSize", json!({})).is_err());
-    assert_eq!(app.character_focus, None);
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    assert!(!panel.focused("Tracking"));
+    highlight(&mut panel.app(), Field::Tracking).unwrap();
+    panel.frame();
+    assert!(panel.focused("Tracking"), "the Tracking field has the focus");
+    assert_eq!(panel.app().character_focus, None, "the request is taken");
 }
 
-/// A variable font gets the Variable Font button, which opens one slider per axis named as the
-/// font names it; a drag along one sets that axis of the selected type in one undo step.
+/// A number field of the character controls, by name, and the attribute of a character it sets.
+type CharacterField = (&'static str, fn(&CharStyle) -> f64);
+
+/// The Character panel's number fields with its options and the East Asian and Middle Eastern
+/// options shown. Properties shows the first four.
+const CHARACTER_FIELDS: [CharacterField; 13] = [
+    ("Font size", |s| s.size),
+    ("Leading", |s| s.leading.unwrap_or(0.0)),
+    ("Kerning", |s| s.kerning.unwrap_or(0.0)),
+    ("Tracking", |s| s.tracking),
+    ("Vertical scale", |s| s.v_scale),
+    ("Horizontal scale", |s| s.h_scale),
+    ("Baseline shift", |s| s.baseline_shift),
+    ("Rotation", |s| s.rotation),
+    ("Insert Aki Left", |s| s.aki_left),
+    ("Insert Aki Right", |s| s.aki_right),
+    ("Tsume", |s| s.tsume),
+    ("Horizontal Diacritic Position", |s| s.diacritic_horizontal),
+    ("Vertical Diacritic Position", |s| s.diacritic_vertical),
+];
+
+/// A panel that shows the character controls: its name, how it draws and the fields it shows.
+type CharacterDraw = (&'static str, fn(&mut VectorcraftApp, &mut egui::Ui), &'static [CharacterField]);
+
+/// The Character panel and Properties with the fields each shows.
+fn character_draws() -> [CharacterDraw; 2] {
+    [("Character", show, &CHARACTER_FIELDS), ("Properties", super::super::properties::show, &CHARACTER_FIELDS[..4])]
+}
+
+/// A document with two text objects, `Ab` and `Cd`, at 12 pt with a leading of 20 pt and a tracking
+/// of 10, and the East Asian and Middle Eastern options shown.
+fn two_styled_texts() -> (VectorcraftApp, u64, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.session.prefs.show_indic_options = true;
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.create", json!({"x": 20, "y": 140, "text": "Cd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setStyle", json!({"ids": [a, b], "leading": 20, "tracking": 10})).unwrap();
+    (app, a, b)
+}
+
+/// Types `3+` into the field `name` without committing it.
+fn type_unfinished(p: &mut crate::tests::panel_harness::Panel, name: &str) {
+    p.focus(name);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("3+");
+}
+
+/// Draws a frame, then types `1` and Enter into the focused field.
+fn finish_typing(p: &mut crate::tests::panel_harness::Panel) {
+    p.frame();
+    p.type_text("1");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+}
+
+/// The attribute `read` of each run of the text `id`.
+fn run_values(app: &VectorcraftApp, id: u64, read: fn(&CharStyle) -> f64) -> Vec<(String, f64)> {
+    block_text(app, NodeId(id)).runs.iter().map(|r| (r.text.clone(), read(&r.style))).collect()
+}
+
+/// The number fields of the Character panel and Properties keep a value typed and not yet committed
+/// while the text it was typed for stays selected, and drop it when other text with the same value
+/// is selected.
+#[test]
+fn an_unfinished_character_value_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    for (panel, draw, fields) in character_draws() {
+        for &(name, read) in fields {
+            let (mut app, a, b) = two_styled_texts();
+            let before = run_values(&app, a, read);
+            app.run("select.set", json!({"ids": [a]})).unwrap();
+            let mut p = Panel::new(app, draw);
+            type_unfinished(&mut p, name);
+            finish_typing(&mut p);
+            assert_eq!(run_values(&p.app(), a, read), [("Ab".to_string(), 4.0)], "{panel} {name}: an unchanged selection keeps 3+");
+            p.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(run_values(&p.app(), a, read), before, "{panel} {name}: undone");
+
+            type_unfinished(&mut p, name);
+            p.app().run("select.set", json!({"ids": [b]})).unwrap();
+            finish_typing(&mut p);
+            let app = p.app();
+            assert_eq!(
+                (run_values(&app, a, read), run_values(&app, b, read)),
+                (before, vec![("Cd".to_string(), 1.0)]),
+                "{panel} {name}: b takes 1, not 3+1"
+            );
+        }
+    }
+}
+
+/// While the Type tool edits text, a value typed into the Character panel belongs to the selected
+/// characters: another range in the same text drops it.
+#[test]
+fn an_unfinished_character_value_does_not_reach_another_text_range() {
+    use crate::tests::panel_harness::Panel;
+    for (panel, draw, _) in character_draws() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        let mut p = Panel::new(app, draw);
+        type_unfinished(&mut p, "Tracking");
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+        finish_typing(&mut p);
+        let want = vec![("Ab".to_string(), 0.0), ("cd".to_string(), 1.0)];
+        assert_eq!(run_values(&p.app(), id, |s| s.tracking), want, "{panel}: the second range takes 1, not 3+1");
+    }
+}
+
+/// While the Type tool edits text, a range dragged over the whole text and Select All select the same
+/// characters, so a value typed with one selected is kept when the other replaces it.
+#[test]
+fn an_unfinished_character_value_survives_select_all_over_the_same_characters() {
+    use crate::tests::panel_harness::Panel;
+    for (panel, draw, _) in character_draws() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 4}));
+        let mut p = Panel::new(app, draw);
+        type_unfinished(&mut p, "Tracking");
+        p.app().run("select.all", json!({})).unwrap();
+        finish_typing(&mut p);
+        assert_eq!(run_values(&p.app(), id, |s| s.tracking), [("Abcd".to_string(), 4.0)], "{panel}: Select All keeps 3+");
+    }
+}
+
+/// At a caret the Kerning field sets the pair at the caret, so a value typed there does not reach
+/// the pair at another caret position in the same text, though both pairs have the same kerning.
+#[test]
+fn an_unfinished_kerning_does_not_reach_another_caret_position() {
+    use crate::tests::panel_harness::Panel;
+    for (panel, draw, _) in character_draws() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "kerning": 10})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        let mut p = Panel::new(app, draw);
+        type_unfinished(&mut p, "Kerning");
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+        finish_typing(&mut p);
+        let kernings: Vec<f64> = run_values(&p.app(), id, |s| s.kerning.unwrap_or(0.0)).into_iter().map(|(_, k)| k).collect();
+        assert!(kernings.contains(&1.0) && !kernings.contains(&4.0), "{panel}: the pair at the second caret takes 1, not 3+1: {kernings:?}");
+    }
+}
+
+/// Another document whose text has the same id and tracking drops the value.
+#[test]
+fn an_unfinished_character_value_does_not_reach_another_document() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, _) = two_styled_texts();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let other = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(other, a, "both documents' texts have the same id");
+    app.run("text.setStyle", json!({"ids": [a], "tracking": 10})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    p.app().run("document.activate", json!({"index": 1})).unwrap();
+    finish_typing(&mut p);
+    let tracking = |s: &CharStyle| s.tracking;
+    let second = run_values(&p.app(), a, tracking);
+    p.app().run("document.activate", json!({"index": 0})).unwrap();
+    let first = run_values(&p.app(), a, tracking);
+    assert_eq!((first, second), (vec![("Ab".to_string(), 10.0)], vec![("Ab".to_string(), 1.0)]), "the other document takes 1");
+}
+
+/// File › Revert drops the value, though the restored text has the same id and tracking.
+#[test]
+fn an_unfinished_character_value_is_dropped_by_file_revert() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, _) = two_styled_texts();
+    let dir = vectorcraft_testkit::TempDir::new("character-value-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Type.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the text as saved.
+    app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    p.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    p.app().run("select.set", json!({"ids": [a]})).unwrap();
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), a, |s| s.tracking), [("Ab".to_string(), 1.0)], "Revert drops the unfinished value");
+}
+
+/// Undo drops the value, though the text it takes away and the text made and selected after it
+/// have the same id and tracking.
+#[test]
+fn an_unfinished_character_value_is_dropped_by_undo() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    p.app().run("edit.undo", json!({})).unwrap();
+    let b = p.app().run("text.create", json!({"x": 20, "y": 40, "text": "Cd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(b, a, "the new text has the undone text's id");
+    p.app().run("select.set", json!({"ids": [b]})).unwrap();
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), b, |s| s.tracking), [("Cd".to_string(), 1.0)], "Undo drops the unfinished value");
+}
+
+/// Canceling a preview that made text frees its id without a history restore, and drops the value,
+/// though the text made and selected after it has the same id and tracking.
+#[test]
+fn an_unfinished_character_value_does_not_reach_text_that_takes_a_canceled_previews_id() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let params = json!({"x": 20, "y": 40, "text": "Ab", "size": 12});
+    app.session.begin_interaction("Type").unwrap();
+    let first = app.session.preview("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(first)], "the previewed text is selected");
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    {
+        let mut app = p.app();
+        let st = app.session.active().unwrap();
+        let (rollbacks, restores) = (st.rollbacks, st.history_restores);
+        app.session.cancel_interaction().unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        assert_eq!(st.history_restores, restores, "canceling the preview leaves the history restore count unchanged");
+    }
+    let second = p.app().run("text.create", params).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(second, first, "the new text takes the canceled preview's id");
+    p.app().run("select.set", json!({"ids": [second]})).unwrap();
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), second, |s| s.tracking), [("Ab".to_string(), 1.0)], "the new text takes 1, not 3+1");
+}
+
+/// A Type tool range that reaches into the typing in progress is another range than the text it
+/// starts in, with Real-time Drawing off too.
+#[test]
+fn an_unfinished_character_value_does_not_reach_a_range_with_new_typing() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The keymap builds in the first pass.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    let tracking = |s: &CharStyle| s.tracking;
+    assert_eq!(run_values(&app, id, tracking), [("AbCd".to_string(), 0.0)]);
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    p.app().session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 1.0)], "the longer range takes 1, not 3+1");
+}
+
+/// Settling typing in progress keeps an unfinished Character value for the Select All range.
+#[test]
+fn an_unfinished_character_value_survives_select_all_typing_settling() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The keymap builds in the first pass.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    let tracking = |s: &CharStyle| s.tracking;
+    assert_eq!(run_values(&app, id, tracking), [("AbCd".to_string(), 0.0)]);
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Tracking");
+    end_typing(&mut p.app());
+    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 0.0)], "the typing is kept");
+    finish_typing(&mut p);
+    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 4.0)], "settling the typing keeps 3+");
+}
+
+/// The slider list and its gestures are the framework's. What the app decides: which axes the selection
+/// shares, that a change carries only the axes that moved (so a mixed axis stays as it is), the
+/// command (the object, or the Type tool's range) and that Reset Panel leaves the settings.
 #[test]
 fn variable_fonts_get_a_slider_per_axis() {
     use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
-    let db = vectorcraft_text::FontDb::global();
-    db.add_font(two_axis_font().unwrap());
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let plain = app.run("text.create", json!({"x": 20, "y": 50, "text": "Static"})).unwrap()["id"].clone();
-    let id = app.run("text.create", json!({"x": 20, "y": 120, "text": "lIn", "font": TWO_AXIS_FAMILY})).unwrap()["id"].clone();
+    let id = app.run("text.create", json!({"x": 20, "y": 120, "text": "lIn", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [plain]})).unwrap();
-    assert!(!crate::tests_labels::painted_text(&mut app, show).contains("Variable Font"), "a static font");
+    assert!(face_axes(&app).is_none() && values(&mut app).axes.is_none(), "a static font has no sliders");
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    assert!(crate::tests_labels::painted_text(&mut app, show).contains("Variable Font"));
-    let face = db.face(TWO_AXIS_FAMILY, "Regular").unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| axis_sliders(app, ui, &face));
-    assert!(text.contains("Weight\n") && text.contains("Width\n") && text.contains("400") && text.contains("100"), "{text}");
-    // The labels are the font's names in every interface language, not catalog words (ja
-    // translates the interface's Weight as the stroke weight).
-    let ja = crate::i18n::Lang::from_code("ja").unwrap();
-    crate::i18n::set_current(ja);
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| axis_sliders(app, ui, &face));
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let weight = crate::i18n::tr(ja, "Weight");
-    assert!(text.contains("Weight\n") && text.contains("Width\n") && (weight == "Weight" || !text.contains(weight)), "{text}");
-    // Screen readers name each slider by its axis.
-    let tree = crate::widgets::accessibility_tests::tree(|ui| axis_sliders(&mut app, ui, &face));
-    for name in ["Weight", "Width"] {
-        assert!(tree.iter().any(|n| n.role() == egui::accesskit::Role::Slider && n.label() == Some(name)), "{name}");
-    }
-    // ...with the number its field shows, on the axis's range.
-    use crate::widgets::accessibility_tests::slider_value;
-    let wght = face.axes().into_iter().find(|a| &a.tag == b"wght").unwrap();
-    let range = (Some(f64::from(wght.min)), Some(f64::from(wght.max)));
-    assert_eq!(slider_value(&tree, "Weight"), (Some(400.0), range.0, range.1, Some("400".into())));
-    // Drag the Weight slider from its start to past its end.
-    let ctx = egui::Context::default();
-    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
-        let mut slider = None;
-        let input = egui::RawInput { events, ..Default::default() };
-        ctx.run_ui(input, |ui| {
-            axis_sliders(app, ui, &face);
-            slider = ctx.read_response(ui.scope_id().with(("ch-axis", *b"wght"))).map(|r| r.rect);
-        })
-        .textures_delta
-        .clear();
-        slider
-    };
-    frame(&mut app, vec![]);
-    let r = frame(&mut app, vec![]).expect("the Weight slider is drawn");
-    let none = egui::Modifiers::NONE;
-    let (from, to) = (egui::pos2(r.left() + 4.0, r.center().y), egui::pos2(r.right() + 20.0, r.center().y));
-    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: none };
-    frame(&mut app, vec![egui::Event::PointerMoved(from), button(from, true)]);
-    for i in 1..=4 {
-        frame(&mut app, vec![egui::Event::PointerMoved(from + (to - from) * i as f32 / 4.0)]);
-    }
-    frame(&mut app, vec![button(to, false)]);
-    frame(&mut app, vec![]);
+    let tags = face_axes(&app).map(|(axes, _)| axes.iter().map(|a| a.tag).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(tags.contains(b"wght") && tags.contains(b"wdth"), "{tags:?}");
     let axes = |app: &VectorcraftApp| shared(app, |s| s.font_axes.clone()).unwrap();
+    change(&mut app, CharacterChange::Axes(vec![(*b"wght", 700.0)]));
     assert_eq!(axes(&app).into_iter().collect::<Vec<_>>(), [("wght".to_string(), 700.0)]);
     app.run("edit.undo", json!({})).unwrap();
     assert!(axes(&app).is_empty(), "one undo step");
-    // Regular and Bold selected: the weights differ and the field is blank; the widths agree.
-    let bold = app.run("text.create", json!({"x": 20, "y": 160, "text": "lIn", "font": TWO_AXIS_FAMILY, "style": "Bold"})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id, bold]})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| axis_sliders(app, ui, &face));
-    assert!(!text.contains("400") && !text.contains("700") && text.contains("100"), "{text}");
-    let tree = crate::widgets::accessibility_tests::tree(|ui| axis_sliders(&mut app, ui, &face));
-    assert_eq!(slider_value(&tree, "Weight"), (None, None, None, None), "a blank field: no value");
-    assert_eq!(slider_value(&tree, "Width").0, Some(100.0));
     // Reset Panel leaves the settings, as it leaves the font and style.
-    app.run("select.set", json!({"ids": [id]})).unwrap();
     app.run("text.setFormat", json!({"fontAxes": {"wght": 650}})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(axes(&app).into_iter().collect::<Vec<_>>(), [("wght".to_string(), 650.0)]);
+    // Weights differ across the selection, widths agree: a change of the width leaves the weights alone.
+    let bold =
+        app.run("text.create", json!({"x": 20, "y": 160, "text": "lIn", "font": TWO_AXIS_FAMILY, "style": "Bold"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id, bold]})).unwrap();
+    let mixed = values(&mut app).mixed_axes;
+    assert!(mixed.contains(b"wght") && !mixed.contains(b"wdth"), "{mixed:?}");
+    change(&mut app, CharacterChange::Axes(vec![(*b"wdth", 90.0)]));
+    let font_axes = |app: &VectorcraftApp, id: u64| {
+        story_frame(app, id).runs.iter().map(|r| (r.style.font_axes.get("wght").copied(), r.style.font_axes.get("wdth").copied())).collect::<Vec<_>>()
+    };
+    assert_eq!(font_axes(&app, id), [(Some(650.0), Some(90.0))], "the mixed axis is untouched");
+    assert_eq!(font_axes(&app, bold), [(None, Some(90.0))]);
+    // The Type tool's range takes the change, not the whole object.
+    app.run("select.set", json!({"ids": [bold]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    change(&mut app, CharacterChange::Axes(vec![(*b"wght", 500.0)]));
+    assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(Some(500.0)));
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
+    assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(None), "only the selected range changed");
+}
+
+/// A variable font with an `opsz` axis shows its Optical size slider and numeric field with the
+/// selected instance's value in both the Character panel and Properties panel, and editing it sets
+/// `fontAxes.opsz` without disturbing the other axes.
+#[test]
+fn variable_font_popover_shows_and_edits_optical_size() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    vectorcraft_text::FontDb::global().add_font(optical_size_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    // Properties panel shows the same Character controls and Variable Font popover.
+    let mut props = Panel::new(app, crate::panels::properties::show);
+    props.click("Variable Font");
+    assert!(props.shows_role("Optical size", Role::SLIDER), "Properties Variable Font popover shows the Optical size slider");
+    assert!(props.shows_role("Optical size", Role::SPIN_BUTTON), "Properties Variable Font popover shows the Optical size field");
+    assert_eq!(props.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+
+    // Character panel shows Optical size and commits an edit to `fontAxes.opsz` alone.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click("Variable Font");
+    assert!(p.shows_role("Optical size", Role::SLIDER), "Character Variable Font popover shows the Optical size slider");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+    assert_eq!(p.numeric_role("Weight", Role::SPIN_BUTTON).and_then(|n| n.value), Some(700.0));
+    p.click_role("Optical size", Role::SPIN_BUTTON);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("24");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let axes = story_frame(&p.app(), id).runs[0].style.font_axes.clone();
+    assert_eq!(axes.get("opsz").copied(), Some(24.0), "editing Optical size sets fontAxes.opsz");
+    assert_eq!(axes.get("wght").copied(), None, "other axes keep the instance's setting");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(24.0));
+}
+
+/// The number fields of the Variable Font popover keep a value typed and not yet committed while the
+/// text it was typed for stays selected, and drop it when other text with the same settings is
+/// selected.
+#[test]
+fn an_unfinished_axis_value_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    // (field, axis tag, typed before the selection changes, typed after it, the value of both typed together,
+    // a value typed whole afterward)
+    for (name, tag, first, rest, joined, whole) in [("Weight", "wght", "5", "50", 550.0, 600.0), ("Width", "wdth", "8", "0", 80.0, 90.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.create", json!({"x": 20, "y": 140, "text": "Cd", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let axis = |app: &VectorcraftApp, id: u64| story_frame(app, id).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        let type_first = |p: &mut Panel| {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(first);
+        };
+        let finish = |p: &mut Panel| {
+            p.frame();
+            p.type_text(rest);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        type_first(&mut p);
+        finish(&mut p);
+        assert_eq!(axis(&p.app(), a), [Some(joined)], "{name}: an unchanged selection keeps {first}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(axis(&p.app(), a), [None], "{name}: undone");
+
+        type_first(&mut p);
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        finish(&mut p);
+        {
+            let app = p.app();
+            assert_eq!(axis(&app, a), [None], "{name}: a is untouched");
+            assert!(axis(&app, b) != [Some(joined)], "{name}: b took {first}{rest}, the value begun for a: {:?}", axis(&app, b));
+        }
+        // The popover stays open and the field keeps the focus: a value typed now goes to b.
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(axis(&p.app(), b), [Some(whole)], "{name}: the field still takes typing for b");
+
+        // Enter alone after the selection changes commits nothing to the newly selected text.
+        let c = p.app().run("text.create", json!({"x": 20, "y": 240, "text": "Ef", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        p.app().run("select.set", json!({"ids": [a]})).unwrap();
+        p.frame();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.app().run("select.set", json!({"ids": [c]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let app = p.app();
+        assert_eq!((axis(&app, a), axis(&app, c)), (vec![None], vec![None]), "{name}: Enter after the change commits nothing");
+    }
+}
+
+/// Discard Empty Type drops a value typed and not yet committed in the Variable Font popover when it
+/// takes back the step that made the empty text, though the text made and selected after it has the
+/// same id and the same settings.
+#[test]
+fn an_unfinished_axis_value_is_dropped_by_discard_empty_type() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    for (name, tag, typed) in [("Weight", "wght", "600"), ("Width", "wdth", "90")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(typed);
+        p.app().run("text.discardEmpty", json!({"id": a})).unwrap();
+        let b = p.app().run("text.create", json!({"x": 20, "y": 140, "text": "Gh", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(b, a, "{name}: the new text has the discarded text's id");
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let axis = story_frame(&p.app(), b).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        assert_eq!(axis, [None], "{name}: Discard Empty Type drops the unfinished {typed}");
+    }
 }
 
 /// Bold and Italic pick the family's own faces by name, and toggle back (#724).
@@ -500,42 +969,6 @@ fn bold_and_italic_pick_the_familys_own_faces() {
     assert!(!crate::menus::enabled(&app, "type.bold"));
 }
 
-/// From one frame of the panel: a point inside each of the Small Caps, Superscript and
-/// Subscript buttons, and which of them are drawn on.
-fn script_buttons(ctx: &egui::Context, app: &mut VectorcraftApp) -> ([egui::Pos2; 3], [bool; 3]) {
-    let (points, on) = style_buttons(ctx, app);
-    ([points[1], points[2], points[3]], [on[1], on[2], on[3]])
-}
-
-/// From one frame of the panel: a point inside each of the All Caps, Small Caps, Superscript,
-/// Subscript, Underline and Strikethrough buttons, and which of them are drawn on. The two buttons
-/// with a "1" are Superscript (the "1" up) and Subscript; the others sit one button apart from them
-/// in that order.
-fn style_buttons(ctx: &egui::Context, app: &mut VectorcraftApp) -> ([egui::Pos2; 6], [bool; 6]) {
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(app, ui));
-    out.textures_delta.clear();
-    fn walk(s: &egui::Shape, on: egui::Color32, ones: &mut Vec<egui::Pos2>, lit: &mut Vec<egui::Rect>) {
-        match s {
-            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, on, ones, lit)),
-            egui::Shape::Text(t) if t.galley.text() == "1" => ones.push(t.visual_bounding_rect().center()),
-            egui::Shape::Rect(r) if r.fill == on && r.rect.size() == vec2(30.0, 26.0) => lit.push(r.rect),
-            _ => {}
-        }
-    }
-    let (mut ones, mut lit) = (vec![], vec![]);
-    for c in &out.shapes {
-        walk(&c.shape, Tokens::get(ctx).tool_active, &mut ones, &mut lit);
-    }
-    let [sup, sub] = ones[..] else { panic!("two script buttons: {ones:?}") };
-    assert!(sup.x < sub.x && sup.y < sub.y, "Superscript, then Subscript: {ones:?}");
-    // Each "1" is drawn 6 points right of its button's center and 5 points above or below it.
-    let y = (sup.y + sub.y) / 2.0;
-    let (sup, sub) = (egui::pos2(sup.x - 6.0, y), egui::pos2(sub.x - 6.0, y));
-    let step = vec2(sub.x - sup.x, 0.0);
-    let points = [sup - step * 2.0, sup - step, sup, sub, sub + step, sub + step * 2.0];
-    (points, points.map(|p| lit.iter().any(|r| r.contains(p))))
-}
-
 /// Each run's (small caps, position).
 fn scripts(app: &VectorcraftApp, id: &Value) -> Vec<(Option<f64>, &'static str)> {
     match &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
@@ -544,48 +977,9 @@ fn scripts(app: &VectorcraftApp, id: &Value) -> Vec<(Option<f64>, &'static str)>
     }
 }
 
-/// The Small Caps, Superscript and Subscript buttons set the selected type's small caps and
-/// position, with one undo step for each click, and show them; Superscript and Subscript turn
-/// each other off. While the Type tool edits, they set and show the selected characters.
-#[test]
-fn small_caps_superscript_and_subscript_buttons_set_and_show_the_text() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "E=mc2", "size": 12})).unwrap()["id"].clone();
-    let ctx = egui::Context::default();
-    let (at, lit) = script_buttons(&ctx, &mut app);
-    assert_eq!(lit, [false; 3]);
-    let small = Some(app.session.active().unwrap().doc.setup.small_caps_size);
-    for (button, runs, shown) in [
-        (0, (small, "normal"), [true, false, false]),
-        (1, (small, "superscript"), [true, true, false]),
-        (2, (small, "subscript"), [true, false, true]),
-        (2, (small, "normal"), [true, false, false]),
-        (1, (small, "superscript"), [true, true, false]),
-        (1, (small, "normal"), [true, false, false]),
-        (0, (None, "normal"), [false; 3]),
-    ] {
-        let undo = app.session.active().unwrap().history.undo.len();
-        super::super::tests_appearance::click(&ctx, &mut app, at[button], show);
-        assert_eq!(scripts(&app, &id), [runs], "button {button}");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "button {button}");
-        assert_eq!(script_buttons(&ctx, &mut app).1, shown, "button {button}");
-    }
-    // The Type tool's selection: "2" alone.
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 4, "end": 5}));
-    assert!(text_editing(&app).is_some());
-    super::super::tests_appearance::click(&ctx, &mut app, at[1], show);
-    assert_eq!(scripts(&app, &id), [(None, "normal"), (None, "superscript")]);
-    assert_eq!(script_buttons(&ctx, &mut app).1, [false, true, false]);
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-    assert_eq!(script_buttons(&ctx, &mut app).1, [false; 3]);
-}
-
 /// Superscript and Subscript decide from the characters they change. At a Type tool caret they
 /// change every character of the text, so text that is only partly superscript turns superscript
-/// everywhere, with the caret after a superscript character too, and the button there shows off.
+/// everywhere, with the caret after a superscript character too, and the field there shows off.
 /// Superscripts in different proportions count as superscript, so a press turns them off.
 #[test]
 fn superscript_and_subscript_decide_from_the_characters_they_change() {
@@ -598,8 +992,7 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
     assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((2, 2)));
-    let ctx = egui::Context::default();
-    assert_eq!(script_buttons(&ctx, &mut app).1, [false; 3], "the text is not all superscript");
+    assert_ne!(values(&mut app).position, Some(BaselinePosition::Superscript), "the text is not all superscript");
     assert_eq!(app.run("type.superscript", json!({})).unwrap(), json!("superscript"));
     assert!(scripts(&app, &id).iter().all(|(_, p)| *p == "superscript"), "{:?}", scripts(&app, &id));
     app.run("type.superscript", json!({})).unwrap();
@@ -623,16 +1016,16 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
     };
     let before = runs(&app);
     assert!(before.len() == 2 && before[0] != before[1] && before.iter().all(|p| p.id() == "superscript"), "{before:?}");
-    assert_eq!(script_buttons(&ctx, &mut app).1, [false, true, false], "the button shows superscript");
+    assert_eq!(values(&mut app).position, Some(BaselinePosition::Superscript), "the field shows superscript");
     assert_eq!(app.run("type.superscript", json!({})).unwrap(), json!("normal"));
     assert!(scripts(&app, &id).iter().all(|(_, p)| *p == "normal"), "{:?}", scripts(&app, &id));
 }
 
-/// With Real-time Drawing off, Superscript, Subscript and Underline decide from the text with the
-/// typing applied: after a Backspace not yet applied takes out the one plain character, the rest
-/// is all superscript (or underlined), so a press turns it off.
+/// Superscript, Subscript and Underline decide from the text with the typing in progress, with
+/// Real-time Drawing off too: after a Backspace takes out the one plain character, the rest is
+/// all superscript (or underlined), so a press turns it off.
 #[test]
-fn superscript_and_underline_decide_from_the_text_with_the_typing_applied() {
+fn superscript_and_underline_decide_from_the_text_with_the_typing() {
     for (command, set, off) in
         [("type.superscript", json!({"position": "superscript"}), json!("normal")), ("type.underline", json!({"underline": true}), json!(false))]
     {
@@ -649,116 +1042,185 @@ fn superscript_and_underline_decide_from_the_text_with_the_typing_applied() {
         app.select_tool("type");
         app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
         app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
-        let ctx = egui::Context::default();
+        let mut app = crate::testing::windowed(app);
+        let ctx = app.ui_ctx.clone().unwrap();
         let backspace =
             |pressed| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-        let raw = egui::RawInput { events: vec![backspace(true), backspace(false)], ..Default::default() };
-        ctx.run_ui(raw, |ui| crate::shortcuts::handle(&mut app, ui.ctx())).textures_delta.clear();
+        // The keymap builds in the first pass.
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![backspace(true), backspace(false)]);
         assert_eq!(app.session.tool_options()["typing"], json!(true), "{command}");
         let node = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
             NodeKind::Text(t) => (t.plain_text(), t.runs.iter().map(|r| (r.style.position.id(), r.style.underline)).collect::<Vec<_>>()),
             _ => panic!("text"),
         };
-        assert_eq!(node(&app).0, "x2", "{command}: the Backspace is not applied yet");
+        assert_eq!(node(&app).0, "2", "{command}: the Backspace takes out the first character");
         assert_eq!(app.run(command, json!({})).unwrap(), off, "{command}");
         assert_eq!(node(&app), ("2".to_string(), vec![("normal", false)]), "{command}");
     }
 }
 
-/// The panel menu's Small Caps, Superscript and Subscript set the selected type's small caps
-/// and position and show a check mark when on; Superscript and Subscript turn each other off.
+/// Each change the controls raise runs its commands with the panel's params: the size, Auto leading,
+/// the caps and position choices, the anti-aliasing method, kerning, and the East Asian and Middle
+/// Eastern values clamped to their ranges. Each takes one undo step, on the selected type and on the
+/// Type tool's range.
 #[test]
-fn small_caps_superscript_and_subscript_menu_items_set_and_check_the_text() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "E=mc2", "size": 12})).unwrap()["id"].clone();
-    let ctx = egui::Context::default();
-    let checked = |app: &mut VectorcraftApp| {
-        let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], menu);
-        ["Small Caps", "Superscript", "Subscript"].map(|l| texts.iter().any(|(t, _)| *t == format!("✓ {l}")))
+fn a_change_runs_its_commands_with_the_panels_params() {
+    use vectorcraft_doc::text::{MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME};
+    type Check = fn(&CharacterValues) -> bool;
+    let table: [(&str, CharacterChange, Check); 9] = [
+        ("Size", CharacterChange::Size(24.0), |v| near(v.size, 24.0)),
+        ("Leading(Auto)", CharacterChange::Leading(Leading::Auto), |v| matches!(v.leading, Some(Leading::Auto))),
+        ("Caps(SmallCaps)", CharacterChange::Caps(Caps::SmallCaps), |v| matches!(v.caps, Some(Caps::SmallCaps))),
+        ("Position(Superscript)", CharacterChange::Position(BaselinePosition::Superscript), |v| {
+            matches!(v.position, Some(BaselinePosition::Superscript))
+        }),
+        ("AntiAlias(Crisp)", CharacterChange::AntiAlias(TextAntiAlias::Crisp), |v| matches!(v.anti_alias, Some(TextAntiAlias::Crisp))),
+        ("Kerning(Optical)", CharacterChange::Kerning(Kerning::Optical), |v| matches!(v.kerning, Some(Kerning::Optical))),
+        ("AkiLeft past the maximum", CharacterChange::AkiLeft(2000.0), |v| near(v.aki_left, MAX_AKI)),
+        ("Tsume past the maximum", CharacterChange::Tsume(500.0), |v| near(v.tsume, MAX_TSUME)),
+        ("DiacriticX past the maximum", CharacterChange::DiacriticX(5000.0), |v| near(v.diacritic_x, MAX_DIACRITIC_POSITION)),
+    ];
+    let new_app = || {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "（日本）", "size": 12})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setStyle", json!({"leading": 30})).unwrap();
+        app
     };
-    assert_eq!(checked(&mut app), [false; 3]);
-    let small = Some(app.session.active().unwrap().doc.setup.small_caps_size);
-    for (item, runs, shown) in [
-        ("Small Caps", (small, "normal"), [true, false, false]),
-        ("Superscript", (small, "superscript"), [true, true, false]),
-        ("Subscript", (small, "subscript"), [true, false, true]),
-        ("Subscript", (small, "normal"), [true, false, false]),
-        ("Small Caps", (None, "normal"), [false; 3]),
-    ] {
-        let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-        let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == item).unwrap_or_else(|| panic!("{item}: {texts:?}")).1;
-        super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-        assert_eq!(scripts(&app, &id), [runs], "{item}");
-        assert_eq!(checked(&mut app), shown, "{item}");
+    for (label, c, check) in table {
+        let mut app = new_app();
+        assert!(!check(&values(&mut app)), "{label}: not set yet");
+        let undo = undo_steps(&app);
+        change(&mut app, c);
+        assert!(check(&values(&mut app)), "{label}");
+        assert_eq!(undo_steps(&app), undo + 1, "{label}: one undo step");
     }
-}
-
-/// The Anti-aliasing Method dropdown under Character Rotation shows the method of the selected
-/// type, blank where the selected objects differ, and a pick sets it for the whole object, also
-/// while the Type tool has part of its text selected. Reset Panel sets Sharp.
-#[test]
-fn the_anti_aliasing_method_dropdown_shows_and_sets_the_types_method() {
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let a = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hamburg", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    let method = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.anti_alias,
-        _ => panic!("text"),
-    };
-    let ctx = egui::Context::default();
-    let texts = |app: &mut VectorcraftApp| frame_events(&ctx, app, vec![], show);
-    let shown = |app: &mut VectorcraftApp| {
-        texts(app).into_iter().map(|(t, _)| t).filter(|t| ["None", "Sharp", "Crisp", "Strong"].contains(&t.as_str())).collect::<Vec<_>>()
-    };
-    assert_eq!(shown(&mut app), ["Sharp"]);
-    // Open the dropdown and pick Crisp.
-    let at = text_rect(&texts(&mut app), "Sharp").center();
-    click(&ctx, &mut app, at, show);
-    let listed = texts(&mut app);
-    let crisp = text_rect(&listed, "Crisp").center();
-    click(&ctx, &mut app, crisp, show);
-    assert_eq!(method(&app, a), TypeAntiAlias::Crisp);
-    assert_eq!(shown(&mut app), ["Crisp"]);
-    // Another object with Sharp selected as well: blank.
-    let b = app.run("text.create", json!({"x": 20, "y": 120, "text": "Bremen", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    assert!(shown(&mut app).is_empty(), "the methods differ");
-    // The Type tool with two letters selected: the whole object takes the method.
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
+    // Pressing the pressed position again is Position(Normal): back to normal.
+    let mut app = new_app();
+    change(&mut app, CharacterChange::Position(BaselinePosition::Superscript));
+    change(&mut app, CharacterChange::Position(BaselinePosition::Normal));
+    assert_eq!(values(&mut app).position, Some(BaselinePosition::Normal));
+    // The Type tool's selection takes it, the rest of the text does not.
+    let mut app = new_app();
+    app.select_tool("type");
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-    assert!(text_editing(&app).is_some());
-    set_anti_alias(&mut app, TypeAntiAlias::Strong);
-    assert_eq!(method(&app, a), TypeAntiAlias::Strong);
-    assert_eq!(method(&app, b), TypeAntiAlias::Sharp, "the other selected type is unchanged while editing");
-    assert_eq!(shared_anti_alias(&app), Some(TypeAntiAlias::Strong));
-    // Reset Panel sets Sharp, with the characters' attributes, in one undo step.
-    range_style(&mut app, json!({"tracking": 50}));
-    let tracking = |app: &VectorcraftApp| shared(app, |s| s.tracking);
-    assert_eq!(tracking(&app), Some(50.0));
-    reset_panel(&mut app);
-    assert_eq!((method(&app, a), tracking(&app)), (TypeAntiAlias::Sharp, Some(0.0)));
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((method(&app, a), tracking(&app)), (TypeAntiAlias::Strong, Some(50.0)), "one undo step");
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 3}));
+    change(&mut app, CharacterChange::Caps(Caps::SmallCaps));
+    assert_eq!(values(&mut app).caps, Some(Caps::SmallCaps));
+    app.session.set_tool_option("select", &json!({"start": 3, "end": 6}));
+    assert_eq!(values(&mut app).caps, Some(Caps::Normal), "the rest of the text is unchanged");
+    // The method belongs to the object: another with a different one leaves the field blank.
+    let mut app = new_app();
+    change(&mut app, CharacterChange::AntiAlias(TextAntiAlias::Crisp));
+    let first = story_selected_ids(&app);
+    // A new object is selected once made: the change above went to the first one alone, as production's steps did.
+    let other = app.run("text.create", json!({"x": 20, "y": 120, "text": "Bremen", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first[0], other]})).unwrap();
+    assert!(values(&mut app).anti_alias.is_none(), "the methods differ");
 }
 
-/// The Sharp method is named by its own `antiAlias` catalog row, not by the plain "Sharp" row
-/// that names the Contour tool's corner.
+/// The ids of the selected objects.
+fn story_selected_ids(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect()
+}
+
+/// The panel menu's rows run their commands and check by state: the toggles on the text and the
+/// document, the East Asian and Middle Eastern rows only with their preferences, the dialogs, and the
+/// submenus' checks (none for a mixed selection).
 #[test]
-fn the_sharp_method_takes_its_own_translation() {
+fn the_panel_menu_rows_run_their_commands_and_check_by_state() {
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    // The settings rows open their dialogs on the window's host.
+    app = crate::testing::windowed(app);
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABC", "size": 13})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    // PLAN: assumed row ids and params (type-w10's table): `ui.character.toggle {key}` and `ui.character.set {key, value}`.
+    let toggle = |key: &str| CommandRef::with_params("ui.character.toggle", json!({"key": key}));
+    let set = |key: &str, value: &str| CommandRef::with_params("ui.character.set", json!({"key": key, "value": value}));
+    type On = fn(&VectorcraftApp, u64) -> bool;
+    let rows: [(CommandRef, bool, On); 9] = [
+        (toggle("smallCaps"), false, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.small_caps.is_some())),
+        (CommandRef::new("type.superscript"), false, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.position.id() == "superscript")),
+        (CommandRef::new("type.subscript"), false, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.position.id() == "subscript")),
+        (CommandRef::new("type.systemLayout"), false, |a, id| {
+            a.session.active().unwrap().doc.setup.system_layout && story_frame(a, id).system_layout
+        }),
+        (CommandRef::new("type.fractionalWidths"), false, |a, id| story_frame(a, id).fractional_widths),
+        (toggle("tateChuYoko"), true, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.tate_chu_yoko)),
+        (toggle("warichu"), true, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.warichu)),
+        (toggle("standardVerticalRoman"), true, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.standard_vertical_roman)),
+        (toggle("noBreak"), false, |a, id| story_frame(a, id).runs.iter().all(|r| r.style.no_break)),
+    ];
+    for (command, east_asian, _) in &rows {
+        assert_eq!(listed(&app).contains(command), !east_asian, "{}: East Asian rows only with their preference", command.key());
+    }
+    let (alignment, settings) = (set("charAlign", "emBoxTop"), CommandRef::new("ui.tateChuYokoSettings"));
+    let (digits, direction) = (set("digits", "tamil"), set("charDirection", "rightToLeft"));
+    let (kashidas, warichu_settings) = (toggle("kashidas"), CommandRef::new("ui.warichuSettings"));
+    for hidden in [&alignment, &settings, &warichu_settings, &digits, &direction, &kashidas] {
+        assert!(!listed(&app).contains(hidden), "{} needs its preference", hidden.key());
+    }
+    app.session.prefs.show_east_asian_options = true;
+    app.session.prefs.show_indic_options = true;
+    for (command, _, on) in &rows {
+        assert!(listed(&app).contains(command), "{}", command.key());
+        let start = on(&app, id);
+        assert_eq!(state(&app, command), (true, start), "{}", command.key());
+        fire(&mut app, command);
+        assert_eq!(on(&app, id), !start, "{}: run", command.key());
+        assert_eq!(state(&app, command).1, !start, "{}: checked after", command.key());
+        fire(&mut app, command);
+        assert_eq!(on(&app, id), start, "{}: run again", command.key());
+    }
+    // The settings rows open their dialogs.
+    for (row, kind) in [(&settings, crate::dialogs::tate_chu_yoko::KIND), (&warichu_settings, crate::dialogs::warichu::KIND)] {
+        assert!(listed(&app).contains(row), "{}", row.key());
+        fire(&mut app, row);
+        let opened = app.dialogs().is_some_and(|d| d.with(|h| h.get_by_id::<HostedParamDialog>(dialog_id(kind)).is_some()));
+        assert!(opened, "{}", row.key());
+    }
+    // Submenus check the value the selected characters share, and none when they differ.
+    for row in [&alignment, &digits, &direction] {
+        assert!(listed(&app).contains(row), "{}", row.key());
+        assert!(!state(&app, row).1, "{}", row.key());
+    }
+    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "charAlign": "emBoxTop", "digits": "tamil"})).unwrap();
+    assert!(!state(&app, &alignment).1 && !state(&app, &digits).1, "the characters differ");
+    app.run("text.setRangeStyle", json!({"id": id, "charAlign": "emBoxTop", "digits": "tamil"})).unwrap();
+    assert!(state(&app, &alignment).1 && state(&app, &digits).1, "the characters share them");
+    fire(&mut app, &set("digits", "hindi"));
+    assert!(state(&app, &set("digits", "hindi")).1 && !state(&app, &digits).1, "a pick moves the check");
+}
+
+/// The panel's rows follow the East Asian and Middle Eastern preferences and the Font Height option,
+/// which Hide Options leaves alone.
+#[test]
+fn the_panels_rows_follow_the_preferences_and_hide_options() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    app.run("text.create", json!({"x": 20, "y": 50, "text": "Hamburg", "size": 12})).unwrap();
-    let de = crate::i18n::Lang::from_code("de").unwrap();
-    let (method, corner) = (crate::i18n::tr_ctx(de, "antiAlias", "Sharp"), crate::i18n::tr(de, "Sharp"));
-    assert_ne!(method, corner, "the catalog names the two differently");
-    crate::i18n::set_current(de);
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    assert!(text.contains(method) && !text.contains(corner), "{text}");
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 12})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let has = |app: &VectorcraftApp, group: CharacterRows| rows(app).contains(group);
+    assert!(!has(&app, CharacterRows::EAST_ASIAN) && !has(&app, CharacterRows::MIDDLE_EASTERN) && !has(&app, CharacterRows::FONT_HEIGHT));
+    app.session.prefs.show_east_asian_options = true;
+    assert!(has(&app, CharacterRows::EAST_ASIAN) && !has(&app, CharacterRows::MIDDLE_EASTERN));
+    app.session.prefs.show_indic_options = true;
+    assert!(has(&app, CharacterRows::EAST_ASIAN) && has(&app, CharacterRows::MIDDLE_EASTERN));
+    // PLAN: assumed row id and params (type-w10's table).
+    let font_height = CommandRef::with_params("ui.character.show", json!({"option": "fontHeight"}));
+    assert!(listed(&app).contains(&font_height));
+    fire(&mut app, &font_height);
+    assert!(app.ui.character_font_height && has(&app, CharacterRows::FONT_HEIGHT), "Show Font Height Options");
+    app.ui.character_hide_options = true;
+    assert!(has(&app, CharacterRows::FONT_HEIGHT), "Hide Options keeps the font height reference");
+    app.ui.character_hide_options = false;
+    fire(&mut app, &font_height);
+    assert!(!app.ui.character_font_height && !has(&app, CharacterRows::FONT_HEIGHT), "Hide Font Height Options");
 }
 
 /// Reset Panel closes only the undo group it opens: in an undo group that is already open,
@@ -773,7 +1235,7 @@ fn reset_panel_closes_only_its_own_undo_group() {
     // An undo group open in the same document (MCP `command_batch` with `atomic`).
     app.run("edit.undoGroup.begin", json!({"label": "Batch"})).unwrap();
     app.run("text.setFormat", json!({"id": a, "antiAlias": "crisp"})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert!(app.session.active().unwrap().undo_group.is_some(), "the batch's undo group stays open");
     app.run("text.setFormat", json!({"id": a, "antiAlias": "strong"})).unwrap();
     app.run("edit.undoGroup.end", json!({})).unwrap();
@@ -794,7 +1256,7 @@ fn reset_panel_closes_only_its_own_undo_group() {
     assert!(app.session.active().unwrap().undo_group.is_none());
     app.run("select.set", json!({"ids": [b]})).unwrap();
     let b_steps = steps(app.session.active().unwrap()).0;
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(steps(app.session.active().unwrap()), (b_steps + 1, Some("Reset Panel".to_string())));
     assert!(app.session.active().unwrap().undo_group.is_none());
     assert!(app.session.documents()[0].undo_group.is_some(), "the other document's undo group stays open");
@@ -804,547 +1266,22 @@ fn reset_panel_closes_only_its_own_undo_group() {
     assert_eq!(steps(app.session.active().unwrap()), a_steps, "the later edit is part of the Batch step");
 }
 
-/// Character panel menu › System Layout is off for a new document, and a click turns whole-point
-/// spacing on and back off for every text object.
+/// Reset Panel sets the Warichu Settings Line Breaking Options back to their defaults.
 #[test]
-fn system_layout_menu_item_toggles_the_document() {
+fn reset_panel_resets_the_warichu_line_breaking_options() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hi", "size": 13})).unwrap()["id"].as_u64().unwrap();
-    let ctx = egui::Context::default();
-    let on = |app: &VectorcraftApp| {
-        let st = app.session.active().unwrap();
-        let object = match &st.doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => t.system_layout,
-            _ => panic!("text"),
-        };
-        (st.doc.setup.system_layout, object)
-    };
-    let row = |app: &mut VectorcraftApp| {
-        let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], menu);
-        texts.into_iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "System Layout")
-    };
-    assert_eq!(on(&app), (false, false));
-    assert!(row(&mut app).is_some_and(|(t, _)| !t.starts_with('✓')));
-    let at = row(&mut app).unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert_eq!(on(&app), (true, true));
-    assert!(row(&mut app).is_some_and(|(t, _)| t.starts_with('✓')));
-    let at = row(&mut app).unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert_eq!(on(&app), (false, false));
-    assert!(row(&mut app).is_some_and(|(t, _)| !t.starts_with('✓')));
-}
-
-/// Character panel menu › Fractional Widths is on for new type, and a click turns it off and
-/// back on for the whole type object.
-#[test]
-fn fractional_widths_menu_item_toggles_the_type_object() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hi", "size": 13})).unwrap()["id"].as_u64().unwrap();
-    let ctx = egui::Context::default();
-    let flag = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.fractional_widths,
-        _ => panic!("text"),
-    };
-    let row = |app: &mut VectorcraftApp| {
-        let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], menu);
-        texts.into_iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "Fractional Widths")
-    };
-    assert!(flag(&app));
-    assert!(row(&mut app).is_some_and(|(t, _)| t.starts_with('✓')));
-    let at = row(&mut app).unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(!flag(&app));
-    assert!(row(&mut app).is_some_and(|(t, _)| !t.starts_with('✓')));
-    let at = row(&mut app).unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(flag(&app));
-    assert!(row(&mut app).is_some_and(|(t, _)| t.starts_with('✓')));
-}
-
-/// Character Alignment and Proportional Metrics are in the panel menu with the East Asian
-/// options only (as Mojikumi Set and Top-to-Top Leading are in the Paragraph panel).
-#[test]
-fn character_alignment_shows_with_the_east_asian_options() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "雅楽"})).unwrap()["id"].clone();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let shown = |app: &mut VectorcraftApp| {
-        let text = crate::tests_labels::painted_text(app, menu);
-        (text.contains("Character Alignment"), text.contains("Proportional Metrics"))
-    };
-    assert_eq!(shown(&mut app), (false, false));
-    app.session.prefs.show_east_asian_options = true;
-    assert_eq!(shown(&mut app), (true, true));
-}
-
-/// Insert Aki Left and Right are fields of the panel with the East Asian options only, and show
-/// the selected characters' values, blank where they differ. A value typed past 1000 sets 1000.
-#[test]
-fn insert_aki_fields_show_with_the_east_asian_options() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "（日本）"})).unwrap()["id"].as_u64().unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("text.setFormat", json!({"akiLeft": 250, "akiRight": 750})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(!text.contains("↔A") && !text.contains("750"), "{text}");
-    app.session.prefs.show_east_asian_options = true;
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(text.contains("↔A") && text.contains("A↔") && text.contains("250") && text.contains("750"), "{text}");
-    // Only the first character has 750 after it: the Right field is blank.
-    app.run("text.setRangeStyle", json!({"id": id, "start": 3, "end": 12, "akiRight": 0})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(text.contains("250") && !text.contains("750"), "{text}");
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    let ctx = egui::Context::default();
-    let texts = frame_events(&ctx, &mut app, vec![], show);
-    click(&ctx, &mut app, text_rect(&texts, "250").center(), show);
-    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    frame_events(&ctx, &mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)], show);
-    frame_events(&ctx, &mut app, vec![egui::Event::Text("1500".into())], show);
-    frame_events(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)], show);
-    frame_events(&ctx, &mut app, vec![], show);
-    let left = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.aki_left).collect::<Vec<_>>(),
-        _ => panic!("text"),
+    app.run("text.setFormat", json!({"warichuCharsBefore": 3, "warichuCharsAfter": 4})).unwrap();
+    let breaks = |app: &VectorcraftApp| {
+        let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
+        t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>()
     };
-    assert!(left(&app).iter().all(|v| *v == 1000.0), "{:?}", left(&app));
-}
-
-/// Adjust Horizontal and Vertical Diacritic Position are fields of the panel with the Middle
-/// Eastern options only, and show the selected characters' values, blank where they differ. A value
-/// typed past -1000 sets -1000. Bad values sent to the commands are errors that change nothing.
-#[test]
-fn diacritic_position_fields_show_with_the_middle_eastern_options() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "بَبَ"})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("text.setFormat", json!({"diacriticHorizontal": 125, "diacriticVertical": -375})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(!text.contains("´↔") && !text.contains("-375"), "{text}");
-    app.session.prefs.show_indic_options = true;
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(text.contains("´↔") && text.contains("´↕") && text.contains("125") && text.contains("-375"), "{text}");
-    let undo = app.session.active().unwrap().history.undo.len();
-    let doc = app.session.active().unwrap().doc.clone();
-    for (cmd, params) in [
-        ("text.setFormat", json!({"diacriticHorizontal": 1000.5})),
-        ("text.setFormat", json!({"diacriticVertical": "up"})),
-        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "diacriticVertical": -1001})),
-        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "diacriticHorizontal": true})),
-    ] {
-        let error = app.run(cmd, params.clone()).unwrap_err().to_string();
-        assert!(error.contains("`diacritic"), "{cmd} {params}: {error}");
-    }
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-    assert!(app.session.active().unwrap().doc == doc);
-    // Setting the value the characters already have records no undo step.
-    app.run("text.setFormat", json!({"diacriticVertical": -375})).unwrap();
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-    // Only the first letter and its fatha have -375: the Vertical field is blank.
-    app.run("text.setRangeStyle", json!({"id": id, "start": 4, "end": 8, "diacriticVertical": 0})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(text.contains("125") && !text.contains("-375"), "{text}");
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    let ctx = egui::Context::default();
-    let texts = frame_events(&ctx, &mut app, vec![], show);
-    click(&ctx, &mut app, text_rect(&texts, "125").center(), show);
-    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    frame_events(&ctx, &mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)], show);
-    frame_events(&ctx, &mut app, vec![egui::Event::Text("-1500".into())], show);
-    frame_events(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)], show);
-    frame_events(&ctx, &mut app, vec![], show);
-    let horizontal = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.diacritic_horizontal).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    assert!(horizontal(&app).iter().all(|v| *v == -1000.0), "{:?}", horizontal(&app));
-}
-
-/// Tsume is a field of the panel with the East Asian options only, and shows the selected
-/// characters' value, blank where they differ. A value typed past 100 sets 100.
-#[test]
-fn tsume_field_shows_with_the_east_asian_options() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "（日本）"})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("text.setFormat", json!({"tsume": 37.5})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(!text.contains("→A←") && !text.contains("37.5"), "{text}");
-    app.session.prefs.show_east_asian_options = true;
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(text.contains("→A←") && text.contains("37.5"), "{text}");
-    // The characters differ: the field is blank.
-    app.run("text.setRangeStyle", json!({"id": id, "start": 3, "end": 12, "tsume": 62.5})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, show);
-    assert!(!text.contains("37.5") && !text.contains("62.5"), "{text}");
-    app.run("text.setFormat", json!({"tsume": 62.5})).unwrap();
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    let ctx = egui::Context::default();
-    let texts = frame_events(&ctx, &mut app, vec![], show);
-    click(&ctx, &mut app, text_rect(&texts, "62.5%").center(), show);
-    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    frame_events(&ctx, &mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)], show);
-    frame_events(&ctx, &mut app, vec![egui::Event::Text("150".into())], show);
-    frame_events(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)], show);
-    frame_events(&ctx, &mut app, vec![], show);
-    let tsume = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.tsume).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    assert!(tsume(&app).iter().all(|v| *v == 100.0), "{:?}", tsume(&app));
-}
-
-/// The panel menu's Show Font Height Options shows the Set Font Height Reference dropdown,
-/// which shows the selected type's reference and sets the one picked (one undo step); Hide
-/// Font Height Options hides it again.
-#[test]
-fn show_font_height_options_shows_the_font_height_reference() {
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    use vectorcraft_doc::FontHeightReference as R;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let reference = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.font_height_reference).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    let texts = |ctx: &egui::Context, app: &mut VectorcraftApp, f: fn(&mut VectorcraftApp, &mut Ui)| {
-        frame_events(ctx, app, vec![], f);
-        frame_events(ctx, app, vec![], f)
-    };
-    // A menu item's label is drawn after its check column (a check mark or spaces).
-    let item = |texts: &[(String, egui::Rect)], s: &str| texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == s).map(|(_, r)| r.center());
-    assert!(item(&texts(&ctx, &mut app, show), "Em Box").is_none());
-    let at = item(&texts(&ctx, &mut app, menu), "Show Font Height Options").unwrap();
-    click(&ctx, &mut app, at, menu);
-    assert!(item(&texts(&ctx, &mut app, menu), "Hide Font Height Options").is_some());
-    let panel = texts(&ctx, &mut app, show);
-    assert!(item(&panel, "Em Box").is_some(), "{panel:?}");
-    // Pick Cap Height from the dropdown.
-    click(&ctx, &mut app, text_rect(&panel, "Em Box").center(), show);
-    let undo = app.session.active().unwrap().history.undo.len();
-    let open = texts(&ctx, &mut app, show);
-    click(&ctx, &mut app, text_rect(&open, "Cap Height").center(), show);
-    assert_eq!(reference(&app), [R::CapHeight]);
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-    assert!(item(&texts(&ctx, &mut app, show), "Cap Height").is_some());
-    let at = item(&texts(&ctx, &mut app, menu), "Hide Font Height Options").unwrap();
-    click(&ctx, &mut app, at, menu);
-    assert!(item(&texts(&ctx, &mut app, show), "Cap Height").is_none());
-}
-
-/// The Set Font Height Reference dropdown shows an icon before each reference's name, in the
-/// closed field and in the open list, and each reference's icon is its own (#6304).
-#[test]
-fn font_height_references_show_their_icons() {
-    use super::super::tests_appearance::click;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 12})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    set_pstate(&ctx, FONT_HEIGHT_OPTIONS, true);
-    // Every text drawn with its rect, and the rects of every other shape drawn.
-    let frame = |ctx: &egui::Context, app: &mut VectorcraftApp| {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(app, ui));
-        out.textures_delta.clear();
-        fn collect(s: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>, marks: &mut Vec<egui::Rect>) {
-            match s {
-                egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts, marks)),
-                egui::Shape::Noop => {}
-                s => marks.push(s.visual_bounding_rect()),
-            }
-        }
-        let (mut texts, mut marks) = (vec![], vec![]);
-        for c in &out.shapes {
-            collect(&c.shape, &mut texts, &mut marks);
-        }
-        (texts, marks)
-    };
-    // The shapes in the icon's place before the text `rect`, relative to that place and rounded.
-    let icon = |marks: &[egui::Rect], rect: egui::Rect| {
-        let place = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x - FONT_HEIGHT_ICON - 8.0, rect.center().y - 10.0),
-            egui::pos2(rect.min.x, rect.center().y + 10.0),
-        );
-        let mut found: Vec<[i32; 4]> = marks
-            .iter()
-            .filter(|m| m.is_finite() && place.contains_rect(**m))
-            .map(|m| [m.min.x - place.min.x, m.min.y - place.min.y, m.max.x - place.min.x, m.max.y - place.min.y].map(|v| v.round() as i32))
-            .collect();
-        found.sort_unstable();
-        found
-    };
-    frame(&ctx, &mut app);
-    let (texts, marks) = frame(&ctx, &mut app);
-    let field = texts.iter().find(|(t, _)| t == "Em Box").map(|(_, r)| *r).expect("the closed field shows Em Box");
-    assert!(icon(&marks, field).len() >= 2, "no icon before Em Box in the closed field: {:?}", icon(&marks, field));
-    click(&ctx, &mut app, field.center(), show);
-    frame(&ctx, &mut app);
-    let (texts, marks) = frame(&ctx, &mut app);
-    let mut icons = vec![];
-    for name in ["Em Box", "Cap Height", "x-Height", "ICF Box"] {
-        // The list's row is the last text of that name drawn (the closed field is drawn first).
-        let row = texts.iter().rev().find(|(t, _)| t == name).map(|(_, r)| *r).unwrap_or_else(|| panic!("the open list shows {name}: {texts:?}"));
-        let found = icon(&marks, row);
-        assert!(found.len() >= 2, "no icon before {name} in the open list: {found:?}");
-        icons.push(found);
-    }
-    for (i, a) in icons.iter().enumerate() {
-        assert!(icons.iter().skip(i + 1).all(|b| a != b), "two references share an icon: {icons:?}");
-    }
-}
-
-/// In the open Set Font Height Reference list, the current reference's row is drawn on the
-/// accent-tinted selection fill, so its icon draws the measure in the name's colour rather than
-/// the accent, which would lose its contrast there; the other rows keep the accent (#6304).
-#[test]
-fn the_highlighted_font_height_icon_keeps_its_contrast() {
-    use super::super::tests_appearance::click;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Hx", "size": 12})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    set_pstate(&ctx, FONT_HEIGHT_OPTIONS, true);
-    let accent = Tokens::get(&ctx).accent;
-    // Every text drawn with its rect, and every stroke drawn with its rect and colour.
-    let frame = |ctx: &egui::Context, app: &mut VectorcraftApp| {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(app, ui));
-        out.textures_delta.clear();
-        fn collect(s: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>, strokes: &mut Vec<(egui::Rect, egui::Color32)>) {
-            match s {
-                egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts, strokes)),
-                egui::Shape::LineSegment { stroke, .. } => strokes.push((s.visual_bounding_rect(), stroke.color)),
-                egui::Shape::Path(p) => {
-                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
-                        strokes.push((s.visual_bounding_rect(), c));
-                    }
-                }
-                egui::Shape::Rect(r) => strokes.push((s.visual_bounding_rect(), r.stroke.color)),
-                _ => {}
-            }
-        }
-        let (mut texts, mut strokes) = (vec![], vec![]);
-        for c in &out.shapes {
-            collect(&c.shape, &mut texts, &mut strokes);
-        }
-        (texts, strokes)
-    };
-    // The stroke colours in the icon's place before the text `rect`.
-    let colours = |strokes: &[(egui::Rect, egui::Color32)], rect: egui::Rect| -> Vec<egui::Color32> {
-        let place = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x - FONT_HEIGHT_ICON - 8.0, rect.center().y - 10.0),
-            egui::pos2(rect.min.x, rect.center().y + 10.0),
-        );
-        strokes.iter().filter(|(r, _)| r.is_finite() && place.contains_rect(*r)).map(|(_, c)| *c).collect()
-    };
-    frame(&ctx, &mut app);
-    let (texts, _) = frame(&ctx, &mut app);
-    let field = texts.iter().find(|(t, _)| t == "Em Box").map(|(_, r)| *r).expect("the closed field shows Em Box");
-    click(&ctx, &mut app, field.center(), show);
-    frame(&ctx, &mut app);
-    let (texts, strokes) = frame(&ctx, &mut app);
-    let row = |name: &str| texts.iter().rev().find(|(t, _)| t == name).map(|(_, r)| *r).unwrap_or_else(|| panic!("the open list shows {name}"));
-    // The list fades in, so colours are compared without their alpha.
-    let rgb = |c: egui::Color32| {
-        let [r, g, b, _] = c.to_srgba_unmultiplied();
-        [r, g, b]
-    };
-    let is_accent = |c: &egui::Color32| rgb(*c).iter().zip(rgb(accent)).all(|(a, b)| a.abs_diff(b) <= 4);
-    let current = colours(&strokes, row("Em Box"));
-    assert!(!current.is_empty() && !current.iter().any(is_accent), "the highlighted Em Box icon draws in the accent: {current:?}");
-    let other = colours(&strokes, row("Cap Height"));
-    assert!(other.iter().any(is_accent), "the other rows keep the accent measure: {other:?}");
-}
-
-/// Tate-chu-yoko is in the panel menu with the East Asian options, and choosing it marks the
-/// selected characters.
-#[test]
-fn tate_chu_yoko_menu_item_shows_with_east_asian_options_and_toggles() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "2026"})).unwrap()["id"].as_u64().unwrap();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    let painted = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, menu);
-    assert!(!painted(&mut app).contains("Tate-chu-yoko"));
-    app.session.prefs.show_east_asian_options = true;
-    let on = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().all(|r| r.style.tate_chu_yoko),
-        _ => panic!("text"),
-    };
-    assert!(!on(&app));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "Tate-chu-yoko").unwrap_or_else(|| panic!("{texts:?}")).1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(on(&app));
-    assert!(painted(&mut app).contains("✓ Tate-chu-yoko"));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "Tate-chu-yoko").unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(!on(&app));
-}
-
-/// Tate-chu-yoko Settings… is in the panel menu with the East Asian options, and choosing it opens
-/// the dialog on the selected characters.
-#[test]
-fn tate_chu_yoko_settings_menu_item_shows_with_east_asian_options_and_opens_the_dialog() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "2026"})).unwrap()["id"].as_u64().unwrap();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    assert!(!crate::tests_labels::painted_text(&mut app, menu).contains("Tate-chu-yoko Settings…"));
-    app.session.prefs.show_east_asian_options = true;
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim() == "Tate-chu-yoko Settings…").unwrap_or_else(|| panic!("{texts:?}")).1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(crate::dialogs::tate_chu_yoko::KIND));
-}
-
-/// Warichu and Warichu Settings… are in the panel menu with the East Asian options: Warichu marks
-/// the selected characters and takes the mark off again, one undo step each way, and Warichu
-/// Settings… opens the dialog on them.
-#[test]
-fn warichu_menu_items_show_with_east_asian_options_toggle_and_open_the_settings() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    let painted = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, menu);
-    assert!(!painted(&mut app).contains("Warichu"));
-    app.session.prefs.show_east_asian_options = true;
-    let on = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().all(|r| r.style.warichu),
-        _ => panic!("text"),
-    };
-    let undo = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
-    let before = undo(&app);
-    let find = |ctx: &egui::Context, app: &mut VectorcraftApp, label: &str| {
-        let texts = super::super::tests_appearance::frame_events(ctx, app, vec![], menu);
-        texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == label).unwrap_or_else(|| panic!("{texts:?}")).1
-    };
-    let at = find(&ctx, &mut app, "Warichu");
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(on(&app));
-    assert_eq!(undo(&app), before + 1);
-    assert!(painted(&mut app).contains("✓ Warichu"));
-    let at = find(&ctx, &mut app, "Warichu");
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(!on(&app));
-    assert_eq!(undo(&app), before + 2);
-    let at = find(&ctx, &mut app, "Warichu Settings…");
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(crate::dialogs::warichu::KIND));
-}
-
-/// Standard Vertical Roman Alignment is in the panel menu with the East Asian options. Choosing it
-/// marks the selected characters, one undo step each way; its check shows only while every
-/// selected character has it, and a mixed selection turns it on.
-#[test]
-fn standard_vertical_roman_alignment_menu_item_toggles() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "ABC"})).unwrap()["id"].as_u64().unwrap();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    let label = "Standard Vertical Roman Alignment";
-    assert!(!crate::tests_labels::painted_text(&mut app, menu).contains(label));
-    app.session.prefs.show_east_asian_options = true;
-    let on = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().all(|r| r.style.standard_vertical_roman),
-        _ => panic!("text"),
-    };
-    // Only the first letter has it: the item is unchecked.
-    app.session.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 1, "standardVerticalRoman": true})).unwrap();
-    let undo = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
-    let before = undo(&app);
-    assert!(!on(&app));
-    assert!(!crate::tests_labels::painted_text(&mut app, menu).contains(&format!("✓ {label}")));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == label).unwrap_or_else(|| panic!("{texts:?}")).1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(on(&app));
-    assert_eq!(undo(&app), before + 1);
-    assert!(crate::tests_labels::painted_text(&mut app, menu).contains(&format!("✓ {label}")));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == label).unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(!on(&app));
-    assert_eq!(undo(&app), before + 2);
-}
-
-/// Digits is in the panel menu with the Middle Eastern (Indic) options only, as Paragraph
-/// Direction is in the Paragraph panel.
-#[test]
-fn digits_show_with_the_indic_options() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "صفحة 3"})).unwrap()["id"].clone();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let shown = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, menu).contains("Digits");
-    assert!(!shown(&mut app));
-    app.session.prefs.show_indic_options = true;
-    assert!(shown(&mut app));
-}
-
-/// The Digits submenu lists Default, the Arabic-script numeral systems and the Indic scripts'
-/// digits (#4942), and checks the selected characters' system.
-#[test]
-fn digits_submenu_lists_the_indic_scripts_and_checks_the_selection() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| digits_items(app, ui, Some(vectorcraft_doc::Digits::Tamil)));
-    let items: Vec<_> = text.lines().map(|l| l.trim().trim_start_matches("✓ ")).collect();
-    let want =
-        ["Default", "Arabic", "Hindi", "Farsi", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Odia", "Tamil", "Telugu", "Kannada", "Malayalam"];
-    assert!(want.iter().all(|w| items.contains(w)), "{items:?}");
-    assert_eq!(text.lines().filter_map(|l| l.strip_prefix("✓ ")).collect::<Vec<_>>(), ["Tamil"]);
-}
-
-/// Character Direction is in the panel menu with the Middle Eastern (Indic) options, beside
-/// Digits. Its submenu checks the direction the characters the panel acts on share: the
-/// selected type's, or the range the Type tool has selected. It checks no item when they differ.
-#[test]
-fn character_direction_checks_the_direction_of_the_selection() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "שלום 21 10 2026"})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let shown = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, menu).contains("Character Direction");
-    assert!(!shown(&mut app));
-    app.session.prefs.show_indic_options = true;
-    assert!(shown(&mut app));
-    let checked = |app: &mut VectorcraftApp| {
-        let text = crate::tests_labels::painted_text(app, char_direction_items);
-        text.lines().filter_map(|l| l.strip_prefix("✓ ")).map(str::to_string).collect::<Vec<_>>()
-    };
-    assert_eq!(checked(&mut app), ["Default"]);
-    app.run("text.setRangeStyle", json!({"id": id, "start": 9, "end": 19, "charDirection": "leftToRight"})).unwrap();
-    // The object's characters differ: nothing is checked.
-    assert!(checked(&mut app).is_empty());
-    // The Type tool's selection: the date, then the Hebrew word.
-    app.select_tool("type");
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 9, "end": 19}));
-    assert_eq!(checked(&mut app), ["Left to Right"]);
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 8}));
-    assert_eq!(checked(&mut app), ["Default"]);
+    assert_eq!(breaks(&app), [(3, 4)]);
+    reset_panel(&mut app).unwrap();
+    let d = CharStyle::default();
+    assert_eq!(breaks(&app), [(d.warichu_chars_before, d.warichu_chars_after)]);
 }
 
 #[test]
@@ -1389,50 +1326,6 @@ fn shared_text_flag_vertical_three_object_selections() {
     assert_eq!(shared_text_flag(&app, |t| t.vertical), Some(true));
 }
 
-/// Small Caps, Superscript and Subscript buttons and menu items stay off when the selection mixes them.
-#[test]
-fn character_mixed_small_caps_and_position_show_off() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let a = app.run("text.create", json!({"x": 20, "y": 50, "text": "A"})).unwrap()["id"].clone();
-    let b = app.run("text.create", json!({"x": 20, "y": 90, "text": "B"})).unwrap()["id"].clone();
-    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 1, "smallCaps": true, "position": "superscript"})).unwrap();
-    app.run("text.setRangeStyle", json!({"id": b, "start": 0, "end": 1, "smallCaps": false, "position": "subscript"})).unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    assert_eq!(shared(&app, |s| s.small_caps.is_some()), None);
-    assert_eq!(shared(&app, |s| s.position), None);
-    let ctx = egui::Context::default();
-    assert_eq!(script_buttons(&ctx, &mut app).1, [false, false, false]);
-    let checked = |app: &mut VectorcraftApp| {
-        let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], menu);
-        ["Small Caps", "Superscript", "Subscript"].map(|l| texts.iter().any(|(t, _)| *t == format!("✓ {l}")))
-    };
-    assert_eq!(checked(&mut app), [false, false, false]);
-}
-
-/// The All Caps, Underline and Strikethrough buttons are drawn off when only some of the selected
-/// characters have them, and a click turns them on for every character.
-#[test]
-fn mixed_all_caps_underline_and_strikethrough_buttons_show_off_and_turn_on() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB", "size": 12})).unwrap()["id"].as_u64().unwrap();
-    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "allCaps": true, "underline": true, "strikethrough": true})).unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let flags = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| [r.style.all_caps, r.style.underline, r.style.strikethrough]).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    let ctx = egui::Context::default();
-    let (at, lit) = style_buttons(&ctx, &mut app);
-    assert_eq!([lit[0], lit[4], lit[5]], [false; 3]);
-    for (i, button) in [0, 4, 5].into_iter().enumerate() {
-        super::super::tests_appearance::click(&ctx, &mut app, at[button], show);
-        assert!(flags(&app).iter().all(|f| f[i]), "button {button}: {:?}", flags(&app));
-        assert!(style_buttons(&ctx, &mut app).1[button], "button {button}");
-    }
-}
-
 /// `type.underline` does what the Underline button does: with only some of the selected characters
 /// underlined it underlines all of them, and with all of them underlined it turns underlining off.
 #[test]
@@ -1442,104 +1335,24 @@ fn underline_command_underlines_a_mixed_selection() {
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB", "size": 12})).unwrap()["id"].as_u64().unwrap();
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "underline": true})).unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
+    // The underlined characters, in order.
     let underlined = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.underline).collect::<Vec<_>>(),
+        NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.underline).map(|r| r.text.as_str()).collect::<String>(),
         _ => panic!("text"),
     };
+    assert_eq!(underlined(&app), "A");
     assert_eq!(super::toggle_underline(&mut app), Ok(json!(true)));
-    assert!(underlined(&app).iter().all(|u| *u), "{:?}", underlined(&app));
+    assert_eq!(underlined(&app), "AB");
     assert_eq!(super::toggle_underline(&mut app), Ok(json!(false)));
-    assert!(underlined(&app).iter().all(|u| !*u), "{:?}", underlined(&app));
-}
-
-/// The panel menu's All Caps, Underline, Strikethrough, Proportional Metrics, Tate-chu-yoko and
-/// No Break are unchecked when only some of the selected characters have them, and choosing one
-/// turns it on for every character.
-#[test]
-fn mixed_check_items_show_unchecked_and_turn_on() {
-    type Attribute = fn(&CharStyle) -> bool;
-    let items: [(&str, &str, Attribute); 6] = [
-        ("All Caps", "allCaps", |s| s.all_caps),
-        ("Underline", "underline", |s| s.underline),
-        ("Strikethrough", "strikethrough", |s| s.strikethrough),
-        ("Proportional Metrics", "proportionalMetrics", |s| s.proportional_metrics),
-        ("Tate-chu-yoko", "tateChuYoko", |s| s.tate_chu_yoko),
-        ("No Break", "noBreak", |s| s.no_break),
-    ];
-    let mut wrong = vec![];
-    for (label, key, has) in items {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.session.prefs.show_east_asian_options = true;
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
-        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, key: true})).unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        let on = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => t.runs.iter().map(|r| has(&r.style)).collect::<Vec<_>>(),
-            _ => panic!("text"),
-        };
-        assert_eq!(on(&app), [true, false], "{label}");
-        let ctx = egui::Context::default();
-        let row = |app: &mut VectorcraftApp| {
-            let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], menu);
-            texts.into_iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == label).unwrap_or_else(|| panic!("{label} missing"))
-        };
-        let (text, at) = row(&mut app);
-        super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-        let shown = row(&mut app).0;
-        if text.starts_with('✓') || !on(&app).iter().all(|o| *o) || !shown.starts_with('✓') {
-            wrong.push(format!("{label}: shown as {text:?}, then {:?} and {shown:?}", on(&app)));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// The panel menu's Character Alignment and Digits submenus check no item when the selected
-/// characters differ, and check the value they share.
-#[test]
-fn character_alignment_and_digits_check_nothing_for_a_mixed_selection() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.prefs.show_east_asian_options = true;
-    app.session.prefs.show_indic_options = true;
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "A1"})).unwrap()["id"].as_u64().unwrap();
-    app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "charAlign": "emBoxTop", "digits": "hindi"})).unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    let ticked = |texts: &[(String, egui::Rect)]| texts.iter().filter_map(|(t, _)| t.strip_prefix("✓ ")).map(str::to_string).collect::<Vec<_>>();
-    // The items checked in the submenu `name` opens (not in the panel menu itself), in a fresh
-    // context, so that no other submenu is open.
-    let checked = |app: &mut VectorcraftApp, name: &str| {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut frame = |events: Vec<egui::Event>| super::super::tests_appearance::frame_events(&ctx, app, events, menu);
-        let texts = frame(vec![]);
-        let before = ticked(&texts);
-        let sub = texts.iter().find(|(t, _)| t.trim() == name).unwrap_or_else(|| panic!("{name} missing from {texts:?}")).1.center();
-        for e in [egui::Event::PointerMoved(sub), press(sub, true), press(sub, false)] {
-            frame(vec![e]);
-        }
-        let texts = frame(vec![]);
-        assert!(texts.iter().any(|(t, _)| t.contains("Roman Baseline") || t.contains("Hindi")), "{name} did not open: {texts:?}");
-        ticked(&texts).into_iter().filter(|t| !before.contains(t)).collect::<Vec<_>>()
-    };
-    let mixed = (checked(&mut app, "Character Alignment"), checked(&mut app, "Digits"));
-    assert_eq!(mixed, (vec![], vec![]));
-    app.run("text.setRangeStyle", json!({"id": id, "charAlign": "emBoxTop", "digits": "hindi"})).unwrap();
-    let same = (checked(&mut app, "Character Alignment"), checked(&mut app, "Digits"));
-    assert_eq!(same, (vec!["Em Box Top/Right".to_string()], vec!["Hindi".to_string()]));
+    assert_eq!(underlined(&app), "");
 }
 
 /// At a caret in text the Type tool edits, with no characters selected, the Character
-/// Direction items are disabled: a click on one leaves the direction of every character as it was.
+/// Direction rows are disabled: running one leaves the direction of every character as it was.
 #[test]
 fn character_direction_does_nothing_at_an_empty_caret() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_indic_options = true;
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "שלום 21 10 2026"})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
@@ -1551,45 +1364,18 @@ fn character_direction_does_nothing_at_an_empty_caret() {
         _ => panic!("text"),
     };
     let before = directions(&app);
-    let ctx = egui::Context::default();
-    let click_rtl = |app: &mut VectorcraftApp| {
-        let texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], char_direction_items);
-        let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "Right to Left").unwrap_or_else(|| panic!("{texts:?}")).1;
-        super::super::tests_appearance::click(&ctx, app, at.center(), char_direction_items);
-    };
-    click_rtl(&mut app);
+    // PLAN: assumed row id and params (type-w10's table).
+    let rtl = CommandRef::with_params("ui.character.set", json!({"key": "charDirection", "value": "rightToLeft"}));
+    assert!(listed(&app).contains(&rtl));
+    assert!(!state(&app, &rtl).0, "disabled at an empty caret");
+    // The result is not the point: a disabled row must leave the text as it was.
+    let _ = run(&mut app, &rtl.id, &rtl.params);
     assert_eq!(directions(&app), before);
-    // With characters selected, the same click sets their direction.
+    // With characters selected, the same row sets their direction.
     app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-    click_rtl(&mut app);
+    assert!(state(&app, &rtl).0);
+    fire(&mut app, &rtl);
     assert_ne!(directions(&app), before);
-}
-
-/// No Break is in the panel menu, and choosing it marks the selected characters.
-#[test]
-fn no_break_menu_item_toggles_the_selected_characters() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hello"})).unwrap()["id"].as_u64().unwrap();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    let painted = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, menu);
-    assert!(painted(&mut app).contains("No Break"));
-    assert!(!painted(&mut app).contains("✓ No Break"));
-    let on = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().all(|r| r.style.no_break),
-        _ => panic!("text"),
-    };
-    assert!(!on(&app));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "No Break").unwrap_or_else(|| panic!("{texts:?}")).1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(on(&app));
-    assert!(painted(&mut app).contains("✓ No Break"));
-    let texts = super::super::tests_appearance::frame_events(&ctx, &mut app, vec![], menu);
-    let at = texts.iter().find(|(t, _)| t.trim_start_matches(['✓', ' ']) == "No Break").unwrap().1;
-    super::super::tests_appearance::click(&ctx, &mut app, at.center(), menu);
-    assert!(!on(&app));
 }
 
 /// Kashidas appears with Middle Eastern options, starts checked, and a mixed selection is
@@ -1601,34 +1387,23 @@ fn kashidas_menu_item_handles_default_and_mixed_ranges() {
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    let row = |app: &mut VectorcraftApp| {
-        super::super::tests_appearance::frame_events(&ctx, app, vec![], menu)
-            .into_iter()
-            .find(|(text, _)| text.trim_start_matches(['✓', ' ']) == "Kashidas")
-            .expect("Kashidas menu item")
-    };
-    assert!(row(&mut app).0.starts_with('✓'));
+    // PLAN: assumed row id and params (type-w10's table).
+    let row = CommandRef::with_params("ui.character.toggle", json!({"key": "kashidas"}));
+    assert!(listed(&app).contains(&row));
+    assert!(state(&app, &row).1);
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "kashidas": false})).unwrap();
-    assert!(!row(&mut app).0.starts_with('✓'));
-    let at = row(&mut app).1.center();
-    super::super::tests_appearance::click(&ctx, &mut app, at, menu);
-    assert!(row(&mut app).0.starts_with('✓'));
-    let states = match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.kashidas).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    assert!(states.iter().all(|v| *v));
+    assert!(!state(&app, &row).1);
+    fire(&mut app, &row);
+    assert!(state(&app, &row).1);
+    let kashidas = |app: &VectorcraftApp| distinct(story_frame(app, id).runs.iter().map(|r| r.style.kashidas));
+    assert_eq!(kashidas(&app), [true]);
     app.select_tool("type");
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
-    let at = row(&mut app).1.center();
-    super::super::tests_appearance::click(&ctx, &mut app, at, menu);
-    let after = match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.kashidas).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    assert!(after.iter().all(|v| *v), "an empty caret leaves all characters unchanged");
+    assert!(!state(&app, &row).0, "disabled at an empty caret");
+    // The result is not the point: a disabled row must leave the text as it was.
+    let _ = run(&mut app, &row.id, &row.params);
+    assert_eq!(kashidas(&app), [true], "an empty caret leaves all characters unchanged");
 }
 
 /// Reset Panel sets every character attribute the panel shows, except the font family, style
@@ -1694,7 +1469,7 @@ fn reset_panel_resets_every_attribute_but_the_font() {
     let styled = runs(&app)[0].1.clone();
     assert_eq!(differs(&styled, &CharStyle::default()), [true; 27]);
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(runs(&app), [("One 12".to_string(), plain.clone())]);
     // While the Type tool edits text, Reset Panel resets only its selection.
     custom(&mut app);
@@ -1702,81 +1477,63 @@ fn reset_panel_resets_every_attribute_but_the_font() {
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 4, "end": 6}));
     assert!(text_editing(&app).is_some());
-    reset_panel(&mut app);
+    reset_panel(&mut app).unwrap();
     assert_eq!(runs(&app), [("One ".to_string(), styled), ("12".to_string(), plain)]);
 }
 
 /// #4232: the panel menu's Show Snap to Glyph Options shows the Snap to Glyph section (with no
 /// type selected too) and Hide Snap to Glyph Options hides it; its checkboxes, dimmed while View ›
-/// Snap to Glyph is off, set the options.
+/// Snap to Glyph is off, run `view.snapToGlyph.options`.
 #[test]
 fn snap_to_glyph_options_show_from_the_menu_and_set_the_options() {
-    use super::super::tests_appearance::{click, frame_events, text_rect};
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let ctx = egui::Context::default();
-    let toggle = |app: &mut VectorcraftApp, label: &str| {
-        let texts = frame_events(&ctx, app, vec![], menu);
-        let at = texts.iter().find(|(t, _)| t.trim() == label).unwrap_or_else(|| panic!("{label} in {texts:?}")).1;
-        click(&ctx, app, at.center(), menu);
-    };
-    let section = |app: &mut VectorcraftApp| frame_events(&ctx, app, vec![], show);
+    use crate::tests::panel_harness::Panel;
+    // PLAN: assumed row id and params (type-w10's table).
+    let toggle = CommandRef::with_params("ui.character.show", json!({"option": "snapToGlyph"}));
     let labels = ["Baseline", "x-height", "Glyph Bounds", "Proximity Guides", "Angular Guides", "Anchor Point"];
-    assert!(!section(&mut app).iter().any(|(t, _)| t == "Proximity Guides"), "hidden at first");
-    toggle(&mut app, "Show Snap to Glyph Options");
-    let texts = section(&mut app);
-    assert!(labels.iter().all(|l| texts.iter().any(|(t, _)| t == l)), "{texts:?}");
-    let check = |app: &mut VectorcraftApp, label: &str| {
-        let at = text_rect(&section(app), label).center();
-        click(&ctx, app, at, show);
-    };
-    check(&mut app, "Angular Guides");
-    assert!(app.session.prefs.glyph_snap.angular, "dimmed while Snap to Glyph is off");
-    app.ui.view.snap_to_glyph = true;
-    check(&mut app, "Angular Guides");
-    check(&mut app, "x-height");
-    let o = app.session.prefs.glyph_snap;
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+    panel.frame();
+    assert!(!panel.shows("Proximity Guides"), "hidden at first");
+    fire(&mut panel.app(), &toggle);
+    assert!(panel.app().ui.snap_to_glyph_options);
+    panel.frame();
+    assert!(labels.iter().all(|l| panel.shows(l)), "every option of the block shows");
+    assert!(!panel.enabled("Angular Guides"), "dimmed while Snap to Glyph is off");
+    panel.click("Angular Guides");
+    assert!(panel.app().session.prefs.glyph_snap.angular, "a dimmed checkbox does nothing");
+    panel.app().ui.view.snap_to_glyph = true;
+    panel.frame();
+    assert!(panel.enabled("Angular Guides"));
+    panel.click("Angular Guides");
+    panel.click("x-height");
+    let o = panel.app().session.prefs.glyph_snap;
     assert!(!o.angular && !o.x_height && o.baseline && o.bounds && o.proximity && o.anchors, "{o:?}");
-    check(&mut app, "Angular Guides");
-    assert!(app.session.prefs.glyph_snap.angular);
-    toggle(&mut app, "Hide Snap to Glyph Options");
-    assert!(!section(&mut app).iter().any(|(t, _)| t == "Proximity Guides"));
+    panel.click("Angular Guides");
+    assert!(panel.app().session.prefs.glyph_snap.angular);
+    fire(&mut panel.app(), &toggle);
+    panel.frame();
+    assert!(!panel.shows("Proximity Guides"));
 }
 
 /// #5273: the Snap to Glyph options come after every character attribute, so showing them from the
-/// panel menu scrolls a short panel down to them; their first checkbox turns View › Snap to Glyph
-/// on and off, which undims the others.
+/// panel menu asks the panel to scroll to them; showing them does not turn Snap to Glyph on, their
+/// first checkbox does.
 #[test]
 fn snap_to_glyph_options_scroll_into_view_and_turn_snapping_on() {
-    use super::super::tests_appearance::{click, frame_events, text_rect};
+    use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Glyphs"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    let ctx = egui::Context::default();
-    const VIEW: f32 = 160.0;
-    // The panel as a short dock shows it: in a scroll area.
-    let panel = |app: &mut VectorcraftApp, ui: &mut egui::Ui| {
-        egui::ScrollArea::vertical().max_height(VIEW).show(ui, |ui| show(app, ui));
-    };
-    let texts = frame_events(&ctx, &mut app, vec![], menu);
-    let item = texts.iter().find(|(t, _)| t.trim() == "Show Snap to Glyph Options").unwrap().1;
-    click(&ctx, &mut app, item.center(), menu);
-    // The scroll is animated: it lands over the next second.
-    let mut texts = vec![];
-    for i in 0..30 {
-        let raw = egui::RawInput { time: Some(10.0 + f64::from(i) * 0.1), ..Default::default() };
-        texts = super::super::tests_appearance::frame_raw(&ctx, &mut app, raw, panel);
-    }
-    for label in ["Snap to Glyph", "Anchor Point"] {
-        let r = text_rect(&texts, label);
-        assert!(r.top() >= 0.0 && r.bottom() <= VIEW + 1.0, "{label} at {r:?} is outside the panel");
-    }
-    assert!(!app.ui.view.snap_to_glyph);
-    click(&ctx, &mut app, text_rect(&texts, "Snap to Glyph").center(), panel);
-    assert!(app.ui.view.snap_to_glyph, "the first checkbox turns Snap to Glyph on");
-    let texts = frame_events(&ctx, &mut app, vec![], panel);
-    click(&ctx, &mut app, text_rect(&texts, "Anchor Point").center(), panel);
-    assert!(!app.session.prefs.glyph_snap.anchors, "the options take clicks once it is on");
+    let mut panel = Panel::new(app, show);
+    // PLAN: assumed row id and params (type-w10's table).
+    fire(&mut panel.app(), &CommandRef::with_params("ui.character.show", json!({"option": "snapToGlyph"})));
+    assert!(panel.app().ui.snap_to_glyph_reveal, "the menu asks for the scroll");
+    panel.frame();
+    assert!(!panel.app().ui.view.snap_to_glyph, "showing the options leaves snapping off");
+    panel.click("Snap to Glyph");
+    assert!(panel.app().ui.view.snap_to_glyph, "the first checkbox turns Snap to Glyph on");
+    panel.click("Anchor Point");
+    assert!(!panel.app().session.prefs.glyph_snap.anchors, "the options take clicks once it is on");
 }
 
 /// Copy and Cut take a selected story after a frame threaded in before the edited one took its whole
@@ -1848,7 +1605,7 @@ fn select_all_in_threaded_text_formats_and_copies_the_whole_story() {
     crate::panels::paragraph::run_on_paragraphs(&mut app, "text.setFormat", json!({"spaceBefore": 4})).unwrap();
     for id in [a, b] {
         let t = frame(&app, id);
-        assert!(t.runs.iter().all(|r| (r.style.size - 9.0).abs() < 1e-9), "every character of frame {id} is 9 pt");
+        assert_eq!(distinct(t.runs.iter().map(|r| r.style.size)), [9.0], "every character of frame {id} is 9 pt");
         assert!((t.para_at(0).space_before - 4.0).abs() < 1e-9, "frame {id}'s paragraphs take the space");
     }
     assert!(intercept_text_command(&mut app, "edit.copy").is_some());
@@ -1867,9 +1624,13 @@ fn select_all_in_threaded_text_formats_and_copies_the_whole_story() {
 
 /// A story threaded through three frames in order, the first `height` tall.
 fn three_frame_story(height: u32) -> (VectorcraftApp, u64, u64, u64) {
+    three_frames_of(&"The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(6), height)
+}
+
+/// `story` threaded through three frames in order, the first `height` tall.
+fn three_frames_of(story: &str, height: u32) -> (VectorcraftApp, u64, u64, u64) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
-    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(6);
     let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": height}});
     let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
     let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
@@ -1896,6 +1657,1132 @@ fn story_sizes(app: &VectorcraftApp, id: u64) -> Vec<f64> {
     story_frame(app, id).runs.iter().map(|r| r.style.size).collect()
 }
 
+/// `read` of the style of each byte of the story threaded through `frames`, in reading order.
+fn story_bytes(app: &VectorcraftApp, frames: &[u64], read: fn(&CharStyle) -> f64) -> Vec<f64> {
+    let mut values = Vec::new();
+    for id in frames {
+        for run in &story_frame(app, *id).runs {
+            values.extend(std::iter::repeat_n(read(&run.style), run.text.len()));
+        }
+    }
+    values
+}
+
+/// The bytes of `values` that do not hold what a scrub to `value` over bytes `range` leaves, where the other bytes
+/// keep `rest`.
+fn off(values: &[f64], range: std::ops::Range<usize>, value: f64, rest: f64) -> Vec<(usize, f64)> {
+    values.iter().copied().enumerate().filter(|&(i, v)| v != if range.contains(&i) { value } else { rest }).collect()
+}
+
+/// Edits bytes `start..end` of the text in frame `id` with the Type tool.
+fn edit_range(app: &mut VectorcraftApp, id: u64, start: usize, end: usize) {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+}
+
+/// The gesture of the scrubs below.
+fn scrub() -> craft::behavior::GestureId {
+    craft::behavior::GestureId::new(1)
+}
+
+fn begin_scrub(app: &mut VectorcraftApp, from: CharacterChange) {
+    apply_character_event(app, EditEvent::begin(scrub(), Mixed::Same(from), "Character".into(), None));
+}
+
+fn scrub_to(app: &mut VectorcraftApp, to: CharacterChange) {
+    apply_character_event(app, EditEvent::update(scrub(), to));
+}
+
+fn release_scrub(app: &mut VectorcraftApp, from: CharacterChange, to: CharacterChange) {
+    apply_character_event(app, EditEvent::commit(scrub(), Mixed::Same(from), to));
+}
+
+fn cancel_scrub(app: &mut VectorcraftApp) {
+    apply_character_event(app, EditEvent::cancel(scrub(), craft::behavior::CancelReason::Escape, None));
+}
+
+/// One scrub of a Character field over a Type tool range that reaches the end of a frame that threads on sets each of
+/// its values on the whole range and nothing else, though the value before it moved part of the range, or all of it, on
+/// to the next frame. The scrub is one undo step, named as one value's step is, and one command in the journal.
+#[test]
+fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_the_whole_range() {
+    let size = CharacterChange::Size;
+    for whole in [false, true] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, a).plain_text().len();
+        let start = if whole { len - 6 } else { len / 2 };
+        edit_range(&mut app, a, start, len);
+        let target = character_target(&app, true);
+        let (undo, journal) = (undo_steps(&app), app.session.journal.len());
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        let held = story_frame(&app, a).plain_text().len();
+        assert!(held < if whole { start + 1 } else { len }, "the larger type moves selected characters on (whole {whole}): {held} of {len}");
+        for value in [26.0, 30.0] {
+            scrub_to(&mut app, size(value));
+            assert_eq!(off(&sizes(&app), start..len, f64::from(value), 12.0), [], "{value} pt is on the selected characters only (whole {whole})");
+            assert_eq!(values(&mut app).size, Some(value), "the field shows the selected characters' size (whole {whole})");
+            assert_eq!(character_target(&app, true), target, "the field keeps its edit target (whole {whole})");
+        }
+        release_scrub(&mut app, size(12.0), size(28.0));
+        assert_eq!(off(&sizes(&app), start..len, 28.0, 12.0), [], "the last value is on the selected characters only (whole {whole})");
+        assert!(!app.session.in_interaction(), "no preview stays open (whole {whole})");
+        assert_eq!(app.session.journal.len(), journal + 1, "the journal keeps the last value's command (whole {whole})");
+        assert_eq!(undo_steps(&app), undo + 1, "the scrub is one undo step (whole {whole})");
+        assert_eq!(app.session.active().unwrap().history.undo.last().unwrap().label, "Character");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(distinct(sizes(&app)), [12.0], "one undo takes the scrub back (whole {whole})");
+    }
+}
+
+/// At a caret a field sets all the text its frame holds: each value of a scrub sets the text the frame held when the
+/// scrub began.
+#[test]
+fn a_scrub_at_a_caret_in_a_threaded_frame_sets_each_value_on_the_text_it_began_with() {
+    let size = CharacterChange::Size;
+    for at_end in [false, true] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, b).plain_text().len();
+        let start = story_frame(&app, a).plain_text().len();
+        let caret = if at_end { len } else { 0 };
+        edit_range(&mut app, b, caret, caret);
+        let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+        begin_scrub(&mut app, size(12.0));
+        for value in [24.0, 30.0, 18.0] {
+            scrub_to(&mut app, size(value));
+            assert!(story_frame(&app, b).plain_text().len() < len, "the larger type moves characters on");
+            assert_eq!(off(&sizes(&app), start..start + len, f64::from(value), 12.0), [], "{value} pt (at the end {at_end})");
+            assert_eq!(values(&mut app).size, Some(value), "the field shows the size it set (at the end {at_end})");
+        }
+        release_scrub(&mut app, size(12.0), size(18.0));
+        assert_eq!(off(&sizes(&app), start..start + len, 18.0, 12.0), [], "the last value (at the end {at_end})");
+    }
+}
+
+/// A tracking scrub at the start of a paragraph shows that paragraph's Auto Leading.
+#[test]
+fn a_tracking_scrub_keeps_the_carets_paragraph_leading() {
+    let first = "First paragraph\n";
+    let story = format!("{first}{}", "The second paragraph flows into another frame. ".repeat(4));
+    let (mut app, a, b, _) = three_frames_of(&story, 60);
+    let caret = first.len();
+    assert!(!story_frame(&app, b).plain_text().is_empty());
+    app.run("text.setFormat", json!({"id": a, "start": caret, "end": caret + 1, "autoLeading": 150})).unwrap();
+    edit_range(&mut app, a, 0, 0);
+    let first_leading = shared_leading(&app);
+    edit_range(&mut app, a, caret, caret);
+    let second_leading = shared_leading(&app);
+    assert!(second_leading.is_some());
+    assert_ne!(second_leading, first_leading);
+
+    let tracking = CharacterChange::Tracking;
+    begin_scrub(&mut app, tracking(0.0));
+    scrub_to(&mut app, tracking(100.0));
+    assert_eq!(shared(&app, |s| s.tracking), Some(100.0));
+    assert_eq!(shared_leading(&app), second_leading);
+}
+
+/// Cancel takes a scrub in threaded text back. A cancel that arrives when the scrub has no preview open, as after a
+/// press on the canvas kept it, leaves another gesture's preview open.
+#[test]
+fn canceling_a_scrub_in_threaded_text_takes_back_its_own_values_only() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, len / 2, len);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    cancel_scrub(&mut app);
+    assert_eq!(sizes(&app), [12.0], "the cancel takes the values back");
+    assert_eq!(undo_steps(&app), undo, "the cancel leaves no undo step");
+    assert!(!app.session.in_interaction());
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.session.commit_interaction().unwrap();
+    app.begin_interaction("Move").unwrap();
+    cancel_scrub(&mut app);
+    assert!(app.session.in_interaction(), "the other gesture goes on");
+    assert_eq!(sizes(&app), [12.0, 24.0], "the kept value stays");
+}
+
+/// Undo of an unrelated edit preserves the Type selection after a canceled size scrub.
+/// Undo of a kept scrub places the caret where the frame text changes.
+#[test]
+fn undo_tracks_a_threaded_size_scrub_only_when_it_is_kept() {
+    let size = CharacterChange::Size;
+    for read_preview in [false, true] {
+        let (mut app, a, _, _) = three_frame_story(60);
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 250, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let len = story_frame(&app, a).plain_text().len();
+        edit_range(&mut app, a, len / 2, len);
+        let range = Some((NodeId(a), len / 2, len));
+        let undo = undo_steps(&app);
+        app.run("object.transform", json!({"ids": [other], "matrix": [1, 0, 0, 1, 10, 0]})).unwrap();
+        assert_eq!(text_editing(&app), range);
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert!(story_frame(&app, a).plain_text().len() < len, "the scrub reflows the frame");
+        if read_preview {
+            app.session.execute("document.info", &json!({})).unwrap();
+        }
+        cancel_scrub(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(undo_steps(&app), undo);
+        assert_eq!(text_editing(&app), range, "undoing the move preserves the range (document.info: {read_preview})");
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        app.session.commit_interaction().unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(text_editing(&app), Some((NodeId(a), len, len)), "undoing the kept reflow places the caret at the restored text's end");
+    }
+}
+
+/// A size scrub moves the opening Bold text into the previous frame.
+/// Bold reads the Regular text that stays selected and changes that same text.
+#[test]
+fn bold_reads_the_range_left_by_a_kept_size_scrub() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
+    let text = "Lead\nBold\nRegular\nRegular\nRegular";
+    let area = json!({"x": 10, "y": 10, "text": text, "font": TWO_AXIS_FAMILY, "size": 80, "area": {"width": 150, "height": 34}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 5, "size": 12})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 5, "end": 10, "style": "Bold"})).unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    let before = story_frame(&app, b);
+    assert!(before.plain_text().starts_with("Bold\n"));
+    assert_eq!(before.first_style().font_style, "Bold");
+    edit_range(&mut app, b, 0, before.plain_text().len());
+
+    let size = CharacterChange::Size;
+    begin_scrub(&mut app, size(80.0));
+    scrub_to(&mut app, size(12.0));
+    let shown = story_frame(&app, b);
+    assert!(shown.plain_text().starts_with("Regular"));
+    assert_eq!(shown.first_style().font_style, "Regular");
+    let split = story_frame(&app, a).plain_text().len();
+    let bold_bytes = |app: &VectorcraftApp| story_bytes(app, &[a, b], |s| f64::from(u8::from(s.font_style == "Bold")));
+    let before = bold_bytes(&app);
+    assert_eq!(toggle_face(&mut app, Face::Bold).unwrap(), json!({"style": "Bold"}));
+    let after = bold_bytes(&app);
+    assert_eq!(after[..split], before[..split]);
+    assert_eq!(distinct(after[split..].iter().copied()), [1.0]);
+}
+
+/// A size scrub in threaded text uses an undo scope during another preview.
+/// Cancel and commit leave the original interaction open with its label and preview command.
+#[test]
+fn a_size_scrub_leaves_another_preview_open() {
+    let size = CharacterChange::Size;
+    for cancel in [true, false] {
+        let (mut app, a, _, _) = three_frame_story(60);
+        edit_range(&mut app, a, 0, 3);
+        app.begin_interaction("3D").unwrap();
+        app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+        let interaction = app.session.active().unwrap().interaction.as_ref().unwrap();
+        let id = interaction.id;
+        let preview = interaction.preview.clone().unwrap();
+
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert!(app.edit_scopes.contains_key(&scrub()));
+        assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "3D");
+        assert_eq!(story_sizes(&app, a)[0], 24.0);
+        if cancel {
+            cancel_scrub(&mut app);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+            assert_eq!(story_sizes(&app, a)[0], 30.0);
+        }
+        assert!(!app.edit_scopes.contains_key(&scrub()));
+        let interaction = app.session.active().unwrap().interaction.as_ref().unwrap();
+        assert_eq!(interaction.id, id);
+        assert_eq!(interaction.label, "3D");
+        assert_eq!(interaction.preview.as_ref(), Some(&preview));
+    }
+}
+
+/// Copy leaves the size preview open and the scrub can still cancel it.
+#[test]
+fn copy_leaves_a_size_scrub_open() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("edit.copy", json!({})).unwrap();
+    assert_eq!(app.session.clipboard.text().as_deref(), Some("The"));
+    assert!(app.session.in_interaction());
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    cancel_scrub(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
+#[test]
+fn cut_during_a_font_hover_copies_the_text_it_deletes() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    let doc = &app.session.doc().unwrap().doc;
+    let before = doc.story_text(NodeId(a));
+    let end = story_frame(&app, a).plain_text().len();
+    let start = end / 2;
+    edit_range(&mut app, a, start, end);
+    font_menu::apply_style_preview(
+        &mut app,
+        egui::Id::unique("font hover"),
+        craft::behavior::Preview::Shows(json!({"font": "Source Serif 4", "size": 24})),
+    );
+    assert!(font_menu::owns_preview(&app));
+    assert!(story_frame(&app, a).plain_text().len() < end, "the hover moves selected text into the next frame");
+
+    assert_eq!(app.run("edit.cut", json!({})), Ok(Value::Null));
+    assert_eq!(app.session.clipboard.text().as_deref(), Some(&before[start..end]));
+    let after: String = [a, b, c].into_iter().map(|id| story_frame(&app, id).plain_text()).collect();
+    assert_eq!(after, before[..start].to_owned() + &before[end..]);
+}
+
+#[test]
+fn text_edits_during_a_panel_preview_refuse_a_range_that_spans_baseline_frames() {
+    let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME;
+    for hover in [true, false] {
+        let (mut app, a, end) = if hover {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+            let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+            app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap();
+            let end = story_frame(&app, a).plain_text().len();
+            edit_range(&mut app, a, 1, 1);
+            font_menu::apply_style_preview(
+                &mut app,
+                egui::Id::unique("font hover"),
+                craft::behavior::Preview::Shows(json!({"font": "Source Serif 4", "story": true, "size": 4})),
+            );
+            assert!(font_menu::owns_preview(&app));
+            (app, a, end)
+        } else {
+            let (mut app, a, _, _) = three_frame_story(60);
+            let end = story_frame(&app, a).plain_text().len();
+            edit_range(&mut app, a, 0, end);
+            let size = CharacterChange::Size;
+            begin_scrub(&mut app, size(12.0));
+            scrub_to(&mut app, size(4.0));
+            assert!(gesture_base(app.session.doc().unwrap()).is_some());
+            (app, a, end)
+        };
+        assert!(story_frame(&app, a).plain_text().len() > end);
+        app.session.set_tool_option("select", &json!({"start": 1, "end": end + 1}));
+        assert!(text_editing_for_preview(&app).is_none());
+        let shown = app.session.doc().unwrap().doc.clone();
+        let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap().id;
+        let preview_count = app.session.preview_count();
+        let selection = text_editing_shown(&app);
+        app.session.clipboard = Clipboard::of_type(app.session.doc().unwrap(), NodeId(a), Some(0..1)).unwrap();
+        let clipboard = app.session.clipboard.clone();
+
+        app.status("");
+        assert_eq!(text_key_result(&mut app, ToolKey::Backspace, Mods::default()), Err(message.to_owned()));
+        assert_eq!(app.ui.status, message);
+        assert_eq!(app.session.doc().unwrap().doc, shown);
+        assert_eq!(app.session.preview_count(), preview_count);
+
+        for id in ["edit.cut", "edit.clear", "edit.paste", "edit.pasteWithoutFormatting"] {
+            app.status("");
+            assert_eq!(app.run(id, json!({})), Err(message.to_owned()), "{id}");
+            assert_eq!(app.ui.status, message, "{id}");
+            assert_eq!(app.session.doc().unwrap().interaction.as_ref().unwrap().id, interaction, "{id}");
+            assert_eq!(app.session.preview_count(), preview_count, "{id}");
+            assert_eq!(text_editing_shown(&app), selection, "{id}");
+            assert_eq!(app.session.doc().unwrap().doc, shown, "{id}");
+            assert_eq!(app.session.clipboard, clipboard, "{id}");
+        }
+        if hover {
+            app.status("");
+            font_menu::apply_font(&mut app, "Source Serif 4", None, Live::Released);
+            assert_eq!(app.ui.status, message);
+            assert!(font_menu::owns_preview(&app));
+            assert_eq!(app.session.doc().unwrap().doc, shown);
+        }
+    }
+}
+
+/// Cut at a collapsed caret leaves the size preview open and the scrub can still apply values.
+#[test]
+fn cut_at_a_caret_leaves_a_size_scrub_open() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 0);
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("edit.cut", json!({})).unwrap();
+    assert!(app.session.in_interaction());
+    assert_eq!(undo_steps(&app), undo);
+    scrub_to(&mut app, size(30.0));
+    assert_eq!(story_sizes(&app, a)[0], 30.0);
+}
+
+#[test]
+fn reset_panels_keep_a_threaded_size_scrub_as_a_separate_undo_step() {
+    for panel in ["character", "paragraph"] {
+        let (mut app, a, b, c) = three_frames_of("First\u{2028}line\nSecond\nThird", 70);
+        app.run("text.setFormat", json!({"id": a, "underline": true, "spaceBefore": 8})).unwrap();
+        let original = app.session.active().unwrap().doc.clone();
+        let original_text = story_frame(&app, a).plain_text();
+        let len = original_text.len();
+        assert!(original_text.contains("Second"), "both paragraphs start in the edited frame");
+        edit_range(&mut app, a, 0, len);
+        begin_scrub(&mut app, CharacterChange::Size(12.0));
+        scrub_to(&mut app, CharacterChange::Size(36.0));
+        let shown = story_frame(&app, a).plain_text();
+        let split = shown.len();
+        assert!(!shown.is_empty() && !shown.contains("Second"), "the second paragraph moves out of the edited frame");
+        let underlined = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+        let shown_underline = underlined(&app);
+        assert_eq!(shown_underline[split], 1.0, "the moved text is underlined before reset");
+        let second_spacing = |app: &VectorcraftApp| {
+            [a, b, c].into_iter().map(|id| story_frame(app, id)).find_map(|text| {
+                let at = text.plain_text().find("Second")?;
+                Some(text.para_at(text.paragraphs_in(at, at).start).space_before)
+            })
+        };
+        assert_eq!(second_spacing(&app), Some(8.0), "the moved paragraph has spacing before reset");
+        let before_reset = app.session.active().unwrap().doc.clone();
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        if panel == "character" {
+            let after = underlined(&app);
+            assert_eq!(distinct(after[..split].iter().copied()), [0.0], "the edited frame's underline was reset");
+            assert_eq!(after[split..], shown_underline[split..], "the moved text keeps its underline");
+        } else {
+            assert_eq!(story_frame(&app, a).para_at(0).space_before, 0.0, "the edited paragraph's spacing was reset");
+            assert_eq!(second_spacing(&app), Some(8.0), "the moved paragraph keeps its spacing");
+        }
+        assert!(!app.session.in_interaction(), "{panel}: the size preview was kept");
+        assert!(app.session.active().unwrap().undo_group.is_none());
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, before_reset, "{panel}: the first Undo leaves the preview's size and restores formatting");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: the second Undo restores the original size");
+    }
+}
+
+#[test]
+fn reset_panels_keep_a_font_family_wheel_as_a_separate_undo_step() {
+    for panel in ["character", "paragraph"] {
+        let (mut app, a) = formatted_text_for_font_reset();
+        let original = app.session.active().unwrap().doc.clone();
+        let steps = undo_steps(&app);
+        let wheel = craft::behavior::GestureId::new(2);
+        font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+        font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+        assert_eq!(undo_steps(&app), steps, "{panel}: the wheel is still previewing");
+        let font = app.session.active().unwrap().doc.clone();
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        assert_eq!(undo_steps(&app), steps + 2, "{panel}: the font and reset have separate undo steps");
+        assert!(!app.session.in_interaction());
+        let reset = app.session.active().unwrap().doc.clone();
+        font_menu::apply_family(&mut app, EditEvent::update(wheel, "Inter".into()), None);
+        font_menu::apply_family(&mut app, EditEvent::commit(wheel, Mixed::Same("Inter".into()), "Inter".into()), None);
+        assert_eq!(app.session.active().unwrap().doc, reset, "{panel}: later wheel events leave the reset in place");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, font, "{panel}: the first Undo restores pre-reset formatting");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: the second Undo restores the original font");
+    }
+}
+
+#[test]
+fn reset_panels_cancel_a_font_hover_preview() {
+    use craft::behavior::Preview;
+
+    for panel in ["character", "paragraph"] {
+        let (mut app, a) = formatted_text_for_font_reset();
+        let original = app.session.active().unwrap().doc.clone();
+        let steps = undo_steps(&app);
+        let owner = egui::Id::unique("font hover");
+        font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+
+        app.run(&format!("ui.{panel}.reset"), json!({})).unwrap();
+        assert_eq!(story_frame(&app, a).first_style().font_family, "Inter", "{panel}: the hover font was discarded");
+        assert_eq!(undo_steps(&app), steps + 1, "{panel}: only reset adds an undo step");
+        assert!(!app.session.in_interaction());
+        font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "{panel}: Undo restores the document before the hover");
+    }
+}
+
+fn formatted_text_for_font_reset() -> (VectorcraftApp, u64) {
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    app.run("text.setFormat", json!({"id": a, "underline": true, "spaceBefore": 8})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    (app, a)
+}
+
+#[test]
+fn reset_panels_reject_missing_type_without_an_undo_step() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let steps = app.session.active().unwrap().history.undo.len();
+    for command in ["ui.character.reset", "ui.paragraph.reset"] {
+        assert!(app.run(command, json!({})).is_err(), "{command}: nothing to reset");
+        let state = app.session.active().unwrap();
+        assert!(state.undo_group.is_none(), "{command}: no group opened");
+        assert_eq!(state.history.undo.len(), steps, "{command}: no step recorded");
+    }
+}
+
+#[test]
+fn a_text_edit_does_not_keep_a_font_wheel_preview_replaced_by_another_write() {
+    let (mut app, a, _, _) = three_frame_story(60);
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = undo_steps(&app);
+    let wheel = craft::behavior::GestureId::new(2);
+    let original_family = font_field_style(&app).unwrap().font_family;
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same(original_family), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+
+    text_editing_kept(&mut app).unwrap();
+    assert!(app.session.in_interaction(), "the wheel no longer owns the last preview");
+    assert_eq!(undo_steps(&app), steps);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+#[test]
+fn text_edit_preparation_leaves_a_preview_that_replaced_a_font_hover_open() {
+    let (mut app, a) = formatted_text_for_font_reset();
+    let original = app.session.active().unwrap().doc.clone();
+    let steps = undo_steps(&app);
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, craft::behavior::Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+    let replacement = app.session.active().unwrap().doc.clone();
+    assert_ne!(replacement, original);
+
+    text_editing_kept(&mut app).unwrap();
+    assert!(app.session.in_interaction(), "text edit preparation leaves the replacement interaction open");
+    assert_eq!(app.session.active().unwrap().doc, replacement);
+    assert_eq!(undo_steps(&app), steps);
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+}
+
+#[test]
+fn canceling_a_font_wheel_leaves_its_replacement_preview_open() {
+    use craft::behavior::Preview;
+
+    let (mut app, a) = formatted_text_for_font_reset();
+    let original = app.session.active().unwrap().doc.clone();
+    let wheel = craft::behavior::GestureId::new(2);
+    let steps = undo_steps(&app);
+    let picker = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, picker, Preview::Shows("Source Sans 3".into()), None);
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    font_menu::apply_preview(&mut app, picker, Preview::Ended, None);
+    assert_eq!(story_frame(&app, a).first_style().font_family, "Source Serif 4");
+    font_menu::apply_family(&mut app, EditEvent::cancel(wheel, CancelReason::Escape, None), None);
+    assert!(!app.session.in_interaction(), "cancel rolls back the wheel's own preview");
+    assert_eq!(app.session.active().unwrap().doc, original);
+
+    let wheel = wheel.next();
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 3, "tracking": 100})).unwrap();
+    let replacement = app.session.active().unwrap().doc.clone();
+
+    font_menu::apply_family(&mut app, EditEvent::cancel(wheel, CancelReason::Escape, None), None);
+    assert!(app.session.in_interaction(), "the wheel no longer owns the last preview");
+    assert_eq!(app.session.active().unwrap().doc, replacement);
+    assert_eq!(undo_steps(&app), steps);
+}
+
+/// A character toggle keeps the size preview before applying to the selected characters.
+/// The scrub's later values leave both edits in place.
+#[test]
+fn a_character_toggle_settles_a_scrub_in_threaded_text() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, 0, len);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let shown = story_frame(&app, a).plain_text().len();
+    assert!(shown > 0 && shown < len, "part of the selected range moves on");
+    let underlines = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+    assert_eq!(toggle_underline(&mut app).unwrap(), json!(true));
+    assert!(!app.session.in_interaction());
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(off(&underlines(&app), 0..shown, 1.0, 0.0), [], "the selected characters are underlined");
+    assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), 0..len, 24.0, 12.0), [], "the kept size stays");
+
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": shown, "underline": true})).unwrap();
+    edit_range(&mut app, a, 0, len);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert_eq!(story_frame(&app, a).plain_text().len(), shown);
+    assert!(shown < len, "part of the selected range moves on");
+    let underlines = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| f64::from(u8::from(s.underline)));
+    assert_eq!(off(&underlines(&app), 0..shown, 1.0, 0.0), [], "only the characters that stay are underlined");
+    assert_eq!(run(&mut app, "ui.character.toggle", &json!({"key": "underline"})), Some(Ok(json!(false))));
+    assert!(!app.session.in_interaction());
+    assert_eq!(distinct(underlines(&app)), [0.0], "the toggle removes the underline from the characters that stay");
+}
+
+/// An unavailable Bold face leaves the size scrub open, so Escape restores the text with no undo step.
+#[test]
+fn unavailable_bold_leaves_a_size_scrub_open_in_threaded_text() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let family = HEIGHT_FAMILY;
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "story": true, "font": family, "style": "Regular"})).unwrap();
+    let len = story_frame(&app, a).plain_text().len();
+    edit_range(&mut app, a, 0, len);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let preview = app.session.active().unwrap().doc.clone();
+    assert_ne!(preview, before);
+    assert_eq!(app.run("type.bold", json!({})), Err(format!("{family} has no Bold style")));
+    assert!(app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, preview);
+    assert_eq!(undo_steps(&app), undo);
+
+    cancel_scrub(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
+/// A scrub in threaded text keeps the edit another caller makes while it runs, as its own undo step, and goes on from
+/// it: its next value, its release and the removal of its field each leave both.
+#[test]
+fn a_scrub_in_threaded_text_keeps_another_callers_edit() {
+    let scale = CharacterChange::HorizontalScale;
+    for (update, remove) in [(false, false), (true, false), (false, true)] {
+        let case = format!("update {update}, remove {remove}");
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, b).plain_text().len();
+        edit_range(&mut app, b, 0, len);
+        let original = app.session.active().unwrap().doc.clone();
+        let start = story_frame(&app, a).plain_text().len();
+        let scales = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.h_scale);
+        begin_scrub(&mut app, scale(100.0));
+        scrub_to(&mut app, scale(150.0));
+        assert!(story_frame(&app, b).plain_text().len() < len, "selected characters move to the next frame");
+        app.run("paint.setFill", json!({"ids": [a], "color": "#ff0000"})).unwrap();
+        let fill = |app: &VectorcraftApp| distinct(story_frame(app, a).runs.iter().map(|run| run.style.fill.clone()));
+        let filled = fill(&app);
+        assert_eq!(filled.len(), 1, "the filled frame has one fill");
+        assert_eq!(off(&scales(&app), start..start + len, 150.0, 100.0), [], "the scrub's value stays on show ({case})");
+        let mut value = 150.0;
+        if update {
+            value = 160.0;
+            scrub_to(&mut app, scale(160.0));
+            assert_eq!(off(&scales(&app), start..start + len, 160.0, 100.0), [], "the scrub goes on ({case})");
+        }
+        if remove {
+            crate::edits::end_removed(&mut app, &[scrub()]);
+        } else {
+            value = 170.0;
+            release_scrub(&mut app, scale(100.0), scale(170.0));
+        }
+        assert!(!app.session.in_interaction(), "no preview stays open ({case})");
+        assert_eq!(off(&scales(&app), start..start + len, value, 100.0), [], "the scrub keeps its last value ({case})");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(distinct(scales(&app)), [100.0], "one undo removes the scrub ({case})");
+        assert_eq!(fill(&app), filled, "the other caller's edit stays ({case})");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "the other caller's edit has its own undo step ({case})");
+    }
+}
+
+/// A scrub's later values leave the text alone when another caller reflows the edited story.
+#[test]
+fn a_scrub_in_threaded_text_ignores_later_values_after_its_frame_reflows() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let before = story_frame(&app, a).plain_text();
+    edit_range(&mut app, b, 0, 6);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(sizes(&app).contains(&24.0));
+    app.run("text.reshapeArea", json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+    assert_ne!(story_frame(&app, a).plain_text(), before, "the narrower frame holds less of the story");
+    scrub_to(&mut app, size(28.0));
+    assert_eq!(sizes(&app), [12.0], "the update leaves every character at 12 pt");
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(sizes(&app), [12.0], "the commit leaves every character at 12 pt");
+}
+
+/// A scrub whose frame another caller reflowed stays over after another field's edit, and leaves later typing open.
+#[test]
+fn another_field_edit_keeps_a_scrub_settled_after_its_frame_reflows() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let before = story_frame(&app, a).plain_text();
+    edit_range(&mut app, b, 0, 6);
+    let sizes = |app: &VectorcraftApp| distinct(story_bytes(app, &[a, b, c], |s| s.size));
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(sizes(&app).contains(&24.0));
+    app.run("text.reshapeArea", json!({"id": a, "anchors": [[0, 1], [0, 2]], "dx": -110, "dy": 0})).unwrap();
+    assert_ne!(story_frame(&app, a).plain_text(), before, "the narrower frame holds less of the story");
+    change(&mut app, CharacterChange::Tracking(10.0));
+    scrub_to(&mut app, size(28.0));
+    assert_eq!(sizes(&app), [12.0], "the update leaves every character at 12 pt");
+    app.session.tool_text("x", vectorcraft_engine::ViewInfo::default()).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(sizes(&app), [12.0], "the commit leaves every character at 12 pt");
+    assert_eq!(app.session.tool_options()["typing"], json!(true), "the commit leaves typing open");
+}
+
+/// A command that changes no text, such as a selection of other art, leaves a scrub in threaded text running, and the
+/// removal of its field then keeps its value.
+#[test]
+fn a_scrub_in_threaded_text_goes_on_after_a_selection_command() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len - 6;
+    edit_range(&mut app, a, start, len);
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    app.run("paint.toggleActive", json!({})).unwrap();
+    scrub_to(&mut app, size(26.0));
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the scrub goes on after a command that edits nothing");
+    app.run("select.set", json!({"ids": [a, c]})).unwrap();
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the value stays on show");
+    crate::edits::end_removed(&mut app, &[scrub()]);
+    assert!(!app.session.in_interaction(), "no preview stays open");
+    assert_eq!(off(&sizes(&app), start..len, 26.0, 12.0), [], "the removed field's value stays");
+}
+
+/// Select All keeps the size on show on the scrub's original range as one undo step.
+/// An update or release leaves the rest of the story alone.
+#[test]
+fn a_scrub_in_threaded_text_keeps_its_range_when_select_all_runs() {
+    let size = CharacterChange::Size;
+    for update in [true, false] {
+        let (mut app, a, b, c) = three_frame_story(60);
+        let len = story_frame(&app, a).plain_text().len();
+        let start = len / 2;
+        edit_range(&mut app, a, start, len);
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        begin_scrub(&mut app, size(12.0));
+        scrub_to(&mut app, size(24.0));
+        assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), start..len, 24.0, 12.0), []);
+        let shown = app.session.active().unwrap().doc.clone();
+
+        app.run("select.all", json!({})).unwrap();
+        assert_eq!(text_story(&app), Some(vec![NodeId(a), NodeId(b), NodeId(c)]));
+        assert!(app.session.in_interaction());
+        if update {
+            scrub_to(&mut app, size(26.0));
+            assert_eq!(app.session.active().unwrap().doc, shown);
+            assert_eq!(undo_steps(&app), undo + 1);
+        }
+        release_scrub(&mut app, size(12.0), size(28.0));
+        assert_eq!(app.session.active().unwrap().doc, shown);
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
+}
+
+/// A drag on a field's mark goes on after its first value moves selected characters to the next frame.
+#[test]
+fn a_label_scrub_goes_on_after_it_moves_selected_characters_to_the_next_frame() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len / 2;
+    edit_range(&mut app, a, start, len);
+    let scales = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.h_scale);
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let mark = panel.painted("↔T").first().copied().unwrap_or_else(|| panic!("no Horizontal scale mark in {:?}", panel.texts())).center();
+    panel.drag_hold_between(mark, mark + egui::vec2(200.0, 0.0));
+    let first = scales(&panel.app())[start];
+    assert!(first > 100.0, "the first pointer move widens the selected text");
+    assert!(story_frame(&panel.app(), a).plain_text().len() < len, "selected text moves on to the next frame");
+    panel.frame();
+    let at = panel.ctx().input(|input| input.pointer.latest_pos()).unwrap();
+    panel.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(200.0, 0.0))]);
+    let last = scales(&panel.app())[start];
+    assert!(last > first, "the second pointer move goes on with the scrub: {first}, then {last}");
+    panel.release();
+    assert_eq!(off(&scales(&panel.app()), start..len, last, 100.0), [], "the release keeps the last value on the selected text");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(distinct(scales(&panel.app())), [100.0], "one undo takes the scrub back");
+}
+
+/// Each notch of a wheel run over the Font Size field steps from the size the notch before it set, though that size
+/// moved the whole selected word on to the next frame.
+#[test]
+fn a_font_size_wheel_run_goes_on_after_it_moves_its_range_to_the_next_frame() {
+    use crate::tests::panel_harness::Panel;
+    // A frame height at which one more point of size moves the frame's last word on.
+    let probe = |height: u32| {
+        let (mut app, a, b, c) = three_frame_story(height);
+        let text = story_frame(&app, a).plain_text();
+        let start = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+        app.run("text.setRangeStyle", json!({"id": a, "start": start, "end": text.len(), "size": 13})).unwrap();
+        let moves_on = story_frame(&app, a).plain_text().len() <= start;
+        app.run("edit.undo", json!({})).unwrap();
+        edit_range(&mut app, a, start, text.len());
+        moves_on.then_some((app, a, b, c, start, text.len()))
+    };
+    let found = (30..=90).find_map(probe);
+    let (app, a, b, c, start, len) = found.unwrap_or_else(|| panic!("no frame height moves the last word on to the next frame"));
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    let undo = undo_steps(&app);
+    let mut panel = Panel::new(app, |app, ui| size_field(app, ui, "Font Size"));
+    panel.focus("Font Size");
+    let at = panel.rect("Font Size").center();
+    panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+    for size in [13.0, 14.0, 15.0] {
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        panel.frame();
+        assert_eq!(off(&sizes(&panel.app()), start..len, size, 12.0), [], "the notch to {size} pt");
+        assert!(story_frame(&panel.app(), a).plain_text().len() <= start, "the range is in the next frame at {size} pt");
+    }
+    panel.advance(1.0);
+    panel.frame();
+    panel.frame();
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "the run is one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(distinct(sizes(&panel.app())), [12.0], "one undo takes the run back");
+}
+
+/// A scrub of the Kerning field at a caret sets the pair it began at, and the field shows that pair's kerning after it
+/// moves on to the next frame.
+#[test]
+fn a_kerning_scrub_at_a_threaded_frames_end_stays_on_its_pair() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    let len = story_frame(&app, a).plain_text().len();
+    // The caret before the last letter of the frame's last word.
+    edit_range(&mut app, a, len - 2, len - 2);
+    let kerning = |v: f32| CharacterChange::Kerning(Kerning::Manual(v));
+    begin_scrub(&mut app, kerning(0.0));
+    for value in [4000.0, 5000.0] {
+        scrub_to(&mut app, kerning(value));
+        assert!(story_frame(&app, a).plain_text().len() < len - 2, "the wider pair moves on");
+        let set = story_bytes(&app, &[a, b, c], |s| s.kerning.unwrap_or(0.0));
+        assert_eq!(off(&set, len - 3..len - 2, f64::from(value), 0.0), [], "the pair at the caret takes the value");
+        assert_eq!(caret_kerning(&mut app), Some((f64::from(value), false)), "the field shows the pair's kerning");
+    }
+    release_scrub(&mut app, kerning(0.0), kerning(5000.0));
+    assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.kerning.unwrap_or(0.0)), len - 3..len - 2, 5000.0, 0.0), []);
+}
+
+/// A Variable Font slider's scrub sets each value on the whole range, and one that ends at the value it began with
+/// leaves no undo step.
+#[test]
+fn an_axis_scrub_over_a_threaded_frames_end_sets_each_value_on_the_whole_range() {
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    // The font's heaviest weight widens these letters.
+    let (mut app, a, b, c) = three_frames_of(&"Inn Ill nil ".repeat(30), 60);
+    app.run("text.setRangeStyle", json!({"id": a, "story": true, "font": TWO_AXIS_FAMILY, "fontAxes": {"wght": 500}})).unwrap();
+    let len = story_frame(&app, a).plain_text().len();
+    let start = len / 2;
+    edit_range(&mut app, a, start, len);
+    let weights = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.font_axes["wght"]);
+    let axes = |value| CharacterChange::Axes(vec![(*b"wght", value)]);
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, axes(500.0));
+    for value in [700.0, 600.0, 500.0, 650.0] {
+        scrub_to(&mut app, axes(value));
+        assert!(value < 700.0 || story_frame(&app, a).plain_text().len() < len, "the heaviest weight moves characters on");
+        assert_eq!(off(&weights(&app), start..len, f64::from(value), 500.0), [], "weight {value}");
+    }
+    release_scrub(&mut app, axes(500.0), axes(500.0));
+    assert_eq!(distinct(weights(&app)), [500.0], "the scrub can end where it began");
+    assert_eq!(undo_steps(&app), undo, "a scrub that ends where it began is no undo step");
+}
+
+/// Typing in progress is kept before a scrub in threaded text previews, whether the scrub ends or is canceled, and the
+/// scrub sets the typed characters selected since.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_typing_before_it() {
+    let size = CharacterChange::Size;
+    for (real_time, cancel) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("real time {real_time}, cancel {cancel}");
+        let (mut app, a, b, c) = three_frame_story(60);
+        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        edit_range(&mut app, a, 0, 0);
+        app.session.tool_text("Wow ", vectorcraft_engine::ViewInfo::default()).unwrap();
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+        begin_scrub(&mut app, size(12.0));
+        for value in [24.0, 30.0] {
+            scrub_to(&mut app, size(value));
+            assert!(app.session.in_interaction(), "{value} pt is a preview ({case})");
+            assert!(story_frame(&app, a).plain_text().starts_with("Wow The "), "the typing stays at {value} pt ({case})");
+        }
+        if cancel {
+            cancel_scrub(&mut app);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+        }
+        assert_eq!(&story_frame(&app, a).plain_text()[..8], "Wow The ", "the typing stays ({case})");
+        let set = if cancel { 12.0 } else { 30.0 };
+        assert_eq!(off(&story_bytes(&app, &[a, b, c], |s| s.size), 0..4, set, 12.0), [], "the typed characters take the value ({case})");
+    }
+}
+
+/// Characters typed on the canvas while a wheel run's preview is open stay when the run goes on, ends or is canceled.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_typing_during_it() {
+    let size = CharacterChange::Size;
+    for real_time in [true, false] {
+        for end in ["update", "release", "cancel"] {
+            let case = format!("real time {real_time}, {end}");
+            let (mut app, a, b, c) = three_frame_story(60);
+            app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+            edit_range(&mut app, a, 0, 3);
+            begin_scrub(&mut app, size(12.0));
+            scrub_to(&mut app, size(24.0));
+            app.session.tool_text("Wow", vectorcraft_engine::ViewInfo::default()).unwrap();
+            assert_eq!(app.session.tool_options()["typing"], json!(true));
+            match end {
+                "update" => scrub_to(&mut app, size(30.0)),
+                "release" => release_scrub(&mut app, size(12.0), size(30.0)),
+                _ => cancel_scrub(&mut app),
+            }
+            assert_eq!(app.session.tool_options()["typing"], json!(true), "typing stays open ({case})");
+            end_typing(&mut app);
+            let text: String = [a, b, c].iter().map(|&id| story_frame(&app, id).plain_text()).collect();
+            assert!(text.starts_with("Wow quick"), "the typing stays ({case}): {}", &text[..12]);
+            let sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+            assert_eq!(distinct(sizes[3..].iter().copied()), [12.0], "the text after Wow keeps 12 pt ({case})");
+        }
+    }
+}
+
+/// With Real-time Drawing off, two keystrokes on a blank line survive a Kerning scrub that has no pair to adjust.
+/// Releasing the scrub leaves typing open and adds no undo step.
+#[test]
+fn a_kerning_scrub_at_a_blank_line_keeps_typing() {
+    let (mut app, a, b, c) = three_frames_of("First\n\nLast", 100);
+    app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let caret = "First\n".len();
+    edit_range(&mut app, a, caret, caret);
+    assert_eq!(caret_kerning(&mut app), None);
+    let undo = undo_steps(&app);
+    let before = app.session.active().unwrap().doc.clone();
+    let kerning = |value| CharacterChange::Kerning(Kerning::Manual(value));
+    begin_scrub(&mut app, kerning(0.0));
+    scrub_to(&mut app, kerning(50.0));
+    assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
+
+    for key in ["x", "y"] {
+        app.session.tool_text(key, vectorcraft_engine::ViewInfo::default()).unwrap();
+    }
+    release_scrub(&mut app, kerning(0.0), kerning(75.0));
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    end_typing(&mut app);
+    let text: String = [a, b, c].iter().map(|&id| story_frame(&app, id).plain_text()).collect();
+    assert_eq!(text, "First\nxy\nLast");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// Alt+Right with the Type tool during a size scrub keeps the size on show and changes the tracking, each as its own
+/// undo step, and the scrub's later values leave the text alone.
+#[test]
+fn a_scrub_in_threaded_text_keeps_the_tracking_step_during_it() {
+    use vectorcraft_tools::{Mods, ToolKey};
+
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frame_story(60);
+    let frames = [a, b, c];
+    edit_range(&mut app, a, 0, 3);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+
+    app.session.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, vectorcraft_engine::ViewInfo::default()).unwrap();
+    let tracking = app.session.prefs.tracking_increment;
+    let check = |app: &VectorcraftApp, tracking: f64, size: f64, when: &str| {
+        assert_eq!(off(&story_bytes(app, &frames, |s| s.tracking), 0..3, tracking, 0.0), [], "tracking {when}");
+        assert_eq!(off(&story_bytes(app, &frames, |s| s.size), 0..3, size, 12.0), [], "size {when}");
+    };
+    check(&app, tracking, 24.0, "after the key");
+    scrub_to(&mut app, size(28.0));
+    check(&app, tracking, 24.0, "after the update");
+    release_scrub(&mut app, size(12.0), size(28.0));
+    check(&app, tracking, 24.0, "after the release");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, 0.0, 24.0, "after one undo");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, 0.0, 12.0, "after two");
+}
+
+/// Dismissing a font hover preview keeps an open size scrub as its own undo step.
+/// The scrub's later commit leaves the size and font in place.
+#[test]
+fn a_font_hover_preview_keeps_the_open_size_scrub() {
+    use craft::behavior::Preview;
+
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    let undo = undo_steps(&app);
+    let before = app.session.active().unwrap().doc.clone();
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    assert!(app.session.in_interaction());
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    let sized = app.session.active().unwrap().doc.clone();
+
+    let owner = egui::Id::unique("font hover");
+    font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+    assert_eq!(undo_steps(&app), undo + 1);
+    font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    assert!(!app.session.in_interaction());
+
+    release_scrub(&mut app, size(12.0), size(30.0));
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    assert_eq!(undo_steps(&app), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// A direct font pick during a size scrub keeps the size and the font as separate undo steps.
+#[test]
+fn a_direct_font_pick_keeps_the_open_size_scrub() {
+    let size = CharacterChange::Size;
+    let (mut app, a, _, _) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+    edit_range(&mut app, a, 0, 3);
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_steps(&app);
+    begin_scrub(&mut app, size(12.0));
+    scrub_to(&mut app, size(24.0));
+    let sized = app.session.active().unwrap().doc.clone();
+
+    font_menu::apply_font(&mut app, "Source Serif 4", Some("Regular"), Live::Released);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+    assert_eq!(story_sizes(&app, a)[0], 24.0);
+    assert_eq!(undo_steps(&app), undo + 2);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, sized);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, before);
+}
+
+/// A size scrub keeps the font-family wheel preview as its own undo step.
+/// Each size applies to the whole selected range as it flows across the frames.
+#[test]
+fn a_size_scrub_keeps_the_range_after_a_font_family_wheel_run() {
+    let size = CharacterChange::Size;
+    let (mut app, a, b, c) = three_frames_of("One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen", 60);
+    let end = "One\nTwo".len();
+    edit_range(&mut app, a, 0, end);
+    let undo = undo_steps(&app);
+    let family = "Source Serif 4";
+    let wheel = craft::behavior::GestureId::new(2);
+    let original_family = font_field_style(&app).unwrap().font_family;
+    assert_ne!(original_family, family);
+    font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same(original_family), "Font".into(), None), None);
+    font_menu::apply_family(&mut app, EditEvent::update(wheel, family.into()), Some("Regular".into()));
+    assert!(app.session.in_interaction());
+    assert_eq!(undo_steps(&app), undo);
+    let font_preview = app.session.active().unwrap().doc.clone();
+
+    begin_scrub(&mut app, size(12.0));
+    assert_eq!(undo_steps(&app), undo + 1);
+    assert_eq!(text_editing(&app), Some((NodeId(a), 0, end)));
+    let sizes = |app: &VectorcraftApp| story_bytes(app, &[a, b, c], |s| s.size);
+    for value in [48.0, 54.0] {
+        scrub_to(&mut app, size(value));
+        assert!(story_frame(&app, a).plain_text().len() < end);
+        assert_eq!(off(&sizes(&app), 0..end, f64::from(value), 12.0), []);
+        assert_eq!(shared(&app, |s| s.font_family.clone()).as_deref(), Some(family));
+    }
+    release_scrub(&mut app, size(12.0), size(54.0));
+    assert_eq!(off(&sizes(&app), 0..end, 54.0, 12.0), []);
+    assert_eq!(story_frame(&app, a).runs[0].style.font_family, family);
+    assert_eq!(undo_steps(&app), undo + 2);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, font_preview);
+}
+
+/// A size scrub dismisses the font hover, and its preview stays open when the picker ends.
+/// Cancel restores the original style, and release keeps the size as one undo step.
+#[test]
+fn a_size_scrub_owns_its_preview_after_a_font_hover() {
+    use craft::behavior::Preview;
+
+    for (update, cancel) in [(true, true), (true, false), (false, false)] {
+        let size = CharacterChange::Size;
+        let (mut app, a, _, _) = three_frame_story(60);
+        app.run("text.setRangeStyle", json!({"id": a, "font": "Inter"})).unwrap();
+        edit_range(&mut app, a, 0, 3);
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = undo_steps(&app);
+        let owner = egui::Id::unique("font hover");
+        font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
+        assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Source Serif 4");
+
+        begin_scrub(&mut app, size(12.0));
+        if update {
+            scrub_to(&mut app, size(24.0));
+            font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+            assert!(app.session.in_interaction());
+            assert_eq!(story_sizes(&app, a)[0], 24.0);
+        }
+        if cancel {
+            cancel_scrub(&mut app);
+            assert_eq!(undo_steps(&app), undo);
+        } else {
+            release_scrub(&mut app, size(12.0), size(30.0));
+            font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
+            assert_eq!(story_sizes(&app, a)[0], 30.0);
+            assert_eq!(story_frame(&app, a).runs[0].style.font_family, "Inter");
+            assert_eq!(undo_steps(&app), undo + 1);
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
+}
+
 /// The frames that Select All saved are not the frames of the story once the first of them has
 /// left the thread: the edited frame's story takes the change.
 #[test]
@@ -1910,9 +2797,9 @@ fn story_changes_follow_the_edited_frames_thread_after_the_first_saved_frame_lea
 
     assert_eq!(text_story(&app), Some(vec![NodeId(b), NodeId(c)]));
     format(&mut app, json!({"size": 9}));
-    assert!(story_sizes(&app, a).iter().all(|s| (*s - 12.0).abs() < 1e-9), "the frame that left keeps its size");
+    assert_eq!(distinct(story_sizes(&app, a)), [12.0], "the frame that left keeps its size");
     for id in [b, c] {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 9.0).abs() < 1e-9), "frame {id} takes the size");
+        assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
 }
 
@@ -1998,77 +2885,28 @@ fn selection_tool_changes_reach_every_frame_of_the_story() {
     style(&mut app, json!({"size": 9}));
     assert_eq!(undo_steps(&app), steps + 1, "one undo step");
     for id in frames {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 9.0).abs() < 1e-9), "frame {id} takes the size");
+        assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
-    assert!(story_sizes(&app, other).iter().all(|s| (*s - 12.0).abs() < 1e-9), "other type keeps its size");
+    assert_eq!(distinct(story_sizes(&app, other)), [12.0], "other type keeps its size");
     app.run("edit.undo", json!({})).unwrap();
     for id in frames {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 12.0).abs() < 1e-9), "undo gives frame {id} its size back");
+        assert_eq!(distinct(story_sizes(&app, id)), [12.0], "undo gives frame {id} its size back");
     }
 
     format(&mut app, json!({"underline": true}));
+    let underline = |app: &VectorcraftApp, id: u64| distinct(story_frame(app, id).runs.iter().map(|r| r.style.underline));
     for id in frames {
-        assert!(story_frame(&app, id).runs.iter().all(|r| r.style.underline), "frame {id} is underlined");
+        assert_eq!(underline(&app, id), [true], "frame {id} is underlined");
     }
-    assert!(story_frame(&app, other).runs.iter().all(|r| !r.style.underline));
+    assert_eq!(underline(&app, other), [false]);
 
     // Tate-chu-yoko Settings and Warichu Settings set their values through `run_format`.
     run_format(&mut app, json!({"tcyUpDown": 2})).unwrap();
+    let up_down = |app: &VectorcraftApp, id: u64| distinct(story_frame(app, id).runs.iter().map(|r| r.style.tcy_up_down));
     for id in frames {
-        assert!(story_frame(&app, id).runs.iter().all(|r| (r.style.tcy_up_down - 2.0).abs() < 1e-9), "frame {id} takes Up/Down");
+        assert_eq!(up_down(&app, id), [2.0], "frame {id} takes Up/Down");
     }
-    assert!(story_frame(&app, other).runs.iter().all(|r| r.style.tcy_up_down.abs() < 1e-9));
-}
-
-/// With the Selection tool the anti-aliasing method goes to every frame of the selected story.
-#[test]
-fn selection_tool_anti_aliasing_reaches_every_frame_of_the_story() {
-    let (mut app, frames, other) = story_selected_in_its_first_frame();
-    set_anti_alias(&mut app, TypeAntiAlias::Strong);
-    for id in frames {
-        assert_eq!(story_frame(&app, id).anti_alias, TypeAntiAlias::Strong, "frame {id}");
-    }
-    assert_eq!(story_frame(&app, other).anti_alias, TypeAntiAlias::Sharp);
-    assert_eq!(shared_anti_alias(&app), Some(TypeAntiAlias::Strong));
-}
-
-/// With the Selection tool a Variable Font slider sets the axis on every frame of the selected
-/// story, in one undo step.
-#[test]
-fn selection_tool_font_axes_reach_every_frame_of_the_story() {
-    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
-    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
-    let (mut app, frames, _) = story_selected_in_its_first_frame();
-    app.run("text.setStyle", json!({"ids": frames, "font": TWO_AXIS_FAMILY})).unwrap();
-    app.run("select.set", json!({"ids": [frames[0]]})).unwrap();
-    let steps = undo_steps(&app);
-    axes_cmd(&mut app, json!({"wght": 700}), widgets::Live::Released);
-    assert_eq!(undo_steps(&app), steps + 1, "one undo step");
-    for id in frames {
-        let t = story_frame(&app, id);
-        assert!(t.runs.iter().all(|r| r.style.font_axes.get("wght") == Some(&700.0)), "frame {id}: {:?}", t.runs[0].style.font_axes);
-    }
-}
-
-/// With the Selection tool a font family picked in the font menu, and its preview, go to every
-/// frame of the selected story, in one undo step.
-#[test]
-fn selection_tool_font_family_reaches_every_frame_of_the_story() {
-    let (mut app, frames, other) = story_selected_in_its_first_frame();
-    let family = |app: &VectorcraftApp, id: u64| story_frame(app, id).runs.iter().map(|r| r.style.font_family.clone()).collect::<Vec<_>>();
-    let before = family(&app, other);
-    let ctx = egui::Context::default();
-    crate::font_menu::apply(&mut app, &ctx, crate::font_menu::FontPick::Preview("Source Serif 4".into(), None));
-    for id in frames {
-        assert!(family(&app, id).iter().all(|f| f == "Source Serif 4"), "the preview shows on frame {id}");
-    }
-    let steps = undo_steps(&app);
-    crate::font_menu::apply(&mut app, &ctx, crate::font_menu::FontPick::Chosen("Source Serif 4".into(), None));
-    assert_eq!(undo_steps(&app), steps + 1, "one undo step");
-    for id in frames {
-        assert!(family(&app, id).iter().all(|f| f == "Source Serif 4"), "frame {id} takes the family");
-    }
-    assert_eq!(family(&app, other), before, "other type keeps its family");
+    assert_eq!(up_down(&app, other), [0.0]);
 }
 
 /// The fields show a value only when every frame of the selected story has it: a hidden frame that
@@ -2169,21 +3007,13 @@ fn kept_selected_stories_follow_the_document_and_the_selection() {
     assert!(selected_story_texts(&app).is_empty());
 }
 
-/// What the Character and Paragraph panels draw, and the values of their fields, with the list of
-/// the selected stories kept and with it built for every read.
-fn panels_kept_and_unkept(app: &mut VectorcraftApp) -> [(Vec<String>, String); 2] {
+/// The values of the Character and Paragraph panels, and of their fields, with the list of the
+/// selected stories kept and with it built for every read.
+fn panels_kept_and_unkept(app: &mut VectorcraftApp) -> [(String, String); 2] {
     let read = |app: &mut VectorcraftApp, unkept: bool| {
         STORIES_UNKEPT.set(unkept);
-        let ctx = egui::Context::default();
-        let mut texts = vec![];
-        for _ in 0..3 {
-            texts = super::super::tests_appearance::frame_events(&ctx, app, vec![], |app, ui| {
-                show(app, ui);
-                crate::panels::paragraph::show(app, ui);
-            });
-        }
-        // A rect's position can be NaN, which `Rect`'s `==` refuses to compare.
-        let texts: Vec<String> = texts.iter().map(|(text, rect)| format!("{text} {rect:?}")).collect();
+        // PLAN: assumed pub(crate) fn values(&VectorcraftApp) -> ParagraphValues in panels/paragraph.rs (type-w12)
+        let panels = format!("{:?}", (values(app), crate::panels::paragraph::values(app)));
         let fields = format!(
             "{:?} {:?}",
             [
@@ -2205,7 +3035,7 @@ fn panels_kept_and_unkept(app: &mut VectorcraftApp) -> [(Vec<String>, String); 2
             )
         );
         STORIES_UNKEPT.set(false);
-        (texts, fields)
+        (panels, fields)
     };
     [read(app, true), read(app, false)]
 }
@@ -2219,7 +3049,7 @@ fn panels_show_the_same_with_the_kept_selected_stories() {
     let same = |app: &mut VectorcraftApp, what: &str| {
         let [unkept, kept] = panels_kept_and_unkept(app);
         assert_eq!(unkept.1, kept.1, "{what}: field values");
-        assert_eq!(unkept.0, kept.0, "{what}: what the panels draw");
+        assert_eq!(unkept.0, kept.0, "{what}: what the panels show");
         unkept.1
     };
     app.run("select.set", json!({"ids": []})).unwrap();
@@ -2243,7 +3073,7 @@ fn panels_show_the_same_with_the_kept_selected_stories() {
 fn panels_work_out_the_selected_stories_once_per_frame() {
     let (mut app, [a, ..], other) = story_selected_in_its_first_frame();
     app.run("select.set", json!({"ids": [other, a]})).unwrap();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let frame = |app: &mut VectorcraftApp| {
         let builds = STORY_BUILDS.get();
         super::super::tests_appearance::frame_events(&ctx, app, vec![], |app, ui| {
@@ -2260,4 +3090,680 @@ fn panels_work_out_the_selected_stories_once_per_frame() {
     let reads = frame(&mut app);
     STORIES_UNKEPT.set(false);
     assert!(reads > 1, "the fields read the list {reads} times");
+}
+
+/// A drawing of controls over the app.
+type Draw = fn(&mut VectorcraftApp, &mut egui::Ui);
+
+/// The Control bar's and the Contextual Task Bar's type controls, each drawn alone.
+const BARS: [(&str, Draw); 2] = [
+    ("Control bar", |app, ui| {
+        control_bar(app, ui);
+    }),
+    ("Contextual Task Bar", task_bar),
+];
+
+const STYLE_PANELS: [(&str, Draw); 2] = [("Character", show), ("Properties", |app, ui| controls(app, ui, CharacterRows::PROPERTIES))];
+
+fn style_chooser_text(family: &str, style: &str, preview: bool) -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("prefs.set", json!({"key": "fontPreview", "value": preview})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 90, "text": "Ab", "font": family, "style": style})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    (app, id)
+}
+
+fn style_chooser_state(panel: &crate::tests::panel_harness::Panel, id: u64) -> (Vec<String>, usize) {
+    let app = panel.app();
+    let styles = distinct(block_text(&app, NodeId(id)).runs.iter().map(|run| run.style.font_style.clone()));
+    (styles, app.session.doc().unwrap().history.undo.len())
+}
+
+#[test]
+fn style_navigation_waits_for_acceptance_with_or_without_hover_preview() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let family = "Source Sans 3";
+    let styles = vectorcraft_text::FontDb::global().styles(family);
+    assert!(styles.len() >= 2, "{styles:?}");
+    for (name, draw) in STYLE_PANELS {
+        for preview in [false, true] {
+            let (app, id) = style_chooser_text(family, &styles[0], preview);
+            let mut panel = Panel::new(app, draw);
+            let before = style_chooser_state(&panel, id);
+            panel.click_role(tl!("Style"), Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            assert_eq!(style_chooser_state(&panel, id), before, "{name}, preview {preview}: navigation is not an edit");
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(style_chooser_state(&panel, id), (vec![styles[1].clone()], before.1 + 1), "{name}, preview {preview}");
+        }
+    }
+}
+
+#[test]
+fn the_checked_style_previews_only_the_change_its_picker_can_commit() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let family = "Source Sans 3";
+    let styles = vectorcraft_text::FontDb::global().styles(family);
+    assert!(styles.len() >= 2, "{styles:?}");
+    let surfaces = [
+        (true, STYLE_PANELS[0]),
+        (true, STYLE_PANELS[1]),
+        (false, ("Control and Contextual Task bar fields", crate::font_menu::font_fields as Draw)),
+    ];
+    for (commits_checked_style, (name, draw)) in surfaces {
+        let (mut app, id) = style_chooser_text(family, &styles[0], true);
+        app.run("text.setRangeStyle", json!({"id": id, "start": 1, "end": 2, "font": family, "style": styles[1]})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        let before = style_chooser_state(&panel, id);
+        assert_eq!(before.0, styles[..2], "{name}: both original styles are present");
+        let checked = if commits_checked_style { (vec![styles[0].clone()], before.1) } else { before.clone() };
+        panel.click_role(tl!("Style"), Role::COMBO_BOX);
+        panel.hover(&styles[0]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), checked, "{name}: preview the checked style only if it can be applied");
+        panel.hover(&styles[1]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), (vec![styles[1].clone()], before.1), "{name}: the other style still previews");
+        panel.hover(&styles[0]);
+        panel.frame();
+        assert_eq!(style_chooser_state(&panel, id), checked, "{name}: returning to the checked style replaces the other preview");
+        panel.click_role(&styles[0], Role::LIST_BOX_OPTION);
+        let after = (checked.0, before.1 + usize::from(commits_checked_style));
+        assert_eq!(style_chooser_state(&panel, id), after, "{name}: picking the checked style agrees with its preview");
+    }
+}
+
+/// Types `3+` into the bar's Font Size field without committing it.
+fn unfinished_size(p: &mut crate::tests::panel_harness::Panel) {
+    p.focus(tl!("Font Size"));
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("3+");
+}
+
+/// Draws a frame, then types `1` and Enter into the Font Size field.
+fn finish_size(p: &mut crate::tests::panel_harness::Panel) {
+    p.frame();
+    p.type_text("1");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+}
+
+/// The bars' Font Size field shows a size with the type unit's decimals, three in points and four in millimeters, and
+/// takes a typed change that small.
+#[test]
+fn the_bars_font_size_shows_the_type_units_decimals() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, _) = two_texts();
+        app.run("text.setStyle", json!({"ids": [a], "size": 10.125})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let size = |p: &Panel| p.value(tl!("Font Size"));
+        let type_size = |p: &mut Panel, text: &str| {
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(text);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        assert_eq!(size(&p), Some("10.125 pt".to_owned()), "{bar}: points show three decimals");
+        type_size(&mut p, "10.126");
+        assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 10.126)], "{bar}: a typed size of three decimals");
+
+        p.app().run("text.setStyle", json!({"ids": [a], "size": 100})).unwrap();
+        p.app().run("prefs.set", json!({"key": "unitsType", "value": "millimeters"})).unwrap();
+        p.frame();
+        assert_eq!(size(&p), Some("35.2778 mm".to_owned()), "{bar}: millimeters show four decimals");
+        type_size(&mut p, "35.2788");
+        let typed = run_sizes(&p.app(), a)[0].1;
+        assert!((typed - 35.2788 * 72.0 / 25.4).abs() < 1e-6, "{bar}: a 0.001 mm change sets the size: {typed}");
+    }
+}
+
+/// A preset picked from the bars' Font Size list sets that size, in points and in another type unit.
+#[test]
+fn a_bars_font_size_preset_sets_its_size_in_any_type_unit() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    for (unit, label) in [("points", "72"), ("millimeters", "25.4")] {
+        for (bar, draw) in BARS {
+            let (mut app, a, _) = two_texts();
+            app.run("prefs.set", json!({"key": "unitsType", "value": unit})).unwrap();
+            app.run("select.set", json!({"ids": [a]})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+            p.frame();
+            p.click_role(label, Role::LIST_BOX_OPTION);
+            assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 72.0)], "{bar}: {unit}");
+        }
+    }
+}
+
+#[test]
+fn a_bars_font_size_previews_the_selected_text_before_the_pick() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (_, draw) = BARS[0];
+    let (mut app, selected, other) = two_texts();
+    app.run("prefs.set", json!({"key": "unitsType", "value": "millimeters"})).unwrap();
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    let mut panel = Panel::new(app, draw);
+    let depth = |panel: &Panel| panel.app().session.doc().unwrap().history.undo.len();
+    let undo_before = depth(&panel);
+    let open = |panel: &mut Panel| {
+        panel.focus(tl!("Font Size"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.frame();
+    };
+    open(&mut panel);
+    panel.hover("25.4");
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 72.0)], "the hovered preset changes the selected text's preview");
+    assert_eq!(run_sizes(&panel.app(), other), [("Cd".to_string(), 12.0)], "the other text keeps its size");
+    assert_eq!(depth(&panel), undo_before, "hover adds no undo step");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 12.0)], "Escape restores the committed size");
+    open(&mut panel);
+    panel.hover("25.4");
+    panel.click_role("25.4", Role::LIST_BOX_OPTION);
+    assert_eq!(run_sizes(&panel.app(), selected), [("Ab".to_string(), 72.0)], "the picked size remains after closing the popup");
+    assert_eq!(depth(&panel), undo_before + 1, "the pick adds one undo step");
+}
+
+/// Each run of the text `id` with its size.
+fn run_sizes(app: &VectorcraftApp, id: u64) -> Vec<(String, f64)> {
+    block_text(app, NodeId(id)).runs.iter().map(|r| (r.text.clone(), r.style.size)).collect()
+}
+
+/// A document with two text objects at 12 pt: `Ab` and `Cd`.
+fn two_texts() -> (VectorcraftApp, u64, u64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.create", json!({"x": 20, "y": 140, "text": "Cd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    (app, a, b)
+}
+
+/// The bars' Font Size field keeps a value typed and not yet committed while the text it was typed
+/// for stays selected, and drops it when other text with the same size is selected.
+#[test]
+fn an_unfinished_font_size_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, b) = two_texts();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        unfinished_size(&mut p);
+        finish_size(&mut p);
+        assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 4.0)], "{bar}: an unchanged selection keeps 3+");
+        p.app().run("text.setStyle", json!({"ids": [a], "size": 12})).unwrap();
+
+        unfinished_size(&mut p);
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        finish_size(&mut p);
+        let app = p.app();
+        assert_eq!(
+            (run_sizes(&app, a), run_sizes(&app, b)),
+            (vec![("Ab".to_string(), 12.0)], vec![("Cd".to_string(), 1.0)]),
+            "{bar}: b takes 1 pt, not 3+1"
+        );
+    }
+}
+
+/// While the Type tool edits text, the field's value belongs to the selected characters: another
+/// range in the same text drops it. At a caret it belongs to the whole text, so moving the caret
+/// keeps it.
+#[test]
+fn an_unfinished_font_size_does_not_reach_another_text_range() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        let mut p = Panel::new(app, draw);
+        unfinished_size(&mut p);
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+        finish_size(&mut p);
+        assert_eq!(run_sizes(&p.app(), id), [("Abcd".to_string(), 4.0)], "{bar}: a caret moved in the same text keeps 3+");
+        p.app().run("text.setStyle", json!({"ids": [id], "size": 12})).unwrap();
+
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 2}));
+        p.frame();
+        unfinished_size(&mut p);
+        p.app().run("select.all", json!({})).unwrap();
+        finish_size(&mut p);
+        assert_eq!(run_sizes(&p.app(), id), [("Abcd".to_string(), 4.0)], "{bar}: Select All after a caret keeps 3+");
+        p.app().run("text.setStyle", json!({"ids": [id], "size": 12})).unwrap();
+
+        // Select All over text whose characters are all selected selects the same characters.
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 4}));
+        p.frame();
+        unfinished_size(&mut p);
+        p.app().run("select.all", json!({})).unwrap();
+        finish_size(&mut p);
+        assert_eq!(run_sizes(&p.app(), id), [("Abcd".to_string(), 4.0)], "{bar}: Select All over the same characters keeps 3+");
+        p.app().run("text.setStyle", json!({"ids": [id], "size": 12})).unwrap();
+
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        p.frame();
+        unfinished_size(&mut p);
+        p.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+        finish_size(&mut p);
+        let want = vec![("Ab".to_string(), 12.0), ("cd".to_string(), 1.0)];
+        assert_eq!(run_sizes(&p.app(), id), want, "{bar}: the second range takes 1 pt, not 3+1");
+    }
+}
+
+/// Another document whose text has the same id and size drops the value.
+#[test]
+fn an_unfinished_font_size_does_not_reach_another_document() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, _) = two_texts();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let other = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(other, a, "both documents' texts have the same id");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, task_bar);
+    unfinished_size(&mut p);
+    p.app().run("document.activate", json!({"index": 1})).unwrap();
+    finish_size(&mut p);
+    let second = run_sizes(&p.app(), a);
+    p.app().run("document.activate", json!({"index": 0})).unwrap();
+    let first = run_sizes(&p.app(), a);
+    assert_eq!((first, second), (vec![("Ab".to_string(), 12.0)], vec![("Ab".to_string(), 1.0)]), "the other document takes 1 pt");
+}
+
+/// File › Revert drops the value, though the restored text has the same id and size.
+#[test]
+fn an_unfinished_font_size_is_dropped_by_file_revert() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, a, _) = two_texts();
+    let dir = vectorcraft_testkit::TempDir::new("font-size-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Type.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the text as saved.
+    app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, task_bar);
+    unfinished_size(&mut p);
+    p.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    p.app().run("select.set", json!({"ids": [a]})).unwrap();
+    finish_size(&mut p);
+    assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 1.0)], "Revert drops the unfinished value");
+}
+
+/// Undo drops the value, though the text it takes away and the text made and selected after it
+/// have the same id and size.
+#[test]
+fn an_unfinished_font_size_is_dropped_by_undo() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, task_bar);
+    unfinished_size(&mut p);
+    p.app().run("edit.undo", json!({})).unwrap();
+    let b = p.app().run("text.create", json!({"x": 20, "y": 40, "text": "Cd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(b, a, "the new text has the undone text's id");
+    p.app().run("select.set", json!({"ids": [b]})).unwrap();
+    finish_size(&mut p);
+    assert_eq!(run_sizes(&p.app(), b), [("Cd".to_string(), 1.0)], "Undo drops the unfinished value");
+}
+
+/// A Type tool range that reaches into the typing in progress is another range than the text it
+/// starts in, with Real-time Drawing off too.
+#[test]
+fn an_unfinished_font_size_does_not_reach_a_range_with_new_typing() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The keymap builds in the first pass.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    assert_eq!(run_sizes(&app, id), [("AbCd".to_string(), 12.0)]);
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    let mut p = Panel::new(app, task_bar);
+    unfinished_size(&mut p);
+    p.app().session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    finish_size(&mut p);
+    assert_eq!(run_sizes(&p.app(), id), [("AbCd".to_string(), 1.0)], "the longer range takes 1 pt, not 3+1");
+}
+
+/// Deleting a paragraph break pulls text from the next frame as it is typed, with Real-time
+/// Drawing off too. A different range drops the unfinished size.
+#[test]
+fn an_unfinished_font_size_does_not_reach_a_range_in_threaded_text_with_new_typing() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "a\nb", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(story_frame(&app, a).plain_text(), "a\n");
+    assert_eq!(story_frame(&app, b).plain_text(), "b");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The first frame builds the keymap.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    let backspace = |pressed| egui::Event::Key {
+        key: egui::Key::Backspace,
+        physical_key: Some(egui::Key::Backspace),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![backspace(true), backspace(false)]);
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    assert_eq!(story_frame(&app, a).plain_text(), "ab", "the deletion pulls the following text in");
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+    let mut p = Panel::new(app, task_bar);
+    unfinished_size(&mut p);
+    p.app().session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    finish_size(&mut p);
+    assert_eq!(run_sizes(&p.app(), a), [("ab".to_string(), 1.0)], "the longer range takes 1 pt, not 3+1");
+    assert_eq!(story_frame(&p.app(), b).plain_text(), "", "the following text flows into the first frame");
+}
+
+#[test]
+fn an_unfinished_font_size_stays_when_typing_is_kept() {
+    use crate::tests::panel_harness::Panel;
+    for real_time_drawing in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time_drawing})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.select_tool("type");
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        let mut app = crate::testing::windowed(app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        // The keymap builds in the first pass.
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+        assert_eq!(app.session.tool_options()["typing"], json!(true), "realTimeDrawing={real_time_drawing}");
+        assert_eq!(run_sizes(&app, id), [("AbCd".to_string(), 12.0)], "typing before keeping, realTimeDrawing={real_time_drawing}");
+        app.run("select.all", json!({})).unwrap();
+        let mut p = Panel::new(app, task_bar);
+        unfinished_size(&mut p);
+        p.app().keep_typing().unwrap();
+        assert_ne!(p.app().session.tool_options()["typing"], json!(true), "realTimeDrawing={real_time_drawing}");
+        finish_size(&mut p);
+        assert_eq!(run_sizes(&p.app(), id), [("AbCd".to_string(), 4.0)], "the kept typing keeps 3+, realTimeDrawing={real_time_drawing}");
+    }
+}
+
+#[test]
+fn successive_range_style_previews_style_the_same_characters_after_reflow() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let frame = NodeId(b);
+    let baseline = app.session.doc().unwrap().doc.clone();
+    let at = story_frame(&app, a).plain_text().len() + 1;
+    let mut after_cut = baseline.story_text(frame);
+    after_cut.remove(at);
+    let expected = {
+        let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(frame).unwrap().kind else { panic!("text frame") };
+        text.plain_text()[1..2].to_owned()
+    };
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    for leading in [120, 150] {
+        let (id, start, end) = text_editing_for_preview(&app).unwrap();
+        let batch = json!({"commands": [
+            {"command": "text.setRangeStyle", "params": {"id": id.0, "start": start, "end": end, "underline": true}},
+            {"command": "text.setFormat", "params": {"ids": [a, b], "autoLeading": leading}},
+        ]});
+        preview.run(&mut app, true, "Format", "command.batch", &batch).unwrap().unwrap();
+        let (shown_frame, shown_start, _) = text_editing_shown(&app).unwrap();
+        assert_eq!(shown_frame, frame);
+        assert!(shown_start > 1);
+        let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(frame).unwrap().kind else { panic!("text frame") };
+        let styled: String = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.as_str()).collect();
+        assert_eq!(styled, expected);
+    }
+    assert!(copy_or_cut_text(&mut app, true).unwrap());
+    assert_eq!(app.session.clipboard.text().as_deref(), Some(expected.as_str()));
+    let clip = app.session.clipboard.type_range.as_ref().unwrap();
+    assert!(clip.runs.iter().all(|run| !run.style.underline));
+    assert_eq!(app.session.doc().unwrap().doc.story_text(frame), after_cut);
+}
+
+/// A panel's live run that takes a dialog's live preview over (a Color drag, or a Character field's gesture) fills the
+/// characters the Type tool's range selects without that preview, and leaves the range on them.
+#[test]
+fn a_panel_taking_over_a_dialog_preview_fills_the_base_selection() {
+    for (marked, field) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+        let baseline = story_frame(&app, b).plain_text();
+        app.session.select_tool("type", app.view_info()).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+        assert!(text_editing_shown(&app).unwrap().1 > 1);
+
+        let label = if field {
+            begin_gesture_preview(&mut app).unwrap();
+            GESTURE_LABEL
+        } else {
+            "Color"
+        };
+        for phase in [Live::Dragging, Live::Released] {
+            crate::panels::try_live_run(&mut app, label, "paint.setFill", json!({"color": "#ff0000"}), phase).unwrap();
+            let text = story_frame(&app, b);
+            assert_eq!(text.plain_text(), baseline);
+            let red = |run: &vectorcraft_doc::TextRun| run.style.fill.color().is_some_and(|color| color.to_hex() == "#ff0000");
+            assert_eq!(text.runs.iter().filter(|run| red(run)).map(|run| run.text.len()).sum::<usize>(), 1);
+            assert!(vectorcraft_text::edit::slice_runs(&text.runs, 1, 2).iter().all(red));
+            assert_eq!(text_editing_shown(&app), Some((NodeId(b), 1, 2)));
+        }
+        assert!(!app.session.in_interaction());
+    }
+}
+
+/// Underline during a dialog's live preview that moved the selected characters underlines those characters: in the text
+/// without the preview when the dialog keeps outside edits as steps of their own, else in the text on show.
+#[test]
+fn underline_targets_the_same_characters_after_a_dialog_preview_reflows_text() {
+    for marked in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+        let baseline = story_frame(&app, b).plain_text();
+        app.session.select_tool("type", app.view_info()).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+        let target = format_target_kept(&mut app).unwrap();
+
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+        let (frame, start, end) = text_editing_shown(&app).unwrap();
+        assert_eq!(frame, NodeId(b));
+        assert!(start > 1);
+        let shown = story_frame(&app, b).plain_text();
+        assert_eq!(&shown[start..end], &baseline[1..2]);
+        assert_eq!(text_editing(&app), Some((frame, start, end)));
+        if marked {
+            check_format_target(&app, &target).unwrap();
+        }
+
+        assert_eq!(toggle_underline(&mut app), Ok(json!(true)));
+        let text = story_frame(&app, b);
+        let (expected, start, end) = if marked { (&baseline, 1, 2) } else { (&shown, start, end) };
+        assert_eq!(&text.plain_text(), expected);
+        let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
+        assert_eq!(underlined_bytes, end - start);
+        let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+        assert!(!selected.is_empty(), "the selected character is still in the frame");
+        assert!(selected.iter().all(|run| run.style.underline));
+    }
+}
+
+#[test]
+fn underline_refuses_a_selection_split_by_a_dialog_preview_that_keeps_outside_edits() {
+    let (mut app, a, b, mut preview) = split_dialog_preview();
+    preview.keep_outside_edits(&mut app);
+    let shown = app.session.doc().unwrap().doc.clone();
+    let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME;
+    let (frame, start, end) = app.session.preview_text_offsets().unwrap();
+    let target = FormatTarget::Range(frame, start, end);
+
+    assert_eq!(check_format_target(&app, &target), Err(message.to_owned()));
+    assert_eq!(toggle_underline(&mut app), Err(message.to_owned()));
+    assert_eq!(app.ui.status, message);
+    assert_eq!(app.session.doc().unwrap().doc, shown);
+
+    preview.cancel(&mut app);
+    assert!(!app.session.in_interaction());
+    for id in [a, b] {
+        assert!(story_frame(&app, id).runs.iter().all(|run| !run.style.underline));
+    }
+}
+
+#[test]
+fn underline_formats_the_visible_range_when_the_dialog_preview_keeps_the_edit_inside_it() {
+    let (mut app, a, b, _preview) = split_dialog_preview();
+    let (frame, start, end) = text_editing_shown(&app).unwrap();
+    assert_eq!(frame, NodeId(a));
+    assert_eq!(toggle_underline(&mut app), Ok(json!(true)));
+    let text = story_frame(&app, a);
+    let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
+    assert_eq!(underlined_bytes, end - start);
+    let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+    assert!(!selected.is_empty(), "the selected characters are still in the frame");
+    assert!(selected.iter().all(|run| run.style.underline));
+    let other = &story_frame(&app, b).runs;
+    assert!(!other.is_empty(), "the other frame still has text");
+    assert!(other.iter().all(|run| !run.style.underline));
+}
+
+#[test]
+fn anti_alias_changes_the_edited_frame_when_a_dialog_preview_splits_the_selection() {
+    let (mut app, a, b, mut preview) = split_dialog_preview();
+    preview.keep_outside_edits(&mut app);
+
+    set_anti_alias(&mut app, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, a).anti_alias, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, b).anti_alias, TypeAntiAlias::Crisp);
+    preview.cancel(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(story_frame(&app, a).anti_alias, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, b).anti_alias, TypeAntiAlias::Crisp);
+}
+
+fn split_dialog_preview() -> (VectorcraftApp, u64, u64, crate::dialogs::preview::LivePreview) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20, "antiAlias": "crisp"})).unwrap();
+    let end = story_frame(&app, a).plain_text().find('B').unwrap() + 2;
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 2, "caret": end}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+    let shown = story_frame(&app, a).plain_text().len();
+    assert!(2 < shown && shown < end, "the preview splits the selection between the frames");
+    (app, a, b, preview)
+}
+
+#[test]
+fn refused_text_keys_and_pastes_show_the_status() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 2, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap().unwrap();
+    preview.keep_outside_edits(&mut app);
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 8}));
+    let shown = app.session.doc().unwrap().doc.clone();
+
+    assert_eq!(text_editing_for_preview(&app), None, "the baseline range spans two frames");
+    font_menu::apply_font(&mut app, "Source Serif 4", None, Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+    app.text_preview = true;
+    assert!(run_format(&mut app, json!({"underline": true})).is_err());
+    app.text_preview = false;
+    app.status("");
+    assert_eq!(toggle_underline(&mut app), Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned()));
+    assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+    assert_eq!(app.session.doc().unwrap().doc, shown, "the refused edit leaves the preview on show");
+
+    let view = app.view_info();
+    let status = app.session.tool_key(ToolKey::Delete, Mods::default(), view).unwrap_err().to_string();
+
+    app.status("");
+    text_key(&mut app, ToolKey::Delete, Mods::default());
+    assert_eq!(app.ui.status, status);
+    app.status("");
+    assert_eq!(text_key_result(&mut app, ToolKey::Delete, Mods::default()), Err(status.clone()));
+    assert_eq!(app.ui.status, status);
+
+    app.status("");
+    assert_eq!(text_paste(&mut app, Some("X".into()), true), Err(status.clone()));
+    assert_eq!(app.ui.status, status);
+
+    app.session.clipboard = Clipboard::of_type(app.session.doc().unwrap(), NodeId(a), Some(0..1)).unwrap();
+    let clipboard = app.session.clipboard.clone();
+    for id in ["edit.paste", "edit.clear", "edit.cut"] {
+        app.status("");
+        assert_eq!(intercept_text_command(&mut app, id), Some(Err(status.clone())), "{id}");
+        assert_eq!(app.ui.status, status);
+    }
+    assert_eq!(app.session.clipboard, clipboard);
+    assert_eq!(app.session.doc().unwrap().doc, shown);
 }

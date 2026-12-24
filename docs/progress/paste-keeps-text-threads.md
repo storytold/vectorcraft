@@ -1,0 +1,1 @@
+Pasting every frame of a text thread links the pasted frames to each other in the same order, also for area type and type on a path that another Craft app copied. Frames copied without the rest of their thread paste unlinked with the text they hold. In Craft Objects copies, a thread with a gradient fitted to its type is still written as separate frames.

@@ -1,8 +1,7 @@
 //! Structural regression signatures, measured from the pinned files through our own reader.
-//! These freeze feature retention; they are not independent visual or compatibility oracles.
-//! The model CRC covers every decoded field via its Debug representation (including paths,
-//! paint, masks, image pixels and text runs). A deliberate reader/Debug change needs review;
-//! input authenticity is independently checked with SHA256 by the corpus gate.
+//! They count retained features; they are not independent visual or compatibility oracles.
+//! Pixels are checked against the stored tiles in `raster.rs`. Input authenticity is checked
+//! with SHA256 by the corpus gate.
 use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_affinity::model::{Document, Kind, Node};
 use vectorcraft_affinity::paint::Paint;
@@ -58,11 +57,5 @@ pub fn signature(doc: &Document) -> String {
     for spread in &doc.spreads {
         visit(&spread.nodes, &mut counts, &mut fonts, &mut boards, 1);
     }
-    let model_crc32 = crc32fast::hash(format!("{:?}", doc.spreads).as_bytes());
-    format!(
-        "dpi={};spreads={};model_crc32={model_crc32:08x};counts={counts:?};boards={boards:?};fonts={fonts:?};warnings={:?}",
-        doc.dpi,
-        doc.spreads.len(),
-        doc.warnings
-    )
+    format!("dpi={};spreads={};counts={counts:?};boards={boards:?};fonts={fonts:?};warnings={:?}", doc.dpi, doc.spreads.len(), doc.warnings)
 }

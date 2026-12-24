@@ -4,7 +4,7 @@
 //! the last vertex and Escape drops the loop. Shift keeps the next segment to 45° steps (from the Constrain
 //! Angle). Shift held at the first click adds to the selection and Alt subtracts from it.
 
-use vectorcraft_geom::{Point, constrain_angle_from};
+use craft_geom::{Point, constrain_angle_from};
 
 use crate::meshedit::MeshEdit;
 use crate::xform::lasso_select;
@@ -66,7 +66,7 @@ impl PolygonalLassoTool {
         if vertices.len() < 3 {
             return vec![];
         }
-        vec![lasso_select(cx, &mut self.mesh, &vertices, self.add, self.sub)]
+        lasso_select(cx, &mut self.mesh, &vertices, self.add, self.sub)
     }
 }
 
@@ -166,8 +166,14 @@ impl Tool for PolygonalLassoTool {
     fn options(&self) -> serde_json::Value {
         self.mesh.options()
     }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.mesh.selection())
+    }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.mesh.keep(picked);
+    }
 
-    /// Pick the gradient mesh points the Eyedropper held (`meshPoints`).
+    /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
         if key == "meshPoints" {
             self.mesh.set_options(value);
@@ -176,10 +182,13 @@ impl Tool for PolygonalLassoTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = self.mesh.overlays(cx, &|id| cx.selection.contains(id));
-        let mut line = self.vertices.clone();
-        line.extend(self.hover.filter(|_| !self.vertices.is_empty()));
-        if line.len() >= 2 {
-            out.push(Overlay::Path { path: crate::xform::polygon(&line, false), color: [0x40, 0x40, 0x40], width: 1.0, dashed: true });
+        let hover = self.hover.filter(|_| !self.vertices.is_empty());
+        if self.vertices.len() >= 2 || hover.is_some() {
+            let mut path = crate::xform::polygon(&self.vertices, false);
+            if let Some(p) = hover {
+                path.line_to(p);
+            }
+            out.push(Overlay::Path { path, color: [0x40, 0x40, 0x40], width: 1.0, dashed: true });
         }
         out
     }

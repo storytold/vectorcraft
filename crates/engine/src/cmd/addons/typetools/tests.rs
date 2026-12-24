@@ -69,7 +69,8 @@ fn a_straight_ramp_sizes_each_letter_and_skips_spaces() {
     assert_eq!(sizes, [('a', 10.0), ('b', 20.0), (' ', 20.0), ('c', 30.0), ('d', 40.0)], "the space keeps its size");
     assert_eq!(obj(&s, id).plain_text(), "ab cd", "the text stays live");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(styles(&s, id).iter().all(|(_, st)| st.size == 20.0), "undone");
+    let undone: Vec<(char, f64)> = styles(&s, id).into_iter().map(|(c, st)| (c, st.size)).collect();
+    assert_eq!(undone, [('a', 20.0), ('b', 20.0), (' ', 20.0), ('c', 20.0), ('d', 20.0)], "undone");
 }
 
 #[test]
@@ -226,10 +227,10 @@ fn it_needs_a_selection() {
 /// open, curved and flipped paths, transformed and grouped type, multi-style and unicode text,
 /// undo and redo, the preview a dialog shows, and bad params.
 mod release {
+    use craft_geom::{PathData, Point};
     use serde_json::{Value, json};
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Document, Justify, NodeId, NodeKind, TextKind, TextObject};
-    use vectorcraft_geom::{PathData, Point};
 
     use crate::Session;
 
@@ -340,7 +341,7 @@ mod release {
         assert!(now.iter().all(|(_, a)| *a == 0.0), "a straight baseline");
         // On one line through the first pen, along the object's own x axis.
         let [a, b, ..] = after.xf.as_coeffs();
-        let axis = vectorcraft_geom::Vec2::new(a, b);
+        let axis = craft_geom::Vec2::new(a, b);
         for (p, _) in &now {
             let off = *p - now[0].0;
             assert!(off.cross(axis).abs() < 1e-4 * axis.hypot().max(1.0) * off.hypot().max(1.0), "{p:?} is on the line");

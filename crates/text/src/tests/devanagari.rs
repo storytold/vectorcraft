@@ -4,10 +4,10 @@
 //! Standard's Devanagari section (https://www.unicode.org/versions/latest/core-spec/chapter-12/).
 //! No font is committed: the tests use an installed face and print SKIPPED when none is found.
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{BezPath, Point};
 use std::sync::Arc;
 use vectorcraft_doc::{CharStyle, TextKind};
-use vectorcraft_geom::PathData;
 
 pub(super) fn devanagari_test_face(test: &str) -> Option<Arc<FontFace>> {
     let db = FontDb::global();

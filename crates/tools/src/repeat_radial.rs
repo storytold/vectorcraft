@@ -1,7 +1,9 @@
 //! Radial Repeat's on-canvas handles: a handle below the repeat adds or removes instances, a
 //! handle on the circle the instances sit on sets its radius, and a splitter on the circle hides
 //! instances at the end of the ring while the others keep their places, as the public "Create
-//! radial repeats" page describes. Drawing and hit testing share the document-space geometry of
+//! radial repeats" page describes. With General › Repeat › Show a Center Handle on Radial Repeats
+//! on (VectorCraft's own, off by default), a handle at the center of the circle moves the center.
+//! Drawing and hit testing share the document-space geometry of
 //! [`RadialHandles::of`]; a drag previews the existing Repeat Options command and commits as one
 //! undo step.
 //!
@@ -9,14 +11,14 @@
 //! and `endAngle` places them a full ring's step apart from `startAngle` (one step past it for a
 //! single instance). The full ring's slot count is read back from that step, so dragging the
 //! splitter forward shows the hidden instances again.
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, RepeatKind, Selection};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::Handle;
 use crate::{Action, Cursor, Mods, ToolContext};
 
-/// The radius of the instances, radius and splitter handles (screen points).
+/// The radius of the instances, radius, splitter and center handles (screen points).
 pub const HANDLE_RADIUS: f32 = 5.0;
 
 /// How far (screen points) the instances handle sits below the bounding box, clear of its own
@@ -27,7 +29,7 @@ pub const HANDLE_GAP: f64 = 22.0;
 pub const INSTANCE_STEP: f64 = 16.0;
 
 /// How near (screen points) a press must come to a handle to take it.
-const REACH: f64 = 8.0;
+pub const REACH: f64 = 8.0;
 
 /// The most instances a radial repeat has (as `object.repeat.options` accepts them).
 const MAX_INSTANCES: f64 = 1000.0;
@@ -43,6 +45,9 @@ pub enum RadialPart {
     /// On the circle, half a step past the last instance shown: drag it back around the circle to
     /// hide the instances it passes, forward to show them again.
     Splitter,
+    /// Drag this handle to move the center. It appears when General › Repeat › Show a Center
+    /// Handle on Radial Repeats is on and the radius is greater than 0.
+    Center,
 }
 
 /// The full ring a radial repeat's instances sit on.
@@ -116,6 +121,8 @@ pub struct RadialHandles {
     /// Where the splitter is: none when the instances' step does not divide a full turn, for a
     /// single instance to a turn, or with a radius of 0.
     pub splitter_at: Option<Point>,
+    /// Whether the center is a control ([`Self::with_center`]).
+    pub center_handle: bool,
 }
 
 impl RadialHandles {
@@ -124,13 +131,14 @@ impl RadialHandles {
     /// at `zoom`.
     pub fn of(doc: &Document, selection: &Selection, frame: Option<OrientedBox>, zoom: f64) -> Option<Self> {
         let [id] = selection.objects.as_slice() else { return None };
-        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !doc.is_editable(*id) || !zoom.is_finite() || zoom <= 0.0 {
+        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Radial { instances, radius, center, start_angle, end_angle, .. } = spec.kind else { return None };
-        if ![radius, center.x, center.y, start_angle, end_angle].iter().all(|v| v.is_finite()) {
+        // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
+        if ![radius, center.x, center.y, start_angle, end_angle].iter().all(|v| v.is_finite()) || !doc.is_editable(*id) {
             return None;
         }
         let source = spec.source_bounds()?;
@@ -168,28 +176,70 @@ impl RadialHandles {
             instances_at: Point::new(frame.center().x, frame.y1 + HANDLE_GAP / zoom),
             radius_at: center + out * radius,
             splitter_at: splitter_at.filter(|p| finite(*p)),
+            center_handle: false,
         };
         (finite(h.instances_at) && finite(h.radius_at) && h.step.is_finite() && h.step > 0.0).then_some(h)
     }
 
-    /// The controls with where they are.
+    /// These controls with the center handle when `center` is true (General › Repeat › Show a
+    /// Center Handle on Radial Repeats, [`ToolContext::radial_repeat_center`]).
+    pub fn with_center(self, center: bool) -> Self {
+        Self { center_handle: center, ..self }
+    }
+
+    /// The controls and their positions. At a radius of 0, the radius handle is the only control
+    /// at the center and takes the press there.
     pub fn parts(&self) -> Vec<(RadialPart, Point)> {
-        let mut parts = vec![(RadialPart::Instances, self.instances_at), (RadialPart::Radius, self.radius_at)];
-        parts.extend(self.splitter_at.map(|at| (RadialPart::Splitter, at)));
-        parts
+        self.parts_iter(false).collect()
+    }
+
+    /// The controls while a drag holds one. Includes the same controls as [`Self::parts`], plus
+    /// the center handle at a radius of 0 when `center_handle` is on, so a captured press keeps
+    /// its control until release.
+    pub fn held_parts(&self) -> Vec<(RadialPart, Point)> {
+        self.parts_iter(true).collect()
+    }
+
+    /// All shown controls in their hit-testing order, including a held center at zero radius.
+    pub fn parts_iter(&self, held: bool) -> impl Iterator<Item = (RadialPart, Point)> {
+        let show_center = self.center_handle && (self.radius > 0.0 || (held && self.radius == 0.0));
+        [(RadialPart::Instances, self.instances_at), (RadialPart::Radius, self.radius_at)]
+            .into_iter()
+            .chain(self.splitter_at.map(|at| (RadialPart::Splitter, at)))
+            .chain(show_center.then_some((RadialPart::Center, self.center)))
+    }
+
+    fn part_at(&self, cx: &ToolContext, p: Point, reach: f64) -> Option<RadialPart> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        let on_shown_center = self.center_handle && crate::select::hit_center(cx, p, cx.point_tol()).is_some();
+        let (part, _) = self
+            .parts_iter(false)
+            .filter(|(part, _)| !(on_shown_center && *part == RadialPart::Center))
+            .map(|(part, q)| (part, q.distance(p)))
+            .filter(|(_, d)| *d <= reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!crate::select::bbox_handle_at(cx, p)).then_some(part)
+    }
+
+    /// The cursor at `p` for these already measured controls, as the Selection tool would show it.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        self.part_at(cx, p, cx.tol(REACH)).map(|part| part_cursor(cx, self, part))
     }
 
     /// The control under `p` (the nearer within reach) and the repeat's controls, unless a
-    /// bounding-box handle is there, which keeps its scaling.
+    /// bounding-box handle is there, which keeps its scaling. The center handle does not take a
+    /// press on a shown center point (Attributes › Show Center), which moves the repeat; another
+    /// control within reach still does, as without the center handle.
     fn hit(cx: &ToolContext, p: Point) -> Option<(Self, RadialPart)> {
         if !cx.show_bbox || !finite(p) {
             return None;
         }
-        let h = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?;
+        let h = Self::of(cx.doc, cx.selection, crate::select::stored_selection_box(cx), cx.zoom)?.with_center(cx.radial_repeat_center);
         let reach = cx.tol(REACH);
-        let (part, _) =
-            h.parts().into_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!crate::select::bbox_handle_at(cx, p)).then_some((h, part))
+        let part = h.part_at(cx, p, reach)?;
+        Some((h, part))
     }
 
     /// The Repeat Options that dragging `part` by `d` (document points) from the press gives;
@@ -208,6 +258,10 @@ impl RadialHandles {
                 r.is_finite().then(|| json!({ "radius": r }))
             }
             RadialPart::Splitter => self.ring.map(|r| r.options(self.instances, self.start_angle)),
+            RadialPart::Center => {
+                let c = self.center + d;
+                finite(c).then(|| json!({ "center": [c.x, c.y] }))
+            }
         }
     }
 
@@ -246,9 +300,11 @@ fn finite(p: Point) -> bool {
 }
 
 /// The resize cursor of `part`, turned with the view: up and down for the instances handle, along
-/// the line from the center for the radius handle, and along the circle for the splitter.
-fn part_cursor(cx: &ToolContext, h: &RadialHandles, part: RadialPart) -> Cursor {
+/// the line from the center for the radius handle, along the circle for the splitter, and the move
+/// cursor for the center handle.
+pub fn part_cursor(cx: &ToolContext, h: &RadialHandles, part: RadialPart) -> Cursor {
     match part {
+        RadialPart::Center => Cursor::Move,
         RadialPart::Instances => crate::select::handle_cursor(Handle::Bottom, -cx.view_angle()),
         RadialPart::Radius => crate::select::handle_cursor(Handle::Right, h.out_angle() - cx.view_angle()),
         RadialPart::Splitter => crate::select::handle_cursor(Handle::Right, h.splitter_angle() - cx.view_angle()),
@@ -284,6 +340,11 @@ impl RadialDrag {
         let (handles, part) = RadialHandles::hit(cx, p)?;
         let from = handles.options(part, Vec2::ZERO)?;
         Some(Self { handles, part, start: p, from, last: None, turn: handles.splitter_turn(), bearing: handles.bearing(p) })
+    }
+
+    /// Whether the center was a control when the press began the drag ([`RadialHandles::with_center`]).
+    pub fn center_handle(&self) -> bool {
+        self.handles.center_handle
     }
 
     /// Whether the drag has changed the repeat (and so previews it).
@@ -670,6 +731,105 @@ mod tests {
     }
 
     #[test]
+    fn the_center_handle_shows_only_with_the_preference() {
+        let (doc, selection) = radial();
+        let paint = paint();
+        let mut c = cx(&doc, &selection, &paint);
+        let h = RadialHandles::of(&doc, &selection, crate::select::selection_box(&c), 1.0).unwrap();
+        assert!(!h.parts().iter().any(|(p, _)| *p == RadialPart::Center), "off by default");
+        for (_, p) in h.parts_iter(false) {
+            assert_eq!(h.cursor_at(&c, p), cursor(&c, p));
+        }
+        assert!(RadialDrag::hit(&c, h.center, Mods::default()).is_none(), "off: a press at the center takes no control");
+        assert!(cursor(&c, h.center).is_none());
+        c.radial_repeat_center = true;
+        let h = h.with_center(true);
+        assert!(h.parts().contains(&(RadialPart::Center, Point::new(150.0, 250.0))));
+        for (_, p) in h.parts_iter(false) {
+            assert_eq!(h.cursor_at(&c, p), cursor(&c, p));
+        }
+        assert_eq!(cursor(&c, h.center), Some(Cursor::Move));
+        assert!(RadialDrag::hit(&c, h.center, Mods::default()).is_some());
+    }
+
+    #[test]
+    fn dragging_the_center_handle_moves_the_center_in_one_undo_step() {
+        let (doc, selection) = radial();
+        let paint = paint();
+        let mut c = cx(&doc, &selection, &paint);
+        c.radial_repeat_center = true;
+        let center = Point::new(150.0, 250.0);
+        let mut d = RadialDrag::hit(&c, center, Mods::default()).unwrap();
+        assert_eq!(d.cursor(&c), Cursor::Move);
+        let out = d.drag(center + Vec2::new(12.5, -30.0));
+        assert!(matches!(out.first(), Some(Action::Begin(l)) if l == "Repeat Options"), "{out:?}");
+        assert_eq!(preview(&out), Some(&json!({"center": [162.5, 220.0]})));
+        assert!(d.drag(center + Vec2::new(12.5, -30.0)).is_empty(), "the same center isn't previewed again");
+        assert!(d.drag(Point::new(f64::NAN, 0.0)).is_empty(), "a non-finite pointer");
+        assert!(matches!(d.finish().as_slice(), [Action::Commit]));
+        // Back where it began: no undo step; Escape before any change leaves nothing to undo.
+        let mut d = RadialDrag::hit(&c, center, Mods::default()).unwrap();
+        assert!(preview(&d.drag(center + Vec2::new(0.0, 40.0))).is_some());
+        assert_eq!(preview(&d.drag(center)), Some(&json!({"center": [150.0, 250.0]})));
+        assert!(matches!(d.finish().as_slice(), [Action::Cancel]));
+        assert!(RadialDrag::hit(&c, center, Mods::default()).unwrap().cancel().is_empty());
+        // Alt, Cmd and Ctrl keep the Selection tool's own gestures.
+        assert!(RadialDrag::hit(&c, center, Mods { cmd: true, ..Mods::default() }).is_none());
+    }
+
+    #[test]
+    fn the_center_handle_is_hidden_and_the_radius_handle_takes_the_press_at_zero_radius() {
+        let (mut doc, selection) = radial();
+        let h = RadialHandles::of(&doc, &selection, None, 1.0).unwrap().with_center(true);
+        assert!(h.parts().iter().any(|(p, _)| *p == RadialPart::Center));
+        set(&mut doc, &selection, |_, r, _, _| *r = 0.0);
+        let h = RadialHandles::of(&doc, &selection, None, 1.0).unwrap().with_center(true);
+        assert!(!h.parts().iter().any(|(p, _)| *p == RadialPart::Center));
+        let paint = paint();
+        let mut c = cx(&doc, &selection, &paint);
+        c.radial_repeat_center = true;
+        let mut d = RadialDrag::hit(&c, Point::new(150.0, 250.0), Mods::default()).unwrap();
+        // Dragging up from the center follows the radius handle's outward direction.
+        let v = preview(&d.drag(Point::new(150.0, 250.0) + Vec2::new(0.0, -20.0))).cloned().unwrap();
+        assert!(v.get("radius").is_some() && v.get("center").is_none(), "{v}");
+    }
+
+    #[test]
+    fn held_parts_keep_the_enabled_center_handle_at_zero_radius() {
+        let (mut doc, selection) = radial();
+        set(&mut doc, &selection, |_, r, _, _| *r = 0.0);
+        let h = RadialHandles::of(&doc, &selection, None, 1.0).unwrap();
+        let is_center = |(part, _)| part == RadialPart::Center;
+        assert!(!h.with_center(false).held_parts().into_iter().any(is_center));
+        assert!(h.with_center(true).held_parts().into_iter().any(is_center));
+    }
+
+    #[test]
+    fn a_shown_center_keeps_its_press_on_the_center_handle() {
+        let (mut doc, selection) = radial();
+        doc.node_mut(selection.objects[0]).unwrap().edit_attrs(|a| a.show_center = Some(true));
+        let paint = paint();
+        let mut c = cx(&doc, &selection, &paint);
+        c.radial_repeat_center = true;
+        let [(_, shown)] = crate::select::shown_centers(&c)[..] else { panic!("one shown center") };
+        assert!(shown.distance(Point::new(150.0, 250.0)) <= c.tol(REACH), "the shown center lies on the circle's center");
+        assert!(RadialDrag::hit(&c, shown, Mods::default()).is_none(), "a press on the shown center moves the repeat");
+        // The other handles still take their presses.
+        let h = RadialHandles::of(&doc, &selection, crate::select::selection_box(&c), 1.0).unwrap();
+        assert!(RadialDrag::hit(&c, h.radius_at, Mods::default()).is_some());
+        // On a small circle the radius handle lies within reach of the shown center: it takes the
+        // press there, as it does without the center handle, rather than nothing taking it.
+        let mut small = doc.clone();
+        set(&mut small, &selection, |_, r, _, _| *r = 4.0);
+        let mut c = cx(&small, &selection, &paint);
+        c.radial_repeat_center = true;
+        let [(_, shown)] = crate::select::shown_centers(&c)[..] else { panic!("one shown center") };
+        let mut d = RadialDrag::hit(&c, shown, Mods::default()).expect("the radius handle takes the press");
+        let v = preview(&d.drag(shown + Vec2::new(0.0, -20.0))).cloned().unwrap();
+        assert!(v.get("radius").is_some(), "{v}");
+    }
+
+    #[test]
     fn the_instances_handle_spreads_a_split_ring_over_the_same_arc() {
         let (mut doc, selection) = radial();
         // Seven of eight shown: the handle sets the count alone, as for any partial repeat.
@@ -680,27 +840,5 @@ mod tests {
         let mut d = RadialDrag::hit(&c, h.instances_at, Mods::default()).unwrap();
         assert_eq!(preview(&d.drag(h.instances_at + Vec2::new(0.0, 32.0))), Some(&json!({"instances": 9})));
         assert!(matches!(d.finish().as_slice(), [Action::Commit]));
-    }
-
-    #[test]
-    fn a_tool_switch_cancels_a_radial_handle_drag() {
-        use crate::{PointerEvent, PointerKind, Tool};
-        let (doc, selection) = radial();
-        let paint = paint();
-        let c = cx(&doc, &selection, &paint);
-        let h = RadialHandles::of(&doc, &selection, crate::select::selection_box(&c), c.zoom).unwrap();
-        let out = (h.radius_at - h.center) / 100.0;
-        let to = h.radius_at + out * 25.0;
-        let mut t = crate::select::SelectionTool::default();
-        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, h.radius_at.x, h.radius_at.y)).is_empty());
-        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
-        assert_eq!(preview(&a), Some(&json!({"radius": 125.0})), "{a:?}");
-        assert_eq!(t.deactivate(&c), vec![Action::Cancel]);
-        assert!(!t.busy());
-        // A press that has not changed the repeat leaves nothing to cancel.
-        t.pointer(&c, &PointerEvent::new(PointerKind::Down, h.radius_at.x, h.radius_at.y));
-        assert!(t.busy());
-        assert!(t.deactivate(&c).is_empty());
-        assert!(!t.busy());
     }
 }

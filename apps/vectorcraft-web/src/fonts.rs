@@ -1,21 +1,21 @@
 //! Craft-fonts faces served beside the wasm (`fonts/<sha16>/…`, copied by
 //! `cargo xtask web-fonts`) instead of embedded: [`load_startup_fonts`] fetches the `startup`
-//! ones before the app starts, [`spawn_background_fonts`] the `background` ones once it runs, and
-//! [`want_chars`] a `demand` face (Korean, Devanagari) when the interface language or the
-//! interface's own text needs its script. The browser checks each file against its SHA-256
-//! (Subresource Integrity). A face that fails is logged and skipped: the app runs without it. With
-//! `WEB_FONTS` empty (built without craft-fonts) these do nothing.
+//! ones before the app starts and [`spawn_background_fonts`] the `background` ones once it runs,
+//! both into the document font database. The interface's own faces are fetched by the font stack
+//! through [`BrowserFetcher`]. The browser checks each file against its SHA-256 (Subresource
+//! Integrity). A face that fails is logged and skipped: the app runs without it. With `WEB_FONTS`
+//! empty (built without craft-fonts) these do nothing.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
-use vectorcraft_text::craft_fonts::demand_fonts;
+use craft::ui::fonts::{FetchDone, FetchWake, FontFetcher};
 use vectorcraft_text::{FontDb, WEB_FONTS, WebFont};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::demand::Demand;
+use crate::font_manifest;
 
 /// Per startup face: the page shows its loading text meanwhile.
 const STARTUP_TIMEOUT_MS: i32 = 20_000;
@@ -23,45 +23,36 @@ const STARTUP_TIMEOUT_MS: i32 = 20_000;
 const BACKGROUND_TIMEOUT_MS: i32 = 120_000;
 /// Background fetches at once, leaving the connection to the app's own requests.
 const BACKGROUND_PARALLEL: usize = 4;
+const MAX_HOST_FONT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HOST_FONT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 thread_local! {
     /// The background fetch runs once per page, though a graphics restart creates the app again.
     static BACKGROUND_STARTED: Cell<bool> = const { Cell::new(false) };
-    /// The `demand` faces' fetches.
-    static DEMAND: RefCell<Demand> = RefCell::new(Demand::default());
-    /// The running app's context, asked for a frame when a `demand` face arrives (none before the
-    /// app starts: its first frame looks through the faces loaded by then).
-    static REPAINT: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
 }
 
-/// Fetch, in the background, the `demand` faces for the scripts of `chars` that are not loaded or
-/// being fetched. Each one that arrives asks the app for a frame, and the interface draws those
-/// characters with it from then on. Set as the interface's missing-glyph handler
-/// (`vectorcraft_ui_egui::on_missing_glyphs`), and called with the interface language's name
-/// before the app starts.
-pub fn want_chars(chars: &[char]) {
-    let wanted = demand_fonts(WEB_FONTS, chars.iter().copied());
-    if !wanted.is_empty() {
-        fetch_demand(&wanted);
-    }
-}
+/// Fetches the interface font stack's served faces with the browser's `fetch`, and keeps its time.
+pub struct BrowserFetcher;
 
-/// Fetch the `demand` faces `wanted` (indexes into `WEB_FONTS`) that [`Demand::start`] lets start.
-/// A face whose fetch fails is fetched again after the wait [`Demand::finished`] gives.
-fn fetch_demand(wanted: &[usize]) {
-    for i in DEMAND.with(|d| d.borrow_mut().start(wanted, vectorcraft_ui_egui::now_ms())) {
-        let Some(f) = WEB_FONTS.get(i) else { continue };
+impl FontFetcher for BrowserFetcher {
+    fn fetch(&self, url: &'static str, integrity: &'static str, done: FetchDone) {
         wasm_bindgen_futures::spawn_local(async move {
-            let ok = load(f, BACKGROUND_TIMEOUT_MS).await;
-            let retry = DEMAND.with(|d| d.borrow_mut().finished(i, ok, vectorcraft_ui_egui::now_ms()));
-            if ok && let Some(ctx) = REPAINT.with(|r| r.borrow().clone()) {
-                ctx.request_repaint();
-            }
-            if let Some(wait) = retry {
-                // A second longer, so a clock the browser coarsens still reads the wait as over.
-                crate::api::sleep(wait.saturating_add(1_000)).await;
-                fetch_demand(&[i]);
-            }
+            let result = fetch(url, integrity, BACKGROUND_TIMEOUT_MS).await;
+            // The interface stops offering a language while the face it needs fails to load.
+            vectorcraft_ui_egui::i18n::note_served_face(url, result.is_ok());
+            done(result)
+        });
+    }
+
+    fn now(&self) -> f64 {
+        craft::platform::clock::monotonic_ms() / 1000.0
+    }
+
+    fn after(&self, seconds: f64, wake: FetchWake) {
+        let ms = (seconds * 1000.0).ceil().clamp(0.0, f64::from(i32::MAX)) as i32;
+        wasm_bindgen_futures::spawn_local(async move {
+            crate::api::sleep(ms).await;
+            wake();
         });
     }
 }
@@ -79,12 +70,12 @@ pub async fn load_startup_fonts() -> usize {
 
 /// Fetch and register the `background` faces, [`BACKGROUND_PARALLEL`] at a time, asking `ctx` for
 /// a frame after each so the font menus and the canvas pick it up. Only the first call fetches
-/// anything; each call makes `ctx` the context a `demand` face asks for a frame.
+/// anything.
 pub fn spawn_background_fonts(ctx: egui::Context) {
-    REPAINT.with(|r| *r.borrow_mut() = Some(ctx.clone()));
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;
     }
+    wasm_bindgen_futures::spawn_local(load_host_fonts(ctx.clone()));
     let queue: Rc<Vec<&'static WebFont>> = Rc::new(WEB_FONTS.iter().filter(|f| !f.startup && !f.demand).collect());
     let next = Rc::new(Cell::new(0usize));
     for _ in 0..BACKGROUND_PARALLEL.min(queue.len()) {
@@ -99,6 +90,35 @@ pub fn spawn_background_fonts(ctx: egui::Context) {
                 }
             }
         });
+    }
+}
+
+/// The optional host manifest is fetched after startup. Keep its requests sequential so
+/// the existing background queue and the app's own traffic retain their connections.
+async fn load_host_fonts(ctx: egui::Context) {
+    let received = Cell::new(0);
+    let bytes = match fetch_limited("fonts/manifest.txt", "", STARTUP_TIMEOUT_MS, Some((font_manifest::MAX_MANIFEST_BYTES, &received))).await {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return };
+    let mut remaining = MAX_HOST_FONT_TOTAL_BYTES;
+    for file in font_manifest::parse(text) {
+        if remaining == 0 {
+            break;
+        }
+        let limit = remaining.min(MAX_HOST_FONT_BYTES);
+        received.set(0);
+        let result = fetch_limited(&file.path, &file.integrity, BACKGROUND_TIMEOUT_MS, Some((limit, &received))).await;
+        remaining = remaining.saturating_sub(received.get());
+        match result {
+            Ok(bytes) => {
+                if FontDb::global().add_font(bytes) > 0 {
+                    ctx.request_repaint();
+                }
+            }
+            Err(error) => log::warn!("host document font {}: {error}", file.path),
+        }
     }
 }
 
@@ -121,12 +141,33 @@ async fn load(f: &WebFont, timeout_ms: i32) -> bool {
 /// GET `url` (relative to the page) with Subresource Integrity `integrity`, aborted after
 /// `timeout_ms`.
 async fn fetch(url: &str, integrity: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
+    fetch_limited(url, integrity, timeout_ms, None).await
+}
+
+/// The host-provided manifest and files stay within the site and within their byte budget.
+async fn fetch_limited(url: &str, integrity: &str, timeout_ms: i32, limit: Option<(usize, &Cell<usize>)>) -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
+    let host_url;
+    let url = if limit.is_some() {
+        let location = window.location();
+        let resolved = web_sys::Url::new_with_base(url, &location.href().map_err(js)?).map_err(js)?;
+        if resolved.origin() != location.origin().map_err(js)? {
+            return Err("host font must be served beside the app".into());
+        }
+        host_url = resolved.href();
+        host_url.as_str()
+    } else {
+        url
+    };
     let abort = web_sys::AbortController::new().map_err(js)?;
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
-    init.set_integrity(integrity);
     init.set_signal(Some(&abort.signal()));
+    if limit.is_some() {
+        init.set_redirect(web_sys::RequestRedirect::Error);
+    } else {
+        init.set_integrity(integrity);
+    }
     let on_timeout = {
         let abort = abort.clone();
         Closure::<dyn FnMut()>::new(move || abort.abort())
@@ -137,13 +178,57 @@ async fn fetch(url: &str, integrity: &str, timeout_ms: i32) -> Result<Vec<u8>, S
         if !response.ok() {
             return Err(format!("HTTP {} for {url}", response.status()));
         }
+        if let Some((limit, received)) = limit {
+            let bytes = read_limited(response, limit, received).await?;
+            // Browser fetch-level integrity waits for the complete response, so verify
+            // supplied hashes after the bounded stream has been read.
+            if !integrity.is_empty() {
+                let digest = window.crypto().map_err(js)?.subtle().digest_with_str_and_u8_array("SHA-256", &bytes).map_err(js)?;
+                let digest = JsFuture::from(digest).await.map_err(js)?;
+                let actual = format!("sha256-{}", vectorcraft_format::base64_encode(&js_sys::Uint8Array::new(&digest).to_vec()));
+                if actual != integrity {
+                    return Err("host font SHA-256 mismatch".into());
+                }
+            }
+            return Ok(bytes);
+        }
         let buffer = JsFuture::from(response.array_buffer().map_err(js)?).await.map_err(js)?;
         Ok(js_sys::Uint8Array::new(&buffer).to_vec())
     }
     .await;
+    if limit.is_some() && result.is_err() {
+        abort.abort();
+    }
     window.clear_timeout_with_handle(timer);
     // Kept alive until the timer can no longer fire.
     drop(on_timeout);
+    result
+}
+
+/// Account for each browser stream chunk before copying it into wasm memory.
+async fn read_limited(response: web_sys::Response, limit: usize, received: &Cell<usize>) -> Result<Vec<u8>, String> {
+    let stream = response.body().ok_or("empty font response")?;
+    let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|error| js(error.into()))?;
+    let result = async {
+        let mut bytes = Vec::new();
+        loop {
+            let item = JsFuture::from(reader.read()).await.map_err(js)?;
+            let done = js_sys::Reflect::get(&item, &wasm_bindgen::JsValue::from_str("done")).map_err(js)?;
+            if done.as_bool() == Some(true) {
+                return Ok(bytes);
+            }
+            let chunk = js_sys::Reflect::get(&item, &wasm_bindgen::JsValue::from_str("value")).map_err(js)?;
+            let chunk: js_sys::Uint8Array = chunk.dyn_into().map_err(js)?;
+            let size = chunk.length() as usize;
+            received.set(received.get().saturating_add(size));
+            if received.get() > limit {
+                return Err("file exceeds the host font byte budget".into());
+            }
+            bytes.extend(chunk.to_vec());
+        }
+    }
+    .await;
+    reader.release_lock();
     result
 }
 

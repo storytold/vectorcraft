@@ -8,7 +8,8 @@
 //! `--control` does. A launch that sets either one runs as its own app, as with `--new-instance`.
 //! Preferences › Performance › Low-Latency Drawing (`lowLatencyDrawing`, off by default, read at
 //! start-up) asks for `novsync` when neither the flag nor the variable sets the mode. Whenever the
-//! surface presents without vsync, frames start at most 240 times a second. The surface the app
+//! surface presents without vsync, frames start at most 240 times a second. On macOS's OpenGL
+//! renderer the mode turns vsync on or off, and the latency does not apply. The surface the app
 //! asks for is logged at start-up, with where its present mode came from.
 
 use std::ffi::OsString;
@@ -129,6 +130,13 @@ pub fn min_frame_interval(surface: &eframe::egui_wgpu::SurfaceConfig) -> Option<
         PresentMode::AutoNoVsync | PresentMode::Immediate | PresentMode::Mailbox => Some(Duration::from_secs(1) / UNSYNCED_FRAME_CAP),
         PresentMode::AutoVsync | PresentMode::Fifo | PresentMode::FifoRelaxed => None,
     }
+}
+
+/// Whether eframe's OpenGL renderer (macOS without a Metal adapter, #11042) waits for vsync: it
+/// does when `surface` presents with vsync, so the present mode applies to it too.
+#[cfg(all(feature = "wgpu", any(target_os = "macos", test)))]
+pub fn opengl_vsync(surface: &eframe::egui_wgpu::SurfaceConfig) -> bool {
+    min_frame_interval(surface).is_none()
 }
 
 /// How long a frame waits before it starts, `since_last` after the previous frame started, so that
@@ -336,6 +344,20 @@ mod tests {
             let s = SurfaceConfig { present_mode: mode, desired_maximum_frame_latency: Some(1) };
             assert_eq!(min_frame_interval(&s).is_some(), capped, "{mode:?}");
         }
+    }
+
+    /// The OpenGL renderer follows the present mode: `novsync`, or Low-Latency Drawing with no
+    /// mode set, turns its vsync off; `fifo`, `autovsync` and the app's own surface keep it on.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn the_opengl_renderer_waits_for_vsync_only_when_the_surface_does() {
+        let app = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
+        let set = |mode| Overrides { mode: Some(mode), latency: None };
+        assert!(!opengl_vsync(&set(Mode::NoVsync).apply(app, false)));
+        assert!(!opengl_vsync(&Overrides::default().apply(app, true)));
+        assert!(opengl_vsync(&set(Mode::Fifo).apply(app, true)));
+        assert!(opengl_vsync(&set(Mode::AutoVsync).apply(app, false)));
+        assert!(opengl_vsync(&Overrides::default().apply(app, false)));
     }
 
     #[test]

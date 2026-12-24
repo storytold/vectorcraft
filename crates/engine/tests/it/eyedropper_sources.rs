@@ -126,3 +126,48 @@ fn a_gradient_stop_can_read_a_locked_source_and_return_to_the_gradient_tool() {
     let vectorcraft_color::Paint::Gradient(g) = paint else { panic!("gradient retained") };
     assert_eq!(g.gradient.stops[1].color.to_hex(), "#e23355");
 }
+
+#[test]
+fn eyedropper_row_history_keeps_saved_documents_without_lookup_tables() {
+    let (mut s, source, target, _) = fixture();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let history = s.doc().unwrap().history.undo.len();
+    let pick = json!({"source": source.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.node(target).unwrap().appearance.fill_paint(), st.doc.node(source).unwrap().appearance.fill_paint());
+    assert_eq!(st.history.undo.len(), history + 1);
+    assert!(!st.history.undo.last().unwrap().doc.has_lookup_cache(), "the row remap must not retain a lookup table on the saved document");
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+    assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+}
+
+/// More targets must not add separate root walks through the saved undo document.
+#[test]
+fn eyedropper_row_history_batches_saved_stack_lookups() {
+    fn walks(count: usize, append: bool) -> u64 {
+        let (mut s, source, target, _) = fixture();
+        let mut targets = vec![target.0];
+        for i in 1..count {
+            let value = s.execute("shape.rectangle", &json!({"x": 140 + i, "y": 100, "width": 60, "height": 60})).unwrap();
+            targets.push(value["id"].as_u64().unwrap());
+        }
+        s.execute("select.set", &json!({"ids": targets})).unwrap();
+        let before = vectorcraft_doc::tree_walks();
+        s.execute("appearance.copyFrom", &json!({"source": source.0, "append": append})).unwrap();
+        let walks = vectorcraft_doc::tree_walks() - before;
+        assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+        walks
+    }
+    for append in [false, true] {
+        let small = walks(4, append);
+        let large = walks(32, append);
+        assert!(large <= small * 2, "saved stack lookup walks grow with the selection: {small} -> {large}");
+    }
+}

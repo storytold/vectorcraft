@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, Rect, shapes};
 use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
-use vectorcraft_geom::{PathData, Point, Rect, shapes};
 
 use super::*;
 
@@ -27,6 +27,35 @@ fn stroked(d: &mut Document, p: PathData, c: Color) -> Node {
 
 fn filled(d: &mut Document, p: PathData, c: Color) -> Node {
     Node::path(d.alloc_id(), p, Appearance::basic(Paint::solid(c), Paint::None, 1.0))
+}
+
+/// The pieces made to see whether a brushed stroke draws come off what the plot may look at. A stroke
+/// with more of them counts as drawing, so its blur is reported.
+#[test]
+fn brush_pieces_come_off_what_the_plot_may_look_at() {
+    let tile = |opacity: f32| {
+        let mut n =
+            Node::path(vectorcraft_doc::NodeId(0), rect(0.0, 0.0, 10.0, 4.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.opacity = opacity;
+        n
+    };
+    // A closed path takes no start tile, so only the clear side tiles are placed on it.
+    let pattern = vectorcraft_brush::PatternBrush { side: tile(0.0), start: Some(tile(1.0)), ..Default::default() };
+    let d = doc_with(|d| {
+        vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Clear".into(), kind: vectorcraft_brush::BrushKind::Pattern(pattern) }]);
+        let mut n = stroked(d, rect(20.0, 20.0, 80.0, 80.0), Color::BLACK);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Clear".into());
+        stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        vec![n]
+    });
+    for (limit, warned) in [(vectorcraft_effects::MAX_LOOKED_AT, false), (30, true)] {
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.look_left = limit;
+        walk.node(&d.layers[0], false);
+        assert_eq!(walk.warnings.iter().any(|w| w == RASTER_FX), warned, "{limit} to look at: {:?}", walk.warnings);
+        assert!(limit - walk.look_left > 20, "{limit} to look at, {} left", walk.look_left);
+    }
 }
 
 fn line(a: (f64, f64), b: (f64, f64)) -> PathData {
@@ -110,6 +139,21 @@ fn each_new_color_is_the_next_pen_and_pens_draw_in_turn() {
     assert_eq!(table.pens, [[0, 0, 0], [0, 0, 255]]);
     assert!(text(&table).starts_with("IN;PU;SP1;PU141,1270;"), "{}", text(&table));
     assert!(!text(&table).contains("SP2"), "{}", text(&table));
+}
+
+#[test]
+fn classic_hpgl_preserves_explicit_pen_gaps_and_path_order() {
+    let d = doc_with(|d| {
+        vec![
+            stroked(d, line((130.0, 70.0), (140.0, 80.0)), Color::rgb8(0, 0, 255)),
+            stroked(d, line((10.0, 20.0), (20.0, 40.0)), Color::rgb8(255, 0, 0)),
+            stroked(d, line((80.0, 60.0), (90.0, 70.0)), Color::rgb8(0, 0, 255)),
+        ]
+    });
+    let out =
+        plot(&d, &HpglOptions { version: Version::Hpgl, origin: Origin::Center, pens: vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]], ..opts(&d) });
+    // The empty green pen must leave the two blue paths on pen three.
+    assert_eq!(out.bytes, b"IN;PU;SP1;PU-1270,423;PD-1129,141;PU;SP3;PU423,-282;PD564,-423;PU-282,-141;PD-141,-282;PU;SP0;");
 }
 
 #[test]
@@ -335,7 +379,7 @@ fn layers_guides_and_images_that_draw_nothing_are_left_out() {
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
-        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None });
+        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, angle: 0.0, artboard: None });
         let image = vectorcraft_doc::ImageObject {
             key: "raster-1".into(),
             width: 4,
@@ -481,6 +525,46 @@ fn a_pattern_takes_the_color_of_its_first_visible_fill() {
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, path).unwrap();
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255]]);
+}
+
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
+#[test]
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
+        let d = doc_with(|d| {
+            let mut n = filled(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            fill.opacity = opacity;
+            vec![n, stroked(d, line((70.0, 20.0), (150.0, 80.0)), Color::BLACK)]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {warnings:?}");
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear, and
+/// so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 40.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 40.0, false), (None, 40.0, false)] {
+        let d = doc_with(|d| {
+            let appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let mut n = Node::path(d.alloc_id(), rect(10.0, 10.0, 10.0 + side, 10.0 + side), appearance);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), art, "{brush:?}, side {side}: {warnings:?}");
+    }
 }
 
 #[test]
@@ -855,6 +939,31 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
     assert_eq!(text(&out), "IN;PU;SP0;");
 }
 
+#[test]
+fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
+    let mut d = doc_with(|_| vec![]);
+    let leaf = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    let big = Node::group(d.alloc_id(), vec![Arc::new(leaf.clone()), Arc::new(leaf.clone())]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "big".into(), art: Arc::new(big) });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "small".into(), art: Arc::new(leaf) });
+    let mut first = None;
+    for name in ["big", "small"] {
+        let id = d.alloc_id();
+        first.get_or_insert(id);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
+    }
+    let mut expected = d.clone();
+    expected.remove(first.unwrap()).unwrap();
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let actual = plot(&d, &opts(&d));
+        let control = plot(&expected, &opts(&expected));
+        assert!(actual.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), "{:?}", actual.warnings);
+        assert_ne!(text(&control), "IN;PU;SP0;");
+        assert_eq!(text(&actual), text(&control), "HP-GL keeps the later fitting instance");
+    });
+}
+
 /// A symbol instance stained by its fill draws in the stained color.
 #[test]
 fn a_stained_symbol_instance_takes_its_stain() {
@@ -1179,6 +1288,25 @@ fn encoded_numbers_follow_the_reference_guide() {
     assert_eq!(out, [194, 191]);
 }
 
+/// The app adapter must preserve raw bytes and position across the one-based pen table.
+#[test]
+fn hpgl2_shared_writer_preserves_raw_bytes_and_pen_indices() {
+    let paths = vec![vec![vec![(32, -32)]], vec![], vec![vec![(33, -31)], vec![(34, -30)]]];
+    let pens = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+    assert_eq!(encoded(&paths, &pens), b"IN;NP4;PC1,1,2,3;PC2,4,5,6;PC3,7,8,9;PU;SP1;PE<=?\xc0@\xc0;PU;SP3;PE<\xc1\xc1<\xc1\xc1;PU;SP0;");
+}
+
+#[test]
+fn hpgl2_shared_writer_preserves_empty_and_last_admitted_pen() {
+    assert_eq!(encoded(&[], &[]), b"IN;PU;SP0;");
+    let pens = vec![[0, 0, 0]; MAX_PENS];
+    let mut paths = vec![vec![]; MAX_PENS];
+    paths[MAX_PENS - 1] = vec![vec![(0, 0)]];
+    let bytes = encoded(&paths, &pens);
+    assert!(bytes.starts_with(b"IN;NP256;PC1,0,0,0;"));
+    assert!(bytes.ends_with(b"PC255,0,0,0;PU;SP255;PE<=\xbf\xbf;PU;SP0;"));
+}
+
 #[test]
 fn hpgl2_writes_the_palette_and_encoded_polylines() {
     let out = plot(&three(), &HpglOptions { version: Version::Hpgl2, ..opts(&three()) });
@@ -1269,6 +1397,46 @@ fn plots_read_back_as_the_same_lines() {
                 colors,
                 [Paint::solid(Color::rgb8(0, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255))].map(Some)
             );
+        }
+    }
+}
+
+/// A frame plots once behind clipping text, including text whose characters have strokes.
+#[test]
+fn review10_clip_frame_background_matches_separate_art() {
+    for content in ["", "H"] {
+        for character_stroke in [false, true] {
+            let d = doc_with(|d| {
+                let style = CharStyle {
+                    stroke: if character_stroke { Paint::solid(Color::BLACK) } else { Paint::None },
+                    stroke_width: 1.0,
+                    ..CharStyle::default()
+                };
+                let mut t = TextObject::point(Point::ZERO, content, style);
+                t.kind = vectorcraft_doc::TextKind::Area { frame: rect(20.0, 20.0, 180.0, 90.0) };
+                t.type_path_paint =
+                    Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0)));
+                let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                group.set_clips(true);
+                vec![group]
+            });
+            let mut expected = d.clone();
+            let group_id = expected.layers[0].children().unwrap()[0].id;
+            let mut group = expected.node(group_id).unwrap().clone();
+            let mut clip = (**group.children().unwrap().first().unwrap()).clone();
+            let mut frame = clip.type_path_shape().unwrap();
+            frame.id = expected.alloc_id();
+            group.id = expected.alloc_id();
+            let NodeKind::Text(t) = &mut clip.kind else { panic!("expected text") };
+            t.type_path_paint = None;
+            *group.children_mut().unwrap() = vec![Arc::new(clip)];
+            *expected.node_mut(group_id).unwrap() = Node::group(group_id, vec![Arc::new(frame), Arc::new(group)]);
+            let out = plot(&d, &opts(&d));
+            let reference = plot(&expected, &opts(&expected));
+            assert!(!reference.pens.is_empty());
+            assert_eq!(out.pens, reference.pens, "{content:?}, character stroke={character_stroke}");
+            assert_eq!(text(&out), text(&reference), "{content:?}, character stroke={character_stroke}");
         }
     }
 }

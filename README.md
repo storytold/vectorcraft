@@ -201,7 +201,7 @@ its name, such as `WGPU_ADAPTER_NAME=nvidia` (see [`docs/development.md`](docs/d
 
 On native Wayland, winit 0.30 does not deliver dropped files. To open an SVG, use File › Open;
 to place artwork in the current document, copy and paste the file in a file manager. For file
-drag-and-drop, set **Preferences › Performance › Linux Display Server** to **X11 (XWayland)** and restart, or start
+drag-and-drop, set **Preferences › User Interface › Linux Display Server** to **X11 (XWayland)** and restart, or start
 the app with `WAYLAND_DISPLAY= vectorcraft`: the window then opens through XWayland, where drops work
 (see [`docs/development.md`](docs/development.md#linux-wayland-and-x11)).
 
@@ -213,16 +213,24 @@ Wayland). For a pen attached later, set the same preference to **X11 (XWayland)*
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code:
+The MCP client starts `vectorcraft-cli` itself; register it by its absolute path
+(`VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` from the repository root puts it in
+Cargo's `bin` folder with its fonts compiled in, and release packages ship it beside the app). In PowerShell, run
+`$env:VECTORCRAFT_EMBED_FONTS = '1'`, then `cargo install --path apps/vectorcraft-cli --locked`, then
+`Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
+
+To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
-To keep an agent to one project's files, give it folders to read and write (the same flags as PhotoCraft):
+To run without a window and keep the agent to one project's files, give both folders, as existing absolute
+paths:
 
 ```sh
-claude mcp add vectorcraft -- /path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 The details are in [`docs/mcp.md`](docs/mcp.md) and [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -233,8 +241,18 @@ VectorCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the st
 and what's next; [`docs/target-app-parity.md`](docs/target-app-parity.md) the full parity assessment and
 [`docs/gaps.md`](docs/gaps.md) the ranked list of what's missing.
 
-**Where we are (2026-10-10): alpha.** About 88% of core menu items, tools, effects and formats exist
-(92.5% of menu items do something), feature depth is ~75%, and we estimate ~65% ready for real work for a mainstream illustrator (~62% across all tracked features): everyday
+**Current main status (2026-12-22 UTC):** recent merged work includes the standalone
+Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
+smart connectors, SVG Source editing for selected attributes, and Retype font
+ranking for readable raster lettering. Of nine tracked feature requests, seven
+are closed and two have partial implementations. See the
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
+These describe the source on main and work in review; check the release notes
+for the features in a distributed build.
+
+**Last scored assessment (2026-12-23): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~89%, and we estimate ~70% ready for real work for a mainstream illustrator (~71% across all tracked features): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
 files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in, Print, Package).
@@ -247,9 +265,10 @@ doesn't write Affinity files. Current `.af` validation includes 33 pinned files,
 and every-board SVG/PDF/PSD export, with fixes for Affinity 3 artboards, source-backed JPEGs and text runs.
 [Scope and limits](crates/affinity/README.md); [source audit and remaining gaps](docs/affinity-validation.md).
 The interface
-speaks English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
+is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
-The scores are self-assessed from our code against public documentation;
+The scores are self-assessed from our code against public documentation. The scores and lists count a feature as finished when its code is
+written, also while its pull request is open, so a build can lack it;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.
 
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.
@@ -257,21 +276,22 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 **What's missing:**
 - reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes live objects as their art);
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
-- 3D and Materials beyond the initial live Revolve (Extrude & Bevel, Inflate, Rotate, materials);
-- CJK composition for vertical type (vertical type itself has initial support, with a Japanese interface);
-- scripting, and the rest of Variables (image and graph kinds, dataset import);
-- generative AI features.
+- the rest of 3D and Materials (Adobe Substance materials, ray-traced rendering, exact visibility in the shaded view, and gradients, patterns and mapped graphics in the Rendered mode; material libraries and the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
+- parts of advanced type: a dialog for custom Mojikumi settings, Retype's scan mode, and automatic hyphenation for many languages;
+- remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
+- generative AI features, Turntable views among them.
 
 **Where we're going:** next is the interaction-fidelity pass, `.ai` files from real users and start-up stability,
 alongside the raster-effects package; then type, recent additions and 3D. The ranked list is in
 [`docs/gaps.md`](docs/gaps.md).
 
-**Workspace:** `crates/{geom, color, doc, pathops, text, effects, three-d, trace, brush, render, svg, pdf, eps, cad, metafile, format, tools, engine, ui-egui, mcp, testkit}`
-and `apps/{vectorcraft, vectorcraft-cli, vectorcraft-web}`. The egui frontend is its own crate, so
-the UI can be swapped without touching the engine.
+**Workspace:** VectorCraft contains 28 local crate manifests and six app manifests. The main apps
+are `apps/{vectorcraft, vectorcraft-cli, vectorcraft-web}`. Geometry and path operations are supplied by
+`craft-geom` and `craft-pathops` in Craft Libs. The app also retains its own `vectorcraft-trace` crate.
+The egui frontend is separate from the engine. See [architecture](docs/architecture.md) for the current crate map.
 
-Agent and contributor rules (clean-room, the asset policy, no panics in shipped code, quality gates) are in
-[`AGENTS.md`](AGENTS.md); [`docs/development.md`](docs/development.md#robustness-vectorcraft-never-crashes)
+Agent and contributor rules are the shared rules in
+[`AGENTS.md`](AGENTS.md), which also lists the checks for the crates you change; [`docs/development.md`](docs/development.md#robustness-vectorcraft-never-crashes)
 explains how VectorCraft avoids crashing, and [`docs/releasing.md`](docs/releasing.md) how releases are built,
 signed and published. Every bundled asset is listed with its licence in [`ASSETS.md`](ASSETS.md).
 
@@ -281,15 +301,30 @@ signed and published. Every bundled asset is listed with its licence in [`ASSETS
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/vectorcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/vectorcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask vectorcraft    # the app
+brew install vectorcraft-cli       # the command-line tool
+```
+
 ### Windows
 
 | Build | Installer | Portable |
 |---|---|---|
 | x64 (64-bit Intel/AMD) | `vectorcraft-<ver>-windows-x64.msi` | `vectorcraft-<ver>-windows-x64-portable.zip` |
 | arm64 (Snapdragon and other ARM PCs) | `vectorcraft-<ver>-windows-arm64.msi` | `vectorcraft-<ver>-windows-arm64-portable.zip` |
-| x86 (32-bit) | `vectorcraft-<ver>-windows-x86.msi` | `vectorcraft-<ver>-windows-x86-portable.zip` |
+
+For 32-bit Windows, [VectorCraft v0.22.0](https://github.com/storytold/vectorcraft/releases/tag/v0.22.0)
+was the last release with both an x86 MSI and portable ZIP.
 
 Installers and executables are code-signed.
+
+The installer registers a thumbnail handler, so Explorer shows a preview of `.vectorcraft`,
+`.drawcraft` and `.vctemplate` files. In the portable folder, run
+`regsvr32 vectorcraft_thumbnail_handler.dll` to register it for your account (no administrator
+rights needed) and `regsvr32 /u vectorcraft_thumbnail_handler.dll` to remove it. Both use the same
+registration, so register the portable copy only when the installer's copy is not installed.
 
 ### macOS
 
@@ -306,13 +341,26 @@ Installers and executables are code-signed.
 | Flatpak | `vectorcraft-<ver>-linux-x86_64.flatpak` | `vectorcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
 | Debian/Ubuntu | `vectorcraft-<ver>-linux-x86_64.deb` | `vectorcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `vectorcraft-<ver>-linux-x86_64.rpm` | `vectorcraft-<ver>-linux-aarch64.rpm` | |
+| Arch Linux | `vectorcraft-<ver>-linux-x86_64.pkg.tar.zst` | `vectorcraft-<ver>-linux-aarch64.pkg.tar.zst` | |
 | Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
+The AppImage also holds the command-line tool. Start it with a leading `--cli`, for example
+`./vectorcraft-<ver>-linux-x86_64.AppImage --cli --help`. For an MCP client, register the AppImage's
+absolute path followed by `--cli` and the `mcp` arguments from
+[Use it from Claude Code and other agents](#use-it-from-claude-code-and-other-agents). A symlink to the
+AppImage named `vectorcraft-cli` starts the command-line tool too.
+
+RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
+`vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.
+
 ### FreeBSD
+
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
 
 | Build | File |
 |---|---|
 | x86_64 | `vectorcraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `vectorcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 
@@ -344,6 +392,13 @@ stand on its own.
 | <img src="https://raw.githubusercontent.com/storytold/texturecraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.texturecraft.png" alt="" width="32" height="32"> | **TextureCraft** | 3D texture painting | [GitHub](https://github.com/storytold/texturecraft) | [Website](https://getartcraft.com/apps/texturecraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | See how any software works, then build your own | [GitHub](https://github.com/storytold/craft-anything) | [Website](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | Parametric 3D CAD by Tangency Labs (community app) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | 2D vector animation | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [Website](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | AI-assisted image and video creation | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [Website](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | Discover and install Craft apps | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [Releases](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | Browse, compare and manage fonts | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/loopcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | Beats, patterns and songs | [GitHub: LoopCraft](https://github.com/storytold/loopcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Procedural materials | [GitHub: MaterialCraft](https://github.com/storytold/materialcraft) | [Website](https://getartcraft.com/apps/materialcraft) |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | Stencil design and cutting preparation | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
 
 And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video studio for artists who want real control.
 

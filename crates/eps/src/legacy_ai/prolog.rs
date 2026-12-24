@@ -1,22 +1,28 @@
+use super::writer::Font;
 use super::{Write, latin};
 
 /// The setup's fonts (§3.1, §3.3): `%%IncludeFont` for each, the encoding strings are in (`TE`),
 /// and each font re-encoded to it as `_name` (`TZ`; a TrueType font takes the encoding as its own,
-/// not the standard one, as the specification says of fonts that aren't Type 1).
-pub(super) fn fonts(s: &mut String, fonts: &[(String, bool)]) {
+/// not the standard one, as the specification says of fonts that aren't Type 1). A font in its
+/// Japanese form has the encoding its name ends in: its `TZ` has no encoding pairs, direction 0
+/// (horizontal), script 1 (Japanese) and `useDefault` 0.
+pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
     if fonts.is_empty() {
         return;
     }
-    for (name, _) in fonts {
+    for Font { name, .. } in fonts {
         let _ = writeln!(s, "%%IncludeFont: {name}");
     }
     let te = latin::te();
     s.push_str(&te);
     // The encoding pairs, without `[` and `TE`.
     let pairs = te.trim_start_matches('[').trim_end().trim_end_matches("TE").trim_end();
-    for (name, truetype) in fonts {
+    for Font { name, truetype, japanese } in fonts {
         let _ = writeln!(s, "%AI3_BeginEncoding: _{name} {name}");
-        if *truetype {
+        if *japanese {
+            let kind = if *truetype { "TrueType" } else { "AdobeType" };
+            let _ = writeln!(s, "[/_{name}/{name} 0 1 0 TZ\n%AI3_EndEncoding {kind}");
+        } else if *truetype {
             let _ = writeln!(s, "[{pairs}\n/_{name}/{name} 0 0 0 TZ\n%AI3_EndEncoding TrueType");
         } else {
             let _ = writeln!(s, "[/_{name}/{name} 0 0 1 TZ\n%AI3_EndEncoding AdobeType");
@@ -96,10 +102,10 @@ VCLegacy begin
 /_l 256 string def /_s 128 string def
 /_row {{currentfile _l readline not {exit} if dup length 1 gt {exit} if pop} loop
  dup length 1 gt {dup length 1 sub 1 exch getinterval /ASCIIHexDecode filter _s readstring pop} {pop ()} ifelse} bd
-% An image mask (ImageMask 1) paints its 0 bits in the fill color.
+% An image mask (ImageMask 1) paints its 0 bits in the fill color, with the fill overprint.
 /XI {1 eq /_im exch def pop pop pop /_ic exch def /_ib exch def /_ih exch def /_iw exch def pop pop pop pop
  [1 0 0 -1 0 0] exch matrix concatmatrix
- _on {gsave concat _im {_fc _iw _ih false [1 0 0 1 0 0] /_row load imagemask}
+ _on {gsave concat _im {_fc _fo setoverprint _iw _ih false [1 0 0 1 0 0] /_row load imagemask}
  {_iw _ih _ib [1 0 0 1 0 0] /_row load false _ic 1 eq {1} {_ic} ifelse colorimage} ifelse grestore} {pop} ifelse} bd
 % Type (15) is set by the app that reads the file: its operators take their operands and mark
 % nothing; encodings (3.3) are skipped.

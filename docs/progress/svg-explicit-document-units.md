@@ -1,0 +1,1 @@
+SVG Options retains an explicit Document unit choice through Save, Save As, Save a Copy, and previews. Standard imports still default to physical dimensions when no output unit is supplied. Invalid units are rejected.

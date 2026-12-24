@@ -21,7 +21,7 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       timeout-minutes: 30
-      toolchain: "1.95"
+      toolchain: "1.100"
       # As before: no craft-fonts, apt packages, wasm target or nextest.
       craft-fonts-ref: ""
       targets: ""

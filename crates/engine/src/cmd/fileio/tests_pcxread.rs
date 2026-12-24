@@ -166,7 +166,7 @@ fn pcx_files_open_place_and_paste_at_their_resolution() {
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"name": "art.pcx", "dataBase64": b64(&f)})).unwrap();
     assert_eq!((&r["format"], &r["warnings"]), (&json!("pcx"), &json!([])), "{r}");
-    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(1.0, 0.5), "2 × 1 px at 144 ppi");
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(1.0, 0.5), "2 × 1 px at 144 ppi");
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let r = s.execute("file.place", &json!({"name": "ART.PCX", "dataBase64": b64(&f)})).unwrap();
     assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("pcx"), Some(1)), "{r}");

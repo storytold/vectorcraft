@@ -1,4 +1,7 @@
 use super::*;
+use craft::platform::logs::{Filter, KEEP, LogFile, MAX_FILE_BYTES, MAX_PENDING, Sink, format_line, rotate};
+use log::LevelFilter;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 struct TestPath {
@@ -32,7 +35,8 @@ fn read(path: &Path) -> String {
 
 #[test]
 fn the_default_filter_shows_vectorcraft_info_and_other_crates_warnings() {
-    let f = Filter::parse(DEFAULT_FILTER);
+    assert_eq!(NAMES.default_filter(), "warn,vectorcraft*=info");
+    let f = Filter::parse(&NAMES.default_filter());
     assert_eq!(f.level_for("vectorcraft"), LevelFilter::Info);
     assert_eq!(f.level_for("vectorcraft::window"), LevelFilter::Info);
     assert_eq!(f.level_for("vectorcraft_engine::guard"), LevelFilter::Info);
@@ -113,17 +117,14 @@ fn timestamps_are_utc_with_milliseconds() {
     assert_eq!(timestamp(UNIX_EPOCH + Duration::from_secs(4_107_542_400)), "2100-03-01T00:00:00.000Z");
     // Before the epoch (a clock set wrong) clamps instead of panicking.
     assert_eq!(timestamp(UNIX_EPOCH - Duration::from_secs(5)), "1970-01-01T00:00:00.000Z");
-    // Past chrono's year range still converts via the 400-year cycle (the old code did too,
-    // through `civil_from_days`): never a silent reset to the epoch. Platform-safe: Windows'
-    // SystemTime can't hold this instant, so it is only checked where it exists.
-    // `u64::MAX / 2` seconds == `i64::MAX` seconds → year 292277026596 (old output).
+    // Far-future instants keep their full year through the 400-year cycle. Windows' SystemTime
+    // can't hold these instants, so they are only checked where they exist.
+    // `u64::MAX / 2` seconds == `i64::MAX` seconds.
     if let Some(far) = UNIX_EPOCH.checked_add(Duration::from_secs(u64::MAX / 2)) {
         assert_eq!(timestamp(far), "292277026596-12-04T15:30:07.000Z");
     }
     // Years past 9999 keep the plain zero-padded year (no `+`).
     assert_eq!(timestamp(UNIX_EPOCH + Duration::from_secs(253_402_300_800)), "10000-01-01T00:00:00.000Z");
-    // 10_000_000_000_000 s is far beyond chrono's range; old output is year 318857.
-    // Windows' SystemTime holds only up to about year 30828, so this is checked where it fits.
     if let Some(far) = UNIX_EPOCH.checked_add(Duration::from_secs(10_000_000_000_000)) {
         assert_eq!(timestamp(far), "318857-05-20T17:46:40.000Z");
     }
@@ -143,12 +144,12 @@ fn a_line_carries_time_level_thread_target_and_message() {
 fn rotation_keeps_the_previous_logs_and_starts_an_empty_file() {
     let dir = temp_dir("rotate");
     for run in 1..=4 {
-        let (path, _file) = rotate(&dir).expect("rotate");
-        assert_eq!(path, dir.join(LOG_FILE));
+        let LogFile { path, .. } = rotate(&dir, NAMES).expect("rotate");
+        assert_eq!(path, dir.join("vectorcraft.log"));
         assert_eq!(read(&path), "");
         std::fs::write(&path, format!("run {run}")).expect("write");
     }
-    assert_eq!(read(&dir.join(LOG_FILE)), "run 4");
+    assert_eq!(read(&dir.join("vectorcraft.log")), "run 4");
     assert_eq!(read(&dir.join("vectorcraft.1.log")), "run 3");
     assert_eq!(read(&dir.join("vectorcraft.2.log")), "run 2");
     assert!(!dir.join("vectorcraft.3.log").exists(), "only {KEEP} old logs are kept");
@@ -160,14 +161,14 @@ fn rotation_into_an_unusable_directory_is_an_error_not_a_panic() {
     let dir = temp_dir("blocked");
     std::fs::create_dir_all(dir.parent().expect("parent")).expect("tmp");
     std::fs::write(&dir, "a file where the directory should be").expect("block");
-    assert!(rotate(&dir).is_err());
+    assert!(rotate(&dir, NAMES).is_err());
     let _ = std::fs::remove_file(&dir);
 }
 
 #[test]
 fn lines_logged_before_the_file_exists_are_written_when_it_is_attached() {
     let dir = temp_dir("pending");
-    let (path, file) = rotate(&dir).expect("rotate");
+    let LogFile { path, file, .. } = rotate(&dir, NAMES).expect("rotate");
     let mut sink = Sink::new(MAX_FILE_BYTES);
     sink.write("early 1\n");
     sink.write("early 2\n");
@@ -180,7 +181,7 @@ fn lines_logged_before_the_file_exists_are_written_when_it_is_attached() {
 #[test]
 fn the_pending_buffer_is_bounded_and_says_how_much_it_dropped() {
     let dir = temp_dir("bounded");
-    let (path, file) = rotate(&dir).expect("rotate");
+    let LogFile { path, file, .. } = rotate(&dir, NAMES).expect("rotate");
     let mut sink = Sink::new(MAX_FILE_BYTES);
     for i in 0..MAX_PENDING + 5 {
         sink.write(&format!("line {i}\n"));
@@ -196,7 +197,7 @@ fn the_pending_buffer_is_bounded_and_says_how_much_it_dropped() {
 #[test]
 fn exactly_a_full_pending_buffer_drops_nothing() {
     let dir = temp_dir("full");
-    let (path, file) = rotate(&dir).expect("rotate");
+    let LogFile { path, file, .. } = rotate(&dir, NAMES).expect("rotate");
     let mut sink = Sink::new(MAX_FILE_BYTES);
     for i in 0..MAX_PENDING {
         sink.write(&format!("line {i}\n"));
@@ -209,18 +210,9 @@ fn exactly_a_full_pending_buffer_drops_nothing() {
 }
 
 #[test]
-fn without_a_file_nothing_is_kept_in_memory() {
-    let mut sink = Sink::new(MAX_FILE_BYTES);
-    sink.write("early\n");
-    sink.no_file();
-    sink.write("late\n");
-    assert!(sink.pending.is_empty() && sink.dropped == 0);
-}
-
-#[test]
 fn the_file_stops_at_its_size_cap_with_one_note() {
     let dir = temp_dir("cap");
-    let (path, file) = rotate(&dir).expect("rotate");
+    let LogFile { path, file, .. } = rotate(&dir, NAMES).expect("rotate");
     let mut sink = Sink::new(100);
     sink.attach(file);
     for i in 0..50 {
@@ -236,14 +228,14 @@ fn the_file_stops_at_its_size_cap_with_one_note() {
 fn the_logger_filters_records_and_writes_them_to_the_attached_file() {
     use log::Log;
     let dir = temp_dir("logger");
-    let logger = AppLogger::new(Filter::parse(DEFAULT_FILTER), false);
+    let logger = AppLogger::new(NAMES, Filter::parse(&NAMES.default_filter()), false);
     let record = |level, target: &'static str, msg: &'static str| {
         logger.log(&log::Record::builder().level(level).target(target).args(format_args!("{msg}")).build());
     };
     record(log::Level::Info, "vectorcraft", "before the settings directory");
     record(log::Level::Info, "wgpu_core::device", "too chatty");
     let path = logger.attach_dir(&dir).expect("attach");
-    assert_eq!(path, dir.join(LOG_FILE));
+    assert_eq!(path, dir.join("vectorcraft.log"));
     record(log::Level::Warn, "wgpu_hal::vulkan", "a real warning");
     record(log::Level::Error, "vectorcraft_engine::guard", "recovered from a panic: boom");
     record(log::Level::Debug, "vectorcraft", "below info");
@@ -255,9 +247,51 @@ fn the_logger_filters_records_and_writes_them_to_the_attached_file() {
     assert!(lines[2].contains(" ERROR [") && lines[2].ends_with("vectorcraft_engine::guard: recovered from a panic: boom"), "{text}");
     assert!(logger.enabled(&log::Metadata::builder().level(log::Level::Info).target("vectorcraft_ui_egui").build()));
     assert!(!logger.enabled(&log::Metadata::builder().level(log::Level::Info).target("naga").build()));
-    // Attaching again rotates: the first log becomes `.1`.
-    logger.attach_dir(&dir).expect("attach again");
+    // The next start rotates: the first run's log becomes `.1`.
+    drop(logger);
+    let next = AppLogger::new(NAMES, Filter::parse("info"), false);
+    assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join("vectorcraft.log"));
     assert_eq!(read(&dir.join("vectorcraft.1.log")), text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a graphics fallback restart, the run that failed keeps its log as `vectorcraft.1.log`
+/// (`docs/development.md`), even while it still runs beside the new one (Windows).
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_restart_moves_the_failed_runs_log_to_the_first_previous_log() {
+    use log::Log;
+    let dir = temp_dir("restart");
+    let failed = AppLogger::new(NAMES, Filter::parse("info"), false);
+    failed.attach_dir(&dir).expect("attach");
+    failed.log(&log::Record::builder().level(log::Level::Warn).target("vectorcraft::gpu").args(format_args!("the window failed")).build());
+    // The replacement starts from inside the launch, while the failed run still holds its log.
+    let next = AppLogger::new(NAMES, Filter::parse("info"), false);
+    let started = crate::gpu::restart_with("", false, Some(&failed), |_| {
+        assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join("vectorcraft.log"));
+        Ok(())
+    });
+    assert!(started.is_ok(), "{started:?}");
+    let previous = read(&dir.join("vectorcraft.1.log"));
+    assert!(previous.contains("vectorcraft::gpu: the window failed"), "{previous}");
+    drop((failed, next));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the restart fails to start, the run that goes on keeps `vectorcraft.log`: the next start
+/// writes `vectorcraft-<pid>.log` beside it.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_failed_restart_keeps_the_live_log() {
+    let dir = temp_dir("failed-restart");
+    let failed = AppLogger::new(NAMES, Filter::parse("info"), false);
+    failed.attach_dir(&dir).expect("attach");
+    let started = crate::gpu::restart_with("", false, Some(&failed), |_| Err(std::io::Error::other("no executable")));
+    assert!(started.is_err());
+    let next = AppLogger::new(NAMES, Filter::parse("info"), false);
+    assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join(format!("vectorcraft-{}.log", std::process::id())));
+    assert!(!dir.join("vectorcraft.1.log").exists(), "the live log stays in place");
+    drop((failed, next));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -265,7 +299,7 @@ fn the_logger_filters_records_and_writes_them_to_the_attached_file() {
 fn records_from_many_threads_are_whole_lines() {
     use log::Log;
     let dir = temp_dir("threads");
-    let logger = std::sync::Arc::new(AppLogger::new(Filter::parse("info"), false));
+    let logger = std::sync::Arc::new(AppLogger::new(NAMES, Filter::parse("info"), false));
     let path = logger.attach_dir(&dir).expect("attach");
     let workers: Vec<_> = (0..8)
         .map(|t| {
@@ -292,28 +326,61 @@ fn attaching_to_an_unusable_directory_reports_an_error_and_keeps_logging() {
     let dir = temp_dir("unusable");
     std::fs::create_dir_all(dir.parent().expect("parent")).expect("tmp");
     std::fs::write(&dir, "not a directory").expect("block");
-    let logger = AppLogger::new(Filter::parse("info"), false);
+    let logger = AppLogger::new(NAMES, Filter::parse("info"), false);
     assert!(logger.attach_dir(&dir).is_err());
     logger.log(&log::Record::builder().level(log::Level::Error).target("x").args(format_args!("still fine")).build());
-    // Nothing waits in memory for a file that won't come.
-    assert!(logger.sink.lock().expect("sink").pending.is_empty());
     let _ = std::fs::remove_file(&dir);
 }
 
+/// The Windows release build has no standard error: a panic must reach the log file, and its
+/// backtrace the crash log beside it.
 #[test]
-fn a_poisoned_sink_still_logs() {
-    use log::Log;
-    let dir = temp_dir("poison");
-    let logger = std::sync::Arc::new(AppLogger::new(Filter::parse("info"), false));
-    let l = std::sync::Arc::clone(&logger);
-    let _ = std::thread::spawn(move || {
-        let _guard = l.sink.lock().expect("lock");
-        panic!("poison the sink");
-    })
-    .join();
-    assert!(logger.sink.is_poisoned());
-    let path = logger.attach_dir(&dir).expect("attach");
-    logger.log(&log::Record::builder().level(log::Level::Warn).target("vectorcraft").args(format_args!("after the poison")).build());
-    assert!(read(&path).contains("vectorcraft: after the poison"));
+fn a_panic_on_a_thread_is_written_to_the_log_and_the_crash_log() {
+    // `install` reads `RUST_LOG` and sets the process-wide logger and panic hook: run in a child
+    // process with its own filter, so the caller's `RUST_LOG` and other tests do not affect it.
+    const CHILD: &str = "VECTORCRAFT_PANIC_LOG_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "logging::tests::a_panic_on_a_thread_is_written_to_the_log_and_the_crash_log", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated panic log test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let panic_on_a_thread = |name: &str, message: &'static str| {
+        let worker = std::thread::Builder::new().name(name.into()).spawn(move || panic!("{message}")).expect("spawn");
+        assert!(worker.join().is_err(), "the worker panicked");
+    };
+    let dir = temp_dir("panic");
+    let logger = install().expect("the first logger in this process");
+    // Before the settings directory is known: the line waits for the file.
+    panic_on_a_thread("early-worker", "boom before the file");
+    let path = attach(logger, &dir).expect("attach");
+    panic_on_a_thread("render-worker", "boom in a worker");
+    let text = read(&path);
+    assert!(text.lines().any(|l| l.contains("VectorCraft internal error: boom before the file (at ")), "{text}");
+    let line = text.lines().find(|l| l.contains("boom in a worker")).unwrap_or_else(|| panic!("no panic line in the log:\n{text}"));
+    assert!(line.contains(" ERROR ["), "{line}");
+    assert!(line.contains("VectorCraft internal error: boom in a worker (at "), "{line}");
+    assert!(line.contains("logging/tests.rs:") || line.contains("logging\\tests.rs:"), "the location is logged: {line}");
+    assert!(line.ends_with("thread render-worker)"), "{line}");
+    let crash_logs: Vec<String> = std::fs::read_dir(&dir)
+        .expect("list")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("crash-") && n.ends_with(".log")))
+        .map(|p| read(&p))
+        .collect();
+    assert_eq!(crash_logs.len(), 1, "one crash log in {}", dir.display());
+    assert!(crash_logs[0].starts_with("=== VectorCraft ") && crash_logs[0].contains("boom in a worker (at "), "{}", crash_logs[0]);
+    assert!(!crash_logs[0].contains("boom before the file"), "no crash log folder before the file is attached: {}", crash_logs[0]);
+    logger.stderr_only();
     let _ = std::fs::remove_dir_all(&dir);
 }

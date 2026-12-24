@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
 
 use super::{Background, Match, REMOVE_BACKGROUND as C, Settings, level, levels};
 use crate::Session;
@@ -120,6 +120,23 @@ fn alpha(img: &DynamicImage, x: u32, y: u32) -> u8 {
 
 fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn explicit_image_ids_work_without_selecting_the_target() {
+    for unrelated_selection in [false, true] {
+        let (mut s, id) = open(&png(framed().into()));
+        if unrelated_selection {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        } else {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert!(!selected.contains(&id));
+        let result = s.execute(C, &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(result["ids"], json!([id.0]));
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+    }
 }
 
 #[test]
@@ -525,7 +542,12 @@ fn a_linked_image_is_embedded_and_one_that_shows_its_preview_is_refused() {
     assert_eq!(im.placement, clip, "its Placement Options kept, as Embed keeps them");
     // Pixels the file wasn't read for: the preview, as an image whose file is missing shows it.
     let preview = Arc::new(bytes);
-    let missing = place_linked(&mut s, "missing", ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview) }, (12, 10));
+    let missing = place_linked(
+        &mut s,
+        "missing",
+        ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() },
+        (12, 10),
+    );
     let before = (image_of(&s, missing), undo_len(&s));
     let e = s.execute(C, &json!({})).unwrap_err();
     assert!(e.to_string().contains("the linked image shows its preview: embed or relink it first"), "{e}");

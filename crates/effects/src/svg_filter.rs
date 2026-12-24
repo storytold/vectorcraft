@@ -8,12 +8,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use craft_svg::tree::draw::{resvg, tiny_skia};
 use craft_svg::tree::usvg;
 use serde_json::Value;
 use usvg::roxmltree;
 use vectorcraft_doc::SvgFilter;
-use vectorcraft_geom::{Affine, Rect, Vec2};
 
 use crate::pixel::PixelSpace;
 use crate::util::{num, text};
@@ -1084,15 +1084,7 @@ pub fn primitive_forms(xml: &str) -> Option<Vec<String>> {
         "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"10\" height=\"10\"><defs>{drawn}</defs><rect width=\"10\" height=\"10\" filter=\"url(#{DRAWN_ID})\"/></svg>"
     );
     let tree = usvg::Tree::from_str(&svg, &options()).ok()?;
-    fn first(g: &usvg::Group) -> Option<Arc<usvg::filter::Filter>> {
-        g.filters().first().cloned().or_else(|| {
-            g.children().iter().find_map(|n| match n {
-                usvg::Node::Group(g) => first(g),
-                _ => None,
-            })
-        })
-    }
-    Some(first(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
+    Some(first_filter(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
 }
 
 /// Is filter `xml` at most [`SvgFilter::MAX_XML`] bytes? Checked before the text is copied.
@@ -1257,6 +1249,67 @@ pub struct SvgFilterFx {
     blur: f64,
     /// `primitiveUnits="objectBoundingBox"`: those lengths are fractions of the object's box.
     box_units: bool,
+    /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
+    /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
+    /// is drawn over its result at the raster's own pixels.
+    under: Option<Under>,
+}
+
+/// The edit that removes a filter's top layer ([`under_source`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Under {
+    /// The bytes to replace in the filter's XML.
+    cut: std::ops::Range<usize>,
+    put: String,
+    /// Does the last primitive composite in linear RGB (`color-interpolation-filters`)?
+    linear: bool,
+    /// How many primitives the filter has, the last one included.
+    primitives: usize,
+}
+
+/// The edit that removes the top layer from filter `f` of a wrapped filter ([`wrap`], `head` the
+/// length of what comes before `f`) when its result is `SourceGraphic` drawn over the rest: the
+/// last `feMergeNode` of a last `feMerge` that keeps another node, or a last `feComposite`
+/// (`over`) or `feBlend` (`normal`) whose `in` is `SourceGraphic`, replaced by its `in2`.
+/// Attribute values are matched as written, as usvg reads them. `None` for any other filter, when
+/// that last primitive has a subregion of its own (`x`, `y`, `width` or `height`), and when its
+/// `color-interpolation-filters` is neither `sRGB` nor `linearRGB` (the default).
+fn under_source(f: roxmltree::Node, head: usize) -> Option<Under> {
+    let last = f.children().rfind(roxmltree::Node::is_element)?;
+    if ["x", "y", "width", "height"].iter().any(|a| last.has_attribute(*a)) {
+        return None;
+    }
+    let linear = match [last, f].into_iter().find_map(|n| n.attribute("color-interpolation-filters").filter(|v| *v != "inherit")) {
+        None | Some("linearRGB") => true,
+        Some("sRGB") => false,
+        Some(_) => return None,
+    };
+    let source = |n: roxmltree::Node| n.attribute("in") == Some("SourceGraphic");
+    let normal = |a: Option<&str>, default: &str, wanted: &str| a.unwrap_or(default) == wanted;
+    let (cut, put) = match last.tag_name().name() {
+        "feMerge" => {
+            let nodes: Vec<_> = last.children().filter(roxmltree::Node::is_element).collect();
+            let top = nodes.last().copied().filter(|n| source(*n))?;
+            (nodes.len() >= 2).then_some((top.range(), String::new()))?
+        }
+        "feComposite" if source(last) && normal(last.attribute("operator"), "over", "over") => (last.range(), kept_input(last)),
+        "feBlend" if source(last) && normal(last.attribute("mode"), "normal", "normal") => (last.range(), kept_input(last)),
+        _ => return None,
+    };
+    let cut = cut.start.checked_sub(head)?..cut.end.checked_sub(head)?;
+    let primitives = f.children().filter(roxmltree::Node::is_element).count();
+    Some(Under { cut, put, linear, primitives })
+}
+
+/// The `in2` of a last `feComposite` or `feBlend`, as the one node of an `feMerge` that passes it
+/// on unchanged (no `in2`: the previous result, as for the node), in the primitive's own
+/// `color-interpolation-filters` when it has one.
+fn kept_input(n: roxmltree::Node) -> String {
+    let space = n.attribute("color-interpolation-filters").map_or(String::new(), |v| format!(" color-interpolation-filters=\"{}\"", escaped(v)));
+    match n.attribute("in2") {
+        Some(i) => format!("<feMerge{space}><feMergeNode in=\"{}\"/></feMerge>", escaped(i)),
+        None => format!("<feMerge{space}><feMergeNode/></feMerge>"),
+    }
 }
 
 /// The `origin` of an SVG filter effect's parameters `p`: `[x, y]` in points, `[0, 0]` when absent.
@@ -1352,7 +1405,7 @@ impl SvgFilterFx {
     pub(crate) fn parse(p: &Value) -> Option<Self> {
         let axes = axes_param(p)?;
         let xml = checked(text(p, "xml", ""))?;
-        let (wrapped, _) = wrap(&xml);
+        let (wrapped, head) = wrap(&xml);
         let doc = roxmltree::Document::parse(&wrapped).ok()?;
         let f = filter_element(&doc).ok()?;
         let user = f.attribute("filterUnits").is_some_and(|u| u.trim() == "userSpaceOnUse");
@@ -1369,7 +1422,8 @@ impl SvgFilterFx {
         let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
         let scale = num(p, "scale", 1.0).clamp(1e-3, 1e3);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units })
+        let under = under_source(f, head);
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, under })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1538,21 +1592,62 @@ impl SvgFilterFx {
         let Some((png, iw, ih, place)) = source else { return };
         let png = Arc::new(png);
         let b = place.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64));
-        let Some(drawn) = self.drawn_xml(b).and_then(|xml| with_id(&xml, DRAWN_ID)) else { return };
-        let svg = format!(
-            "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{sw}\" height=\"{sh}\" viewBox=\"0 0 {sw} {sh}\"><defs>{drawn}</defs><g transform=\"{}\"><g filter=\"url(#{DRAWN_ID})\"><image width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" transform=\"{}\" xlink:href=\"data:image/png;base64,{}\"/></g></g></svg>",
-            matrix(outer),
-            iw,
-            ih,
-            matrix(place),
-            base64(&png)
-        );
-        let Ok(tree) = usvg::Tree::from_str(&svg, &options_with(Some(png), None)) else { return };
-        if !has_filter(tree.root()) {
-            return;
-        }
+        let encoded = base64(&png);
+        let tree_of = |xml: Option<String>| -> Option<usvg::Tree> {
+            let drawn = with_id(&xml?, DRAWN_ID)?;
+            let svg = format!(
+                "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{sw}\" height=\"{sh}\" viewBox=\"0 0 {sw} {sh}\"><defs>{drawn}</defs><g transform=\"{}\"><g filter=\"url(#{DRAWN_ID})\"><image width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" transform=\"{}\" xlink:href=\"data:image/png;base64,{encoded}\"/></g></g></svg>",
+                matrix(outer),
+                iw,
+                ih,
+                matrix(place)
+            );
+            usvg::Tree::from_str(&svg, &options_with(Some(png.clone()), None)).ok().filter(|t| has_filter(t.root()))
+        };
+        // On coarser pixels than the raster's, a filter that ends by drawing the object unchanged
+        // over the rest runs without that layer, and the object is drawn over it afterwards inside
+        // the region usvg resolved. That holds only when usvg reads every primitive: it stops at
+        // one whose subregion it can't resolve, and the last one is then not the result. In a
+        // turned or skewed user space the object's box is measured on the coarse canvas, so a
+        // region measured against it could cut off the object's own edge: there the whole filter
+        // runs on the canvas.
         let Some(mut small) = tiny_skia::Pixmap::new(sw, sh) else { return };
-        resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
+        let draws = |pixmap: &tiny_skia::Pixmap| pixmap.pixels().iter().any(|p| p.alpha() > 0);
+        let top = self.under.as_ref().filter(|_| back != Affine::IDENTITY && self.axes == Affine::IDENTITY).and_then(|under| {
+            let (before, rest) = self.xml.split_at_checked(under.cut.start)?;
+            let after = rest.get(under.cut.end.checked_sub(under.cut.start)?..)?;
+            let xml = format!("{before}{}{after}", under.put);
+            let tree = tree_of(self.with_region(&xml, b))?;
+            let filter = first_filter(tree.root())?;
+            if filter.primitives().len() != under.primitives {
+                return None;
+            }
+            resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
+            if !draws(&small) {
+                // Set alpha to one across the filter region, even where the source is clear.
+                // resvg clears the whole result if any primitive fails.
+                let mut probe = xml;
+                let end = probe.rfind("</")?;
+                probe.insert_str(
+                    end,
+                    r#"<feComponentTransfer in="SourceAlpha"><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>"#,
+                );
+                let tree = tree_of(self.with_region(&probe, b))?;
+                if first_filter(tree.root())?.primitives().len() != under.primitives + 1 {
+                    return None;
+                }
+                resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
+                if !draws(&small) {
+                    return None;
+                }
+                small.fill(tiny_skia::Color::TRANSPARENT);
+            }
+            Some((filter.rect(), under.linear))
+        });
+        if top.is_none() {
+            let Some(tree) = tree_of(self.drawn_xml(b)) else { return };
+            resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
+        }
         let out = if back == Affine::IDENTITY {
             small
         } else {
@@ -1560,6 +1655,11 @@ impl SvgFilterFx {
             let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
             let [a, b, c, d, e, f] = back.as_coeffs().map(|v| v as f32);
             full.draw_pixmap(0, 0, small.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
+            if let Some((region, linear)) = top
+                && !source_over(&mut full, data, back * outer, region, linear)
+            {
+                return;
+            }
             full
         };
         if out.data().len() == data.len() {
@@ -1612,6 +1712,144 @@ impl SvgFilterFx {
         let outer = Affine::scale_non_uniform(qx, qy) * Affine::translate(Vec2::new(-ub.x0, -ub.y0));
         Some((cw as u32, ch as u32, outer, to_px * outer.inverse()))
     }
+}
+
+/// The first filter in `g` or the groups inside it.
+fn first_filter(g: &usvg::Group) -> Option<Arc<usvg::filter::Filter>> {
+    g.filters().first().cloned().or_else(|| {
+        g.children().iter().find_map(|n| match n {
+            usvg::Node::Group(g) => first_filter(g),
+            _ => None,
+        })
+    })
+}
+
+/// Clip a projected filter region to the raster plus one pixel on each side.
+fn clip_region(corners: [Point; 4], w: u32, h: u32) -> Vec<Point> {
+    let mut polygon = corners.to_vec();
+    let mut clipped = Vec::with_capacity(8);
+    for (clip_x, bound, inward) in [(true, -1.0, 1.0), (true, f64::from(w) + 1.0, -1.0), (false, -1.0, 1.0), (false, f64::from(h) + 1.0, -1.0)] {
+        let Some(&last) = polygon.last() else { break };
+        let distance = |p: Point| {
+            let coord = if clip_x { p.x } else { p.y };
+            (coord - bound) * inward
+        };
+        let mut previous = last;
+        let mut prev_dist = distance(previous);
+        clipped.clear();
+        for &point in &polygon {
+            let dist = distance(point);
+            if (prev_dist >= 0.0) != (dist >= 0.0) {
+                // Halve the distances so subtracting them stays finite even for faraway corners.
+                let t = (prev_dist * 0.5) / (prev_dist * 0.5 - dist * 0.5);
+                let intersection = if clip_x {
+                    Point::new(bound, previous.y * (1.0 - t) + point.y * t)
+                } else {
+                    Point::new(previous.x * (1.0 - t) + point.x * t, bound)
+                };
+                clipped.push(intersection);
+            }
+            if dist >= 0.0 {
+                clipped.push(point);
+            }
+            previous = point;
+            prev_dist = dist;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+    }
+    polygon
+}
+
+/// Draw `source`, the object's premultiplied RGBA8 pixels at `full`'s size, over `full` and clip
+/// the result to `region`, which `to_px` maps from filter user space to those pixels. Mix colors
+/// in linear RGB when `linear` (as the filter's last primitive does) and in sRGB otherwise.
+/// `false` when it can't be drawn.
+fn source_over(full: &mut tiny_skia::Pixmap, source: &[u8], to_px: Affine, region: usvg::NonZeroRect, linear: bool) -> bool {
+    let (w, h) = (full.width(), full.height());
+    if full.data().len() != source.len() {
+        return false;
+    }
+    let (x0, y0, x1, y1) = (f64::from(region.left()), f64::from(region.top()), f64::from(region.right()), f64::from(region.bottom()));
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| to_px * Point::new(x, y));
+    if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return false;
+    }
+    let polygon = clip_region(corners, w, h);
+    let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return false };
+    if let Some((first, rest)) = polygon.split_first()
+        && rest.len() >= 2
+    {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(first.x as f32, first.y as f32);
+        for p in rest {
+            pb.line_to(p.x as f32, p.y as f32);
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            mask.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+        }
+    }
+    let (top, under) = (source.as_chunks::<4>().0, full.data_mut().as_chunks_mut::<4>().0);
+    for ((s, d), m) in top.iter().zip(under.iter_mut()).zip(mask.data()) {
+        if s[3] > 0 && *m > 0 {
+            *d = over(*s, *d, linear);
+        }
+    }
+    full.apply_mask(&mask);
+    true
+}
+
+/// Premultiplied RGBA8 `s` over `d` (source over), its colors mixed in linear RGB when `linear`
+/// and in sRGB otherwise.
+fn over(s: [u8; 4], d: [u8; 4], linear: bool) -> [u8; 4] {
+    use vectorcraft_doc::color::cms::lab::{linear_to_srgb, srgb_to_linear};
+    if s[3] == 255 {
+        return s;
+    }
+    const ENCODE_STEPS: usize = 4095;
+    static TRANSFER: std::sync::OnceLock<([f32; 256], [f32; ENCODE_STEPS + 1])> = std::sync::OnceLock::new();
+    let transfer = linear.then(|| {
+        TRANSFER.get_or_init(|| {
+            (std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)), std::array::from_fn(|i| linear_to_srgb(i as f32 / ENCODE_STEPS as f32)))
+        })
+    });
+    let alpha = |p: [u8; 4]| f32::from(p[3]) / 255.0;
+    // Premultiplied colors from 0 to 1, in the space the colors mix in.
+    let decode = |p: [u8; 4]| {
+        let a = alpha(p);
+        [0, 1, 2].map(|i| {
+            let c = f32::from(p[i]) / 255.0;
+            if let Some((decode, _)) = transfer
+                && a > 0.0
+            {
+                // Unpremultiplying can land between sRGB bytes.
+                let index = (c / a).min(1.0) * 255.0;
+                let lower = (index as usize).min(254);
+                let fraction = index - lower as f32;
+                let (Some(low), Some(high)) = (decode.get(lower), decode.get(lower + 1)) else { return c };
+                (low + (high - low) * fraction) * a
+            } else {
+                c
+            }
+        })
+    };
+    let (sa, da) = (alpha(s), alpha(d));
+    let (sc, dc) = (decode(s), decode(d));
+    let a = sa + da * (1.0 - sa);
+    let mixed = [0, 1, 2].map(|i| {
+        let c = sc[i] + dc[i] * (1.0 - sa);
+        if let Some((_, encode)) = transfer
+            && a > 0.0
+        {
+            let index = ((c / a).min(1.0) * ENCODE_STEPS as f32).round() as usize;
+            encode.get(index).map_or(c, |e| e * a)
+        } else {
+            c
+        }
+    });
+    let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    let out_a = byte(a);
+    [byte(mixed[0]).min(out_a), byte(mixed[1]).min(out_a), byte(mixed[2]).min(out_a), out_a]
 }
 
 /// The farthest a filter's region reaches beyond the object, in points.

@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::super::{Bevel, Extrude, View, extrude, extrude_side_size, extrude_surfaces};
 use super::{across_steps, along_ring, longest};

@@ -3,9 +3,9 @@
 //! other kind (Type › Convert To Area Type / Convert To Point Type), keeping its text and styles.
 //! The Selection tool hits it and the canvas draws it from the same geometry.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, Selection, TextKind};
-use vectorcraft_geom::Point;
 
 use crate::select::selection_box;
 use crate::{Action, ToolContext};
@@ -34,7 +34,7 @@ impl TypeWidget {
     /// path, nor type in perspective, which transforms whole).
     pub fn of(doc: &Document, selection: &Selection, bx: &OrientedBox, zoom: f64) -> Option<Self> {
         let [id] = selection.objects[..] else { return None };
-        if !doc.is_editable(id) || !zoom.is_finite() || zoom <= 0.0 {
+        if !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
         let n = doc.node(id).filter(|n| n.extras().perspective.is_none())?;
@@ -44,6 +44,10 @@ impl TypeWidget {
             TextKind::Area { .. } => true,
             _ => return None,
         };
+        // Last: on a locked artboard it measures the art of the layer object that holds `id`.
+        if !doc.is_editable(id) {
+            return None;
+        }
         let r = bx.rect;
         Some(Self { id, at: bx.to_doc() * Point::new(r.x1 + OFFSET_PX / zoom, r.center().y), area })
     }
@@ -112,7 +116,7 @@ mod tests {
             for k in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::Up] {
                 assert_eq!(t.pointer(&c, &ev(k, w.at)), vec![], "{k:?}");
             }
-            let a = t.pointer(&c, &ev(PointerKind::DoubleClick, w.at + vectorcraft_geom::Vec2::new(2.0, 0.0)));
+            let a = t.pointer(&c, &ev(PointerKind::DoubleClick, w.at + craft_geom::Vec2::new(2.0, 0.0)));
             assert_eq!(a, vec![Action::Exec(cmd.into(), json!({ "ids": [id.0] }))]);
             assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::TypeWidget);
             // A double-click on the type itself still edits it.

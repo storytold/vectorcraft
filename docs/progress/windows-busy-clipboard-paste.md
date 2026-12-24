@@ -1,0 +1,1 @@
+On Windows, a Paste that reads the system clipboard while another app holds it open pastes nothing and the status bar says "Couldn't paste from the clipboard: the clipboard is busy", instead of pasting what was last copied in VectorCraft.

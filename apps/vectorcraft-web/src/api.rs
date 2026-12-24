@@ -14,6 +14,7 @@
 //! await vectorcraft.commands()                                 // command list
 //! const {data} = await vectorcraft.screenshot()                // the canvas as PNG (base64)
 //! await vectorcraft.openFile("logo.svg", bytes)               // opened as a dropped file is
+//! vectorcraft.addFont("family.ttf", bytes)                    // document font for this session
 //! vectorcraft.captureDownloads(true)                           // saves stay in the page…
 //! vectorcraft.files(); await vectorcraft.readFile("logo.png")  // …to be read back
 //! ```
@@ -26,10 +27,10 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
+use craft::automation::{ControlRequest, Dispatch};
 use craft_web_api::methods::Methods;
 use craft_web_api::page::{PageApi, Request};
 use serde_json::{Value, json};
-use vectorcraft_ui_egui::{ControlRequest, ControlTicket as Ticket};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
@@ -92,7 +93,7 @@ const POLL_MS: i32 = 16;
 /// timeout fired) gives the request up if the app has not started it, so the app never runs it late.
 struct Waiting {
     reply: Receiver<Value>,
-    ticket: Ticket,
+    dispatch: Dispatch,
     answered: bool,
 }
 
@@ -116,7 +117,7 @@ impl Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         if !self.answered {
-            self.ticket.give_up();
+            self.dispatch.give_up();
         }
     }
 }
@@ -125,13 +126,13 @@ impl Drop for Waiting {
 /// `{ok: false, error}` object.
 fn send(method: &str, params: Value) -> Pin<Box<dyn Future<Output = Value>>> {
     let (req, rx) = ControlRequest::new(method, params);
-    let ticket = req.ticket();
+    let dispatch = req.dispatch.clone();
     let sent = TX.with(|t| t.borrow().as_ref().is_some_and(|tx| tx.send(req).is_ok()));
     if !sent {
         return Box::pin(async { json!({"ok": false, "error": "VectorCraft is not running yet"}) });
     }
     repaint();
-    let mut waiting = Waiting { reply: rx, ticket, answered: false };
+    let mut waiting = Waiting { reply: rx, dispatch, answered: false };
     Box::pin(async move {
         loop {
             if let Some(reply) = waiting.poll() {
@@ -179,6 +180,18 @@ pub fn install() -> Result<(), JsValue> {
             });
             repaint();
             JsValue::from_bool(queued)
+        })
+        .into_js_value(),
+    )?;
+    set_fn(
+        &obj,
+        "addFont",
+        Closure::<dyn Fn(String, js_sys::Uint8Array) -> Result<JsValue, JsValue>>::new(|name: String, bytes: js_sys::Uint8Array| {
+            let error = |message: String| JsValue::from(js_sys::Error::new(&message));
+            vectorcraft_ui_egui::session_fonts::check(&name, bytes.length() as usize).map_err(error)?;
+            let added = vectorcraft_ui_egui::session_fonts::add(&name, bytes.to_vec()).map_err(error)?;
+            repaint();
+            Ok(to_js(&json!({"added": added})))
         })
         .into_js_value(),
     )?;

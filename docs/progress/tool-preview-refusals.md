@@ -1,0 +1,1 @@
+When a drawing tool cannot apply a drag preview or the final preview on release, the status bar shows the reason, such as a locked or hidden target layer. The refused stroke still leaves the artwork unchanged. The Paintbrush regression covers Real-time Drawing and Editing on and off.

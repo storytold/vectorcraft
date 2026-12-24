@@ -95,7 +95,7 @@ impl FontClass {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FontTraits {
     pub japanese: bool,
-    /// Its character map has Thai (ก and า).
+    /// Its OS/2 table allows Thai ([`may_set_thai`]) and its character map has Thai (ก and า).
     pub thai: bool,
     pub class: FontClass,
     /// The face has variation axes (an `fvar` table of at most 64 axes); for a family, one of
@@ -107,7 +107,7 @@ pub struct FontTraits {
 
 /// The numbers a font menu's Show Similar Fonts compares faces by ([`FontLikeness::distance`]),
 /// read from the face's OS/2, `head` and `post` tables only, so that the system font scan reads
-/// the same numbers without loading the font ([`super::scan::file_face_names`]). Each is 0 (the
+/// the same numbers without loading the font ([`super::scan::cataloged_face_names`]). Each is 0 (the
 /// italic angle `None`) when the face does not say (no such table, or an OS/2 table too old to
 /// hold the value).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,8 +216,21 @@ impl FontLikeness {
     }
 }
 
+/// Whether a face may set Thai by its OS/2 table: it has none, or the table's Unicode ranges have
+/// Thai (bit 24) or its code pages have Thai (bit 16, code page 874). Only such a face has its
+/// character map checked for Thai ([`FontTraits::thai`]); the system font scan reads a face's
+/// `cmap` table only then ([`super::scan::cataloged_face_names`]).
+pub(super) fn may_set_thai(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::TableProvider;
+    match font.os2() {
+        Ok(o) => o.ul_unicode_range_1() & (1 << 24) != 0 || o.ul_code_page_range_1().unwrap_or(0) & (1 << 16) != 0,
+        Err(_) => true,
+    }
+}
+
 impl FontTraits {
-    /// From a face's OS/2 and `fvar` tables (when it has them) and names.
+    /// From a face's OS/2 and `fvar` tables (when it has them), names and, when it may set Thai
+    /// ([`may_set_thai`]), character map.
     fn of(font: &skrifa::FontRef<'_>, keys: &FaceKeys) -> Self {
         use skrifa::raw::TableProvider;
         let os2 = font.os2().ok();
@@ -230,7 +243,7 @@ impl FontTraits {
         };
         // Hiragana (bit 49) or Katakana (bit 50) in the Unicode ranges, or the JIS code page.
         let japanese = ranges2 & (0b11 << 17) != 0 || codepages & (1 << 17) != 0 || has_japanese_name;
-        let thai = ['\u{0E01}', '\u{0E32}'].iter().all(|c| font.charmap().map(*c).is_some());
+        let thai = may_set_thai(font) && ['\u{0E01}', '\u{0E32}'].iter().all(|c| font.charmap().map(*c).is_some());
         let family_type = panose.first().copied().unwrap_or(0);
         let serif_style = panose.get(1).copied().unwrap_or(0);
         let proportion = panose.get(3).copied().unwrap_or(0);
@@ -410,6 +423,33 @@ pub(super) fn faces_published() {
             h.borrow_mut().get_or_insert(hook);
         });
     }
+}
+
+/// Tests: [`on_file_stamped`]'s hook.
+#[cfg(test)]
+type FileStampedHook = Box<dyn FnMut(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run on this thread with each font file a family lookup takes the stamp of, before it
+    /// reads the file.
+    static ON_FILE_STAMPED: std::cell::RefCell<Option<FileStampedHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `hook` with each font file this thread's family lookups take the stamp of, before
+/// they read it.
+#[cfg(test)]
+pub(super) fn on_file_stamped(hook: Option<FileStampedHook>) {
+    ON_FILE_STAMPED.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(super) fn file_stamped(path: &std::path::Path) {
+    ON_FILE_STAMPED.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
 }
 
 /// How a requested family and style resolved ([`FontDb::resolve`]).

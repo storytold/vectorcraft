@@ -1,9 +1,9 @@
 //! Direct-selection Copy and Cut tests (#2122).
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::FillRule;
 use vectorcraft_testkit::invariants::check_session;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {

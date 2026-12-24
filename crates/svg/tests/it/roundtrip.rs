@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign,
     StrokeLayer, TextKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, export, import, import_with_report};
+use vectorcraft_svg::{ExportOptions, ObjectIds, SizeUnit, Styling, export, import, import_with_report};
 
 fn doc_with(nodes: Vec<Node>) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -226,11 +226,8 @@ fn linear_gradient_roundtrip() {
     let mut g = Gradient::default();
     g.stops[1].opacity = 0.5;
     let gp = GradientPaint {
-        gradient: g,
         geom: Some(GradientGeom { start: Point::new(10.0, 20.0), end: Point::new(90.0, 60.0), aspect: 1.0, focal: None }),
-        angle: 0.0,
-        swatch: None,
-        freeform: None,
+        ..GradientPaint::new(g)
     };
     let n = rect_node(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0));
     let d = doc_with(vec![n]);
@@ -258,11 +255,8 @@ fn radial_gradient_and_fit_roundtrip() {
     );
     // Elliptical radial via gradientTransform.
     let gp = GradientPaint {
-        gradient: g,
         geom: Some(GradientGeom { start: Point::new(150.0, 150.0), end: Point::new(150.0, 180.0), aspect: 0.5, focal: None }),
-        angle: 0.0,
-        swatch: None,
-        freeform: None,
+        ..GradientPaint::new(g)
     };
     let n2 = rect_node(&mut d, Rect::new(100.0, 100.0, 200.0, 200.0), Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0));
     let r = roundtrip(&doc_with(vec![n, n2]));
@@ -433,7 +427,7 @@ fn scaled_text_roundtrips_at_the_size_it_draws() {
 #[test]
 fn text_on_path_roundtrip() {
     let mut d = Document::new(200.0, 200.0);
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let mut t = TextObject::point(Point::new(0.0, 0.0), "On a curve", CharStyle { size: 14.0, ..CharStyle::default() });
@@ -451,35 +445,106 @@ fn text_on_path_roundtrip() {
 }
 
 /// Centred and right-aligned type on a path anchors where the layout aligns it: the middle or the
-/// end of its span, wrapped on a closed path. It reads back drawn where it was.
+/// end of its span, wrapped on a closed path. It reads back drawn where it was. Tracked type is
+/// anchored by its whole advance, which a reader counts the tracking after its last character in
+/// and the layout leaves out of its alignment: on an open path the end can pass the path's end,
+/// and read back the last character keeps its place.
 #[test]
 fn aligned_text_on_path_anchors_within_its_span() {
+    use craft_geom::Shape;
     use vectorcraft_doc::Justify;
-    use vectorcraft_geom::Shape;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
-    let circle = vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
+    let circle = craft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
     let drawn = |t: &TextObject| t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    for (path, start, justify, offset) in [
-        (&curve, 0.25, Justify::Center, "62.5%"),
-        (&curve, 0.25, Justify::Right, "100%"),
-        (&curve, 0.25, Justify::Left, "25%"),
-        (&circle, 0.7, Justify::Center, "20%"),
+    let offset = |svg: &str| -> f64 {
+        let at = svg.split("startOffset=\"").nth(1).and_then(|r| r.split('%').next()).unwrap();
+        at.parse().unwrap()
+    };
+    // Half or all of the last character's tracking (400 at 14 pt: 5.6 pt) past the middle or the
+    // end of the span, as a share of the path's length.
+    let past = |path: &craft_geom::BezPath, pt: f64| 100.0 * pt / craft_geom::ArcPath::new(&PathData::from_bezpath(path)).len();
+    for (path, start, justify, tracking, expected) in [
+        (&curve, 0.25, Justify::Center, 0.0, 62.5),
+        (&curve, 0.25, Justify::Right, 0.0, 100.0),
+        (&curve, 0.25, Justify::Left, 0.0, 25.0),
+        (&circle, 0.7, Justify::Center, 0.0, 20.0),
+        (&curve, 0.25, Justify::Center, 400.0, 62.5 + past(&curve, 2.8)),
+        (&curve, 0.25, Justify::Right, 400.0, 100.0 + past(&curve, 5.6)),
+        (&circle, 0.7, Justify::Center, 400.0, 20.0 + past(&circle, 2.8)),
     ] {
         let mut d = Document::new(200.0, 200.0);
-        let mut t = TextObject::point(Point::ZERO, "Aligned", CharStyle { size: 14.0, ..CharStyle::default() });
+        let mut t = TextObject::point(Point::ZERO, "Aligned", CharStyle { size: 14.0, tracking, ..CharStyle::default() });
         t.kind = TextKind::OnPath { path: PathData::from_bezpath(path), start, end: None };
         t.para.justify = justify;
         let before = drawn(&t);
         let id = d.alloc_id();
         let d = doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]);
         let svg = export(&d, &ExportOptions::default());
-        assert!(svg.contains(&format!("startOffset=\"{offset}\"")), "{justify:?} at {start}: {svg}");
+        let at = offset(&svg);
+        let case = format!("{justify:?} at {start}, tracked {tracking}");
+        assert!((at - expected).abs() < 2e-3, "{case}: {at}%, not {expected}%");
         if path == &curve {
             let r = import(&svg).unwrap();
             let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
-            assert!(close_rect(drawn(t), before, 0.5), "{justify:?}: {:?} {before:?}", drawn(t));
+            assert!(close_rect(drawn(t), before, 0.5), "{case}: {:?} {before:?}", drawn(t));
+        }
+    }
+    // Centred tracked type that nearly fills an open path, and right-aligned tracked type, end past
+    // it by part or all of the tracking after their last character; they read back aligned as they
+    // were, with every glyph where it was: after a kerned pair ("VA"), turned along a curve, and
+    // in a ligature that ends the line ("fi" in Source Serif 4, tracked little enough to form),
+    // also centred type as long as the path.
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to((0.0, 200.0));
+    arc.curve_to((0.0, 60.0), (60.0, 0.0), (200.0, 0.0));
+    let straight = |w: f64, slack: f64| {
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((w + slack, 100.0));
+        line
+    };
+    for (text, family, size, tracking, justify, slack) in [
+        ("Aligned", None, 14.0, 400.0, Justify::Center, Some(2.8)),
+        ("Aligned", None, 14.0, 400.0, Justify::Center, Some(0.0)),
+        ("LAVA", None, 14.0, 400.0, Justify::Center, Some(2.8)),
+        ("LAVA", None, 14.0, 400.0, Justify::Right, Some(1.0)),
+        ("Arc", None, 40.0, 400.0, Justify::Right, None),
+        ("Sci-fi", Some("Source Serif 4"), 14.0, 20.0, Justify::Right, Some(0.1)),
+    ] {
+        let mut style = CharStyle { size, tracking, ..CharStyle::default() };
+        if let Some(family) = family {
+            style.font_family = family.into();
+        }
+        let w: f64 = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(Point::ZERO, text, style.clone()))
+            .glyphs
+            .iter()
+            .map(|g| g.advance)
+            .sum();
+        let path = slack.map_or_else(|| arc.clone(), |slack| straight(w, slack));
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+        t.para.justify = justify;
+        let glyphs = |t: &TextObject| {
+            let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin, g.angle)).collect::<Vec<_>>())
+        };
+        let before = glyphs(&t);
+        let case = format!("{text} {justify:?} {slack:?}");
+        // One glyph a character, but the "fi" ligature.
+        let count = if text.ends_with("fi") { text.len() - 1 } else { text.len() };
+        assert!(!before.0 && before.1.len() == count, "{case}: the line fits: {before:?}");
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        let r = import(&svg).unwrap();
+        let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
+        let after = glyphs(t);
+        assert!(!after.0 && after.1.len() == count, "{case}: every glyph reads back: {after:?}");
+        let TextKind::OnPath { start, .. } = &t.kind else { panic!("{case}: not type on a path: {:?}", t.kind) };
+        assert!(t.para.justify == justify && *start >= 0.0, "{case}: read back {:?} from {start}", t.para.justify);
+        for ((b, p, a), (_, q, c)) in before.1.iter().zip(&after.1) {
+            assert!((*p - *q).hypot() < 0.01 && (a - c).abs() < 1e-3, "{case}, byte {b}: at {p:?} turned {a}, read back at {q:?} turned {c}");
         }
     }
 }
@@ -488,7 +553,7 @@ fn aligned_text_on_path_anchors_within_its_span() {
 /// reads back starting there, with the same characters drawn.
 #[test]
 fn text_on_an_open_path_starting_before_it_round_trips() {
-    let mut line = vectorcraft_geom::BezPath::new();
+    let mut line = craft_geom::BezPath::new();
     line.move_to((0.0, 100.0));
     line.line_to((200.0, 100.0));
     let mut d = Document::new(200.0, 200.0);
@@ -513,7 +578,7 @@ fn text_on_an_open_path_starting_before_it_round_trips() {
 /// outlines (#429).
 #[test]
 fn text_on_path_options_svg_cannot_express_are_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for set in [0, 1, 2] {
@@ -538,7 +603,7 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
 #[test]
 fn text_on_path_effects_svg_cannot_express_are_outlined() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for effect in PathEffect::ALL {
@@ -565,7 +630,7 @@ fn text_on_path_effects_svg_cannot_express_are_outlined() {
 #[test]
 fn text_outlined_for_svg_keeps_an_accessible_name() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let style = || CharStyle { size: 14.0, ..CharStyle::default() };
@@ -623,7 +688,7 @@ fn text_outlined_for_svg_keeps_an_accessible_name() {
 /// hang, it stays a `<textPath>`.
 #[test]
 fn text_on_path_with_hanging_punctuation_is_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for (text, optical, roman, live) in [
@@ -696,6 +761,48 @@ fn options_decimals_minify_responsive_artboard() {
     assert!(s.contains("viewBox=\"0 0 40.877 31\""), "{s}");
     let s = export(&d, &ExportOptions { object_ids: ObjectIds::Minimal, ..Default::default() });
     assert!(!s.contains("id=\"Layer_1\""));
+}
+
+/// An SVG written with a physical width and height (#4462) reopens at the artboard it was written from.
+#[test]
+fn svg_in_physical_units_reopens_at_the_same_size() {
+    let mut d = Document::new(200.0, 100.0);
+    d.units = vectorcraft_doc::Unit::Millimeters;
+    let n = rect_node(&mut d, Rect::new(10.0, 10.0, 60.0, 50.0), Appearance::default_art());
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+    for units in [SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In, SizeUnit::Pt] {
+        let s = export(&d, &ExportOptions { units: Some(units), ..Default::default() });
+        let back = import(&s).unwrap_or_else(|e| panic!("{units:?}: {e}\n{s}"));
+        let r = back.artboards[0].rect;
+        assert!((r.width() - 200.0).abs() < 0.1 && (r.height() - 100.0).abs() < 0.1, "{units:?}: {r:?}\n{s}");
+    }
+}
+
+/// A viewer's default `meet` scaling must preserve the artwork's physical extent, not just
+/// reopen an artboard with roughly the right width and height.
+#[test]
+fn physical_units_preserve_rendered_extent_at_low_coordinate_precision() {
+    for (width, height, decimals) in [(200.0, 10.0, 1), (10.0, 200.0, 1), (0.2, 0.1, 1), (0.002, 0.001, 3)] {
+        let mut d = Document::new(width, height);
+        let n = rect_node(&mut d, Rect::new(0.0, 0.0, width, height), Appearance::basic(solid("#000000"), Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        for units in [SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In, SizeUnit::Pt] {
+            let svg = export(&d, &ExportOptions { units: Some(units), decimals, ..Default::default() });
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let extent = tree.root().abs_bounding_box();
+            // CSS consumers render physical lengths at 96 px/in, document geometry is 72 pt/in.
+            for (actual, expected) in [
+                (tree.size().width(), width * 96.0 / 72.0),
+                (tree.size().height(), height * 96.0 / 72.0),
+                (extent.width(), width * 96.0 / 72.0),
+                (extent.height(), height * 96.0 / 72.0),
+            ] {
+                assert!((f64::from(actual) / expected - 1.0).abs() < 2e-5, "{units:?}: {actual} != {expected}\n{svg}");
+            }
+        }
+    }
 }
 
 #[test]

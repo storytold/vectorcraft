@@ -81,35 +81,35 @@ pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
         let next = it.peek().cloned();
         out.push(a.clone());
         let Some(b) = next else { break };
-        if b.offset <= a.offset || (a.midpoint - 0.5).abs() > 1e-6 || a.color.to_rgb() == b.color.to_rgb() {
+        let (p, q) = (a.color.to_rgb(), b.color.to_rgb());
+        if b.offset <= a.offset || (a.midpoint - 0.5).abs() > 1e-6 || p == q {
             continue;
         }
         let mut ts = Vec::new();
-        steps(&a.color, &b.color, (0.0, 1.0), 1, &mut ts);
+        steps(p, q, (0.0, 1.0), 1, &mut ts);
         let room = MAX_STOPS.saturating_sub(out.len() + it.len());
         for t in ts.into_iter().take(room) {
             let opacity = a.opacity + (b.opacity - a.opacity) * t;
-            out.push(GradientStop { opacity, ..GradientStop::new(a.offset + (b.offset - a.offset) * t, mix(&a.color, &b.color, t)) });
+            let color = Color::from_display_rgb(mix(p, q, t));
+            out.push(GradientStop { opacity, ..GradientStop::new(a.offset + (b.offset - a.offset) * t, color) });
         }
     }
     out
 }
 
-/// `a` and `b` mixed at `t` (0..1) in linear light, as display RGB.
-fn mix(a: &Color, b: &Color, t: f32) -> Color {
-    let (p, q) = (a.to_rgb(), b.to_rgb());
-    let ch = |k: usize| {
-        let (x, y) = (srgb_to_linear(p[k]), srgb_to_linear(q[k]));
+/// The display colors `a` and `b` mixed at `t` (0..1) in linear light, as a display color.
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [0, 1, 2].map(|k| {
+        let (x, y) = (srgb_to_linear(a[k]), srgb_to_linear(b[k]));
         let v = linear_to_srgb(x + (y - x) * t);
         if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
-    };
-    Color::rgb(ch(0), ch(1), ch(2))
+    })
 }
 
 /// The mix positions (after `t0`, before `t1`) between which display RGB mixed straight stays
-/// within [`TOLERANCE`] of the linear-light mix of `a` and `b`, in order.
-fn steps(a: &Color, b: &Color, (t0, t1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
-    let at = |t: f32| mix(a, b, t).to_rgb();
+/// within [`TOLERANCE`] of the linear-light mix of the display colors `a` and `b`, in order.
+fn steps(a: [f32; 3], b: [f32; 3], (t0, t1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
+    let at = |t: f32| mix(a, b, t);
     let (c0, c1) = (at(t0), at(t1));
     let stray = [0.25, 0.5, 0.75]
         .into_iter()
@@ -147,6 +147,23 @@ mod tests {
             assert!((sample(&baked, x)[0] - want).abs() < 1.0 / 255.0, "at {x}");
         }
         assert!(baked.windows(2).all(|w| w[0].offset <= w[1].offset));
+    }
+
+    /// Under a working RGB space other than sRGB, the added stops show the linear-light mix of the
+    /// colors the gradient's own stops show.
+    #[test]
+    fn baked_stops_show_the_mix_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.1, 0.15, 0.2), Color::rgb(0.6, 0.5, 0.4));
+            let baked = bake(vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+            assert!(baked.len() > 2, "{}", baked.len());
+            for s in &baked {
+                let (got, want) = (s.color.to_rgb(), mix(a.to_rgb(), b.to_rgb(), s.offset));
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "at {}: {got:?}, not {want:?}", s.offset);
+            }
+        });
     }
 
     #[test]

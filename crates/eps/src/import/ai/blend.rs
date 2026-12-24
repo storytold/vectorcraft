@@ -28,11 +28,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind};
-use vectorcraft_geom::{ParamCurve, PathData, Point, SubPath};
 
 /// The plugin that writes blends.
 pub(crate) const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
@@ -51,6 +51,20 @@ const PLACE_TOLERANCE: f64 = 0.5;
 const COLOR_TOLERANCE: f32 = 0.02;
 /// The note for a blend that keeps its drawn steps.
 pub(super) const DRAWN: &str = "a blend VectorCraft couldn't read as a live blend comes in as its drawn steps";
+
+#[cfg(any(test, feature = "work-count"))]
+thread_local! {
+    /// The work blends took on this thread (tests): the objects laid out to be checked, and the laid
+    /// objects the check measured against a drawn step.
+    static BLEND_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The objects blends laid out to be checked and made live on this thread, and the laid objects
+/// the check measured against a drawn step (tests).
+#[cfg(any(test, feature = "work-count"))]
+pub fn blend_work() -> (usize, usize) {
+    BLEND_WORK.get()
+}
 
 /// A blend part an object's dictionary names: its type (`K`, `S`) and its id.
 pub(super) type Roles = HashMap<NodeId, (String, Option<String>)>;
@@ -214,6 +228,8 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         .filter_map(|orientation| {
             let spec = BlendSpec { orientation, ..spec.clone() };
             let laid = blend_expand(&keys, &spec);
+            #[cfg(any(test, feature = "work-count"))]
+            BLEND_WORK.with(|w| w.set((w.get().0.saturating_add(laid.len()), w.get().1)));
             let off = how_far(&laid, &drawn, false)?;
             Some((off, spec, laid))
         })
@@ -505,7 +521,11 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             .flatten()
             .filter(|&&i| !used.get(i).copied().unwrap_or(true))
             .filter_map(|&i| laid.get(i).map(|l| (i, l)))
-            .filter(|(_, l)| (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f));
+            .filter(|(_, l)| {
+                #[cfg(any(test, feature = "work-count"))]
+                BLEND_WORK.with(|w| w.set((w.get().0, w.get().1.saturating_add(1))));
+                (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f)
+            });
         let (i, near) = if turned && compare {
             // Outlines are tried nearest first, so that steps crowded in one place don't spend the
             // outline comparisons on candidates farther off.
@@ -598,10 +618,10 @@ mod tests {
     /// and the roles naming its parts.
     fn two_keys() -> (Node, Node, Roles) {
         let square = |id: u64, x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
             Arc::new(Node::path(NodeId(id), path, Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(10.0, 50.0), Point::new(110.0, 50.0));
+        let spine = craft_geom::shapes::line(Point::new(10.0, 50.0), Point::new(110.0, 50.0));
         let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
         let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![square(1, 0.0), square(2, 100.0), spine], clip: false });
         let steps = (0..5u32).map(|i| square(20 + u64::from(i), f64::from(i) * 25.0)).collect();
@@ -694,7 +714,7 @@ mod tests {
     #[test]
     fn each_laid_step_matches_one_drawn_step() {
         let square = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
             Node::path(NodeId(0), path, Default::default())
         };
         // `laid` against the objects `drawn` as the check compares them.
@@ -708,14 +728,14 @@ mod tests {
         // Sizes and outlines count only when asked for: a wider rectangle with the same center, and
         // a triangle turned a half turn.
         let wide = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x - 5.0, 2.5, x + 15.0, 7.5));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x - 5.0, 2.5, x + 15.0, 7.5));
             Node::path(NodeId(0), path, Default::default())
         };
         assert!(check(&laid, &[wide(0.0), wide(50.0)], false).is_some());
         assert!(check(&laid, &[wide(0.0), wide(50.0)], true).is_none());
         // Steps on one center match by their size, in whichever order they are drawn.
         let big = |x: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x - 5.0, -5.0, x + 15.0, 15.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x - 5.0, -5.0, x + 15.0, 15.0));
             Node::path(NodeId(0), path, Default::default())
         };
         assert!(check(&[square(0.0), big(0.0)], &[big(0.0), square(0.0)], true).is_some());
@@ -723,7 +743,7 @@ mod tests {
         let reds = |x: f64, order: [usize; 3]| {
             let member = |k: usize| {
                 let left = x + k as f64 * 10.0;
-                let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(left, 0.0, left + 8.0, 8.0));
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(left, 0.0, left + 8.0, 8.0));
                 let red = [0.25, 0.265, 0.28].get(k).copied().unwrap_or(0.0);
                 Arc::new(Node::path(NodeId(0), path, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(red, 0.0, 0.0)), Paint::None, 0.0)))
             };
@@ -734,7 +754,7 @@ mod tests {
         let polygon = |points: &[Point]| Node::path(NodeId(0), PathData::single(SubPath::polyline(points, true)), Default::default());
         let triangle = |x: f64, turn: f64| {
             let mut n = polygon(&[Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 10.0, 5.0)]);
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let laid = [triangle(0.0, 0.0), triangle(50.0, 0.0)];
@@ -762,13 +782,13 @@ mod tests {
         let bent = |x: f64, turn: f64| {
             let (tl, tr) = (Point::new(x, 0.0), Point::new(x + 10.0, 0.0));
             let anchors = vec![
-                vectorcraft_geom::Anchor::with_handles(tl, tl, Point::new(x + 3.0, 4.0)),
-                vectorcraft_geom::Anchor::with_handles(tr, Point::new(x + 7.0, 4.0), tr),
-                vectorcraft_geom::Anchor::corner(Point::new(x + 10.0, 10.0)),
-                vectorcraft_geom::Anchor::corner(Point::new(x, 10.0)),
+                craft_geom::Anchor::with_handles(tl, tl, Point::new(x + 3.0, 4.0)),
+                craft_geom::Anchor::with_handles(tr, Point::new(x + 7.0, 4.0), tr),
+                craft_geom::Anchor::corner(Point::new(x + 10.0, 10.0)),
+                craft_geom::Anchor::corner(Point::new(x, 10.0)),
             ];
             let mut n = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, true)), Default::default());
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let upright = [bent(0.0, 0.0), bent(50.0, 0.0)];
@@ -796,7 +816,7 @@ mod tests {
             let b = SubPath::polyline(&[Point::new(x, 6.0), Point::new(x, 10.0), Point::new(x + 4.0, 8.0)], true);
             let subpaths = if flip { vec![b, a] } else { vec![a, b] };
             let mut n = Node::path(NodeId(0), PathData::new(subpaths), Default::default());
-            n.transform(vectorcraft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
+            n.transform(craft_geom::Affine::rotate_about(turn, Point::new(x + 5.0, 5.0)), false);
             n
         };
         let laid = [pair(0.0, false, 0.0), pair(50.0, false, 0.0)];
@@ -825,21 +845,32 @@ mod tests {
         let _ = check(&far, &[square(1e300), square(-1e300)], false);
     }
 
-    /// Triangles pointing right on a spine running right to left, with their steps drawn pointing
-    /// right: Align to Path would turn each one (keys included) a half turn, which leaves their
-    /// centers and sizes as they are but not their points. A record naming Align to Path doesn't
-    /// make the blend Align to Path.
+    /// The objects, keys included, that a blend of `keys` with `steps` steps between them lays out
+    /// on `spine` with `orientation`, as a file draws them.
+    fn laid_out(keys: &[Arc<Node>], spine: &PathData, steps: u32, orientation: BlendOrientation) -> Node {
+        let key_anchors = on_spine(keys, spine).expect("the keys sit on the spine's anchors");
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), spine: Some(spine.clone()), key_anchors, orientation, ..BlendSpec::default() };
+        let children = blend_expand(keys, &spec).into_iter().map(Arc::new).collect();
+        Node::new(NodeId(11), NodeKind::Group { children, clip: false })
+    }
+
+    /// Triangles pointing right on a spine that runs right, down and back left, with their steps
+    /// drawn pointing right: Align to Path would turn the objects on its last stretch (the last key
+    /// included) a half turn and those on its middle one a quarter turn, which leaves their centers
+    /// and sizes as they are but not their points. A record naming Align to Path doesn't make the
+    /// blend Align to Path.
     #[test]
     fn the_records_orientation_must_lay_the_steps_out_turned_as_drawn() {
-        let triangle = |id: u64, x: f64| {
-            let points = [Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 20.0, 5.0)];
+        let triangle = |id: u64, x: f64, y: f64| {
+            let points = [Point::new(x, y), Point::new(x, y + 10.0), Point::new(x + 20.0, y + 5.0)];
             Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
-        let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
-        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![triangle(1, 100.0), triangle(2, 0.0), spine], clip: false });
-        let steps = (0..5u32).map(|i| triangle(20 + u64::from(i), 100.0 - f64::from(i) * 25.0)).collect();
-        let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps, clip: false });
+        let path = SubPath::polyline(&[Point::new(10.0, 5.0), Point::new(60.0, 5.0), Point::new(60.0, 55.0), Point::new(10.0, 55.0)], false);
+        let path = PathData::single(path);
+        let keys = [triangle(1, 0.0, 0.0), triangle(2, 0.0, 50.0)];
+        let spine = Arc::new(Node::path(NodeId(3), path.clone(), Default::default()));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![keys[0].clone(), keys[1].clone(), spine], clip: false });
+        let drawn = laid_out(&keys, &path, 3, BlendOrientation::AlignToPage);
         let roles = Roles::from([
             (NodeId(1), ("K".to_string(), Some("A".to_string()))),
             (NodeId(2), ("K".to_string(), Some("B".to_string()))),
@@ -853,21 +884,23 @@ mod tests {
         }
     }
 
-    /// Triangles pointing right on a spine 1 pt long running right to left, with 998 steps drawn
-    /// unturned, so that every step sits within the tolerance of each one. Align to Path would turn
-    /// each one to point left. A record naming Align to Path doesn't make the blend Align to Path,
-    /// however many steps one step's place matches; a record naming Align to Page keeps it.
+    /// Triangles pointing right on a spine 1.8 pt long that runs left, down and back right, with 998
+    /// steps drawn unturned, so that the steps crowd within the tolerance of each other. Align to
+    /// Path would turn the objects on the spine's last stretch (the last key included) to point left.
+    /// A record naming Align to Path doesn't make the blend Align to Path, however many steps one
+    /// step's place matches; a record naming Align to Page keeps it.
     #[test]
     fn the_records_orientation_is_checked_on_crowded_steps() {
-        let triangle = |id: u64, x: f64| {
-            let points = [Point::new(x, 0.0), Point::new(x, 10.0), Point::new(x + 20.0, 5.0)];
+        let triangle = |id: u64, x: f64, y: f64| {
+            let points = [Point::new(x, y), Point::new(x, y + 10.0), Point::new(x + 20.0, y + 5.0)];
             Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(11.0, 5.0), Point::new(10.0, 5.0));
-        let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
-        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![triangle(1, 1.0), triangle(2, 0.0), spine], clip: false });
-        let steps = (0..1000u32).map(|i| triangle(20 + u64::from(i), 1.0 - f64::from(i) / 999.0)).collect();
-        let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps, clip: false });
+        let path = SubPath::polyline(&[Point::new(11.0, 5.0), Point::new(10.4, 5.0), Point::new(10.4, 5.6), Point::new(11.0, 5.6)], false);
+        let path = PathData::single(path);
+        let keys = [triangle(1, 1.0, 0.0), triangle(2, 1.0, 0.6)];
+        let spine = Arc::new(Node::path(NodeId(3), path.clone(), Default::default()));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![keys[0].clone(), keys[1].clone(), spine], clip: false });
+        let drawn = laid_out(&keys, &path, 998, BlendOrientation::AlignToPage);
         let roles = Roles::from([
             (NodeId(1), ("K".to_string(), Some("A".to_string()))),
             (NodeId(2), ("K".to_string(), Some("B".to_string()))),
@@ -881,25 +914,26 @@ mod tests {
         }
     }
 
-    /// Groups of a red square on the left and a blue one on the right, on a spine running right to
-    /// left, with their steps drawn unturned: Align to Path would give each a half turn, which keeps
-    /// the group's outline but trades the squares' places. A record naming Align to Path doesn't make
-    /// the blend Align to Path.
+    /// Groups of a red square on the left and a blue one on the right, on a spine that runs left,
+    /// down and back right, with their steps drawn unturned: Align to Path would give the groups on
+    /// its last stretch (the last key included) a half turn, which keeps their outline but trades the
+    /// squares' places. A record naming Align to Path doesn't make the blend Align to Path.
     #[test]
     fn the_records_orientation_must_keep_each_member_where_it_is_drawn() {
-        let square = |id: u64, x: f64, color: Color| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+        let square = |id: u64, x: f64, y: f64, color: Color| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 10.0, y + 10.0));
             Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
         };
-        let pair = |id: u64, x: f64| {
-            let children = vec![square(id * 10, x, Color::rgb(1.0, 0.0, 0.0)), square(id * 10 + 1, x + 10.0, Color::rgb(0.0, 0.0, 1.0))];
+        let pair = |id: u64, x: f64, y: f64| {
+            let children = vec![square(id * 10, x, y, Color::rgb(1.0, 0.0, 0.0)), square(id * 10 + 1, x + 10.0, y, Color::rgb(0.0, 0.0, 1.0))];
             Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: false }))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(110.0, 5.0), Point::new(10.0, 5.0));
-        let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
-        let edit = Node::new(NodeId(4), NodeKind::Group { children: vec![pair(1, 100.0), pair(2, 0.0), spine], clip: false });
-        let steps = (0..5u32).map(|i| pair(30 + u64::from(i), 100.0 - f64::from(i) * 25.0)).collect();
-        let drawn = Node::new(NodeId(5), NodeKind::Group { children: steps, clip: false });
+        let path = SubPath::polyline(&[Point::new(110.0, 5.0), Point::new(10.0, 5.0), Point::new(10.0, 25.0), Point::new(110.0, 25.0)], false);
+        let path = PathData::single(path);
+        let keys = [pair(1, 100.0, 0.0), pair(2, 100.0, 20.0)];
+        let spine = Arc::new(Node::path(NodeId(3), path.clone(), Default::default()));
+        let edit = Node::new(NodeId(4), NodeKind::Group { children: vec![keys[0].clone(), keys[1].clone(), spine], clip: false });
+        let drawn = laid_out(&keys, &path, 4, BlendOrientation::AlignToPage);
         let roles = Roles::from([
             (NodeId(1), ("K".to_string(), Some("A".to_string()))),
             (NodeId(2), ("K".to_string(), Some("B".to_string()))),
@@ -911,13 +945,21 @@ mod tests {
             let Some(NodeKind::Blend { spec, .. }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
             assert_eq!(spec.orientation, BlendOrientation::AlignToPage, "{named:?}");
         }
-        // Drawn turned, blue on the left: the blend is Align to Path, whichever orientation the
-        // record names.
-        let turned = |id: u64, x: f64| {
-            let children = vec![square(id * 10, x, Color::rgb(0.0, 0.0, 1.0)), square(id * 10 + 1, x + 10.0, Color::rgb(1.0, 0.0, 0.0))];
-            Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: false }))
-        };
-        let steps = (0..5u32).map(|i| turned(30 + u64::from(i), 100.0 - f64::from(i) * 25.0)).collect();
+        // Drawn turned by how far the spine has turned from its start, heading left, where each sits
+        // 44 pt along it from the last: none on the short stretch down, and blue on the left on the
+        // way back, so each group keeps its outline and only the squares trade places. The blend is
+        // Align to Path, whichever orientation the record names.
+        let half = std::f64::consts::PI;
+        let placed = [(110.0, 5.0, 0.0), (66.0, 5.0, 0.0), (22.0, 5.0, 0.0), (22.0, 25.0, half), (66.0, 25.0, half), (110.0, 25.0, half)];
+        let steps = placed
+            .iter()
+            .zip(30u64..)
+            .map(|(&(x, y, turn), id)| {
+                let mut group = (*pair(id, x - 10.0, y - 5.0)).clone();
+                group.transform(craft_geom::Affine::rotate_about(turn, Point::new(x, y)), false);
+                Arc::new(group)
+            })
+            .collect();
         let drawn = Node::new(NodeId(5), NodeKind::Group { children: steps, clip: false });
         for named in [BlendOrientation::AlignToPath, BlendOrientation::AlignToPage] {
             let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: Some(named) };
@@ -927,21 +969,21 @@ mod tests {
         }
     }
 
-    /// Rectangles 20 pt wide and 10 pt high on a vertical spine, with their steps drawn upright: Align
-    /// to Path would turn each one (keys included) a quarter turn, which leaves the centers in place
-    /// but not the sizes. A record naming Align to Path doesn't make the blend Align to Path; a
-    /// record naming Align to Page does.
+    /// Rectangles 20 pt wide and 10 pt high on a spine that runs right and then down, with their
+    /// steps drawn upright: Align to Path would turn the objects on its second stretch (the last key
+    /// included) a quarter turn, which leaves the centers in place but not the sizes. A record naming
+    /// Align to Path doesn't make the blend Align to Path; a record naming Align to Page does.
     #[test]
     fn the_records_orientation_must_lay_the_steps_out_at_their_drawn_sizes() {
-        let rect = |id: u64, y: f64| {
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, y, 20.0, y + 10.0));
+        let rect = |id: u64, x: f64, y: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 20.0, y + 10.0));
             Arc::new(Node::path(NodeId(id), path, Default::default()))
         };
-        let spine = vectorcraft_geom::shapes::line(Point::new(10.0, 5.0), Point::new(10.0, 105.0));
-        let spine = Arc::new(Node::path(NodeId(3), spine, Default::default()));
-        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![rect(1, 0.0), rect(2, 100.0), spine], clip: false });
-        let steps = (0..5u32).map(|i| rect(20 + u64::from(i), f64::from(i) * 25.0)).collect();
-        let drawn = Node::new(NodeId(11), NodeKind::Group { children: steps, clip: false });
+        let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 5.0), Point::new(110.0, 5.0), Point::new(110.0, 105.0)], false));
+        let keys = [rect(1, 0.0, 0.0), rect(2, 100.0, 100.0)];
+        let spine = Arc::new(Node::path(NodeId(3), path.clone(), Default::default()));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: vec![keys[0].clone(), keys[1].clone(), spine], clip: false });
+        let drawn = laid_out(&keys, &path, 3, BlendOrientation::AlignToPage);
         let roles = Roles::from([
             (NodeId(1), ("K".to_string(), Some("A".to_string()))),
             (NodeId(2), ("K".to_string(), Some("B".to_string()))),

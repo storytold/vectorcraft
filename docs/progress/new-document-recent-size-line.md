@@ -1,0 +1,1 @@
+In the New Document dialog, a Recent card whose size line is longer than 14 characters shows it with fewer decimals, so the card doesn't cut a number in the middle: B4 (ISO) in points reads `709 × 1001 pt`. Preset Details shows the exact size.

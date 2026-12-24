@@ -1,0 +1,1 @@
+On a closed path, the Width tool no longer shows a width point at the path's start that nobody placed. While the width points at the start and end of a closed path have the same widths, they act as one point.

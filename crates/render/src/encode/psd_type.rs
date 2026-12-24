@@ -4,10 +4,10 @@
 //! character and paragraph attributes with the fonts they use) and an unwarped warp descriptor.
 //! The layer keeps its pixels for readers that show them.
 
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, TextKind, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 /// Point type that a type layer draws as `n` draws: horizontal or vertical point type with text,
 /// whose characters use only the attributes a type layer carries ([`carried`]) in solid colours
@@ -38,17 +38,14 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
             .all(|r| r.inline.is_none() && matches!(r.style.fill, Paint::Solid { .. }) && matches!(r.style.stroke, Paint::None) && carried(&r.style))
         // A type layer's tracking is a whole number of thousandths of an em.
         && t.runs.iter().all(|r| r.style.tracking.fract() == 0.0)
-        // The type layer names one font per run: a character its font lacks would be drawn with
-        // another. Breaks, joiners and variation selectors draw no glyph of their own (as the
-        // shaper's `drawn_chars` counts them).
-        && t.runs.iter().all(|r| face(&r.style).is_some_and(|f| r.text.chars().all(|c| !drawn(c) || f.covers(c))));
+        // The type layer names one font per run: a character its font lacks (a capital, in All
+        // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
+        // of their own.
+        && t.runs.iter().all(|r| face(&r.style).is_some())
+        && vectorcraft_text::shaped_texts(&t.runs)
+            .iter()
+            .all(|(st, text)| face(st).is_some_and(|f| vectorcraft_text::cased_chars(text, st).all(|c| f.covers(c))));
     plain.then_some(&**t)
-}
-
-/// Does `c` need a glyph of its own: not a control character (tab, line or paragraph break), a
-/// line separator, a joiner or a variation selector?
-fn drawn(c: char) -> bool {
-    !(c.is_control() || matches!(c, '\u{200C}' | '\u{200D}' | '\u{2028}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'))
 }
 
 /// The face the text of style `s` is drawn with: its font version when that is installed.
@@ -101,6 +98,8 @@ fn carried(s: &CharStyle) -> bool {
         font_family: s.font_family.clone(),
         font_style: s.font_style.clone(),
         font_version: s.font_version.clone(),
+        // Type that keeps a file's font name is written in the face it is drawn in.
+        font_postscript: s.font_postscript.clone(),
         size: s.size,
         leading: s.leading,
         tracking: s.tracking,

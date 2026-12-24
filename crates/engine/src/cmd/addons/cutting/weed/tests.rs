@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Node, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, shapes};
 
 use super::super::super::super::pathops::text_outline;
 use crate::*;
@@ -661,6 +661,29 @@ fn an_image_is_measured_by_its_frame_as_turned() {
     // A quarter of the box down, the line meets the diamond's upper left edge, not its bounds.
     let y = b.y0 + b.height() / 4.0;
     assert!((end - (300.0 - (y - (300.0 - half)))).abs() < 0.01, "{end} at {y}");
+}
+
+#[test]
+fn a_distorted_image_is_measured_by_the_frame_through_its_corners() {
+    let mut s = session();
+    let im = vectorcraft_doc::ImageObject {
+        key: "image".into(),
+        width: 100,
+        height: 100,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    insert(&mut s, |id| {
+        let mut n = Node::new(id, NodeKind::Image(Box::new(im)));
+        n.set_image_corners([Point::new(40.0, 0.0), Point::new(60.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)]).unwrap();
+        n
+    });
+    let (b, end) = diamond_weeding(&mut s);
+    assert!((b.x0 + 10.0).abs() < 1e-3 && (b.y1 - 110.0).abs() < 1e-3, "{b:?}");
+    // A quarter of the box down (y = 20), the line meets the side from (40, 0) to (0, 100).
+    assert!((end - 32.0).abs() < 0.01, "{end}");
 }
 
 #[test]

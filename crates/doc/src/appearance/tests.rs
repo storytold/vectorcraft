@@ -21,8 +21,8 @@ fn basic_appearance() {
 
 #[test]
 fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
+    use craft_geom::{Point, Rect};
     use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
-    use vectorcraft_geom::{Point, Rect};
     let placed = |x: f64| {
         let mut g = GradientPaint::new(Gradient::default());
         g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
@@ -36,6 +36,28 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     };
     // The fill's start stays on the left edge; the stroke's on its inflated box's (−5 → 95).
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
+}
+
+/// The gradients kept for a print plate follow a move between boxes and a warp of the linear
+/// gradients, when the fill and stroke themselves have no gradient.
+#[test]
+fn plate_sources_follow_boxes_and_warps() {
+    use craft_geom::{Affine, Point, Rect};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let placed = |x: f64| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
+        Some(Box::new(Paint::Gradient(Box::new(g))))
+    };
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    a.fill_mut().unwrap().plate_source = placed(0.0);
+    a.stroke_mut().unwrap().plate_source = placed(-5.0);
+    let starts = |a: &Appearance| a.drawing_gradients().map(|g| g.geom.unwrap().start).collect::<Vec<_>>();
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 300.0, 100.0));
+    a.rebase_gradients(from, to);
+    assert_eq!(starts(&a), [Point::new(100.0, 0.0), Point::new(95.0, 0.0)]);
+    a.warp_linear_gradients(to, &|_| Affine::translate((0.0, 7.0)));
+    assert_eq!(starts(&a), [Point::new(100.0, 7.0), Point::new(95.0, 7.0)]);
 }
 
 #[test]
@@ -216,14 +238,32 @@ fn strokes_without_pressure_round_trip_unchanged() {
     assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
 }
 
+/// The subpath of a stroke's end arrowhead is saved only when it is named, and stays behind when
+/// the stroke moves to other art. An index past the path's subpaths means the last one.
+#[test]
+fn a_strokes_end_arrow_subpath_round_trips_and_stays_with_its_path() {
+    let plain = StrokeLayer::new(Paint::None, 2.0);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("end_arrow_subpath").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<StrokeLayer>(json).unwrap(), plain);
+    let named = StrokeLayer { end_arrow_subpath: Some(1), ..plain.clone() };
+    let back: StrokeLayer = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
+    assert_eq!(back, named);
+    assert_eq!([0, 1, 2, 3].map(|n| named.end_arrow_index(n)), [0, 0, 1, 1]);
+    assert_eq!([0, 1, 3].map(|n| plain.end_arrow_index(n)), [0, 0, 2]);
+    let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
+    *ap.stroke_mut().unwrap() = named;
+    assert_eq!(ap.without_pressure().stroke().unwrap().end_arrow_subpath, None);
+}
+
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
 #[test]
 fn profile_interp() {
     let p = WidthProfile::lens();
     assert_eq!(p.at(0.5), (1.0, 1.0));
-    // The lens is a parabola between its ends, so a quarter of the way along is 0.75: above the
-    // 0.5 a straight taper would give.
-    assert_eq!(p.at(0.25), (0.75, 0.75));
+    // Half way up the lens the width curves above the straight ramp (0.5), flattening into its
+    // widest point.
+    assert_eq!(p.at(0.25), (0.625, 0.625));
     assert_eq!(p.at(2.0), (0.0, 0.0));
 }
 
@@ -259,13 +299,13 @@ fn profile_two_point_runs_are_linear() {
     }
 }
 
-/// The lens's one-sided end slopes make it a parabola: at a quarter of the way it is 0.75,
-/// above the 0.5 a straight line between its points would give.
+/// The lens swells above a straight line between its points: a quarter of the way along it is
+/// 0.625, easing flat into its widest point rather than rising at a constant rate.
 #[test]
 fn profile_lens_is_convex() {
     let p = WidthProfile::lens();
-    assert!((p.at(0.25).0 - 0.75).abs() < 1e-12);
-    assert!((p.at(0.75).0 - 0.75).abs() < 1e-12);
+    assert!((p.at(0.25).0 - 0.625).abs() < 1e-12);
+    assert!((p.at(0.75).0 - 0.625).abs() < 1e-12);
     for k in 1..25 {
         let t = k as f64 / 100.0;
         assert!(p.at(t).0 > 2.0 * t, "{} at {t}", p.at(t).0);
@@ -316,7 +356,7 @@ fn profile_presets_round_trip_their_ids() {
 #[test]
 fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
     // Saved files store these names: they may only ever be appended to.
-    const SAVED: [&str; 41] = [
+    const SAVED: [&str; 42] = [
         "Triangle",
         "TriangleOpen",
         "Circle",
@@ -358,6 +398,7 @@ fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
         "TriangleBar",
         "Oval",
         "LineArrow",
+        "NotchedArrow",
     ];
     for name in SAVED {
         let a: Arrowhead = serde_json::from_value(serde_json::json!(name)).unwrap();
@@ -370,7 +411,7 @@ fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
 
 /// A custom head: a triangle from its tip back 3 units, 2 units right and 1 left of its line.
 fn custom_head() -> Arrowhead {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
     Arrowhead::Custom(std::sync::Arc::new(CustomArrowhead::new("Wedge".into(), path)))
 }
@@ -383,6 +424,15 @@ fn custom_arrowheads_carry_their_art_and_measure_it() {
     assert_eq!(head.half_width(), 2.0);
     let Arrowhead::Custom(c) = &head else { panic!("custom") };
     assert_eq!(c.stop(), 1.5, "the line stops halfway along the head");
+    // A head with a stop of its own (an Illustrator file's arrowhead) keeps it, saved and read back.
+    let stopped = (**c).clone().with_stop(0.5);
+    assert_eq!(stopped.stop(), 0.5);
+    let back: CustomArrowhead = serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
+    assert_eq!(back, stopped);
+    assert!(!serde_json::to_string(&**c).unwrap().contains("stop"), "a head without one writes none");
+    for odd in [f64::NAN, -0.5, CustomArrowhead::MAX_UNITS + 1.0] {
+        assert_eq!((**c).clone().with_stop(odd).stop(), 1.5, "{odd} is left out");
+    }
     // Saved with the stroke, art and all, beside the built-in heads' names.
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
     (st.start_arrow, st.end_arrow) = (Some(Arrowhead::Triangle), Some(head.clone()));
@@ -402,20 +452,20 @@ fn custom_arrowheads_carry_their_art_and_measure_it() {
 fn custom_arrowheads_out_of_bounds_draw_nothing() {
     let Arrowhead::Custom(c) = custom_head() else { panic!("custom") };
     let mut path = c.path.clone();
-    path.subpaths[0].anchors[1] = vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1e9, 0.0));
+    path.subpaths[0].anchors[1] = craft_geom::Anchor::corner(craft_geom::Point::new(1e9, 0.0));
     // A file can hold what `new` drops: reading it drops it too.
-    let json = serde_json::to_value(CustomArrowhead { name: "Wedge".into(), path }).unwrap();
+    let json = serde_json::to_value(CustomArrowhead { name: "Wedge".into(), path, stop: None }).unwrap();
     let far: CustomArrowhead = serde_json::from_value(json).unwrap();
     assert_eq!((far.name.as_str(), far.path.subpaths.len()), ("Wedge", 0));
     assert_eq!((far.reach(), far.half_width(), far.stop()), (0.0, 0.0, 0.0));
-    let anchors = vec![vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
-    let many = CustomArrowhead::new("Many".into(), vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::new(anchors, true)));
+    let anchors = vec![craft_geom::Anchor::corner(craft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
+    let many = CustomArrowhead::new("Many".into(), craft_geom::PathData::single(craft_geom::SubPath::new(anchors, true)));
     assert!(many.path.subpaths.is_empty(), "too many anchors");
     // Empty subpaths add no anchors, and still count.
     let mut hollow = c.path.clone();
-    hollow.subpaths.extend(std::iter::repeat_n(vectorcraft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
+    hollow.subpaths.extend(std::iter::repeat_n(craft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
     assert!(!CustomArrowhead::fits(&hollow), "too many subpaths");
-    let json = serde_json::to_value(CustomArrowhead { name: "Hollow".into(), path: hollow }).unwrap();
+    let json = serde_json::to_value(CustomArrowhead { name: "Hollow".into(), path: hollow, stop: None }).unwrap();
     let hollow: CustomArrowhead = serde_json::from_value(json).unwrap();
     assert!(hollow.path.subpaths.is_empty(), "too many subpaths, read back");
 }
@@ -557,4 +607,116 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2], &[2, 1], |a, b| a == b).iter().filter(|m| m.is_some()).count(), 1);
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
+}
+
+/// A closed path's width profile with a width point at 0.25 (factor 6) and the stroke's weight
+/// held at 0.75, its seam pair snapped onto the loop through the two.
+fn smooth_loop() -> WidthProfile {
+    let mut points = vec![(0.0, 1.0, 1.0), (0.25, 6.0, 6.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+    WidthProfile::snap_seam(&mut points);
+    WidthProfile { points }
+}
+
+/// Slopes of the left side just after `t` and just before it, by finite differences.
+fn slopes_either_side(p: &WidthProfile, t: f64) -> (f64, f64) {
+    const H: f64 = 1e-6;
+    let at = |u: f64| p.at(u.rem_euclid(1.0)).0;
+    let wrap = |u: f64| if u <= 0.0 { 1.0 } else { u };
+    ((p.at(t + H).0 - at(t)) / H, (at(wrap(t)) - at(wrap(t) - H)) / H)
+}
+
+/// A seam snapped onto the loop through the other points takes the loop's width at the start, so
+/// it is neither the stroke's weight nor a step, and the width keeps its slope across the start.
+#[test]
+fn a_smooth_seam_keeps_the_width_and_its_slope_across_the_start() {
+    let p = smooth_loop();
+    assert!(p.smooth_seam() && !p.seam_is_weight());
+    let (first, last) = (p.points[0], p.points[3]);
+    assert_eq!((first.1, first.2), (last.1, last.2));
+    assert!(first.1 > 1.0 + 1e-3 && first.1 < 6.0, "{first:?}");
+    let (after, before) = slopes_either_side(&p, 0.0);
+    assert!((after - before).abs() < 1e-3 * after.abs().max(1.0), "{after} after the start, {before} before it");
+    // Two points half a turn apart: the width falls away from the wide one alike on both sides.
+    for d in [0.1, 0.2, 0.4] {
+        let (ahead, behind) = (p.at(0.25 + d).0, p.at((0.25 - d).rem_euclid(1.0)).0);
+        assert!((ahead - behind).abs() < 1e-9, "{ahead} vs {behind} at {d}");
+    }
+}
+
+/// Slope roots on a smooth seam read the loop. From 0.75 to 0.25, across the start, the width rises
+/// from 1 to 6 with a slope of 60u(1 - u), which is 7.5 at u = 0.1464 and 0.8536.
+#[test]
+fn slope_roots_read_the_loop_across_a_smooth_seam() {
+    let p = smooth_loop();
+    for (lo, hi, want) in [(0.0, 1.0, vec![0.17678, 0.82322]), (0.0, 0.2, vec![0.17678]), (0.8, 1.0, vec![0.82322])] {
+        let roots = p.slope_roots(true, lo, hi, 7.5);
+        for t in want {
+            assert!(roots.iter().any(|r| (r - t).abs() < 1e-5), "no {t} in {roots:?}");
+        }
+    }
+}
+
+/// The Profile list's own ends stay as they are on a closed path: a matched seam with its own
+/// width is not on the loop, so Lens keeps its pointed tip and Pinch its full ends.
+#[test]
+fn preset_seams_are_not_smooth() {
+    for id in ["lens", "pinch", "wave"] {
+        let p = WidthProfile::preset(id).unwrap();
+        assert!(!p.smooth_seam(), "{id}");
+    }
+    let lens = WidthProfile::lens();
+    assert_eq!(lens.at(0.0), (0.0, 0.0));
+    assert!((lens.at(0.25).0 - 0.625).abs() < 1e-12);
+}
+
+/// Moving where a smooth profile starts turns its points round the loop: the seam stays smooth and
+/// every width is the one that was there. A point that lands on the new start stays a point of
+/// the loop, just inside it.
+#[test]
+fn a_moved_start_keeps_a_smooth_seam_smooth() {
+    let p = smooth_loop();
+    for (start, near) in [(0.4, 1e-9), (0.75, 1e-2), (0.25, 1e-2)] {
+        let turned = p.shifted_by(start);
+        assert!(turned.smooth_seam(), "{start}: {:?}", turned.points);
+        assert_eq!(turned.points.len(), p.points.len(), "{start}");
+        for u in [0.05, 0.3, 0.4, 0.55, 0.8, 0.99] {
+            let (got, want) = (turned.at(u).0, p.at((u - start).rem_euclid(1.0)).0);
+            assert!((got - want).abs() < near, "{start} at {u}: {got}, not {want}");
+        }
+    }
+    // Points closer together than the inset keep their order, stay off the seam and make no step.
+    for gap in [2e-5, 1.5e-6, 1.05e-6, 5e-7] {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (0.25 + gap, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert!(turned.smooth_seam(), "{:?}", turned.points);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0]);
+        assert!(turned.points[2].0 - turned.points[1].0 > 1e-7, "{gap}: {:?}", turned.points);
+    }
+    // A step that lands on the new start, or whose halves lie either side of the place where points
+    // count as on it, stays one step.
+    for (a, b) in [(0.25, 0.25), (0.249_998_999_8, 0.249_999_000_2)] {
+        let mut points = vec![(0.0, 1.0, 1.0), (a, 2.0, 2.0), (b, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
+        assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
+    }
+}
+
+#[test]
+fn profile_start_normalizes_on_deserialize_and_omits_default_on_save() {
+    for (raw, want, omit) in [(None, 0.0, true), (Some(1.0), 0.0, true), (Some(1.25), 0.25, false), (Some(-0.25), 0.75, false)] {
+        let mut val = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        if let Some(v) = raw {
+            val["profile_start"] = serde_json::json!(v);
+        }
+        let st: StrokeLayer = serde_json::from_value(val).unwrap();
+        assert!((st.profile_start - want).abs() < 1e-12, "raw={raw:?}: got {}", st.profile_start);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved.get("profile_start").is_none(), omit, "saved={saved}");
+        if !omit {
+            assert!((saved["profile_start"].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
 }

@@ -1,0 +1,418 @@
+use std::collections::BTreeMap;
+
+use vectorcraft_doc::{MojikumiClass, MojikumiSet};
+
+use crate::justify::is_format_control;
+use crate::shape::{Punct, SGlyph, is_cjk, punct};
+
+use super::{dot_quarter, punct_half};
+
+fn class(glyph: &SGlyph) -> Option<MojikumiClass> {
+    use MojikumiClass::*;
+    let ch = glyph.ch;
+    if glyph.len == 0 || glyph.inline.is_some() || glyph.tcy.is_some() || glyph.wari.is_some() || is_format_control(ch) {
+        return None;
+    }
+    match ch {
+        '。' | '．' | '｡' => Some(FullStop),
+        '、' | '，' | '､' => Some(Comma),
+        '・' | '･' => Some(MiddleDot),
+        'ぁ'..='ゖ' | 'ゝ' | 'ゞ' => Some(Hiragana),
+        'ァ'..='ヺ' | 'ヽ' | 'ヾ' | 'ｦ'..='ﾝ' => Some(Katakana),
+        ' ' | '\u{00A0}' | '\u{3000}' => Some(WordSpace),
+        '0'..='9' => Some(WesternDigit),
+        _ => match punct(ch) {
+            Some(Punct::Opening) => Some(OpeningBracket),
+            Some(Punct::Closing) => Some(ClosingBracket),
+            None if is_cjk(ch) && ch.is_alphabetic() => Some(Ideographic),
+            None if !is_cjk(ch) && ch.is_alphabetic() => Some(WesternLetter),
+            None => None,
+        },
+    }
+}
+
+fn trailing_space(glyph: &SGlyph, lost: bool) -> f64 {
+    if lost { 0.0 } else { punct_half(glyph, Punct::Closing).or_else(|| dot_quarter(glyph)).unwrap_or(0.0) }
+}
+
+fn leading_space(glyph: &SGlyph) -> f64 {
+    let space = punct_half(glyph, Punct::Opening).or_else(|| dot_quarter(glyph)).unwrap_or(0.0);
+    (space - glyph.lead).max(0.0)
+}
+
+/// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
+pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph) -> Option<f64> {
+    let rule = set.spacing(MojikumiClass::LineStart, class(glyph)?)?;
+    let desired = rule.ems()[1] * glyph.spacing_em;
+    let credit = leading_space(glyph) - desired;
+    credit.is_finite().then(|| credit.min(glyph.adv.max(0.0)))
+}
+
+/// Preferred advance change and the remaining room to adjust one controlled gap.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PairSpacing {
+    pub change: f64,
+    pub stretch: f64,
+    pub shrink: f64,
+    priority: u8,
+}
+
+/// Adjustment ranges for a line boundary already measured at its desired spacing.
+pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advance: f64) -> Option<PairSpacing> {
+    let class = class(glyph)?;
+    let rule = if start { set.spacing(MojikumiClass::LineStart, class)? } else { set.spacing(class, MojikumiClass::LineEnd)? };
+    let [minimum, desired, maximum] = rule.ems().map(|value| value * glyph.spacing_em);
+    [minimum, desired, maximum, advance].into_iter().all(f64::is_finite).then(|| PairSpacing {
+        change: 0.0,
+        stretch: (maximum - desired).max(0.0),
+        shrink: (desired - minimum).max(0.0).min(advance.max(0.0)),
+        priority: rule.priority(),
+    })
+}
+
+/// Applies preferred spacing between two characters of one line. Returns each change in advance
+/// so it can be removed when those characters end up on different lines.
+pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
+    let mut pairs = vec![None; sg.len()];
+    for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
+        let (left, right) = sg.split_at_mut(index + 1);
+        let (Some(left), Some(right)) = (left.last_mut(), right.first()) else { continue };
+        if left.byte == right.byte || left.keeps_next || left.level != right.level {
+            continue;
+        }
+        let Some(spacing) = class(left).zip(class(right)).and_then(|(left, right)| set.spacing(left, right)) else { continue };
+        let em = if is_cjk(right.ch) && !is_cjk(left.ch) { right.spacing_em } else { left.spacing_em };
+        let existing =
+            trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
+        let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
+        let rtl = left.level.is_rtl();
+        let available = if rtl { right.adv.min(left.adv) } else { left.adv }.max(0.0);
+        let delta = (desired - existing).max(-available);
+        if delta.is_finite() {
+            left.adv += delta;
+            let actual = existing + delta;
+            *pair = Some(PairSpacing {
+                change: delta,
+                stretch: (maximum - actual).max(0.0),
+                shrink: (actual - minimum).max(0.0).min((available + delta).max(0.0)),
+                priority: spacing.priority(),
+            });
+        }
+    }
+    pairs
+}
+
+/// The logical gap between neighboring drawing clusters, stored on the last glyph of the
+/// logically earlier cluster.
+pub(super) fn drawn_pair_index(sg: &[SGlyph], drawn_first: usize, drawn_next: usize) -> Option<usize> {
+    if drawn_first.checked_add(1) == Some(drawn_next) {
+        return Some(drawn_first);
+    }
+    let left_byte = sg.get(drawn_next)?.byte;
+    let right_byte = sg.get(drawn_first)?.byte;
+    if left_byte >= right_byte || !sg[drawn_next].level.is_rtl() || sg[drawn_next].level != sg[drawn_first].level {
+        return None;
+    }
+    let left_end = drawn_next + sg[drawn_next..drawn_first].iter().take_while(|glyph| glyph.byte == left_byte).count();
+    (sg.get(left_end)?.byte == right_byte).then_some(left_end - 1)
+}
+
+/// During breaking a gap belongs to the glyph that ends it in logical order, so wrapping can
+/// remove it. Once the line has been broken, give a reversed gap to the glyph before it in
+/// drawing order. Gaps split by a line break remain on their logical glyph for the end trim.
+pub(super) fn relocate_rtl_pairs(sg: &mut [SGlyph], drawn: &[usize], pairs: &[Option<PairSpacing>]) {
+    for pair in drawn.windows(2) {
+        let [first, next] = [pair[0], pair[1]];
+        if first > next
+            && let Some(index) = drawn_pair_index(sg, first, next)
+            && let Some(spacing) = pairs.get(index).copied().flatten()
+        {
+            sg[index].adv -= spacing.change;
+            sg[first].adv += spacing.change;
+        }
+    }
+}
+
+/// Shares room among the line's controlled gaps in priority order. Gaps at the same priority
+/// move by the same fraction of their available range. Other spacing can use the room left over.
+pub(super) fn fit_pairs(pairs: &[Option<PairSpacing>], room: f64) -> Vec<Option<f64>> {
+    let grow = room > 0.0;
+    let capacity = |pair: PairSpacing| if grow { pair.stretch } else { pair.shrink };
+    let mut shares = BTreeMap::<u8, f64>::new();
+    for &pair in pairs.iter().flatten() {
+        *shares.entry(pair.priority).or_default() += capacity(pair);
+    }
+    let mut remaining = if room.is_finite() { room.abs() } else { 0.0 };
+    for value in shares.values_mut() {
+        let used = remaining.min(*value);
+        let share = if *value > 0.0 { used / *value } else { 0.0 };
+        *value = if grow { share } else { -share };
+        remaining -= used;
+    }
+    pairs.iter().map(|pair| pair.map(|pair| capacity(pair) * shares[&pair.priority])).collect()
+}
+
+/// The adjustment removed from the final glyph to use this set's rule for the line boundary.
+/// If the set leaves that boundary alone, the built-in rule still applies.
+pub(super) fn end_credit(set: &MojikumiSet, glyph: &SGlyph, lost: bool, wakan: f64, existing_credit: f64, pair_change: f64) -> f64 {
+    let desired = class(glyph).and_then(|class| set.spacing(class, MojikumiClass::LineEnd));
+    let edge_credit = desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost) + wakan - spacing.ems()[1] * glyph.spacing_em);
+    (edge_credit + pair_change).min(glyph.adv.max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{PathData, Point, Rect};
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, Composer, Justify, Mojikumi, MojikumiSpacing, SingleWordJustify, TextKind, TextObject};
+
+    use super::{MojikumiClass, MojikumiSet, PairSpacing, fit_pairs};
+    use crate::{FontDb, layout};
+
+    #[test]
+    fn custom_mojikumi_sets_pair_and_line_end_spacing_independently() {
+        use MojikumiClass::{LineEnd, WesternDigit, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("Test spacing".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(100, 100, 100, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+
+        assert_eq!(custom.glyphs.len(), 2);
+        assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 5.0).abs() < 0.01);
+        assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn custom_mojikumi_line_start_moves_the_first_glyph_and_its_following_text() {
+        use MojikumiClass::{LineStart, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("Test spacing".into(), Mojikumi::None);
+        set.set_spacing(LineStart, WesternLetter, MojikumiSpacing::new(200, 200, 200, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        let first_shift = custom.glyphs[0].outline.bounding_box().x0 - original.glyphs[0].outline.bounding_box().x0;
+        let next_shift = custom.glyphs[1].origin.x - original.glyphs[1].origin.x;
+        assert!((first_shift - 4.0).abs() < 0.01);
+        assert!((next_shift - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn custom_mojikumi_rtl_pair_spacing_moves_the_second_drawn_letter() {
+        use MojikumiClass::WesternLetter;
+        let mut text = TextObject::point(Point::ZERO, "אב", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.justify = Justify::Left;
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("RTL gap".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, WesternLetter, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 2);
+        let separation = |glyphs: &[crate::PositionedGlyph]| glyphs[1].origin.x - glyphs[0].origin.x;
+        assert!((separation(&custom.glyphs) - separation(&original.glyphs) - 5.0).abs() < 0.01);
+    }
+
+    /// The space at a right-to-left line's end is at its left edge, not between its last letters.
+    #[test]
+    fn custom_mojikumi_rtl_line_end_spacing_keeps_the_letters_together() {
+        use MojikumiClass::{LineEnd, WesternLetter};
+        let mut text = TextObject::point(Point::ZERO, "אב", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.justify = Justify::Left;
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("RTL end".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, LineEnd, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        let shift = |k: usize| custom.glyphs[k].outline.bounding_box().x0 - original.glyphs[k].outline.bounding_box().x0;
+        assert!((shift(0) - 5.0).abs() < 0.01, "the last letter is 5 pt from the edge: {}", shift(0));
+        assert!((shift(1) - shift(0)).abs() < 0.01, "the letters keep their distance: {} and {}", shift(0), shift(1));
+    }
+
+    #[test]
+    fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
+        let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority });
+        let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];
+        assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);
+        assert_eq!(fit_pairs(&pairs, 15.0), [Some(4.0), Some(2.0), None, Some(4.0), Some(0.0)]);
+        assert_eq!(fit_pairs(&pairs, -7.0), [Some(-1.0), Some(-2.0), None, Some(-4.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn justified_mojikumi_line_edges_share_room_in_priority_order() {
+        use MojikumiClass::{LineEnd, LineStart, WesternDigit, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        let width = line.x1 - line.x0 + 5.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.justify = Justify::JustifyAll;
+        text.para.justification.single_word = SingleWordJustify::FullJustify;
+        let mut set = MojikumiSet::new("Edge priority".into(), Mojikumi::None);
+        set.set_spacing(LineStart, WesternLetter, MojikumiSpacing::new(0, 0, 100, 0).unwrap());
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 0, 300, 1).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 2);
+        assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 2.0).abs() < 0.01);
+        assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 3.0).abs() < 0.01);
+    }
+
+    /// The last line of Justify Left type and a word set with Single Word Justification's Align Left
+    /// are not spread, but the every-line composer closes their gaps to fit them on one line.
+    #[test]
+    fn an_aligned_line_closes_custom_mojikumi_gaps_to_fit() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let width = original.lines[0].x1 - original.lines[0].x0 + 5.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        let mut set = MojikumiSet::new("Line end".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        for (justify, single_word) in [(Justify::JustifyLeft, SingleWordJustify::FullJustify), (Justify::JustifyAll, SingleWordJustify::AlignLeft)] {
+            text.para.justify = justify;
+            text.para.justification.single_word = single_word;
+            let custom = layout(FontDb::global(), &text);
+            assert_eq!(custom.lines.len(), 1);
+            let line = &custom.lines[0];
+            assert!((line.x1 - line.x0 - width).abs() < 0.01, "{justify:?}: {} in {width}", line.x1 - line.x0);
+        }
+    }
+
+    /// An aligned line whose characters fit keeps its gaps when only the tracking after its last
+    /// character passes the frame's edge.
+    #[test]
+    fn tracking_after_an_aligned_line_closes_no_custom_mojikumi_gap() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, tracking: 100.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        assert!(line.trailing > 1.5, "tracking follows the line's last character: {}", line.trailing);
+        let width = line.x1 - line.x0 - line.trailing + 11.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let mut set = MojikumiSet::new("Line end".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 10.0).abs() < 0.01);
+    }
+
+    /// A custom set with no rule for the text leaves a justified right-to-left paragraph to the
+    /// composer it has: its lines break where they do with the set's base.
+    #[test]
+    fn a_custom_mojikumi_set_without_rules_keeps_right_to_left_line_breaks() {
+        let words = "שלום עולם זה משפט ארוך של מילים קצרות וארוכות שנשבר לכמה שורות בתוך מסגרת צרה";
+        let mut text = TextObject::point(Point::ZERO, words, CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let ends = |text: &TextObject| layout(FontDb::global(), text).lines.iter().map(|line| line.end).collect::<Vec<_>>();
+        let mut composed_differently = false;
+        for width in (90..240).step_by(10) {
+            text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, f64::from(width), 1000.0).to_path(0.1)) };
+            text.para.mojikumi_set = None;
+            let base = ends(&text);
+            text.para.mojikumi_set = Some(Arc::new(MojikumiSet::new("No rules".into(), Mojikumi::None)));
+            assert_eq!(ends(&text), base, "{width} pt");
+            text.para.composer = Composer::SingleLine;
+            composed_differently |= ends(&text) != base;
+            text.para.composer = Composer::EveryLine;
+        }
+        assert!(composed_differently, "the two composers break the text differently at one width at least");
+    }
+
+    /// A right-aligned line whose gaps cannot close far enough keeps its right edge at the frame's.
+    #[test]
+    fn a_line_too_wide_for_its_custom_mojikumi_gaps_keeps_its_alignment() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        // Area type sets no line in room narrower than the type's ascent (20 pt here): "A1" is too short.
+        let mut text = TextObject::point(Point::ZERO, "A111", CharStyle { size: 20.0, tracking: -100.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        assert!(line.trailing < -1.5, "tracking closes the line's last character up: {}", line.trailing);
+        // The line fits with its last tracking and is a point too wide as it is drawn, without it.
+        let width = line.x1 - line.x0 - line.trailing - 1.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let mut set = MojikumiSet::new("Fixed".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.lines.len(), 1);
+        assert_eq!(custom.glyphs.len(), 4);
+        let last = &custom.glyphs[3];
+        let right = last.origin.x + last.advance - custom.lines[0].trailing;
+        assert!((right - width).abs() < 0.01, "right edge at {right} in a {width} wide frame");
+    }
+
+    /// A hyphenated line takes neither the set's line-end spacing after its last letter nor the
+    /// change to the gap the hyphen splits: it is as wide as the same letters and a hyphen typed.
+    #[test]
+    fn a_hyphen_takes_the_place_of_custom_mojikumi_line_end_spacing() {
+        use MojikumiClass::{LineEnd, WesternLetter};
+
+        let mut set = MojikumiSet::new("Hyphen".into(), Mojikumi::None);
+        // The gap is wider than a hyphen: the last letter fits only with the hyphen in its place.
+        set.set_spacing(WesternLetter, WesternLetter, MojikumiSpacing::new(500, 500, 500, 0).unwrap());
+        set.set_spacing(WesternLetter, LineEnd, MojikumiSpacing::new(500, 500, 500, 0).unwrap());
+        let mut text = TextObject::point(Point::ZERO, "hyphen-", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let typed = layout(FontDb::global(), &text);
+        let typed = typed.lines[0].x1 - typed.lines[0].x0;
+
+        let para = text.para.clone();
+        text = TextObject::point(Point::ZERO, "hyphenation", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para = para;
+        text.para.hyphenate = true;
+        text.para.justify = Justify::Left;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, typed + 2.0, 100.0).to_path(0.1)) };
+        crate::hyphen::with_hyphenation_exceptions_for_test("hyphen-ation", || {
+            for composer in [Composer::SingleLine, Composer::EveryLine] {
+                text.para.composer = composer;
+                let custom = layout(FontDb::global(), &text);
+                let line = &custom.lines[0];
+                assert_eq!(line.end, "hyphen".len(), "{composer:?}");
+                assert!((line.x1 - line.x0 - typed).abs() < 1.0, "{composer:?}: {} for {typed}", line.x1 - line.x0);
+            }
+        });
+    }
+
+    #[test]
+    fn custom_mojikumi_stretches_controlled_gaps_in_justified_area_type() {
+        use MojikumiClass::{WesternDigit, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1B2", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let first_line = &original.lines[0];
+        let width = first_line.x1 - first_line.x0 + 7.5;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.justify = Justify::JustifyAll;
+        text.para.justification.single_word = SingleWordJustify::FullJustify;
+        let mut set = MojikumiSet::new("Test spacing".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(0, 0, 250, 1).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 4);
+        for index in [0, 2] {
+            assert!((custom.glyphs[index].advance - original.glyphs[index].advance - 3.75).abs() < 0.01);
+        }
+        assert!((custom.lines[0].x1 - custom.lines[0].x0 - width).abs() < 0.01);
+    }
+}

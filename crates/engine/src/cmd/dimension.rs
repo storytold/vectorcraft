@@ -1,11 +1,13 @@
 //! Linked dimensions: generated groups share the existing text/path render and export pipeline.
 use super::{CommandSpec, EngineError, Result, Session, cmd, has_doc};
+use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::dimension::{Dimension, DimensionMode, DimensionOptions, DimensionSource, LineType, Orientation, TextAlignment, TextPosition};
+use vectorcraft_doc::dimension::{
+    Dimension, DimensionInk, DimensionMode, DimensionOptions, DimensionSource, LineType, Orientation, TextAlignment, TextPosition,
+};
 use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Dash, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Vec2};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -14,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Dimension",
             [],
             None,
-            "{mode?: linear|angular|radius|diameter, a?: [x,y], b?: [x,y], vertex?: [x,y], source?: {kind: segment, edge: {node,subpath,segment}}|{kind: angle, first: edge, second: edge}|{kind: circle, node}|{kind: arc, edge}|{kind: points, a?, b?, vertex?: {node,subpath,anchor}, freeA?, freeB?: a point that is not an anchor, {kind: onSegment, edge: {node,subpath,segment}, t: 0..1 (curve parameter)}|{kind: anchors, node, anchors: [{subpath,anchor,part?: point|in|out (the anchor, default, or its in or out handle),weight}] (2 or 3 points of one path whose weights add up to 1), across?: (2 anchors only: times the first-to-second anchor vector (x,y) turned to (-y,x), which points down when the vector points right)} (an end is an anchor or a free point, not both)}, orientation?: aligned|horizontal|vertical (linear only: the distance between the points, or only its horizontal or vertical part; default aligned), offset?: pt (the line's distance from the first point: along the left normal of a → b when aligned, downward when horizontal, leftward when vertical; negative goes the other way), options?: {units: in|mm|pt|pc|px|cm|m|ft|yd, precision: 0-6, scale: drawing:real, hideUnits, lineWeight, lineType: solid|dashed|dotted, lineColor: [r,g,b], arrowStyle: filled|open|tick|none, arrowScale: %, extensionWeight, extensionType, extensionColor, extensionOffset, extensionLength, hideExtensions, fontFamily, fontStyle, fontSize, textColor, textPosition: away|between, textAlignment: left|center|right, textOffset}} → {id,label}; linked measurements follow source edits",
+            "{mode?: linear|angular|radius|diameter, a?: [x,y], b?: [x,y], vertex?: [x,y], source?: {kind: segment, edge: {node,subpath,segment}}|{kind: angle, first: edge, second: edge}|{kind: circle, node}|{kind: arc, edge}|{kind: extent, node, preview?: bool} (linear only: a whole path between its outermost points, leftmost and rightmost when horizontal or aligned, topmost and bottommost when vertical; preview, default false, moves them out to the outside of the path's strokes, as Use Preview Bounds measures)|{kind: points, a?, b?, vertex?: {node,subpath,anchor}, freeA?, freeB?: a point that is not an anchor, {kind: onSegment, edge: {node,subpath,segment}, t: 0..1 (curve parameter)}|{kind: anchors, node, anchors: [{subpath,anchor,part?: point|in|out (the anchor, default, or its in or out handle),weight}] (2 or 3 points of one path whose weights add up to 1), across?: (2 anchors only: times the first-to-second anchor vector (x,y) turned to (-y,x), which points down when the vector points right)} (an end is an anchor or a free point, not both)}, orientation?: aligned|horizontal|vertical (linear only: the distance between the points, or only its horizontal or vertical part; default aligned), offset?: pt (the line's distance from the first point: along the left normal of a → b when aligned, downward when horizontal, leftward when vertical; negative goes the other way), options?: {units: in|mm|pt|pc|px|cm|m|ft|yd, precision: 0-6, scale: drawing:real, hideUnits, lineWeight, lineType: solid|dashed|dotted, lineColor: [r,g,b], arrowStyle: filled|open|tick|none, arrowHead: null|a built-in stroke.set arrowhead name (Barbed, LineArrow…; drawn at both ends in place of arrowStyle's head; versions that have the stroke arrowhead but do not read arrowHead draw arrowStyle when they draw the dimension again; custom arrowheads are refused), arrowScale: %, extensionWeight, extensionType, extensionColor, extensionOffset, extensionLength, hideExtensions, fontFamily, fontStyle, fontSize, textColor, textPosition: away|between, textAlignment: left|center|right, textOffset}} → {id,label}; linked measurements follow source edits",
             has_doc,
             create
         ),
@@ -23,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Dimensions",
             [],
             None,
-            "{ids?: [dimension ids] (default selection), options?: dimension options, orientation?: aligned|horizontal|vertical (linear dimensions only; the line stays on the side of the points it was on), offset?: pt (as in dimension.create)} restyle, turn or move existing dimensions → {ids}",
+            "{ids?: [dimension ids] (default selection), options?: dimension options (replaces the whole style; repeat nondefault lineColor, extensionColor and textColor to keep their saved CMYK values), orientation?: aligned|horizontal|vertical (linear dimensions only; the line stays on the side of the points it was on; for an extent source, an error when that would put the line more than 1,000,000 pt from its first point and no offset is given), offset?: pt (as in dimension.create), at?: [x,y] (after offset: puts a linear dimension's line through this point, gives an angular dimension's arc a radius of the point's distance from the vertex, at least 12 pt, or turns a radius or diameter line toward it; what the dimension measures does not change)} restyle, turn or move existing dimensions → {ids}",
             has_doc,
             update
         ),
@@ -80,6 +82,7 @@ fn recipe(s: &Session, p: &Value) -> Result<Dimension> {
                 | (DimensionMode::Angular, DimensionSource::Angle { .. })
                 | (DimensionMode::Radius | DimensionMode::Diameter, DimensionSource::Circle { .. } | DimensionSource::Arc { .. })
                 | (DimensionMode::Linear | DimensionMode::Angular, DimensionSource::Points { .. })
+                | (DimensionMode::Linear, DimensionSource::Extent { .. })
         );
         if !compatible {
             return Err(error("Dimension mode does not match its source"));
@@ -87,11 +90,13 @@ fn recipe(s: &Session, p: &Value) -> Result<Dimension> {
     }
     let a = if source.is_none() || p.get("a").is_some() { point(p, "a")? } else { Point::ZERO };
     let b = if source.is_none() || p.get("b").is_some() { point(p, "b")? } else { Point::new(1.0, 0.0) };
-    let vertex = if mode == DimensionMode::Angular && (source.is_none() || matches!(source, Some(DimensionSource::Points { .. }))) {
-        point(p, "vertex")?
-    } else {
-        Point::ZERO
+    // Resolution supplies a linked vertex. An explicit coordinate is still checked when given.
+    let read_vertex = match &source {
+        None => true,
+        Some(DimensionSource::Points { vertex, .. }) => vertex.is_none() || p.get("vertex").is_some(),
+        _ => false,
     };
+    let vertex = if mode == DimensionMode::Angular && read_vertex { point(p, "vertex")? } else { Point::ZERO };
     let orientation = orientation(p, mode)?.unwrap_or_default();
     let mut d = Dimension {
         mode,
@@ -104,6 +109,7 @@ fn recipe(s: &Session, p: &Value) -> Result<Dimension> {
         source,
         orientation,
         moved: None,
+        inks: Default::default(),
     };
     if mode == DimensionMode::Linear {
         d.length = d.measured();
@@ -122,11 +128,11 @@ fn orientation(p: &Value, mode: DimensionMode) -> Result<Option<Orientation>> {
     Ok(Some(orientation))
 }
 
-fn insert(doc: &mut Document, parent: Option<NodeId>, dim: Dimension) -> Result<NodeId> {
+fn insert(doc: &mut Document, parent: Option<NodeId>, mut dim: Dimension) -> Result<NodeId> {
     let id = doc.alloc_id();
     let mut group = Node::new(id, NodeKind::Group { children: vec![], clip: false });
     group.name = Some(format!("Dimension · {}", dim.label().map_err(error)?));
-    group.kind = NodeKind::Group { children: artwork(doc, &dim, &[])?, clip: false };
+    group.kind = NodeKind::Group { children: artwork(doc, &mut dim, &[])?, clip: false };
     doc.dimensions = true;
     group.extras_mut().dimension = Some(Box::new(dim));
     doc.insert(parent, usize::MAX, group)?;
@@ -159,6 +165,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(error("Select dimensions to update"));
     }
     let o = if p.get("options").is_some() { Some(options(s, p)?) } else { None };
+    let at = if p.get("at").is_some() { Some(point(p, "at")?) } else { None };
     // Every dimension is checked before anything changes, and an update that changes none of
     // them records no undo step.
     let mut next = Vec::with_capacity(ids.len());
@@ -174,10 +181,21 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
                 dim.options = o.clone();
             }
             if let Some(orientation) = orientation(p, dim.mode)? {
-                dim.set_orientation(orientation);
+                // An offset given with the orientation replaces the one the orientation would
+                // give: the dimension takes the orientation, and `resolve` reads its points.
+                if let Err(e) = dim.set_orientation(orientation, doc) {
+                    if p.get("offset").is_none() {
+                        return Err(error(e));
+                    }
+                    dim.orientation = orientation;
+                }
             }
             dim.offset = distance(p, dim.offset)?;
             dim.resolve(doc).map_err(error)?;
+            if let Some(at) = at {
+                dim.place(at);
+                dim.resolve(doc).map_err(error)?;
+            }
             if dim != old {
                 next.push((*id, dim));
             }
@@ -226,9 +244,11 @@ fn apply_to_all(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids":ids}))
 }
 
-fn replace(doc: &mut Document, id: NodeId, dim: Dimension) -> Result<()> {
+/// Draws dimension `id` again from `dim`. Its option colors that did not change keep the CMYK
+/// colors in [`Dimension::inks`]; changed ones convert through the active color settings.
+fn replace(doc: &mut Document, id: NodeId, mut dim: Dimension) -> Result<()> {
     let old: Vec<NodeId> = doc.node(id).and_then(Node::children).map(|ch| ch.iter().map(|n| n.id).collect()).unwrap_or_default();
-    let children = artwork(doc, &dim, &old)?;
+    let children = artwork(doc, &mut dim, &old)?;
     let name = format!("Dimension · {}", dim.label().map_err(error)?);
     if let Some(n) = doc.node_mut(id) {
         n.kind = NodeKind::Group { children, clip: false };
@@ -452,7 +472,14 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
     for (id, old) in dimensions {
         let mut next = old.clone();
         let moved = next.moved.take();
-        if next.source.as_ref().is_some_and(|s| s.topology_changed(before, doc)) || next.resolve(doc).is_err() {
+        // Whether the path a dimension of a whole path measures changed: when it did not, the
+        // dimension keeps its points without reading the path again, and is only checked.
+        let whole_changed = match &next.source {
+            Some(s @ DimensionSource::Extent { .. }) => Some(s.art_changed(before, doc)),
+            _ => None,
+        };
+        let unreadable = if whole_changed == Some(false) { next.validate().is_err() } else { next.resolve(doc).is_err() };
+        if next.source.as_ref().is_some_and(|s| s.topology_changed(before, doc)) || unreadable {
             // The art it measured was deleted, or rebuilt with other anchors, or no longer fits
             // (an ellipse that was a circle): it stays where it was, no longer linked, in this
             // same undo step, rather than attaching to a different edge.
@@ -465,13 +492,14 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
             changed = true;
             continue;
         }
-        next.keep_gap(&old);
+        next.keep_gap(&old, (whole_changed == Some(true)).then_some((before, doc)));
         if let Some(xf) = next.source.as_ref().and_then(|s| s.reflection(before, doc)) {
-            next.mirror_line(&old, xf * old.handle());
+            next.mirror_line(&old, xf * old.handle(), Some((before, doc)));
         }
         // Moved on its own (the art it measures stayed put): it keeps its new place.
         if let Some(v) = moved
             && (next.a, next.b, next.vertex) == (old.a, old.b, old.vertex)
+            && whole_changed != Some(true)
         {
             next.place(old.handle() + v);
             if next.resolve(doc).is_err() {
@@ -494,7 +522,9 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
 /// Redraw the dimensions of an opened document whose art isn't in its colour mode: files saved
 /// before dimensions followed the colour mode have RGB dimensions in CMYK documents. A dimension
 /// that can't be redrawn keeps the art it has. The labels are measured in the document's own
-/// composite fonts, also when another document's definitions of the same names are registered.
+/// composite fonts, also when another document's definitions of the same names are registered,
+/// and the colors convert through the document's own profiles, which the redraw saves in
+/// [`Dimension::inks`].
 pub(crate) fn conform(doc: &mut Document) {
     if !doc.dimensions {
         return;
@@ -524,16 +554,19 @@ pub(crate) fn conform(doc: &mut Document) {
         return;
     }
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    for (id, d) in stale {
-        // An error leaves this dimension as it was; the others are still redrawn.
-        let _ = replace(doc, id, d);
-    }
+    let cms = super::colormgmt::doc_cms(doc);
+    vectorcraft_color::cms::with_active(cms, || {
+        for (id, d) in stale {
+            // An error leaves this dimension as it was; the others are still redrawn.
+            let _ = replace(doc, id, d);
+        }
+    });
 }
 
 /// Option colour `c` as a paint in the document's colour model: in a CMYK document black is K
 /// only (a rich four-ink black would print a black dimension in every plate) and other colours
 /// convert through the active colour settings.
-fn paint(c: [u8; 3], mode: ColorMode) -> Paint {
+pub fn paint(c: [u8; 3], mode: ColorMode) -> Paint {
     let rgb = Color::rgb8(c[0], c[1], c[2]);
     Paint::solid(match mode {
         ColorMode::Rgb => rgb,
@@ -544,6 +577,27 @@ fn paint(c: [u8; 3], mode: ColorMode) -> Paint {
         }
     })
 }
+
+/// [`paint`] in a CMYK document, except that option color `c` keeps the CMYK color in `kept` when
+/// `kept` was made from `c`, as other CMYK art keeps its colors when the color settings or the
+/// assigned profile change. Otherwise `kept` becomes the color [`paint`] gives (K only for black).
+/// In an RGB document `kept` is cleared.
+fn kept_paint(c: [u8; 3], mode: ColorMode, kept: &mut Option<DimensionInk>) -> Paint {
+    if mode == ColorMode::Cmyk
+        && let Some(ink) = kept.filter(|ink| ink.option == c && cmyk_ink(ink.color))
+    {
+        return Paint::solid(ink.color);
+    }
+    let p = paint(c, mode);
+    *kept = p.color().filter(|color| cmyk_ink(*color)).map(|color| DimensionInk { option: c, color });
+    p
+}
+
+/// Whether `c` is a CMYK color with every component from 0 to 1, as a kept color must be.
+pub fn cmyk_ink(c: Color) -> bool {
+    matches!(c, Color::Cmyk { c, m, y, k } if [c, m, y, k].iter().all(|v| (0.0..=1.0).contains(v)))
+}
+
 fn line(a: Point, b: Point) -> BezPath {
     let mut p = BezPath::new();
     p.move_to(a);
@@ -551,10 +605,9 @@ fn line(a: Point, b: Point) -> BezPath {
     p
 }
 
-fn appearance(o: &DimensionOptions, mode: ColorMode, ext: bool, arrows: bool) -> Appearance {
-    let (color, width, kind) =
-        if ext { (o.extension_color, o.extension_weight, o.extension_type) } else { (o.line_color, o.line_weight, o.line_type) };
-    let mut a = Appearance::basic(Paint::None, paint(color, mode), width);
+fn appearance(o: &DimensionOptions, paint: Paint, ext: bool) -> Appearance {
+    let (width, kind) = if ext { (o.extension_weight, o.extension_type) } else { (o.line_weight, o.line_type) };
+    let mut a = Appearance::basic(Paint::None, paint, width);
     if let Some(st) = a.stroke_mut() {
         st.dash = match kind {
             LineType::Dashed => Some(Dash { pattern: vec![width * 5.0, width * 3.0], ..Default::default() }),
@@ -564,8 +617,8 @@ fn appearance(o: &DimensionOptions, mode: ColorMode, ext: bool, arrows: bool) ->
             }
             LineType::Solid => None,
         };
-        if arrows {
-            let head = o.arrow_style.arrowhead();
+        if !ext {
+            let head = o.arrowhead();
             st.start_arrow = head.clone();
             st.end_arrow = head;
             st.arrow_scale = (o.arrow_scale, o.arrow_scale);
@@ -584,11 +637,16 @@ fn along(o: &DimensionOptions) -> f64 {
     }
 }
 
-fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<Node>>> {
+/// The art of dimension `d`, reusing the node ids in `old`. Option colors that did not change keep
+/// the CMYK colors in `d.inks`, and `d.inks` takes the colors the others convert to.
+fn artwork(doc: &mut Document, d: &mut Dimension, old: &[NodeId]) -> Result<Vec<Arc<Node>>> {
     d.validate().map_err(error)?;
-    let o = &d.options;
-    let mode = doc.color_mode;
     let label = d.label().map_err(error)?;
+    let mode = doc.color_mode;
+    let line_paint = kept_paint(d.options.line_color, mode, &mut d.inks.line);
+    let extension_paint = kept_paint(d.options.extension_color, mode, &mut d.inks.extension);
+    let text_fill = kept_paint(d.options.text_color, mode, &mut d.inks.text);
+    let o = &d.options;
     let mut paths: Vec<(BezPath, Appearance)> = Vec::new();
     let mut angle = 0.0;
     let text_at;
@@ -604,11 +662,14 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
         for i in 1..=64 {
             arc.line_to(on(i as f64 / 64.0));
         }
-        paths.push((arc, appearance(o, mode, false, true)));
+        paths.push((arc, appearance(o, line_paint.clone(), false)));
         if !o.hide_extensions {
             for p in [d.a, d.b] {
                 let dir = (p - d.vertex) / (p - d.vertex).hypot();
-                paths.push((line(d.vertex + dir * o.extension_offset, d.vertex + dir * (r + o.extension_length)), appearance(o, mode, true, false)));
+                paths.push((
+                    line(d.vertex + dir * o.extension_offset, d.vertex + dir * (r + o.extension_length)),
+                    appearance(o, extension_paint.clone(), true),
+                ));
             }
         }
         let dir = Vec2::from_angle(start + sweep * along(o));
@@ -646,7 +707,7 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
                     s if s > 0.0 => n,
                     _ => outward,
                 };
-                paths.push((line(p + toward * o.extension_offset, q + toward * o.extension_length), appearance(o, mode, true, false)));
+                paths.push((line(p + toward * o.extension_offset, q + toward * o.extension_length), appearance(o, extension_paint.clone(), true)));
             }
         }
         angle = u.atan2();
@@ -655,13 +716,13 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
         }
         let shift = o.text_offset + o.font_size * 0.5;
         text_at = a.lerp(b, along(o)) + outward * if away { shift } else { -shift };
-        paths.push((line(a, b), appearance(o, mode, false, true)));
+        paths.push((line(a, b), appearance(o, line_paint.clone(), false)));
     }
     let style = CharStyle {
         font_family: o.font_family.clone(),
         font_style: o.font_style.clone(),
         size: o.font_size,
-        fill: paint(o.text_color, mode),
+        fill: text_fill.clone(),
         ..Default::default()
     };
     let mut text = TextObject::point(Point::ZERO, &label, style);
@@ -679,7 +740,7 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
     }
     let id = old.get(children.len()).copied().unwrap_or_else(|| doc.alloc_id());
     let mut node = Node::new(id, NodeKind::Text(Box::new(text)));
-    node.appearance = Appearance::basic(paint(o.text_color, mode), Paint::None, 0.0).into();
+    node.appearance = Appearance::basic(text_fill, Paint::None, 0.0).into();
     children.push(Arc::new(node));
     Ok(children)
 }

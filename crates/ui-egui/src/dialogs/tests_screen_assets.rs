@@ -1,18 +1,13 @@
-//! Export for Screens' Assets tab and File → Export Selection…, drawn headlessly: collecting the
-//! selection, the checked assets, the OK label, desktop folders and web downloads.
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//! Export for Screens' Assets tab and File → Export Selection…, driven through the dialog host
+//! headlessly: collecting the selection, the checked assets, desktop folders and web downloads.
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::tests_export::{frame, kind, set};
-use super::*;
-use crate::Services;
-use crate::tests_labels::painted_text;
-
-type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+use super::export_for_screens;
+use super::tests_export::{cancel, frame, kind, set, try_confirm};
+use super::tests_screens::{Log, Window, field, files_under, zip_names};
+use crate::{Services, VectorcraftApp};
 
 /// An app with two unstroked squares (selected); `web` gives it a download service (recorded in
 /// the log) instead of a file manager.
@@ -31,17 +26,13 @@ fn app(web: bool) -> (VectorcraftApp, Log, [u64; 2]) {
             Ok(())
         }));
     }
-    let mut app = VectorcraftApp::new(Session::new(), services);
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.session.paint.stroke = vectorcraft_color::Paint::None;
     let mut rect = |x: f64| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
     let ids = [rect(10.0), rect(100.0)];
     app.run("select.set", json!({"ids": ids})).unwrap();
     (app, log, ids)
-}
-
-fn field(app: &VectorcraftApp, k: &str) -> Value {
-    app.ui.dialog.as_ref().expect("a dialog is open").fields.get(k).cloned().unwrap_or(Value::Null)
 }
 
 fn assets(app: &mut VectorcraftApp) -> Vec<Value> {
@@ -57,20 +48,23 @@ fn export_selection_collects_the_selection_and_opens_the_assets_tab() {
     assert_eq!(list.len(), 2, "one asset per object");
     let ids: Vec<Value> = list.iter().map(|a| a["id"].clone()).collect();
     assert_eq!(r["assets"], json!(ids));
-    assert_eq!(kind(&app), Some(export_for_screens::KIND));
+    assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
     assert_eq!((field(&app, "tab"), field(&app, "assets")), (json!("assets"), json!(ids)));
     // Collecting the same art again opens on the same assets.
-    super::cancel(&mut app);
+    cancel(&mut app);
     app.run("file.exportSelection", json!({"multiple": true})).unwrap();
     assert_eq!(assets(&mut app).len(), 2);
     assert_eq!(field(&app, "assets"), json!(ids));
-    let text = painted_text(&mut app, |app, ui| super::show(app, ui.ctx()));
-    assert!(text.contains("Asset 1") && text.contains("Asset 2") && text.contains("Clear Selection"), "{text}");
+    let names = Window::default().names(&mut app);
+    assert!(["Asset 1", "Asset 2", "Clear Selection"].iter().all(|n| names.iter().any(|s| s == n)), "{names:?}");
     // The web downloads both as one zip, in the 1x sub-folder Create Sub-folders makes by default.
-    let r = confirm(&mut app).unwrap();
-    assert_eq!(r["files"], json!(["1x/Asset-1.png", "1x/Asset-2.png"]));
-    assert_eq!(log.borrow().len(), 1);
-    assert!(app.ui.dialog.is_none());
+    try_confirm(&mut app).unwrap();
+    {
+        let log = log.borrow();
+        let [(_, zip)] = log.as_slice() else { panic!("one download") };
+        assert_eq!(zip_names(zip), ["1x/Asset-1.png", "1x/Asset-2.png"]);
+    }
+    assert_eq!(kind(&app), None);
     // Nothing selected: Export Selection is off; document.exportSelection still exports in one go.
     app.run("select.set", json!({"ids": []})).unwrap();
     assert!(!crate::menus::enabled(&app, "file.exportSelection"));
@@ -98,22 +92,20 @@ fn the_assets_tab_exports_the_checked_assets_into_the_folder() {
     let ids: Vec<u64> = assets(&mut app).iter().map(|a| a["id"].as_u64().unwrap()).collect();
     app.run("file.exportForScreens", json!({})).unwrap();
     assert_eq!((field(&app, "tab"), field(&app, "assets")), (json!("artboards"), json!(ids)), "every asset checked");
-    assert_eq!((spec(export_for_screens::KIND).ok_label.unwrap())(&app), "Export Artboard");
     set(&mut app, "tab", json!("assets"));
-    assert_eq!((spec(export_for_screens::KIND).ok_label.unwrap())(&app), "Export Asset");
     frame(&mut app);
     // Nothing checked keeps the dialog open.
     set(&mut app, "assets", json!([]));
-    assert!(confirm(&mut app).is_err());
-    assert_eq!(kind(&app), Some(export_for_screens::KIND));
+    let _ = try_confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
     let dir = std::env::temp_dir().join(format!("vc-efs-assets-{}", std::process::id()));
     let folder = dir.to_string_lossy().replace('\\', "/");
     set(&mut app, "folder", json!(folder));
     set(&mut app, "assets", json!([ids[1], 999]));
     set(&mut app, "formats", json!([{"format": "png", "scale": "2x", "suffix": "@2x"}]));
-    let r = confirm(&mut app).unwrap();
+    try_confirm(&mut app).unwrap();
     // Create Sub-folders is on by default: a folder per scale.
-    assert_eq!(r["files"], json!([format!("{folder}/2x/Asset-2@2x.png")]));
+    assert_eq!(files_under(&dir), ["2x/Asset-2@2x.png"]);
     let png = craft_image_codecs::decode(&std::fs::read(dir.join("2x").join("Asset-2@2x.png")).unwrap())
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -151,71 +143,91 @@ fn the_assets_tab_leaves_3d_assets_out() {
     app.run("file.exportForScreens", json!({})).unwrap();
     assert_eq!(field(&app, "assets"), json!([picture]));
     set(&mut app, "tab", json!("assets"));
-    let text = painted_text(&mut app, |app, ui| super::show(app, ui.ctx()));
-    assert!(text.contains("Flat") && !text.contains("Solid"), "{text}");
+    let shows = |names: &[String], name: &str| names.iter().any(|n| n == name);
+    let names = Window::default().names(&mut app);
+    assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
     // Opened from the panel with both checked, the tab still shows the picture asset alone.
-    open_export_for_screens_assets(&mut app, Some(&[three_d, picture]));
-    assert_eq!(field(&app, "__scrollTo"), json!(picture), "the list scrolls to the first asset it shows");
-    let text = painted_text(&mut app, |app, ui| super::show(app, ui.ctx()));
-    assert!(text.contains("Flat") && !text.contains("Solid"), "{text}");
+    export_for_screens::open_assets(&mut app, Some(&[three_d, picture]));
+    let names = Window::default().names(&mut app);
+    assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
 }
 
+/// A saved opt-in controls collection across different groups, while an explicit command
+/// parameter takes precedence in either direction.
 #[test]
-fn an_empty_assets_tab_says_how_to_collect_art() {
-    let (mut app, _, _) = app(false);
-    app.run("file.exportForScreens", json!({})).unwrap();
-    set(&mut app, "tab", json!("assets"));
-    let text = painted_text(&mut app, |app, ui| super::show(app, ui.ctx()));
-    assert!(text.contains("Collect for Export"), "{text}");
-}
-
-#[test]
-fn the_menus_reach_asset_export() {
-    let (mut app, _, _) = app(false);
-    let entries = crate::menus::menu_entries(&app);
-    let find = |cmd: &str, label: &str| entries.iter().find(|e| e.command.as_deref() == Some(cmd) && e.label == label).map(|e| e.path.clone());
-    assert_eq!(find("file.exportSelection", "Export Selection…"), Some(vec!["File".to_string()]));
-    assert_eq!(find("assets.add", "As Single Asset"), Some(vec!["Object".to_string(), "Collect for Export".to_string()]));
-    assert_eq!(find("assets.add", "As Multiple Assets"), Some(vec!["Object".to_string(), "Collect for Export".to_string()]));
-    let window = entries.iter().find(|e| e.label == "Asset Export").unwrap();
-    assert_eq!(window.params, json!({"panel": crate::panels::asset_export::ID, "toggle": true}));
-    app.run("window.panel", window.params.clone()).unwrap();
-    assert!(crate::panel_docking::showing(&app.ui, crate::panels::asset_export::ID));
-    app.run("assets.add", json!({"multiple": false})).unwrap();
-    assert_eq!(assets(&mut app).len(), 1);
-}
-
-/// The Assets tab opened on new assets scrolls its list to the first checked one, once: they land
-/// at the end of a long list.
-#[test]
-fn the_assets_tab_scrolls_to_the_new_asset() {
-    let (mut app, _, ids) = app(true);
-    for i in 0..30 {
-        let id = app.run("shape.rectangle", json!({"x": 5 * i, "y": 50, "width": 4, "height": 4})).unwrap()["id"].clone();
-        app.run("assets.add", json!({"ids": [id]})).unwrap();
+fn export_selection_per_object_preference_and_explicit_override() {
+    for (saved, params, multiple) in [
+        (false, json!({}), false),
+        (true, json!({}), true),
+        (true, json!({"multiple": false}), false),
+        (false, json!({"multiple": true}), true),
+        (true, json!({"multiple": null}), false),
+    ] {
+        let (mut app, _, ids) = app(true);
+        for id in ids {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mut prefs = serde_json::to_value(&app.session.prefs).unwrap();
+        prefs["exportSelectionPerObject"] = json!(saved);
+        app.session.prefs = serde_json::from_value(prefs).unwrap();
+        let reply = app.run("file.exportSelection", params.clone()).unwrap();
+        let list = assets(&mut app);
+        let expected: Vec<Value> = if multiple { ids.iter().map(|id| json!([id])).collect() } else { vec![json!(ids)] };
+        let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+        assert_eq!(members, expected, "saved={saved}, params={params}: collected artwork grouping");
+        let collected: Vec<Value> = list.iter().map(|asset| asset["id"].clone()).collect();
+        assert_eq!(reply["assets"], json!(collected));
+        assert_eq!(field(&app, "assets"), json!(collected), "every collected asset is checked");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
+        cancel(&mut app);
     }
-    app.run("select.set", json!({"ids": ids})).unwrap();
-    let r = app.run("file.exportSelection", json!({"multiple": false})).unwrap();
-    let new = r["assets"][0].clone();
-    assert_eq!(assets(&mut app).len(), 31);
-    assert_eq!(assets(&mut app).last().unwrap()["id"], new);
-    assert_eq!(field(&app, "__scrollTo"), new);
-    let name = assets(&mut app).last().unwrap()["name"].as_str().unwrap().to_string();
-    // The rows below the list's visible part are painted but clipped away: the new one is inside
-    // its clip once the frame after the opening one has scrolled.
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    let mut shown = false;
-    // Scrolling is animated: a second of frames lets it land.
-    for i in 0..60 {
-        let input = egui::RawInput { time: Some(f64::from(i) / 60.0), ..egui::RawInput::default() };
-        let mut out = ctx.run_ui(input, |ui| super::show(&mut app, ui.ctx()));
-        out.textures_delta.clear();
-        shown = out.shapes.iter().any(|c| match &c.shape {
-            egui::Shape::Text(t) => t.galley.text() == name && c.clip_rect.contains_rect(t.visual_bounding_rect()),
-            _ => false,
-        });
+}
+
+/// Changing the preference through the registry affects the next export and survives saving and
+/// restoring preferences in another app.
+#[test]
+fn export_selection_per_object_prefs_set_and_roundtrip() {
+    for enabled in [true, false] {
+        let (mut live, _, live_ids) = app(true);
+        live.run("prefs.set", json!({"key": "exportSelectionPerObject", "value": true})).unwrap();
+        live.run("prefs.set", json!({"key": "exportSelectionPerObject", "value": enabled})).unwrap();
+        let saved = serde_json::to_string(&live.session.prefs).unwrap();
+        let (mut restored, _, restored_ids) = app(true);
+        restored.session.prefs = serde_json::from_str(&saved).unwrap();
+        for (mut app, ids) in [(live, live_ids), (restored, restored_ids)] {
+            let error = app.run("file.exportSelection", json!({"multiple": "true"})).unwrap_err();
+            assert!(error.contains("`multiple` must be true or false"), "{error}");
+            assert!(assets(&mut app).is_empty());
+            assert_eq!(kind(&app), None);
+            let reply = app.run("file.exportSelection", json!({})).unwrap();
+            let list = assets(&mut app);
+            let expected: Vec<Value> = if enabled { ids.iter().map(|id| json!([id])).collect() } else { vec![json!(ids)] };
+            let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+            assert_eq!(members, expected, "enabled={enabled}");
+            assert_eq!(field(&app, "assets"), reply["assets"]);
+            cancel(&mut app);
+        }
     }
-    assert!(shown, "{name} is clipped out of the list");
-    assert_eq!(field(&app, "__scrollTo"), Value::Null, "scrolled once");
+}
+
+/// A legacy or malformed saved value leaves export combined without discarding other settings.
+#[test]
+fn export_selection_per_object_missing_or_malformed_saved_preference() {
+    for saved in [None, Some(Value::Null), Some(json!("true")), Some(json!(1)), Some(json!([])), Some(json!({}))] {
+        let (mut app, _, ids) = app(true);
+        let mut prefs = json!({"keyboardIncrement": 7});
+        if let Some(value) = saved {
+            prefs["exportSelectionPerObject"] = value;
+        }
+        app.session.prefs = serde_json::from_value(prefs.clone()).unwrap();
+        assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap().as_f64(), Some(7.0));
+        app.run("file.exportSelection", json!({})).unwrap();
+        let list = assets(&mut app);
+        assert_eq!(list.len(), 1, "{prefs}");
+        assert_eq!(list[0]["nodes"], json!(ids), "{prefs}");
+        assert_eq!(field(&app, "assets"), json!([list[0]["id"]]));
+        cancel(&mut app);
+    }
 }

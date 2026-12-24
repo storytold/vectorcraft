@@ -1,0 +1,1 @@
+Copying and pasting preserves separated image samples and matches renamed spot plates to the destination swatches. When an automatic linked-file update returns multiple warnings, the status bar shows the first and the number of additional warnings. Hover over the message to see the warning details.

@@ -314,6 +314,20 @@ pub fn eps(data: &[u8], page: &str) -> Vec<u8> {
     out
 }
 
+/// An EPS file that includes another placed EPS file, `depth` levels deep.
+pub fn nested_included_eps(depth: usize) -> String {
+    let prolog = "/Lb {10 {pop} repeat} def /Ln {pop} def /LB {} def /A {pop} def /` {gsave 5 {pop} repeat concat} def /~ {grestore} def";
+    let mut eps = format!("{PS_HEADER} EPSF-3.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n1 0 0 setrgbcolor\n10 20 40 30 rectfill\n%%EOF\n");
+    for _ in 0..depth {
+        eps = format!(
+            "{PS_HEADER} EPSF-3.0\n%%Creator: VectorCraft\n%AI5_FileFormat 4.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n\
+             %%BeginProlog\n{prolog}\n%%EndProlog\n%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Back) Ln\n0 A\n\
+             [1 0 0 1 0 0] 10 20 50 50 (art.eps) `\n%%BeginDocument: art.eps\n{eps}%%EndDocument\n~\nLB\n%AI5_EndLayer--\nshowpage\n%%EOF\n"
+        );
+    }
+    eps
+}
+
 /// An Illustrator `.ai` file: a 200 × 100 pt PDF page drawing `page` (PDF content), carrying
 /// `private` (the private data streams' contents, such as `%AI12_CompressedData` and zlib data) in
 /// two streams.
@@ -344,6 +358,14 @@ pub fn ai_with_private_streams(private: &[u8], page: &str, content: &str, stream
     with_private_streams(private, page, "AIPrivateData", "", content, streams)
 }
 
+/// [`ai`] with its private data in `parts`, one stream each in order (`AIPrivateData1`,
+/// `AIPrivateData2`, …), each written as given with `streams` more in its dictionary
+/// (`/Filter /FlateDecode ` for parts already deflated), and `content` more in the dictionary of
+/// the page's content stream, as [`ai_with_content`].
+pub fn ai_with_parts(parts: &[&[u8]], page: &str, content: &str, streams: &str) -> Vec<u8> {
+    with_parts(parts, page, "AIPrivateData", "", content, streams)
+}
+
 /// A PDF saved with Illustrator's editing data: [`ai`]'s file with the two streams under
 /// `AIPDFPrivateData1` and `AIPDFPrivateData2`. These key names were seen in the PDF attached to
 /// #868, and nothing else of that file is used; ExifTool's PDF tag table lists them too
@@ -357,6 +379,13 @@ pub fn pdf_with_content(private: &[u8], page: &str, content: &str) -> Vec<u8> {
     with_private(private, page, "AIPDFPrivateData", "", content)
 }
 
+/// [`ai`] whose page has the colour spaces `color_spaces` (`/CS0 [/ICCBased 7 0 R]`) in its
+/// resources, with `extra` objects after the two private data streams (numbered from 7 on).
+pub fn ai_with_color_spaces(private: &[u8], page: &str, color_spaces: &str, extra: &[&str]) -> Vec<u8> {
+    let (first, second) = private.split_at(private.len() / 2);
+    with_parts_and(&[first, second], page, "AIPrivateData", "", "", "", (color_spaces, extra))
+}
+
 /// The file of [`ai`] and [`pdf`], with `private` in the streams `{key}1` and `{key}2`, `entries`
 /// more in the page dictionary and `content` more in its content stream's dictionary.
 fn with_private(private: &[u8], page: &str, key: &str, entries: &str, content: &str) -> Vec<u8> {
@@ -366,25 +395,40 @@ fn with_private(private: &[u8], page: &str, key: &str, entries: &str, content: &
 /// [`with_private`] with `streams` more in each private data stream's dictionary.
 fn with_private_streams(private: &[u8], page: &str, key: &str, entries: &str, content: &str, streams: &str) -> Vec<u8> {
     let (first, second) = private.split_at(private.len() / 2);
+    with_parts(&[first, second], page, key, entries, content, streams)
+}
+
+/// [`with_private_streams`] with the private data in `parts`, one stream each, under `{key}1`,
+/// `{key}2`, ….
+fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str) -> Vec<u8> {
+    with_parts_and(parts, page, key, entries, content, streams, ("", &[]))
+}
+
+/// [`with_parts`] with `color_spaces` in the page's resources and `extra` objects after the parts.
+fn with_parts_and(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str, more: (&str, &[&str])) -> Vec<u8> {
+    let (color_spaces, extra) = more;
+    let color_spaces = if color_spaces.is_empty() { String::new() } else { format!("/ColorSpace << {color_spaces} >> ") };
     let stream = |part: &[u8], more: &str| {
         let mut s = format!("<< /Length {} {more}>>\nstream\n", part.len()).into_bytes();
         s.extend_from_slice(part);
         s.extend_from_slice(b"\nendstream");
         s
     };
-    let objects: Vec<Vec<u8>> = vec![
+    let refs: String = (0..parts.len()).map(|i| format!("/{key}{} {} 0 R ", i + 1, i + 5)).collect();
+    let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entries} /Contents 4 0 R \
-             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> \
-             /PieceInfo << /{PIECE} << /Private << /{key}1 5 0 R /{key}2 6 0 R /NumBlock 2 >> >> >> >>"
+             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> {color_spaces}>> \
+             /PieceInfo << /{PIECE} << /Private << {refs}/NumBlock {} >> >> >> >>",
+            parts.len()
         )
         .into_bytes(),
         stream(page.as_bytes(), content),
-        stream(first, streams),
-        stream(second, streams),
     ];
+    objects.extend(parts.iter().map(|part| stream(part, streams)));
+    objects.extend(extra.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.5\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objects.iter().enumerate() {

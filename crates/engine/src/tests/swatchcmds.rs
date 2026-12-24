@@ -125,6 +125,69 @@ fn add_used_colors_skips_colours_that_have_swatches() {
     assert!(doc(&s).swatch("R=171 G=205 B=239").unwrap().global);
 }
 
+/// A run that finds no new color, over all the art or the selection, records no undo step.
+#[test]
+fn add_used_colors_with_no_new_color_records_no_undo_step() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#123456"}));
+    run(&mut s, "swatch.addUsedColors", json!({}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = doc(&s).clone();
+    let undo = undo_len(&s);
+    for p in [json!({}), json!({"selection": true, "global": true})] {
+        assert_eq!(run(&mut s, "swatch.addUsedColors", p), json!({"added": [], "linked": 0}));
+        assert_eq!(undo_len(&s), undo);
+        assert_eq!(*doc(&s), before);
+    }
+    // An empty selection is still an error, with nothing changed.
+    run(&mut s, "select.set", json!({"ids": []}));
+    let undo = undo_len(&s);
+    assert!(s.execute("swatch.addUsedColors", &json!({"selection": true})).is_err());
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// A run that finds no new color, while the Type tool is typing, still ends the typing session: the
+/// typing is its own undo step.
+#[test]
+fn add_used_colors_with_no_new_color_ends_the_typing() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let v = ViewInfo::default();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Hello"}))["id"].as_u64().unwrap());
+    run(&mut s, "swatch.addUsedColors", json!({}));
+    s.select_tool("type", v).unwrap();
+    let b = doc(&s).bounds_of(&[t], false).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, b.x1 - 1.0, b.center().y), v).unwrap();
+    }
+    s.tool_text("!", v).unwrap();
+    assert!(crate::cmd::typing_in_progress(&s));
+    let steps = undo_len(&s);
+    assert_eq!(run(&mut s, "swatch.addUsedColors", json!({})), json!({"added": [], "linked": 0}));
+    assert!(!crate::cmd::typing_in_progress(&s));
+    let labels: Vec<String> = s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
+    assert_eq!((labels.len(), labels.last().map(String::as_str)), (steps + 1, Some("Typing")));
+}
+
+/// Add Selected Colors while Global Edit is on links only the selected art: a member of the same
+/// shape with another color keeps its color and stays unlinked, and Global Edit stays on.
+#[test]
+fn add_selected_colors_in_global_edit_keeps_the_other_members_colors() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#123456"}));
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let r = run(&mut s, "select.globalEdit", json!({}));
+    assert_eq!((r["active"].clone(), r["ids"].clone()), (json!(true), json!([a.0, b.0])), "the other rectangle is a member");
+    let other = fill(&s, b);
+    let undo = undo_len(&s);
+    run(&mut s, "swatch.addUsedColors", json!({"selection": true, "global": true}));
+    assert!(matches!(fill(&s, a), Paint::Solid { swatch: Some(_), .. }), "{:?}", fill(&s, a));
+    assert_eq!(fill(&s, b), other, "the unselected member keeps its color");
+    assert_eq!(undo_len(&s), undo + 1);
+    assert!(s.doc().unwrap().global_edit.is_some(), "Global Edit stays on");
+}
+
 /// Give `id` the fill `p` exactly as written (a command would round or convert some colors).
 fn set_fill(s: &mut Session, id: NodeId, p: Paint) {
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.set_fill(p);
@@ -209,6 +272,139 @@ fn add_used_colors_global_leaves_registration_links_alone() {
     let name = r["added"][0].as_str().unwrap().to_string();
     assert_eq!(fill(&s, registration), reg_paint);
     assert_eq!(fill(&s, plain), Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(name), tint: 1.0 });
+}
+
+/// A `swatch` that is neither a string nor null is an error in the commands that take a paint and in
+/// `library.add`, also when another paint or an edit is given with it. The document, its undo
+/// history and the paint for new art stay as they were.
+#[test]
+fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Plain", "color": "#123456"}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let live = run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].clone();
+    let plain = rect_filled(&mut s, json!({"color": "#123456"}));
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let calls = [
+        ("paint.setFill", json!({"swatch": 5, "color": "#ff0000"})),
+        ("paint.setFill", json!({"swatch": ["Plain"], "none": true})),
+        ("paint.setStroke", json!({"swatch": {}, "gradient": {}})),
+        ("paint.setStroke", json!({"swatch": false, "opacity": 40})),
+        ("appearance.setItem", json!({"index": 0, "swatch": 5, "opacity": 40})),
+        ("livePaint.fill", json!({"group": live, "point": [5, 5], "swatch": 5})),
+        ("livePaint.strokeEdge", json!({"group": live, "point": [5, 0], "swatch": 5, "width": 3})),
+        ("swatch.new", json!({"name": "New", "swatch": 5})),
+        ("swatch.new", json!({"colors": ["#ff0000"], "swatch": 5})),
+        ("swatch.new", json!({"name": "New", "pattern": dots, "swatch": 5})),
+        ("swatch.edit", json!({"name": "Plain", "paint": {"swatch": 5, "color": "#ff0000"}})),
+        ("swatch.edit", json!({"name": dots, "paint": {"swatch": 5, "pattern": dots}})),
+        ("shapeBuilder.merge", json!({"ids": [plain.0, b.0], "points": [[2, 5], [8, 5]], "fill": {"swatch": 5, "color": "#ff0000"}})),
+        ("library.add", json!({"kind": "fillColor", "swatch": 5, "color": "#ff0000"})),
+        ("library.add", json!({"kind": "fillColor", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "graphic", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "fillGradient", "swatch": 5})),
+        ("library.add", json!({"kind": "fillPattern", "ids": [tiled.0], "swatch": 5})),
+    ]
+    .map(|(cmd, p)| (cmd.to_string(), p, "`swatch` must be a string".to_string()));
+    let before = s.paint.clone();
+    let wrong = crate::tests::not_refused(&mut s, &calls);
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+    assert_eq!(s.paint, before);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"], json!([]), "no library was made for a refused item");
+}
+
+/// A null `swatch` is treated as omitted. A placed gradient keeps its vector, and `span` places
+/// a gradient. `paint.setFill` refuses a `tint` without a swatch, and `swatch.new` applies the
+/// `tint` to the swatch linked by the current fill when it has one.
+#[test]
+fn a_null_swatch_reads_as_one_left_out() {
+    let mut s = session();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "global": true}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let points = json!([{"at": [2, 3], "color": "#ff0000"}, {"at": [8, 4], "color": "#0000ff"}]);
+    for params in [
+        json!({"gradient": {"start": [2, 3], "end": [8, 4]}}),
+        json!({"gradient": {}, "span": "selection"}),
+        json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}}),
+    ] {
+        run(&mut s, "paint.setFill", params.clone());
+        let want = fill(&s, a);
+        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some()), "{params} places the gradient");
+        run(&mut s, "edit.undo", json!({}));
+        let mut with_null = params;
+        with_null["swatch"] = Value::Null;
+        run(&mut s, "paint.setFill", with_null);
+        assert_eq!(fill(&s, a), want);
+    }
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"swatch": null, "tint": 50, "color": "#ff0000"})).is_err(), "a tint without a swatch");
+    assert!(s.execute("swatch.new", &json!({"swatch": null, "tint": 50})).is_err(), "a tint of a gradient fill");
+    let shape = json!({"ids": [a.0], "points": [[2, 5]], "fill": {"swatch": null}});
+    assert!(s.execute("shapeBuilder.merge", &shape).is_err(), "a fill that gives no paint");
+    let span = s.execute("paint.setFill", &json!({"swatch": "Sunset", "span": "selection"}));
+    assert!(span.is_err_and(|e| e.to_string().contains("not a swatch")), "a gradient swatch has no span");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
+    let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();
+    assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
+}
+
+/// With a null `swatch`, `library.add` adds the same selected paint or explicit color as when
+/// `swatch` is omitted.
+#[test]
+fn library_add_with_a_null_swatch_adds_the_same_paint() {
+    let mut s = session();
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let solid = rect_filled(&mut s, json!({"color": "#123456"}));
+    let ramp = rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    let library = |s: &mut Session, p: Value| {
+        run(s, "library.add", p);
+        let got = run(s, "library.get", json!({}));
+        run(s, "library.delete", json!({}));
+        got
+    };
+    for params in [
+        json!({"kind": "fillColor", "ids": [solid.0]}),
+        json!({"kind": "fillGradient", "ids": [ramp.0]}),
+        json!({"kind": "fillPattern", "ids": [tiled.0]}),
+        json!({"kind": "fillColor", "color": "#abcdef"}),
+    ] {
+        let want = library(&mut s, params.clone());
+        let mut with_null = params.clone();
+        with_null["swatch"] = Value::Null;
+        assert_eq!(library(&mut s, with_null), want, "{params}");
+    }
+}
+
+/// A saved step plays with a null `tint` read as left out, also next to a null `swatch`. A direct
+/// call refuses the null `tint`.
+#[test]
+fn a_saved_paint_step_with_a_null_swatch_and_tint_still_plays() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let step = json!({"ids": [a.0], "color": "#ff0000", "swatch": null, "tint": null});
+    assert!(s.execute("paint.setFill", &step).is_err());
+    s.replay("paint.setFill", &step).unwrap();
+    assert_eq!(fill(&s, a), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+}
+
+/// A pattern has no tints, with or without an entry in the Swatches panel.
+#[test]
+fn a_tint_of_a_pattern_without_a_swatch_entry_is_refused() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [a.0], "edit": false}))["name"].as_str().unwrap().to_string();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_swatch(&dots);
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": dots, "tint": 50})).is_err());
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": dots}));
+    assert!(matches!(fill(&s, a), Paint::Pattern { pattern, .. } if pattern == dots));
 }
 
 #[test]
@@ -659,7 +855,8 @@ fn a_cmyk_document_starts_with_cmyk_swatches_and_stores_new_colours_as_cmyk() {
         json!({"ids": [a.0], "gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#0000ff"}]}}),
     );
     let Paint::Gradient(g) = fill(&s, a) else { panic!("a gradient") };
-    assert!(g.gradient.stops.iter().all(|st| matches!(st.color, Color::Cmyk { .. })));
+    assert_eq!(g.gradient.stops.len(), 2, "{:?}", g.gradient.stops);
+    assert!(g.gradient.stops.iter().all(|st| matches!(st.color, Color::Cmyk { .. })), "{:?}", g.gradient.stops);
     // A swatch made from a hex colour is CMYK as well; the document round-trips natively.
     let name = run(&mut s, "swatch.new", json!({"color": "#00ff00"}))["name"].as_str().unwrap().to_string();
     assert_eq!(doc(&s).swatch(&name).and_then(|w| w.paint.color()), Some(managed(Color::rgb(0.0, 1.0, 0.0))));
@@ -735,13 +932,16 @@ fn the_swatch_commands_refuse_a_keep_model_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{cmd} {p}: {r:?}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{cmd} {p}");
     }
-    let r = run(&mut s, "swatch.new", json!({"color": "#ff0000", "keepModel": null}));
+    let r = s.execute("swatch.new", &json!({"color": "#ff0000", "keepModel": null}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{r:?}");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    let r = run(&mut s, "swatch.new", json!({"color": "#ff0000"}));
     assert_eq!(doc(&s).swatch(r["name"].as_str().unwrap()).and_then(|w| w.paint.color()), Some(managed(Color::rgb(1.0, 0.0, 0.0))));
 }
 
 /// The swatch commands refuse an on/off option given as text or as another value that is not true
 /// or false, and `swatch.move` a `to` that is not a number, naming the key; the swatches and the
-/// undo history stay as they were. True, false, numbers and null still work.
+/// undo history stay as they were; so does a null. True, false and numbers still work.
 #[test]
 fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -760,6 +960,7 @@ fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
         ("swatch.edit", json!({"name": name, "global": [true]}), "global"),
         ("swatch.addUsedColors", json!({"global": "true"}), "global"),
         ("swatch.addUsedColors", json!({"selection": 1}), "selection"),
+        ("swatch.edit", json!({"name": name, "global": true, "spot": null}), "spot"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_switch(cmd, p, key))
@@ -767,7 +968,7 @@ fn the_swatch_commands_refuse_a_boolean_or_number_given_as_text() {
     calls.push(not_a_number("swatch.move", json!({"name": name, "to": "0"}), "to"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    run(&mut s, "swatch.edit", json!({"name": name, "global": true, "spot": null}));
+    run(&mut s, "swatch.edit", json!({"name": name, "global": true}));
     run(&mut s, "swatch.move", json!({"name": name, "to": 0}));
     assert!(doc(&s).swatch(name.as_str().unwrap()).is_some_and(|w| w.global && !w.spot));
 }
@@ -791,4 +992,22 @@ fn rgb_documents_keep_colours_as_given_and_edits_keep_the_source_model() {
     run(&mut s, "select.set", json!({"ids": [a.0, c.0, b.0]}));
     run(&mut s, "edit.colors.blendFrontToBack", json!({}));
     assert!(matches!(fill(&s, c).color(), Some(Color::Rgb { .. })));
+}
+
+#[test]
+fn malformed_swatch_parameters_leave_the_document_unchanged() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name":"Brick","color":"#ff0000"}));
+    let before = undo_len(&s);
+    for (command, params, key) in [
+        ("swatch.new", json!({"color":"#f00","mode":5}), "mode"),
+        ("swatch.new", json!({"color":"#f00","group":5}), "group"),
+        ("swatch.edit", json!({"name":"Brick","color":"#0f0","mode":5}), "mode"),
+        ("swatch.newGroup", json!({"colors":"#f00"}), "colors"),
+        ("swatch.newGroup", json!({"swatches":["Brick", 5]}), "swatches"),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{command}: {error}");
+        assert_eq!(undo_len(&s), before, "{command}: {params}");
+    }
 }

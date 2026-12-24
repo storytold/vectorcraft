@@ -1,15 +1,19 @@
 //! Text objects (model only; layout and glyph outlines live in `vectorcraft-text`).
 
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use crate::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 mod area;
+mod attr_ranges;
 mod char_style;
 mod composite;
+mod file_fonts;
+mod fragment;
 mod kinsoku_set;
+mod mojikumi_set;
 mod object;
 mod para_style;
 mod runs;
@@ -17,17 +21,23 @@ mod tabs_lists;
 mod wrap;
 
 pub use area::{AreaFit, AreaOptions, PathAlign, PathEffect, TextFlow, TextWrap, VerticalAlign, WrapShape};
+pub use attr_ranges::{
+    AttrRangeError, CHAR_MITER_LIMIT, CHAR_ROTATION, CHAR_SCALE, CHAR_SPACING, FONT_SIZE, LEADING, MAX_BASELINE_SHIFT, MAX_PARA_DISTANCE,
+};
 use char_style::yes;
 pub use char_style::{
     CharAlign, CharPosition, CharStyle, Digits, FontHeightReference, GlyphChoice, GlyphForm, MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME,
-    MAX_WARICHU_GAP, ScriptMetrics, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
+    MAX_WARICHU_GAP, ScriptMetrics, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
 };
 pub use composite::{
     COMPOSITE_BASELINE, COMPOSITE_FONTS_MAX, COMPOSITE_NAME_MAX, COMPOSITE_SCALE, COMPOSITE_SIZE, CUSTOM_CHARS_MAX, CUSTOM_SETS_MAX, CharClass,
     CompositeClass, CompositeClasses, CompositeFont, CompositePart, CompositeParts, CustomCharSet,
 };
+pub use file_fonts::{FILE_FONT_MIME, FileFont, FileFontFace, FileFonts, MAX_FILE_FONTS, text_hash};
+pub use fragment::TypeFragment;
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
+pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
@@ -38,7 +48,10 @@ pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
-pub use wrap::{resolve_wrap, wrap_outline, wrap_sources, wrap_work};
+pub use wrap::{
+    changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
+    wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+};
 
 /// A text object. `runs` split into paragraphs at `\n`.
 ///
@@ -131,11 +144,24 @@ pub struct TextObject {
     /// file saves the count only when it is not 0.
     #[serde(default, rename = "listCount", skip_serializing_if = "crate::skip::is_default")]
     pub list_count: u32,
+    /// The fonts the file this type came from carried for fonts that aren't available here,
+    /// which draw it until its text is edited ([`FileFonts`]); `None` for other type.
+    #[serde(default, rename = "fileFonts", skip_serializing_if = "Option::is_none")]
+    pub file_fonts: Option<Box<FileFonts>>,
     /// Threaded text: as [`Self::list_count`], the counts the earlier frames carry into this frame
     /// at list levels 2 on, level 2 first ([`ListCounts::from_parts`]). Empty when they are all 0,
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.
     #[serde(default, rename = "listLevelCounts", skip_serializing_if = "Vec::is_empty", deserialize_with = "tabs_lists::read_level_counts")]
     pub list_level_counts: Vec<u32>,
+    /// The type path's own fills and strokes (area type's frame, type on a path's path), in
+    /// document space like other art: they paint behind the characters. Direct Selection and Group
+    /// Selection select the type path ([`crate::Selection::type_paths`]), and the fill and stroke
+    /// commands then paint it. Point type has no type path, so it ignores this
+    /// ([`Self::type_path_appearance`]). `None` for new type and for documents from before it, and
+    /// saved only when set.
+    /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
+    #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
+    pub type_path_paint: Option<Box<Appearance>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,
@@ -154,7 +180,7 @@ pub struct TextObject {
 /// Conversion from stored character attributes to document-space type controls.
 /// Point size follows the transformed em-height axis; horizontal scale is the ratio of
 /// the two transformed em axes. Rotation, reflection and shear remain in the affine.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyleScale {
     pub points: f64,
     pub horizontal: f64,

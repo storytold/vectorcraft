@@ -1,15 +1,19 @@
 //! Entities to drawing items: their geometry in world coordinates (drawing units, y up) and the
 //! properties they take from their layer or block (resolved when the items become art).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
-use kurbo::{BezPath, PathEl};
+use craft_geom::{Affine, Point, Vec2};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
-use vectorcraft_geom::{Affine, Point, Vec2};
 
+use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
+use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
+use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, point};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
@@ -20,6 +24,10 @@ const LINE_SPACING: f64 = 5.0 / 3.0;
 const MAX_CELLS: i64 = 10_000;
 /// The most copies all the array inserts of a file make together.
 const MAX_TOTAL_CELLS: i64 = 2_000_000;
+/// The most winding steps for island nesting: loops times boundary elements times samples.
+const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
+/// The most segment midpoints sampled just inside each loop for island nesting.
+const MAX_ISLAND_SAMPLES: usize = 16;
 /// Art farther than this from the origin (drawing units) is damaged data, left out.
 const MAX_COORD: f64 = 1e12;
 /// How far fit and aligned text may be squeezed or stretched to span their two points: at width
@@ -146,6 +154,35 @@ pub(crate) struct InsertItem {
     pub attribs: Vec<Item>,
 }
 
+/// A raster image: the file its IMAGEDEF names, shown on a parallelogram.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageItem {
+    /// The handle of its IMAGEDEF.
+    pub def: Option<u64>,
+    /// The lower-left corner, and one pixel along the width and up the height (world
+    /// coordinates, drawing units).
+    pub insert: Point,
+    pub u: Vec2,
+    pub v: Vec2,
+    /// Its size in pixels (0: its IMAGEDEF's).
+    pub size: [f64; 2],
+    /// The clip boundary in pixel space ([`ImageItem::placement`]); `None`: the whole image.
+    pub clip: Option<Vec<Point>>,
+    /// For an image of a referenced drawing: its IMAGEDEF's file as that drawing names it, a
+    /// relative path made relative to that drawing's folder (`def` is cleared when that drawing has
+    /// no such IMAGEDEF, so the imported drawing's own IMAGEDEFs are not used for it).
+    pub file: Option<std::rc::Rc<super::reader::ImageFile>>,
+}
+
+impl ImageItem {
+    /// Pixel space (the top-left corner at the origin, x right, y down, one unit a pixel) to world
+    /// coordinates, for an image `height` pixels high.
+    pub fn placement(&self, height: f64) -> Affine {
+        let top = self.insert + self.v * height;
+        Affine::new([self.u.x, self.u.y, -self.v.x, -self.v.y, top.x, top.y])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Geom {
     /// A path in world coordinates; `fill`: a filled area (hatch, solid), else a line of
@@ -155,8 +192,24 @@ pub(crate) enum Geom {
         fill: bool,
         width: f64,
     },
+    /// A hatch filled with a gradient, or a pattern hatch's lines (`bp`, world coordinates).
+    Shaded {
+        bp: BezPath,
+        shade: Shade,
+    },
     Text(TextItem),
     Insert(InsertItem),
+    Image(ImageItem),
+}
+
+/// How a [`Geom::Shaded`] path paints.
+#[derive(Clone, Debug)]
+pub(crate) enum Shade {
+    /// The area filled with a gradient.
+    Gradient(Box<Grad>),
+    /// Pattern lines, stroked at the lineweight without a linetype; `dots`: some pieces have no
+    /// length and need round caps to show.
+    Pattern { dots: bool },
 }
 
 /// An entity as art: its geometry and its properties.
@@ -174,16 +227,36 @@ pub(crate) struct Converter {
     pub warnings: Vec<String>,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
+    /// The pattern budget shared by entity sections and blocks.
+    patterns: hatch::Budget,
+    /// The binary solid-modeler data of regions, by handle (DXF 2013 and later).
+    regions: Rc<HashMap<u64, Vec<u8>>>,
 }
 
-const PATTERN_HATCH: &str = "pattern hatches come in as their boundaries";
-const GRADIENT_HATCH: &str = "gradient hatches are filled with their first colour";
-const MESHES: &str = "3D polygon meshes and polyface meshes are left out";
+const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
+const DENSE_PATTERN: &str =
+    "pattern hatches of more than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping steps come in as their boundaries";
+const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
+const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
+const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
+const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
+const FLAT_IMAGES: &str = "images with no width or height are left out";
+const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
+const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
+const INVERTED_CLIPS: &str = "inverted image clips are left out: those images show whole";
+const REGION_CURVES: &str = "region edges of some curve types come in as straight lines";
+const REGION_BROKEN: &str = "regions whose outlines break off are closed with straight lines";
+const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
+    /// A converter reading regions' binary data from `regions`.
+    pub fn new(regions: Rc<HashMap<u64, Vec<u8>>>) -> Self {
+        Self { regions, ..Self::default() }
+    }
+
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
@@ -203,7 +276,7 @@ impl Converter {
             if !m.common.visible {
                 continue;
             }
-            match self.geom(e, &m) {
+            match self.geom(e, &m).map(usable_paint) {
                 Some(geom) if !in_range(&geom) => self.warn(FAR_AWAY),
                 Some(geom) => out.push(Item { props: Props::read(&m.common), geom }),
                 None if is_known(e.kind) => {}
@@ -211,6 +284,14 @@ impl Converter {
             }
         }
         out
+    }
+
+    /// Convert a block with its own drawing's region data, keeping shared limits and warnings.
+    pub fn block_items(&mut self, records: &[EntityRecord<'_>], regions: Rc<HashMap<u64, Vec<u8>>>) -> Vec<Item> {
+        let previous = std::mem::replace(&mut self.regions, regions);
+        let items = self.items(records);
+        self.regions = previous;
+        items
     }
 
     fn geom(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Geom> {
@@ -233,15 +314,21 @@ impl Converter {
                 path(ellipse(m.common.extrusion, *center, *major, *ratio, *start, *end)?)
             }
             model::EntityKind::LwPolyline(p) => lwpolyline(p, ocs),
-            model::EntityKind::Polyline(p) => self.polyline(p, ocs),
+            model::EntityKind::Polyline(p) => self.polyline(p, &g, ocs),
             model::EntityKind::Spline(s) => path(spline(s)?),
             model::EntityKind::Solid { corners } | model::EntityKind::Trace { corners } => {
                 let [a, b, c, d] = corners.map(point);
                 // The corners zigzag: the outline runs 1, 2, 4, 3.
                 Some(Geom::Path { bp: transformed(polygon(&[a, b, d, c]), ocs), fill: true, width: 0.0 })
             }
-            model::EntityKind::Face3d { corners, .. } => path(polygon(&corners.map(point))),
-            model::EntityKind::Hatch(h) => self.hatch(h, ocs),
+            model::EntityKind::Face3d { corners, hidden_edges } => {
+                // Bit n of group 70 hides the edge from corner n.
+                let corners: Vec<(Point, bool)> = corners.iter().enumerate().map(|(i, c)| (point(*c), hidden_edges & (1 << i) == 0)).collect();
+                let mut bp = BezPath::new();
+                face(&mut bp, &corners);
+                (!bp.elements().is_empty()).then_some(bp).and_then(path)
+            }
+            model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
@@ -249,14 +336,44 @@ impl Converter {
             model::EntityKind::Dimension(d) => {
                 Some(Geom::Insert(InsertItem { block: d.block.as_ref()?.to_uppercase(), cells: vec![Affine::IDENTITY], attribs: vec![] }))
             }
+            // Group 70 without its Show Image bit: a hidden image (an IMAGE without group 70 shows).
+            model::EntityKind::Image(_) if g.i(70).is_some_and(|flags| flags & 1 == 0) => None,
+            model::EntityKind::Image(im) => self.image(im, g.i(70).is_some()),
+            _ if e.kind == "REGION" => self.region(e),
             _ => None,
         }
     }
 
-    fn polyline(&mut self, p: &model::Polyline, ocs: Affine) -> Option<Geom> {
-        if p.is_mesh() || p.is_polyface() {
-            self.warn(MESHES);
+    /// An IMAGE (its points are in world coordinates).
+    fn image(&mut self, im: &model::Image, has_display: bool) -> Option<Geom> {
+        let (u, v) = (point(im.u).to_vec2(), point(im.v).to_vec2());
+        let area = u.cross(v);
+        if !(area.is_finite() && area != 0.0) {
+            self.warn(FLAT_IMAGES);
             return None;
+        }
+        if (im.brightness, im.contrast, im.fade) != (50, 50, 0) {
+            self.warn(IMAGE_ADJUSTMENTS);
+        }
+        if has_display && im.display & 8 == 0 {
+            self.warn(OPAQUE_IMAGES);
+        }
+        let clip = if !im.clipping || (has_display && im.display & 4 == 0) {
+            None
+        } else if im.clip_inverted {
+            self.warn(INVERTED_CLIPS);
+            None
+        } else {
+            image_clip(im)
+        };
+        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip, file: None }))
+    }
+
+    fn polyline(&mut self, p: &model::Polyline, g: &Groups<'_>, ocs: Affine) -> Option<Geom> {
+        // Meshes are in world coordinates, seen from above.
+        if p.is_polyface() || p.is_mesh() {
+            let bp = if p.is_polyface() { self.polyface(p) } else { self.mesh(p, g) }?;
+            return Some(Geom::Path { bp, fill: false, width: 0.0 });
         }
         // Spline frame control points and polyface faces aren't on the line.
         let verts: Vec<Vertex> =
@@ -265,6 +382,60 @@ impl Converter {
         // 3D polylines are in world coordinates; 2D ones in their plane's.
         let bp = if p.is_3d() { bp } else { transformed(bp, ocs) };
         Some(Geom::Path { bp, fill: false, width: p.start_width.max(0.0) })
+    }
+
+    /// A polyface mesh's faces: each one's visible edges, closed when all of them are.
+    fn polyface(&mut self, p: &model::Polyline) -> Option<BezPath> {
+        let points: Vec<Point> = p.vertices.iter().filter(|v| !v.is_face()).map(|v| point(v.location)).collect();
+        let mut bp = BezPath::new();
+        for f in p.vertices.iter().filter(|v| v.is_face()) {
+            // Vertex numbers count from 1, negative when the edge from that vertex is hidden;
+            // 0 ends a triangle's list.
+            let corners: Option<Vec<(Point, bool)>> = f
+                .face
+                .iter()
+                .take_while(|n| **n != 0)
+                .map(|n| {
+                    let i = usize::try_from(n.unsigned_abs()).ok()?.checked_sub(1)?;
+                    Some((*points.get(i)?, *n > 0))
+                })
+                .collect();
+            match corners {
+                Some(corners) => face(&mut bp, &corners),
+                None => self.warn(MESH_VERTICES),
+            }
+        }
+        (!bp.elements().is_empty()).then_some(bp)
+    }
+
+    /// A polygon mesh as its M lines and N lines. Its vertices go row by row (N to a row); a
+    /// smoothed mesh holds its surface's vertices (groups 73 and 74 count them) after the frame.
+    fn mesh(&mut self, p: &model::Polyline, g: &Groups<'_>) -> Option<BezPath> {
+        let points: Vec<Point> = p.vertices.iter().filter(|v| !v.is_spline_frame()).map(|v| point(v.location)).collect();
+        let size = |m: i64, n: i64| {
+            let (m, n) = (usize::try_from(m).ok()?, usize::try_from(n).ok()?);
+            (m > 0 && n > 0 && m.checked_mul(n) == Some(points.len())).then_some((m, n))
+        };
+        let (frame, surface) = ((p.m, p.n), (g.i_or(73, 0), g.i_or(74, 0)));
+        // Without the frame's vertices only the surface's counts describe the grid.
+        let dims = if p.vertices.iter().any(model::Vertex::is_spline_frame) {
+            size(surface.0, surface.1)
+        } else {
+            size(frame.0, frame.1).or_else(|| size(surface.0, surface.1))
+        };
+        let Some((m, n)) = dims else {
+            self.warn(MESH_VERTICES);
+            return None;
+        };
+        let mut bp = BezPath::new();
+        for row in points.chunks(n) {
+            line(&mut bp, row, p.flags & 32 != 0);
+        }
+        for col in 0..n {
+            let pts: Vec<Point> = (0..m).map(|r| points[r * n + col]).collect();
+            line(&mut bp, &pts, p.closed());
+        }
+        (!bp.elements().is_empty()).then_some(bp)
     }
 
     fn insert(&mut self, ins: &model::Insert, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
@@ -317,27 +488,174 @@ impl Converter {
         out
     }
 
-    fn hatch(&mut self, h: &model::Hatch, ocs: Affine) -> Option<Geom> {
-        let mut bp = BezPath::new();
+    /// A region as a filled path: its solid-modeler data as text in groups 1 (a line each) and 3
+    /// (the rest of a long line), or, from DXF 2013 on, binary data kept by handle.
+    fn region(&mut self, e: &EntityRecord<'_>) -> Option<Geom> {
+        let text = acis::text_data(e)?;
+        let outline = if text.trim().is_empty() {
+            acis::from_binary(self.regions.get(&e.record().handle()?)?, MAX_ELEMENTS)
+        } else {
+            acis::from_text(&text, MAX_ELEMENTS)
+        }?;
+        if outline.approximated {
+            self.warn(REGION_CURVES);
+        }
+        if outline.broken {
+            self.warn(REGION_BROKEN);
+        }
+        if outline.ambiguous {
+            self.warn(REGION_AMBIGUOUS);
+        }
+        Some(Geom::Path { bp: outline.path, fill: true, width: 0.0 })
+    }
+
+    /// A hatch's art; `own`: its color, which a gradient without color records takes.
+    fn hatch(&mut self, h: &model::Hatch, ocs: Affine, own: Col) -> Option<Geom> {
+        let mut loops = Vec::new();
         for l in &h.loops {
             let Some(path) = boundary(&l.path) else { break };
-            bp.extend(path);
+            loops.push(path);
+        }
+        let mut max_depth = match h.style {
+            1 => Some(1),
+            2 => Some(0),
+            _ => None,
+        };
+        if max_depth.is_some() {
+            let elements = loops.iter().fold(0usize, |total, path| total.saturating_add(path.elements().len()));
+            // Count each loop's samples against every loop, including its own containment checks.
+            if loops.len().saturating_mul(elements).saturating_mul(MAX_ISLAND_SAMPLES) > MAX_ISLAND_WORK {
+                self.warn(MUCH_ISLAND_WORK);
+                max_depth = None;
+            }
+        }
+        let nesting: Vec<_> = if max_depth.is_some() {
+            loops
+                .iter()
+                .map(|path| {
+                    let bounds = path.bounding_box();
+                    // Center each loop independently so distant loops do not erase small geometry.
+                    let center = bounds.center();
+                    let local = transformed(path.clone(), Affine::translate(-center.to_vec2()));
+                    let area = local.area();
+                    // Area divided by perimeter measures thickness independently of the loop's rotation.
+                    let perimeter = local.perimeter(bounds.width().max(bounds.height()) * 1e-3);
+                    let inset = if perimeter > 0.0 { area.abs() / perimeter * 1e-3 * area.signum() } else { 0.0 };
+                    let step = local.segments().count().div_ceil(MAX_ISLAND_SAMPLES).max(1);
+                    let mut samples: Vec<_> = local
+                        .segments()
+                        .step_by(step)
+                        .filter_map(|segment| {
+                            let tangent = match segment {
+                                PathSeg::Line(line) => line.deriv().eval(0.5),
+                                PathSeg::Quad(quad) => quad.deriv().eval(0.5),
+                                PathSeg::Cubic(cubic) => cubic.deriv().eval(0.5),
+                            }
+                            .to_vec2();
+                            let tangent = if tangent.hypot() > 0.0 { tangent } else { segment.end() - segment.start() };
+                            let length = tangent.hypot();
+                            if length == 0.0 {
+                                return None;
+                            }
+                            // Positive area puts the interior to the left of the tangent in y-up coordinates.
+                            Some(segment.eval(0.5) + Vec2::new(-tangent.y, tangent.x) * (inset / length))
+                        })
+                        .take(MAX_ISLAND_SAMPLES)
+                        .filter(|sample| local.winding(*sample) != 0)
+                        .collect();
+                    if samples.is_empty()
+                        && let Some(PathEl::MoveTo(first)) = local.elements().first()
+                    {
+                        samples.push(*first);
+                    }
+                    (bounds, center, local, area.abs(), samples)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bp = BezPath::new();
+        for (i, path) in loops.iter().enumerate() {
+            if let Some(limit) = max_depth {
+                let (bounds, center, _, area, samples) = &nesting[i];
+                // Require geometric containment and a majority of samples so a shared
+                // edge or a single vertex on the boundary does not decide nesting.
+                let depth = nesting
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| {
+                        let (other_bounds, other_center, other, other_area, _) = &nesting[*j];
+                        let offset = *center - *other_center;
+                        *j != i
+                            && area < other_area
+                            && bounds.x0 >= other_bounds.x0
+                            && bounds.y0 >= other_bounds.y0
+                            && bounds.x1 <= other_bounds.x1
+                            && bounds.y1 <= other_bounds.y1
+                            && samples.iter().filter(|p| other.winding(**p + offset) != 0).count() > samples.len() / 2
+                    })
+                    .count();
+                if depth > limit {
+                    continue;
+                }
+            }
+            bp.extend(path.iter());
         }
         if bp.elements().is_empty() {
             return None;
         }
-        let bp = transformed(bp, ocs);
-        if h.gradient.is_some() {
-            self.warn(GRADIENT_HATCH);
-        } else if !h.solid {
-            self.warn(PATTERN_HATCH);
-            return Some(Geom::Path { bp, fill: false, width: 0.0 });
+        if let Some(g) = &h.gradient {
+            let shade = hatch::gradient(g, &bp, ocs, own).map(|g| Shade::Gradient(Box::new(g)));
+            let bp = transformed(bp, ocs);
+            return Some(match shade {
+                Some(shade) => Geom::Shaded { bp, shade },
+                None => Geom::Path { bp, fill: true, width: 0.0 },
+            });
         }
-        Some(Geom::Path { bp, fill: true, width: 0.0 })
+        if h.solid {
+            return Some(Geom::Path { bp: transformed(bp, ocs), fill: true, width: 0.0 });
+        }
+        // The pattern lines are in the hatch's plane, as its boundary is.
+        let doubled;
+        let lines = if h.pattern_type == 0 && h.double && h.pattern_lines.len() == 1 {
+            doubled = hatch::doubled(&h.pattern_lines);
+            &doubled
+        } else {
+            &h.pattern_lines
+        };
+        match hatch::pattern(lines, &bp, &mut self.patterns) {
+            Ok((lines, _)) if lines.elements().is_empty() => None,
+            Ok((lines, dots)) => Some(Geom::Shaded { bp: transformed(lines, ocs), shade: Shade::Pattern { dots } }),
+            Err(why) => {
+                self.warn(match why {
+                    NoPattern::Undefined => PATTERN_HATCH,
+                    NoPattern::TooDense => DENSE_PATTERN,
+                    NoPattern::DrawingPieces => MANY_PATTERNS,
+                    NoPattern::DrawingWork => MUCH_PATTERN_WORK,
+                });
+                Some(Geom::Path { bp: transformed(bp, ocs), fill: false, width: 0.0 })
+            }
+        }
     }
 }
 
-/// Is the geometry within [`MAX_COORD`] of the origin?
+/// A gradient hatch whose gradient cannot be placed (numbers out of range) as a solid fill.
+fn usable_paint(g: Geom) -> Geom {
+    match g {
+        Geom::Shaded { bp, shade: Shade::Gradient(grad) } => {
+            let geom = &grad.geom;
+            let finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+            if finite(geom.start) && finite(geom.end) && geom.aspect.is_finite() && geom.focal.is_none_or(finite) {
+                Geom::Shaded { bp, shade: Shade::Gradient(grad) }
+            } else {
+                Geom::Path { bp, fill: true, width: 0.0 }
+            }
+        }
+        g => g,
+    }
+}
+
+/// Is the geometry within [`MAX_COORD`] of the origin? A gradient's handles may lie beyond it.
 fn in_range(g: &Geom) -> bool {
     let near = |p: Point| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD;
     let origin = |m: &Affine| near(m.translation().to_point());
@@ -345,8 +663,30 @@ fn in_range(g: &Geom) -> bool {
         Geom::Path { bp, width, .. } => {
             curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))) && *width <= MAX_COORD
         }
+        Geom::Shaded { bp, .. } => curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))),
         Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),
+        Geom::Image(i) => {
+            let [w, h] = i.size;
+            let far = i.insert + i.u * w + i.v * h;
+            near(i.insert) && near(far) && [i.u.x, i.u.y, i.v.x, i.v.y, w, h].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+        }
+    }
+}
+
+/// The clip boundary of IMAGE `im` in pixel space ([`ImageItem::placement`]): two opposite corners
+/// of a rectangle, or a polygon of three points or more. The boundary's points are pixel centres
+/// counted from the top-left pixel, so the image's own corners are at (−0.5, −0.5) and
+/// (width − 0.5, height − 0.5). `None` when it has too few points.
+fn image_clip(im: &model::Image) -> Option<Vec<Point>> {
+    let pts: Vec<Point> = im.clip.iter().map(|[x, y]| Point::new(x + 0.5, y + 0.5)).collect();
+    match pts.as_slice() {
+        [a, b] if im.clip_type == 1 => {
+            let (x0, x1, y0, y1) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
+            Some(vec![Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)])
+        }
+        p if p.len() >= 3 => Some(p.to_vec()),
+        _ => None,
     }
 }
 
@@ -370,6 +710,7 @@ fn is_known(kind: &str) -> bool {
             | "MTEXT"
             | "INSERT"
             | "DIMENSION"
+            | "IMAGE"
             | "ATTDEF"
             | "SEQEND"
             | "VERTEX"
@@ -396,6 +737,46 @@ fn polygon(pts: &[Point]) -> BezPath {
     }
     bp.close_path();
     bp
+}
+
+/// Adds the line through `pts` to `bp`, closed if `closed` (nothing for fewer than two points).
+fn line(bp: &mut BezPath, pts: &[Point], closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    for (i, p) in pts.iter().enumerate() {
+        if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+    }
+    if closed {
+        bp.close_path();
+    }
+}
+
+/// Adds a face's outline to `bp`: its corners with whether the edge from each to the next is
+/// visible. All visible, the outline is closed; otherwise each run of visible edges is an open
+/// line.
+fn face(bp: &mut BezPath, corners: &[(Point, bool)]) {
+    let pts: Vec<Point> = corners.iter().map(|c| c.0).collect();
+    let Some(hidden) = corners.iter().position(|c| !c.1) else {
+        line(bp, &pts, true);
+        return;
+    };
+    // Start after a hidden edge, so that no run is split where the list wraps.
+    let n = corners.len();
+    let mut run: Vec<Point> = Vec::new();
+    for k in 1..=n {
+        let i = (hidden + k) % n;
+        if corners[i].1 {
+            if run.is_empty() {
+                run.push(pts[i]);
+            }
+            run.push(pts[(i + 1) % n]);
+        } else {
+            line(bp, &run, false);
+            run.clear();
+        }
+    }
+    line(bp, &run, false);
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -500,7 +881,7 @@ fn boundary(path: &HatchPath) -> Option<BezPath> {
 }
 
 /// `seg` continuing `bp`: joined by a line when it starts elsewhere.
-fn append(bp: &mut BezPath, seg: &BezPath) {
+pub(super) fn append(bp: &mut BezPath, seg: &BezPath) {
     for el in seg.elements() {
         match *el {
             PathEl::MoveTo(p) => {

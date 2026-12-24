@@ -15,8 +15,8 @@
 //! read. The file is untrusted: every read is checked, and the slice count, the strings and the
 //! descriptor's nesting and item count are capped.
 
+use craft_geom::Rect;
 use vectorcraft_doc::{SliceKind, SliceOptions};
-use vectorcraft_geom::Rect;
 
 use super::psdread::{Reader, TRUNCATED, header, resource};
 
@@ -266,9 +266,9 @@ fn units<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], String> {
     r.take(n.checked_mul(2).ok_or(TRUNCATED)?)
 }
 
-/// A descriptor's value, as far as the slices need it.
+/// A descriptor's value, as far as the slices and the layer comps ([`super::psdcomps`]) need it.
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(super) enum Value {
     Long(i32),
     Double(f64),
     Bool(bool),
@@ -282,12 +282,12 @@ enum Value {
 }
 
 /// The value with key `key`.
-fn field<'a>(d: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
+pub(super) fn field<'a>(d: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     d.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// A whole number: a long, or a finite double rounded.
-fn number(v: Option<&Value>) -> Option<i64> {
+pub(super) fn number(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Long(n) => Some(i64::from(*n)),
         Value::Double(d) if d.is_finite() && d.abs() < 1e12 => Some(d.round() as i64),
@@ -310,7 +310,7 @@ fn class(r: &mut Reader<'_>) -> Result<(), String> {
 }
 
 /// A descriptor: its class, the count of its items, then each item's key, type and value.
-fn descriptor(r: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<Vec<(String, Value)>, String> {
+pub(super) fn descriptor(r: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<Vec<(String, Value)>, String> {
     if depth > MAX_DEPTH {
         return Err("the slices' descriptor nests too deep".into());
     }

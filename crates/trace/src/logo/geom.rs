@@ -1,9 +1,9 @@
 //! Small geometry helpers for outlines: resampling, smoothing, corners, line and circle fits.
 
+use craft_geom::Point;
 use kurbo::Vec2;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use vectorcraft_geom::Point;
 
 /// One cubic Bézier segment: start, two handles, end.
 pub(crate) type Cubic = [Point; 4];
@@ -88,34 +88,36 @@ pub(crate) fn resample_open(p: &[Point], step: f64) -> Option<(Vec<Point>, f64)>
     Some((out, total / m as f64))
 }
 
-fn kernel(sigma: f64) -> Vec<f64> {
-    let s = sigma.max(0.3);
-    let r = ((3.0 * s).ceil() as i64).max(1);
-    let k: Vec<f64> = (-r..=r).map(|i| (-0.5 * (i as f64 / s).powi(2)).exp()).collect();
-    let sum: f64 = k.iter().sum();
-    k.iter().map(|v| v / sum).collect()
-}
-
 /// Gaussian smoothing of a closed polyline (σ in samples).
 pub(crate) fn smooth_closed(p: &[Point], sigma: f64) -> Vec<Point> {
-    let n = p.len() as i64;
+    smooth_closed_with_taps(p, sigma).0
+}
+
+fn smooth_closed_with_taps(p: &[Point], sigma: f64) -> (Vec<Point>, usize) {
+    let n = p.len();
     if n < 3 {
-        return p.to_vec();
+        return (p.to_vec(), 0);
     }
-    let k = kernel(sigma);
-    let r = (k.len() as i64 - 1) / 2;
-    (0..n)
+    let s = sigma.max(0.3);
+    let r = ((3.0 * s).ceil() as usize).max(1);
+    if r > DIRECT_RADIUS {
+        let start = (n - r % n) % n;
+        let mut ext = Vec::with_capacity(n + 2 * r + 1);
+        ext.extend(p.iter().cycle().skip(start).take(n + 2 * r).copied());
+        return grouped_smoothing(ext, n, r, s, p[0]);
+    }
+    let weights = kernel_of_radius(s, r);
+    let out = (0..n)
         .map(|i| {
-            let mut s = Vec2::ZERO;
-            for (j, w) in k.iter().enumerate() {
-                let idx = (i + j as i64 - r).rem_euclid(n) as usize;
-                if let Some(q) = p.get(idx) {
-                    s += q.to_vec2() * *w;
-                }
+            let mut sum = Vec2::ZERO;
+            for (j, w) in weights.iter().enumerate() {
+                let idx = (i as i64 + j as i64 - r as i64).rem_euclid(n as i64) as usize;
+                sum += p[idx].to_vec2() * *w;
             }
-            s.to_point()
+            sum.to_point()
         })
-        .collect()
+        .collect();
+    (out, n * weights.len())
 }
 
 /// Gaussian smoothing of an open run with both ends pinned (the run is extended by odd reflection
@@ -124,49 +126,82 @@ pub(crate) fn smooth_open(p: &[Point], sigma: f64) -> Vec<Point> {
     smooth_pinned(p, sigma.max(0.4).min(p.len() as f64 / 8.0))
 }
 
+const DIRECT_RADIUS: usize = 128;
+const GROUPS_PER_SIDE: usize = 64;
+
+fn pinned_radius(len: usize, sigma: f64) -> usize {
+    ((3.0 * sigma.max(0.4)).ceil() as usize).min(len.saturating_sub(2))
+}
+
+pub(crate) fn wide_pinned_kernel(len: usize, sigma: f64) -> bool {
+    pinned_radius(len, sigma) > DIRECT_RADIUS
+}
+
 /// [`smooth_open`] by `sigma` (in samples, at least 0.4) whatever the run's length.
 pub(crate) fn smooth_pinned(p: &[Point], sigma: f64) -> Vec<Point> {
+    smooth_pinned_with_taps(p, sigma).0
+}
+
+fn smooth_pinned_with_taps(p: &[Point], sigma: f64) -> (Vec<Point>, usize) {
     let n = p.len();
     if n < 5 {
-        return p.to_vec();
+        return (p.to_vec(), 0);
     }
     let s = sigma.max(0.4);
-    let k = kernel(s);
-    let r = (k.len() - 1) / 2;
-    let r_ext = r.min(n - 2);
-    let (first, last) = match (p.first(), p.last()) {
-        (Some(&f), Some(&l)) => (f, l),
-        _ => return p.to_vec(),
-    };
-    let mut ext: Vec<Point> = Vec::with_capacity(n + 2 * r_ext);
-    for i in (1..=r_ext).rev() {
-        ext.push(first + (first - p.get(i).copied().unwrap_or(first)));
-    }
+    let r = pinned_radius(n, s);
+    let (first, last) = (p[0], p[n - 1]);
+    let mut ext = Vec::with_capacity(n + 2 * r + 1);
+    ext.extend(p[1..=r].iter().rev().map(|&q| first + (first - q)));
     ext.extend_from_slice(p);
-    for i in 1..=r_ext {
-        ext.push(last + (last - p.get(n - 1 - i).copied().unwrap_or(last)));
-    }
-    let kk = if r_ext == r { k } else { kernel_of_radius(s, r_ext) };
-    let rr = (kk.len() - 1) / 2;
-    let mut out: Vec<Point> = (0..n)
-        .map(|i| {
-            let mut acc = Vec2::ZERO;
-            for (j, w) in kk.iter().enumerate() {
-                let idx = i + r_ext + j;
-                if let Some(q) = idx.checked_sub(rr).and_then(|x| ext.get(x)) {
-                    acc += q.to_vec2() * *w;
-                }
-            }
-            acc.to_point()
+    ext.extend(p[n - 1 - r..n - 1].iter().rev().map(|&q| last + (last - q)));
+    let (mut out, taps) = if r > DIRECT_RADIUS {
+        grouped_smoothing(ext, n, r, s, first)
+    } else {
+        let weights = kernel_of_radius(s, r);
+        let out = ext
+            .windows(weights.len())
+            .map(|window| window.iter().zip(&weights).fold(Vec2::ZERO, |sum, (q, w)| sum + q.to_vec2() * *w).to_point())
+            .collect::<Vec<_>>();
+        (out, n * weights.len())
+    };
+    out[0] = first;
+    out[n - 1] = last;
+    (out, taps)
+}
+
+fn grouped_smoothing(mut prefix: Vec<Point>, n: usize, r: usize, sigma: f64, origin: Point) -> (Vec<Point>, usize) {
+    // Each mirrored group uses the mean of its Gaussian weights.
+    let width = r.div_ceil(GROUPS_PER_SIDE);
+    let mut norm = 1.0;
+    let groups: Vec<_> = (1..=r)
+        .step_by(width)
+        .map(|start| {
+            let end = (start + width).min(r + 1);
+            let mass: f64 = (start..end).map(|offset| (-0.5 * (offset as f64 / sigma).powi(2)).exp()).sum();
+            norm += 2.0 * mass;
+            (start, end, mass / (end - start) as f64)
         })
         .collect();
-    if let (Some(f), Some(l)) = (out.first_mut(), p.first()) {
-        *f = *l;
+    let mut sum = Vec2::ZERO;
+    for q in &mut prefix {
+        let offset = *q - origin;
+        *q = sum.to_point();
+        sum += offset;
     }
-    if let (Some(f), Some(l)) = (out.last_mut(), p.last()) {
-        *f = *l;
-    }
-    out
+    prefix.push(sum.to_point());
+    let out = (r..r + n)
+        .map(|i| {
+            let boundary = i + 1;
+            let mut acc = prefix[boundary] - prefix[i];
+            for &(start, end, weight) in &groups {
+                let left = prefix[boundary - start] - prefix[boundary - end];
+                let right = prefix[i + end] - prefix[i + start];
+                acc += (left + right) * weight;
+            }
+            origin + acc / norm
+        })
+        .collect();
+    (out, n * (1 + 2 * groups.len()))
 }
 
 fn kernel_of_radius(sigma: f64, r: usize) -> Vec<f64> {
@@ -177,14 +212,14 @@ fn kernel_of_radius(sigma: f64, r: usize) -> Vec<f64> {
 
 /// Turning angle (degrees) at each point of a closed polyline over a window of `w` samples.
 pub(crate) fn turning(p: &[Point], w: usize) -> Vec<f64> {
+    (0..p.len()).map(|i| turning_at(p, w, i)).collect()
+}
+
+fn turning_at(p: &[Point], w: usize, i: usize) -> f64 {
     let n = p.len();
-    (0..n)
-        .map(|i| {
-            let (Some(&c), Some(&a), Some(&b)) = (p.get(i), p.get((i + n - w % n) % n), p.get((i + w) % n)) else { return 0.0 };
-            let (v1, v2) = (c - a, b - c);
-            (v1.cross(v2)).atan2(v1.dot(v2)).abs().to_degrees()
-        })
-        .collect()
+    let (Some(&c), Some(&a), Some(&b)) = (p.get(i), p.get((i + n - w % n) % n), p.get((i + w) % n)) else { return 0.0 };
+    let (v1, v2) = (c - a, b - c);
+    (v1.cross(v2)).atan2(v1.dot(v2)).abs().to_degrees()
 }
 
 /// Local maxima of the turning angle above `thr` degrees, at least `w` samples apart.
@@ -193,14 +228,22 @@ pub(crate) fn find_corners(p: &[Point], w: usize, thr: f64) -> Vec<usize> {
     if n < 8 || w == 0 {
         return Vec::new();
     }
-    let ang = turning(p, w);
-    let at = |i: usize| ang.get(i % n).copied().unwrap_or(0.0);
+    let last = turning_at(p, w, n - 1);
+    let first = turning_at(p, w, 0);
+    let mut previous = last;
+    let mut current = first;
     let mut idx: Vec<usize> = Vec::new();
     for i in 0..n {
-        let a = at(i);
-        if a >= thr && a >= at(i + n - 1) && a > at(i + 1) && idx.last().is_none_or(|&l| i - l > w) {
+        let next = match i + 1 {
+            j if j == n - 1 => last,
+            j if j == n => first,
+            j => turning_at(p, w, j),
+        };
+        if current >= thr && current >= previous && current > next && idx.last().is_none_or(|&l| i - l > w) {
             idx.push(i);
         }
+        previous = current;
+        current = next;
     }
     if idx.len() > 1
         && let (Some(&f), Some(&l)) = (idx.first(), idx.last())
@@ -403,11 +446,83 @@ mod tests {
     }
 
     #[test]
+    fn wide_closed_smoothing_bounds_taps_and_matches_the_periodic_gaussian() {
+        for (n, sigma) in [(513, 64.0_f64), (513, 256.0), (7, 64.0)] {
+            let points: Vec<Point> = (0..n)
+                .map(|i| {
+                    let angle = i as f64 / n as f64 * std::f64::consts::TAU;
+                    Point::new(100.0 + 20.0 * angle.cos() + 2.0 * (2.0 * angle).sin(), 50.0 + 16.0 * angle.sin())
+                })
+                .collect();
+            let (smoothed, taps) = smooth_closed_with_taps(&points, sigma);
+            assert_eq!(smoothed.len(), points.len());
+            assert!(taps <= 129 * points.len(), "sigma {sigma}, {n} samples: {taps} convolution taps");
+
+            let radius = (3.0 * sigma).ceil() as usize;
+            let weights = kernel_of_radius(sigma, radius);
+            let reversed: Vec<_> = points.iter().rev().copied().collect();
+            let reversed_smooth = smooth_closed(&reversed, sigma);
+            for (i, (actual, reverse)) in smoothed.iter().zip(reversed_smooth.iter().rev()).enumerate() {
+                let exact = weights.iter().enumerate().fold(Vec2::ZERO, |sum, (j, &weight)| {
+                    let index = (i as isize + j as isize - radius as isize).rem_euclid(n as isize) as usize;
+                    sum + points[index].to_vec2() * weight
+                });
+                let error = actual.distance(exact.to_point());
+                assert!(error < 0.02, "sigma {sigma}, {n} samples, sample {i}: error {error} px");
+                assert!(actual.distance(*reverse) < 1e-9, "sigma {sigma}, {n} samples, sample {i}");
+            }
+        }
+    }
+
+    #[test]
     fn open_smoothing_pins_the_ends() {
         let run: Vec<Point> = (0..60).map(|i| Point::new(i as f64 * 0.2, (i as f64 * 0.7).sin() * 0.05)).collect();
         let s = smooth_open(&run, 3.0);
         assert_eq!((s[0], s[59]), (run[0], run[59]));
         assert_eq!(s.len(), run.len());
+    }
+
+    #[test]
+    fn wide_pinned_smoothing_bounds_taps_per_sample() {
+        let run: Vec<Point> = (0..513).map(|i| Point::new(i as f64 / 4.0, (i as f64 / 21.0).sin())).collect();
+        for sigma in [64.0, 128.0, f64::MAX] {
+            let (smoothed, taps) = smooth_pinned_with_taps(&run, sigma);
+            assert_eq!(smoothed.len(), run.len());
+            assert!(taps <= 129 * run.len(), "sigma {sigma}: {taps} convolution taps");
+        }
+    }
+
+    #[test]
+    fn wide_pinned_smoothing_matches_the_sampled_gaussian() {
+        let run: Vec<Point> = (0..513)
+            .map(|i| {
+                let x = i as f64 / 4.0;
+                Point::new(200.0 + x, 100.0 + 14.0 * (x / 18.0).sin() + 0.6 * (x * 2.0).cos())
+            })
+            .collect();
+        let end = (run.len() - 1) as isize;
+        let (first, last) = (run[0], run[end as usize]);
+        for sigma in [64.0_f64, 220.0] {
+            let r = ((3.0 * sigma).ceil() as usize).min(run.len() - 2);
+            let weights = kernel_of_radius(sigma, r);
+            let smoothed = smooth_pinned(&run, sigma);
+            assert_eq!((smoothed.first(), smoothed.last()), (Some(&first), Some(&last)));
+            for (i, actual) in smoothed.iter().enumerate() {
+                let exact = weights.iter().enumerate().fold(Vec2::ZERO, |sum, (j, &w)| {
+                    let index = i as isize + j as isize - r as isize;
+                    let point = if index < 0 {
+                        first + (first - run[(-index) as usize])
+                    } else if index > end {
+                        last + (last - run[(2 * end - index) as usize])
+                    } else {
+                        run[index as usize]
+                    };
+                    sum + point.to_vec2() * w
+                });
+                let error = actual.distance(exact.to_point());
+                assert!(error < 0.02, "sigma {sigma}, sample {i}: error {error} px");
+            }
+        }
     }
 
     #[test]
@@ -429,6 +544,51 @@ mod tests {
     #[test]
     fn a_circle_has_no_corners() {
         assert!(find_corners(&circle_pts(500, 20.0), 6, 40.0).is_empty());
+    }
+
+    #[test]
+    fn streamed_corners_match_buffered_peaks_around_the_seam() {
+        let mut points: Vec<_> = (0..48)
+            .map(|i| {
+                let angle = i as f64 * std::f64::consts::TAU / 48.0;
+                let radius = if i % 8 == 0 { 20.0 } else { 10.0 };
+                Point::new(radius * angle.cos(), radius * angle.sin())
+            })
+            .collect();
+        for _ in 0..8 {
+            for w in [1, 3, 8, 48, 51] {
+                let angles = turning(&points, w);
+                let n = angles.len();
+                let mut expected = Vec::new();
+                for i in 0..n {
+                    if angles[i] >= 25.0
+                        && angles[i] >= angles[(i + n - 1) % n]
+                        && angles[i] > angles[(i + 1) % n]
+                        && expected.last().is_none_or(|&previous| i - previous > w)
+                    {
+                        expected.push(i);
+                    }
+                }
+                if expected.len() > 1 && expected[0] + n - expected[expected.len() - 1] <= w {
+                    expected.pop();
+                }
+                assert_eq!(find_corners(&points, w, 25.0), expected);
+            }
+            points.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn corner_at_the_exact_seam_spacing_is_removed() {
+        let points: Vec<_> = (0..12)
+            .map(|i| {
+                let angle = i as f64 * std::f64::consts::TAU / 12.0;
+                let radius = if i % 5 == 0 { 20.0 } else { 10.0 };
+                Point::new(radius * angle.cos(), radius * angle.sin())
+            })
+            .collect();
+        // Peaks 0, 5 and 10 pass the linear spacing rule. Across the closed seam, 10 is exactly two samples from 0.
+        assert_eq!(find_corners(&points, 2, 25.0), vec![0, 5]);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Conservative stored placements for gradients fitted by the existing effects passes.
 
+use craft_geom::Rect;
 use vectorcraft_doc::color::{GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem};
-use vectorcraft_geom::Rect;
 
 use crate::Carry;
 

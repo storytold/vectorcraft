@@ -16,10 +16,10 @@
 //! click changes nothing. The Selection and Blend tools hit the widgets and the canvas draws them
 //! from the same geometry.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::live::{Spine, blend_layout_line};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
@@ -116,7 +116,7 @@ impl BlendWidget {
         let reach = lift.hypot() * (CLEAR_STEPS + 1) as f64 + f64::from(RADIUS_PX) / zoom;
         let boxes = boxes_near(doc, *id, Rect::new(on.x - reach, on.y - reach, on.x + reach, on.y + reach));
         let clear = |side: Vec2| {
-            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).count() >= CROWDED;
+            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).nth(CROWDED - 1).is_some();
             (1..=CLEAR_STEPS + 1).map(|k| on + side * k as f64).find(|p| !crowded(*p)).unwrap_or(on + side)
         };
         let value = |v: f64, control: BlendControl| {
@@ -271,10 +271,10 @@ mod tests {
     use crate::select::SelectionTool;
     use crate::testutil::*;
     use crate::{Mods, PointerKind, Tool, ToolKey};
+    use craft_geom::{PathData, Rect, SubPath, shapes};
     use std::sync::Arc;
     use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpec};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{PathData, Rect, SubPath, shapes};
 
     const UP: Vec2 = Vec2::new(0.0, -1.0);
 
@@ -512,7 +512,7 @@ mod tests {
         assert_eq!(a, vec![Action::Preview("object.blend.setEasing".into(), json!({"id": id.0, "ramp": 0.0}))], "clamped at 0");
         let a = t.pointer(&c, &ev(PointerKind::Drag, at + Vec2::new(500.0, 0.0)));
         assert_eq!(a, vec![Action::Preview("object.blend.setEasing".into(), json!({"id": id.0, "ramp": 100.0}))], "clamped at 100");
-        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, at)), vec![Action::Commit]);
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, at + Vec2::new(500.0, 0.0))), vec![Action::Commit]);
         // A click that doesn't move sends nothing.
         assert!(t.pointer(&c, &ev(PointerKind::Down, at)).is_empty());
         assert!(t.pointer(&c, &ev(PointerKind::Up, at)).is_empty());
@@ -544,6 +544,16 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, w[1].at));
         let a = t.pointer(&c, &ev(PointerKind::Drag, w[1].at + Vec2::new(40.0, 10.0)));
         assert_eq!(a[1], Action::Preview("object.blend.setEasing".into(), json!({"id": id.0, "ramp": 50.0})));
+    }
+
+    /// A drag with the Selection tool reads where it is released, and a tool switch cancels it.
+    #[test]
+    fn a_drag_reads_its_release() {
+        let (d, _, s) = blend_doc(&[(100.0, 200.0), (300.0, 200.0)], eased());
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let at = Point::new(200.0, 216.0);
+        check_widget_release_and_tool_switch(&c, at, at + Vec2::new(20.0, 0.0), at + Vec2::new(40.0, 0.0));
     }
 
     /// Switching away from the Selection or Blend tool during a drag cancels it, and after a press

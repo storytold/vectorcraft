@@ -125,9 +125,12 @@ fn override_character_color_clears_the_run_fill() {
     assert_eq!(run(&mut s, "graphicStyle.setOptions", json!({}))["overrideCharColor"], true);
     let a = text(&mut s, 100.0);
     run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [a.0]}));
-    assert!(runs(&s, a).iter().all(|(f, _)| *f != Paint::None));
+    let red = Paint::solid(Color::from_hex("#ff0000").unwrap());
+    let painted = runs(&s, a);
+    assert!(!painted.is_empty() && painted.iter().all(|(f, _)| *f == red), "{painted:?}");
     run(&mut s, "graphicStyle.apply", json!({"name": "Blue", "ids": [a.0]}));
-    assert!(runs(&s, a).iter().all(|(f, st)| *f == Paint::None && *st == Paint::None));
+    let styled = runs(&s, a);
+    assert!(styled.len() == painted.len() && styled.iter().all(|(f, st)| *f == Paint::None && *st == Paint::None), "{styled:?}");
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.fill_paint(), Paint::solid(Color::from_hex("#0000ff").unwrap()));
     // Off: they keep it (the style's paint draws over them).
     assert_eq!(run(&mut s, "graphicStyle.setOptions", json!({"overrideCharColor": false}))["overrideCharColor"], false);

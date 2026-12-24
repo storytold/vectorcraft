@@ -5,11 +5,11 @@
 
 use std::time::{Duration, Instant};
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 

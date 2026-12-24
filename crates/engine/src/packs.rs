@@ -1,0 +1,550 @@
+//! Language packs (#4936, RFC-0011): the spelling dictionary, hyphenation patterns and licence
+//! texts of a language other than English, published by storytold/craft-i18n and installed into the
+//! Craft apps' shared font store (craft-libs `craft-font-store`, item kind `language-pack`), where
+//! craft-proof reads them (`craft_proof::packs`). A pack installed by another Craft app is used
+//! here too, since the apps share the store.
+//!
+//! The store downloads only while its download setting is on, which only the person using an app
+//! turns on, with their own click. Nothing here turns it on: [`use_font_store`] opens the store as
+//! an agent's, so `proof.installPack` from the CLI, MCP or a script installs only after the person
+//! allowed downloads.
+//!
+//! The packs state is the process's, like craft-proof's: one backend ([`set_backend`]), one list of
+//! installs running and one error per locale. In the desktop app installs run on a thread of their
+//! own ([`run_in_background`]) and [`crate::Session::poll_language_packs`] lays out the documents
+//! again when one ends; elsewhere they return once installed.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
+
+pub use craft_font_store::Cancel;
+
+/// One pack the pack index lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pack {
+    /// Lowercase BCP 47 tag (`nl`, `pt-br`), also the installed pack's folder name.
+    pub locale: String,
+    /// The language's own name (`Nederlands`).
+    pub name: String,
+    /// The download's size in bytes.
+    pub size: u64,
+    /// SPDX licence expression of the pack's data.
+    pub licence: String,
+    /// The licence class: `Embeddable` or `Download-only`.
+    pub class: String,
+    /// Whether it has a spelling dictionary.
+    pub spelling: bool,
+    /// Whether it has hyphenation patterns.
+    pub hyphenation: bool,
+}
+
+/// Where packs come from and go to: the font store ([`use_font_store`]), or a stand-in in tests.
+pub trait Backend: Send + Sync {
+    /// The installed-packs folder craft-proof reads.
+    fn packs_dir(&self) -> PathBuf;
+    /// Whether the person allowed downloads.
+    fn downloads_on(&self) -> bool;
+    /// The packs of the index fetched last, with no request; empty before the first fetch.
+    fn cached_index(&self) -> Vec<Pack>;
+    /// Fetches the pinned pack index (needs downloads on).
+    fn fetch_index(&self, cancel: &Cancel) -> Result<Vec<Pack>, String>;
+    /// Downloads, checks and installs the pack for `locale`, which the index lists (needs downloads
+    /// on), calling `progress(done, total)` in bytes.
+    fn install(&self, locale: &str, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String>;
+    /// Removes the installed pack for `locale`.
+    fn remove(&self, locale: &str) -> Result<(), String>;
+    /// The test index used instead of the pinned one (`CRAFT_LANGUAGE_PACK_INDEX`), if any.
+    fn index_override(&self) -> Option<String> {
+        None
+    }
+    /// Turns downloading on. Only from the person's own click in the app (an Install or Refresh
+    /// button, [`enable_downloads`]): no command calls it.
+    fn enable_downloads(&self) -> Result<(), String> {
+        Err(not_allowed())
+    }
+}
+
+/// An install running.
+struct Job {
+    done: u64,
+    total: u64,
+    cancel: Cancel,
+}
+
+#[derive(Default)]
+struct Jobs {
+    installing: BTreeMap<String, Job>,
+    /// A fetch of the index running.
+    refreshing: Option<Cancel>,
+    /// The last failure of each locale's install or removal, and of the index fetch (key `""`).
+    errors: BTreeMap<String, String>,
+}
+
+impl Jobs {
+    /// Whether an install or an index fetch is running.
+    fn busy(&self) -> bool {
+        !self.installing.is_empty() || self.refreshing.is_some()
+    }
+}
+
+static BACKEND: RwLock<Option<Arc<dyn Backend>>> = RwLock::new(None);
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs { installing: BTreeMap::new(), refreshing: None, errors: BTreeMap::new() });
+/// Notified each time an install or an index fetch ends ([`wait_until_idle`]).
+static ENDED: Condvar = Condvar::new();
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// Goes up each time the installed packs change.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Goes up each time a fetch of the index ends, done or failed ([`index_generation`]).
+static INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn jobs() -> MutexGuard<'static, Jobs> {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Use `backend` for packs (`None`: none), and have craft-proof read its installed packs.
+pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
+    let dir = backend.as_ref().map(|b| b.packs_dir());
+    *BACKEND.write().unwrap_or_else(PoisonError::into_inner) = backend;
+    craft_proof::packs::set_packs_dir(dir);
+    changed();
+}
+
+/// The backend [`set_backend`] set.
+pub fn backend() -> Option<Arc<dyn Backend>> {
+    BACKEND.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Use the Craft apps' shared font store for packs, as an agent's store (it can't turn downloads
+/// on): the desktop app and `vectorcraft-cli` call it at startup. Without a per-user folder there
+/// are no packs.
+pub fn use_font_store() {
+    let env = craft_font_catalog::FontEnv::from_process();
+    set_backend(craft_font_store::FontStore::for_agent(&env).map(|store| Arc::new(FontStoreBackend::new(store)) as Arc<dyn Backend>));
+}
+
+/// Run installs and index fetches on a thread of their own (the desktop app, so its window keeps
+/// working) instead of returning once they are done.
+pub fn run_in_background(on: bool) {
+    BACKGROUND.store(on, Ordering::Relaxed);
+}
+
+/// Goes up each time the installed packs change ([`crate::Session::poll_language_packs`]).
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+/// Goes up each time a fetch of the index ends, done or failed: what [`available`] lists may have changed (a window
+/// that keeps the list keys it on this).
+pub fn index_generation() -> u64 {
+    INDEX_GENERATION.load(Ordering::Relaxed)
+}
+
+/// `r`, a fetch of the index that ended, counted in [`index_generation`].
+fn fetched<T>(r: T) -> T {
+    INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
+    r
+}
+
+/// Read the packs folder again: spelling and hyphenation in its languages change.
+fn changed() {
+    craft_proof::packs::reload();
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether an install or an index fetch is running.
+pub fn busy() -> bool {
+    jobs().busy()
+}
+
+/// Waits until no install or index fetch runs, for at most `limit` → whether none runs.
+pub fn wait_until_idle(limit: Duration) -> bool {
+    let (j, _) = ENDED.wait_timeout_while(jobs(), limit, |j| j.busy()).unwrap_or_else(PoisonError::into_inner);
+    !j.busy()
+}
+
+/// `raw` as a pack locale: trimmed, lower case, `_` read as `-` (`pt_BR` is `pt-br`); a language
+/// tag of letters and digits, at most 35 bytes, in parts of at most 8.
+pub fn parse_locale(raw: &str) -> Result<String, String> {
+    let l = raw.trim().to_ascii_lowercase().replace('_', "-");
+    let ok = !l.is_empty()
+        && l.len() <= 35
+        && l.split('-').all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+    if ok { Ok(l) } else { Err(format!("{:?} is not a language tag like nl or pt-br", raw.chars().take(40).collect::<String>())) }
+}
+
+fn no_backend() -> String {
+    "Language packs aren't available: there is no font store folder for this user".into()
+}
+
+fn downloads_off() -> String {
+    "downloading is turned off; only the person using a Craft app can turn it on, by installing a Language pack there".into()
+}
+
+fn not_allowed() -> String {
+    "only the person using the app can turn on downloading, with their own click".into()
+}
+
+/// Turns the font store's downloading on, for every Craft app. The app calls it only for the
+/// person's own click on Install or Refresh (never for input the control channel injected), and no
+/// command calls it (RFC-0011): an agent can install once the person has turned it on.
+pub fn enable_downloads() -> Result<(), String> {
+    backend().ok_or_else(no_backend)?.enable_downloads()
+}
+
+/// An installed pack, as spelling and hyphenation read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    /// The pack's locale (`nl`).
+    pub locale: String,
+    /// The language's own name, from the pack.
+    pub name: String,
+    /// SPDX licence expression of the pack's data.
+    pub licence: String,
+}
+
+/// The packs installed in the store (by this app or another), the ones spelling and hyphenation use.
+pub fn installed() -> Vec<Installed> {
+    craft_proof::packs::installed().into_iter().map(|i| Installed { locale: i.locale, name: i.name, licence: i.licence }).collect()
+}
+
+/// The packs the index fetched last lists.
+pub fn available() -> Vec<Pack> {
+    backend().map(|b| b.cached_index()).unwrap_or_default()
+}
+
+/// What `proof.packs` reports about the jobs.
+pub struct Status {
+    /// The installs running, as (locale, bytes done, bytes in all).
+    pub installing: Vec<(String, u64, u64)>,
+    /// Whether the index is being fetched.
+    pub refreshing: bool,
+    /// The last error of each locale (`""`: the index fetch).
+    pub errors: BTreeMap<String, String>,
+}
+
+/// The jobs running and the last errors.
+pub fn status() -> Status {
+    let j = jobs();
+    Status {
+        installing: j.installing.iter().map(|(l, job)| (l.clone(), job.done, job.total)).collect(),
+        refreshing: j.refreshing.is_some(),
+        errors: j.errors.clone(),
+    }
+}
+
+/// What an install or a fetch did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Done.
+    Done,
+    /// Running in the background ([`run_in_background`]).
+    Started,
+}
+
+/// Runs `job` on a thread of its own in the background, else here and gives its own result (never
+/// another call's, which the shared errors also hold). `undo` takes the job's entry back when its
+/// thread can't start.
+fn run(job: impl FnOnce() -> Result<(), String> + Send + 'static, undo: impl FnOnce()) -> Result<Outcome, String> {
+    if !BACKGROUND.load(Ordering::Relaxed) {
+        return job().map(|()| Outcome::Done);
+    }
+    match std::thread::Builder::new().name("language-pack".into()).spawn(move || {
+        // The result is kept in the shared errors for `proof.packs`.
+        let _ = job();
+    }) {
+        Ok(_) => Ok(Outcome::Started),
+        Err(e) => {
+            undo();
+            Err(format!("couldn't start the download: {e}"))
+        }
+    }
+}
+
+/// Fetches the pinned pack index again. Needs downloads on.
+pub fn refresh() -> Result<Outcome, String> {
+    let b = backend().ok_or_else(no_backend)?;
+    if !b.downloads_on() {
+        return Err(downloads_off());
+    }
+    let cancel = {
+        let mut j = jobs();
+        if j.refreshing.is_some() {
+            return Ok(Outcome::Started);
+        }
+        let cancel = Cancel::new();
+        j.refreshing = Some(cancel.clone());
+        j.errors.remove("");
+        cancel
+    };
+    run(
+        move || {
+            let r = b.fetch_index(&cancel).map(|_| ());
+            INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let mut j = jobs();
+            j.refreshing = None;
+            if let Err(e) = &r {
+                j.errors.insert(String::new(), e.clone());
+            }
+            ENDED.notify_all();
+            r
+        },
+        || {
+            jobs().refreshing = None;
+            ENDED.notify_all();
+        },
+    )
+}
+
+/// Installs the pack for `locale` (fetching the index first when it doesn't list it). Needs
+/// downloads on. Spelling and hyphenation in that language use it once it is installed.
+pub fn install(locale: &str) -> Result<Outcome, String> {
+    let b = backend().ok_or_else(no_backend)?;
+    if !b.downloads_on() {
+        return Err(downloads_off());
+    }
+    let locale = locale.to_string();
+    let cancel = {
+        let mut j = jobs();
+        if j.installing.contains_key(&locale) {
+            return Ok(Outcome::Started);
+        }
+        let cancel = Cancel::new();
+        j.installing.insert(locale.clone(), Job { done: 0, total: 0, cancel: cancel.clone() });
+        j.errors.remove(&locale);
+        cancel
+    };
+    let l = locale.clone();
+    run(
+        move || {
+            let r = install_now(&*b, &l, &cancel);
+            // craft-proof reads the new pack before the job ends, so a caller that sees no
+            // install running sees the pack installed (`proof.packs`, `busy`).
+            if r.is_ok() {
+                changed();
+            }
+            let mut j = jobs();
+            j.installing.remove(&l);
+            if let Err(e) = &r {
+                j.errors.insert(l, e.clone());
+            }
+            ENDED.notify_all();
+            r
+        },
+        || {
+            jobs().installing.remove(&locale);
+            ENDED.notify_all();
+        },
+    )
+}
+
+fn install_now(b: &dyn Backend, locale: &str, cancel: &Cancel) -> Result<(), String> {
+    let listed = |packs: &[Pack]| packs.iter().any(|p| p.locale == locale);
+    if !listed(&b.cached_index()) && !listed(&fetched(b.fetch_index(cancel))?) {
+        return Err(format!("there is no Language pack for {locale}"));
+    }
+    b.install(locale, cancel, &mut |done, total| {
+        if let Some(job) = jobs().installing.get_mut(locale) {
+            (job.done, job.total) = (done, total);
+        }
+    })
+}
+
+/// Stops the install of `locale` (or the index fetch, for `""`) if one is running.
+pub fn cancel(locale: &str) {
+    let j = jobs();
+    let c = if locale.is_empty() { j.refreshing.as_ref() } else { j.installing.get(locale).map(|job| &job.cancel) };
+    if let Some(c) = c {
+        c.cancel();
+    }
+}
+
+/// Removes the installed pack for `locale`; not while it is installing.
+pub fn remove(locale: &str) -> Result<(), String> {
+    let b = backend().ok_or_else(no_backend)?;
+    if jobs().installing.contains_key(locale) {
+        return Err(format!("the {locale} pack is still installing"));
+    }
+    let r = b.remove(locale);
+    changed();
+    let mut j = jobs();
+    match &r {
+        Ok(()) => j.errors.remove(locale),
+        Err(e) => j.errors.insert(locale.to_string(), e.clone()),
+    };
+    r
+}
+
+/// Most languages [`missing`] reports for one document.
+const MAX_MISSING: usize = 16;
+
+/// A language the document's type is in that spelling (and hyphenation) can't check yet: what
+/// the missing-pack bar offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    /// The type's language tag (`hi`, `sr-Latn`).
+    pub tag: String,
+    /// The pack the index lists for it; `None` before the index is first fetched, when whether
+    /// there is one isn't known yet.
+    pub pack: Option<Pack>,
+}
+
+/// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
+/// dictionary: each with the pack the index lists for it, or, before the index is first fetched,
+/// with none. A language the fetched index has no pack for is left out, and so is any language
+/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags).
+pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
+    if backend().is_none() {
+        return Vec::new();
+    }
+    let index = available();
+    let mut out: Vec<Missing> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for tag in tags {
+        if seen.contains(&tag) {
+            continue;
+        }
+        seen.push(tag);
+        // English spells from built-in data; a tag that is no language (`und`, `zxx`) has none.
+        let lang = craft_proof::ProofLang::from_tag(Some(tag));
+        if lang == craft_proof::ProofLang::Other || lang.is_english() || craft_proof::missing_dictionary(Some(tag)).is_none() {
+            continue;
+        }
+        let pack = pack_for_tag(tag, &index).cloned();
+        if pack.is_none() && !index.is_empty() {
+            continue;
+        }
+        // Two tags of one pack (`nl`, `nl-BE`) offer it once.
+        if pack.is_some() && out.iter().any(|m| m.pack == pack) {
+            continue;
+        }
+        out.push(Missing { tag: tag.to_string(), pack });
+        if out.len() >= MAX_MISSING {
+            break;
+        }
+    }
+    out
+}
+
+/// The pack for a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
+/// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
+/// region is tried without the region before the region alone (`ca-ES-valencia` is the
+/// `ca-valencia` pack's). `None` for English and for a tag no pack is for.
+pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
+    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| &p.locale == c))
+}
+
+/// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.
+fn is_region(subtag: &str) -> bool {
+    (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic())) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The pack locales [`pack_for_tag`] tries for `tag`, best first.
+fn pack_candidates(tag: &str) -> Vec<String> {
+    // A tag is a handful of short subtags; anything longer is junk and only its start is read.
+    let tag: String = tag.trim().chars().take(64).collect::<String>().replace('_', "-").to_ascii_lowercase();
+    let parts: Vec<&str> = tag.split('-').collect();
+    let base = parts.first().copied().unwrap_or("");
+    if base.is_empty() || base == "en" {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in (1..=parts.len()).rev() {
+        let prefix = parts.get(..n).unwrap_or_default();
+        // The prefix, then without its regions: the variant's pack before the region alone.
+        let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
+        for c in [prefix.join("-"), stripped.join("-")] {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// The pack index this build trusts: craft-i18n's Language pack release `language-packs-2` (75
+/// packs), pinned by the sha256 of its `index.json`. The font store reads
+/// `CRAFT_LANGUAGE_PACK_INDEX` itself, to try packs from a test index (testing only).
+pub const PACK_INDEX: craft_font_store::PackIndexPin = craft_font_store::PackIndexPin {
+    url: "https://github.com/storytold/craft-i18n/releases/download/language-packs-2/index.json",
+    sha256: "b35c7aef0591177f18233b551da16035dcd615549ff874e169ffd19f16fea74b",
+};
+
+/// The font store as the packs [`Backend`].
+struct FontStoreBackend {
+    store: craft_font_store::FontStore,
+    /// The index read or fetched last: an install takes its entry (URL, size, sha256) from it.
+    index: Mutex<Option<craft_font_store::PackIndex>>,
+}
+
+impl FontStoreBackend {
+    fn new(store: craft_font_store::FontStore) -> Self {
+        Self { store, index: Mutex::new(None) }
+    }
+
+    fn keep(&self, index: craft_font_store::PackIndex) -> Vec<Pack> {
+        let packs = index
+            .packs
+            .iter()
+            .map(|e| Pack {
+                locale: e.locale.clone(),
+                name: e.name.clone(),
+                size: e.size,
+                licence: e.licence.clone(),
+                class: e.class.clone(),
+                spelling: e.spelling,
+                hyphenation: e.hyphenation,
+            })
+            .collect();
+        *self.index.lock().unwrap_or_else(PoisonError::into_inner) = Some(index);
+        packs
+    }
+}
+
+impl Backend for FontStoreBackend {
+    fn packs_dir(&self) -> PathBuf {
+        self.store.language_packs_dir()
+    }
+
+    fn downloads_on(&self) -> bool {
+        self.store.network() == craft_font_store::Network::On
+    }
+
+    fn cached_index(&self) -> Vec<Pack> {
+        self.store.cached_language_pack_index(&PACK_INDEX).map(|i| self.keep(i)).unwrap_or_default()
+    }
+
+    fn fetch_index(&self, cancel: &Cancel) -> Result<Vec<Pack>, String> {
+        let index = self.store.fetch_language_pack_index(&PACK_INDEX, cancel).map_err(|e| e.to_string())?;
+        Ok(self.keep(index))
+    }
+
+    fn install(&self, locale: &str, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        let held = self.index.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let index = held.or_else(|| self.store.cached_language_pack_index(&PACK_INDEX)).ok_or("the list of Language packs hasn't been fetched")?;
+        let entry = index.pack(locale).ok_or_else(|| format!("there is no Language pack for {locale}"))?.clone();
+        self.store.install_language_pack(&index, &entry, cancel, &mut |p| progress(p.done, p.total)).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, locale: &str) -> Result<(), String> {
+        self.store.remove_language_pack(locale).map_err(|e| e.to_string())
+    }
+
+    fn index_override(&self) -> Option<String> {
+        craft_font_store::language_pack_index_overridden()
+    }
+
+    fn enable_downloads(&self) -> Result<(), String> {
+        // The store is opened as an agent's, which can't turn downloading on: the same folder,
+        // opened as the person's, does (the setting is a file in it, read on each use).
+        craft_font_store::FontStore::new(self.store.dir().to_path_buf(), craft_font_store::Caller::User).enable_network().map_err(|e| e.to_string())
+    }
+}
+
+/// The font store backend in `dir`, for tests that need the real store without a request.
+#[cfg(test)]
+pub(crate) fn font_store_in(dir: PathBuf) -> Arc<dyn Backend> {
+    Arc::new(FontStoreBackend::new(craft_font_store::FontStore::new(dir, craft_font_store::Caller::Agent)))
+}

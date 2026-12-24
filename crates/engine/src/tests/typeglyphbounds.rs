@@ -2,9 +2,9 @@
 //! Transform panel's values and `object.setBounds` measure each point type object selected as an
 //! object (not inside a selected group) by the ink of its glyphs instead of its em box.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, OrientedBox, TextObject};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -250,6 +250,30 @@ fn preview_bounds_add_the_character_strokes_to_the_ink() {
     // A typed height is the height with the strokes.
     run(&mut s, "object.setBounds", json!({"height": 80}));
     assert!((s.transform_box(&[t]).unwrap().rect.height() - 80.0).abs() < 1e-6, "{:?}", s.transform_box(&[t]));
+}
+
+/// With Use Preview Bounds, a shadow on type measured by its glyphs leaves the ink as the box, and a
+/// typed width is the width of the ink.
+#[test]
+fn preview_bounds_keep_the_ink_of_type_with_a_shadow() {
+    let (mut s, t) = with_type(json!({"x": 100, "y": 300, "size": 100, "text": "Hg"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": {"x": 40, "y": 0, "blur": 0}, "ids": [t.0], "item": null}));
+    run(&mut s, "prefs.set", json!({"values": {"typeGlyphBounds": true, "usePreviewBounds": true}}));
+    let b = s.transform_box(&[t]).unwrap().rect;
+    assert!(near(b, ink(&s, t), 1e-9), "{b:?} != {:?}", ink(&s, t));
+    run(&mut s, "object.setBounds", json!({"width": 200, "strokes": false}));
+    assert!((ink(&s, t).width() - 200.0).abs() < 1e-6, "{:?}", ink(&s, t));
+}
+
+/// Type without ink is measured by its em box, which takes in what its raster effects paint.
+#[test]
+fn preview_bounds_add_the_raster_effects_of_type_without_ink() {
+    let (mut s, t) = with_type(json!({"x": 100, "y": 300, "size": 100, "text": "   "}));
+    let params = json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72, "background": "white"});
+    run(&mut s, "effect.apply", json!({"effect": "rasterize", "params": params, "ids": [t.0], "item": null}));
+    run(&mut s, "prefs.set", json!({"values": {"typeGlyphBounds": true, "usePreviewBounds": true}}));
+    let (b, em) = (s.transform_box(&[t]).unwrap().rect, em(&s, t));
+    assert!(b.x0 <= em.x0 - 19.0 && b.x1 >= em.x1 + 19.0, "{b:?} around {em:?}");
 }
 
 /// Type inside a selected group is measured as before: the group's box does not change.

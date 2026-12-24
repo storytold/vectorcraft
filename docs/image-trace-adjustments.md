@@ -10,6 +10,7 @@ its current location. Opening the controls does not add a document undo step.
 
 | Control | Range | Effect |
 |---|---|---|
+| Palette (Color) | Limited / Full Tone / Automatic / Document Library | Uses a requested color count, a detailed palette, automatic selection for the image, or colors from the chosen library. |
 | Threshold (Black and White) | 0–255 | Higher values include lighter pixels as black ink. |
 | Paths | 0–100% | Higher values fit outlines more closely to the image. |
 | Corners | 0–100% | Higher values preserve more sharp turns. |

@@ -1,6 +1,26 @@
 use super::*;
+use crate::bbox::rotate_for_drag;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
+
+#[test]
+fn a_centered_line_marks_and_measures_its_full_matching_edge() {
+    let fixed = (Point::new(70.0, 100.0), Point::new(190.0, 160.0));
+    let doc = doc_holding_paths([craft_geom::shapes::line(fixed.0, fixed.1)]);
+    let selection = Selection::default();
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = ShapeTool::new("lineSegment");
+    let alt = Mods { alt: true, ..Mods::default() };
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 260.0, 220.0));
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 240.0).with_mods(alt));
+
+    let (from, to) = (Point::new(220.0, 200.0), Point::new(300.0, 240.0));
+    let overlays = tool.overlays(&cx);
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == (from, to))), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Line { a, b, .. } if (*a, *b) == fixed)), "{overlays:?}");
+    assert!(overlays.iter().any(|item| matches!(item, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+}
 
 #[test]
 fn rect_drag() {
@@ -14,6 +34,54 @@ fn rect_drag() {
     assert_eq!(a[0], Action::Begin("Rectangle".into()));
     assert_eq!(a[1], Action::Preview("shape.rectangle".into(), json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 20.0})));
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 30.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn an_upright_polygon_shows_the_vertex_gridlines_reached_by_its_constrained_radius() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let grid_guides = |tool: &ShapeTool| {
+        tool.overlays(&cx)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::GridSnapGuide { a, b, .. } => Some((a, b)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for id in ["polygon", "star"] {
+        let mut tool = ShapeTool::new(id);
+        tool.sides = 3;
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(grid_guides(&tool).len(), 2);
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 41.0, 22.0).with_mods(shift));
+        assert!(matches!(grid_guides(&tool).as_slice(), [(a, b)] if a.x == 0.0 && b.x == 0.0));
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 0.0, -40.0).with_mods(shift));
+        assert_eq!(grid_guides(&tool).len(), 2);
+    }
+}
+
+#[test]
+fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
+    let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
+    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
+        assert_eq!(guides(&tool), 2, "{id}");
+        let shift = Mods { shift: true, ..Default::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0).with_mods(shift));
+        assert_eq!(guides(&tool), 0, "{id}");
+    }
 }
 
 #[test]
@@ -197,7 +265,7 @@ fn shift_square_alt_center() {
 }
 
 /// A 500 × 500 document holding `paths`.
-fn doc_holding_paths(paths: impl IntoIterator<Item = vectorcraft_geom::PathData>) -> vectorcraft_doc::Document {
+fn doc_holding_paths(paths: impl IntoIterator<Item = craft_geom::PathData>) -> vectorcraft_doc::Document {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     for (i, path) in paths.into_iter().enumerate() {
@@ -211,6 +279,165 @@ fn doc_holding_paths(paths: impl IntoIterator<Item = vectorcraft_geom::PathData>
 fn previewed_box(a: &[Action]) -> [f64; 4] {
     let Some(Action::Preview(_, v)) = a.last() else { panic!("no preview: {a:?}") };
     ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap_or(f64::NAN))
+}
+
+fn check_drawing_spacing_gesture(id: &str) {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let gap = b.x0 - a.x1;
+    let doc = doc_holding_paths([a, b].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    let press = Point::new(130.0, 311.0);
+    // One point inside the equal gap and clear of the reference rectangles' alignment targets.
+    let raw = Point::new(a.x0 - gap + 1.0, 369.0);
+
+    for drawing_spacing_guides in [false, true] {
+        let c = ToolContext { drawing_spacing_guides, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new(id);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        let preview = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
+        let [x, y, w, h] = previewed_box(&preview);
+        let overlays = tool.overlays(&c);
+        // A bare Commit keeps the last preview geometry, including its snapped endpoint.
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
+
+        assert!(Point::new(x, y).distance(press) < 1e-9, "press corner moved: {preview:?}");
+        let expected_x = if drawing_spacing_guides { a.x0 - gap } else { raw.x };
+        let expected = Point::new(expected_x, raw.y);
+        assert!(Point::new(x + w, y + h).distance(expected) < 1e-9, "expected moving corner at {expected:?}: {preview:?}");
+
+        for (left, right) in [(a.x0 - gap, a.x0), (a.x1, b.x0)] {
+            let marked = overlays.iter().any(|o| {
+                matches!(o, Overlay::Line { a, b, color, dashed: false }
+                    if (a.x.min(b.x) - left).abs() < 1e-9 && (a.x.max(b.x) - right).abs() < 1e-9
+                        && a.y == b.y && *color == c.smart_guide_color)
+            });
+            assert_eq!(marked, drawing_spacing_guides, "gap {left}–{right}: {overlays:?}");
+        }
+    }
+}
+
+/// A drawn rectangle spaces itself evenly with guide objects until the guides are hidden, before
+/// the press or during the drag.
+#[test]
+fn drawing_spacing_leaves_hidden_guide_objects_alone() {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let mut doc = doc_holding_paths([craft_geom::shapes::rectangle(b)]);
+    add_guide_object(&mut doc, craft_geom::shapes::rectangle(a));
+    let (selection, paint) = (Selection::default(), paint());
+    let shown = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let hidden = guides_hidden(&shown);
+    let raw = Point::new(201.0, 369.0);
+    for press in [&shown, &hidden] {
+        let mut tool = ShapeTool::new("rectangle");
+        tool.pointer(press, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+        let mut right = |drag: &ToolContext| {
+            let [x, _, w, _] = previewed_box(&tool.pointer(drag, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y)));
+            x + w
+        };
+        let expected = if press.guides_visible { 200.0 } else { raw.x };
+        assert!((right(press) - expected).abs() < 1e-9);
+        assert!((right(&hidden) - raw.x).abs() < 1e-9, "hidden during the drag");
+        assert!((right(&shown) - 200.0).abs() < 1e-9, "20 pt from the guide object, as it is from the rectangle");
+    }
+}
+
+#[test]
+fn drawing_a_rectangle_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("rectangle");
+}
+
+#[test]
+fn drawing_an_ellipse_snaps_its_moving_edge_to_an_equal_gap() {
+    check_drawing_spacing_gesture("ellipse");
+}
+
+#[test]
+fn drawing_spacing_keeps_its_press_targets_until_the_next_gesture() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let mut selection = Selection::default();
+    selection.set([doc.layers[0].children().unwrap()[0].id]);
+    let paint = paint();
+    let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let mut tool = ShapeTool::new("rectangle");
+    let down = PointerEvent::new(PointerKind::Down, 130.0, 311.0);
+    let drag = PointerEvent::new(PointerKind::Drag, 201.0, 369.0);
+    tool.pointer(&c, &down);
+    let first = previewed_box(&tool.pointer(&c, &drag));
+    assert_eq!(first, [130.0, 311.0, 70.0, 58.0]);
+
+    // Replace the shown art with the drag's preview, and advance its revision as a preview does.
+    let [x, y, w, h] = first;
+    let shown = doc_holding_paths([craft_geom::shapes::rectangle(Rect::new(x, y, x + w, y + h))]);
+    let none = Selection::default();
+    let changed = ToolContext { drawing_spacing_guides: true, revision: (0, 1), ..cx(&shown, &none, &paint) };
+    let next = PointerEvent::new(PointerKind::Drag, 202.0, 367.0);
+    assert_eq!(previewed_box(&tool.pointer(&changed, &next)), [130.0, 311.0, 70.0, 56.0]);
+    assert_eq!(tool.key(&changed, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+
+    let empty = doc_holding_paths([]);
+    let fresh = ToolContext { drawing_spacing_guides: true, revision: (1, 0), ..cx(&empty, &none, &paint) };
+    tool.pointer(&fresh, &down);
+    assert_eq!(previewed_box(&tool.pointer(&fresh, &drag)), [130.0, 311.0, 71.0, 58.0]);
+}
+
+#[test]
+fn drawing_spacing_only_uses_axes_free_after_the_corner_snap() {
+    let row = [Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)];
+    let (selection, paint) = (Selection::default(), paint());
+    for (target, expected, label) in [
+        // An already aligned x coordinate still belongs to the alignment snap.
+        (Rect::new(201.0, 100.0, 240.0, 140.0), [130.0, 311.0, 71.0, 58.0], "align"),
+        // Y can align independently while X takes the repeated gap.
+        (Rect::new(20.0, 369.0, 60.0, 420.0), [130.0, 311.0, 70.0, 58.0], "align"),
+        // The anchor wins both axes even though it leaves the moving edge within spacing range.
+        (Rect::new(165.0, 370.0, 199.0, 405.0), [130.0, 311.0, 69.0, 59.0], "anchor"),
+    ] {
+        let doc = doc_holding_paths(row.into_iter().chain([target]).map(craft_geom::shapes::rectangle));
+        let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new("rectangle");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+        let a = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 201.0, 369.0));
+        assert_eq!(previewed_box(&a), expected, "{target:?}");
+        assert!(tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label)), "{target:?}");
+    }
+}
+
+#[test]
+fn drawing_spacing_moves_the_minimum_edge_and_requires_spacing_guides() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    for spacing_guides in [true, false] {
+        let c = ToolContext { drawing_spacing_guides: true, spacing_guides, ..cx(&doc, &selection, &paint) };
+        let mut tool = ShapeTool::new("ellipse");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 410.0, 369.0));
+        let a = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 339.0, 311.0));
+        let [x, y, w, h] = previewed_box(&a);
+        assert_eq!([x + w, y + h], [410.0, 369.0]);
+        assert_eq!([x, y], [if spacing_guides { 340.0 } else { 339.0 }, 311.0]);
+        assert_eq!(
+            tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if a.x == 320.0 && b.x == 340.0 && a.y == b.y)),
+            spacing_guides,
+        );
+    }
+}
+
+#[test]
+fn drawing_spacing_preserves_shift_alt_and_space() {
+    let doc = doc_holding_paths([Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0)].map(craft_geom::shapes::rectangle));
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let mut tool = ShapeTool::new("rectangle");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+    let drag = PointerEvent::new(PointerKind::Drag, 201.0, 369.0);
+    let shift = previewed_box(&tool.pointer(&c, &drag.with_mods(Mods { shift: true, ..Mods::default() })));
+    assert_eq!([shift[0], shift[1], shift[2] - shift[3]], [130.0, 311.0, 0.0]);
+    let alt = previewed_box(&tool.pointer(&c, &drag.with_mods(Mods { alt: true, ..Mods::default() })));
+    assert_eq!(alt, [59.0, 253.0, 142.0, 116.0]);
+    assert_eq!(previewed_box(&tool.pointer(&c, &drag)), [130.0, 311.0, 70.0, 58.0]);
+
+    let moved = PointerEvent::new(PointerKind::Drag, 209.0, 369.0).with_mods(Mods { space: true, ..Mods::default() });
+    assert_eq!(previewed_box(&tool.pointer(&c, &moved)), [138.0, 311.0, 70.0, 58.0]);
+    assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if a.x == 200.0 && b.x == 220.0 && a.y == b.y)));
 }
 
 /// An Alt+Shift drag with the Ellipse tool from `center` to `to`: the circle's box as previewed,
@@ -233,7 +460,7 @@ fn tangent_label_at(o: &[Overlay], at: Point, within: f64) -> bool {
 #[test]
 fn a_circle_from_its_center_snaps_its_radius_to_touch_a_line() {
     // The line's ends and middle line up with none of the corners below.
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { measurement_labels: true, ..cx(&d, &s, &p) };
     // The pointer makes the radius 98; the line is 100 below the center.
@@ -280,7 +507,7 @@ fn a_circle_from_its_center_snaps_its_radius_to_touch_a_line() {
 /// every point is square to it.
 #[test]
 fn a_circle_from_its_center_snaps_to_touch_another_circle_from_outside_and_inside() {
-    use vectorcraft_geom::shapes::ellipse;
+    use craft_geom::shapes::ellipse;
     // A circle of radius 50 around (350, 300), its center 50√13 from (200, 200).
     let d = doc_holding_paths([ellipse(Rect::new(300.0, 250.0, 400.0, 350.0))]);
     let (s, p) = (Selection::default(), paint());
@@ -317,8 +544,8 @@ fn a_circle_from_its_center_snaps_to_touch_another_circle_from_outside_and_insid
 /// point of the curve, measured here by sampling the path's own segments densely.
 #[test]
 fn a_circle_from_its_center_snaps_to_touch_a_curve() {
-    use vectorcraft_geom::ParamCurve;
-    let path = vectorcraft_geom::shapes::ellipse(Rect::new(300.0, 100.0, 500.0, 200.0));
+    use craft_geom::ParamCurve;
+    let path = craft_geom::shapes::ellipse(Rect::new(300.0, 100.0, 500.0, 200.0));
     let center = Point::new(250.0, 300.0);
     let sp = &path.subpaths[0];
     let (want, at) = (0..sp.segment_count())
@@ -335,10 +562,10 @@ fn a_circle_from_its_center_snaps_to_touch_a_curve() {
     assert!((b[2] / 2.0 - want).abs() < 1e-4 && (b[3] / 2.0 - want).abs() < 1e-4, "radius {} want {want}", b[2] / 2.0);
     assert!(tangent_label_at(&o, at, 1e-2), "{at:?} {o:?}");
     // Straight out from a symmetric curve's middle (t = 0.5, (200, 262.5)), 162.5 from (200, 100).
-    let mut bump = vectorcraft_geom::BezPath::new();
+    let mut bump = craft_geom::BezPath::new();
     bump.move_to((100.0, 300.0));
     bump.curve_to((150.0, 250.0), (250.0, 250.0), (300.0, 300.0));
-    let d = doc_holding_paths([vectorcraft_geom::PathData::from_bezpath(&bump)]);
+    let d = doc_holding_paths([craft_geom::PathData::from_bezpath(&bump)]);
     let c = cx(&d, &s, &p);
     let (b, o) = circle_drag(&c, Point::new(200.0, 100.0), Point::new(40.0, 40.0));
     assert!((b[2] - 325.0).abs() < 1e-9 && (b[3] - 325.0).abs() < 1e-9, "{b:?}");
@@ -351,7 +578,7 @@ fn a_circle_from_its_center_snaps_to_touch_a_curve() {
 /// neither is offered.
 #[test]
 fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch() {
-    let line = vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0));
+    let line = craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0));
     let d = doc_holding_paths([line]);
     let (s, p) = (Selection::default(), paint());
     // The pointer makes the radius 98, 2 short of touching the line.
@@ -372,7 +599,7 @@ fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch(
     // The line's left end is square below (60, 200), but it is an open end, also with a second
     // line starting there the same way, which overlaps it rather than carrying it on.
     assert_eq!(circle_drag(&c, Point::new(60.0, 200.0), Point::new(63.0, 102.0)).0, [-38.0, 102.0, 196.0, 196.0]);
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let d = doc_holding_paths([line((60.0, 300.0), (380.0, 300.0)), line((60.0, 300.0), (200.0, 300.0))]);
     let c = cx(&d, &s, &p);
     assert_eq!(circle_drag(&c, Point::new(60.0, 200.0), Point::new(63.0, 102.0)).0, [-38.0, 102.0, 196.0, 196.0]);
@@ -393,7 +620,7 @@ fn a_circle_from_its_center_keeps_its_radius_without_the_snap_or_a_smooth_touch(
 /// are measured.
 #[test]
 fn a_circle_from_its_center_prefers_an_anchor_and_measures_the_segments_nearest_the_pointer() {
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let (s, p) = (Selection::default(), paint());
     let center = Point::new(200.0, 200.0);
     // Shift keeps the corner on the diagonal, and it slides onto the anchor (297, 103): radius 97.
@@ -426,10 +653,10 @@ fn a_circle_from_its_center_prefers_an_anchor_and_measures_the_segments_nearest_
 /// axes: the circle still touches the line.
 #[test]
 fn a_circle_snapped_to_touch_keeps_to_the_constrain_angle() {
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(0.0, 300.0), Point::new(450.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(0.0, 300.0), Point::new(450.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { constrain_angle: 30.0, ..cx(&d, &s, &p) };
-    let axes = vectorcraft_geom::constrain_axes(30.0).unwrap();
+    let axes = craft_geom::constrain_axes(30.0).unwrap();
     let center = Point::new(200.0, 200.0);
     let both = Mods { alt: true, shift: true, ..Mods::default() };
     let mut t = ShapeTool::new("ellipse");
@@ -457,7 +684,7 @@ fn a_circle_snapped_to_touch_keeps_to_the_constrain_angle() {
 /// stops the snap.
 #[test]
 fn a_circle_from_its_center_does_not_snap_to_touch_with_the_grid_or_pixels() {
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let on = cx(&d, &s, &p);
     let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
@@ -499,7 +726,7 @@ fn a_circle_from_its_center_does_not_snap_to_touch_with_the_grid_or_pixels() {
 fn a_jittered_alt_shift_press_beside_a_path_is_a_click() {
     // With a Constrain Angle, Shift does not hold the corner on the page's diagonal, which would
     // take it onto the line.
-    let d = doc_holding_paths([vectorcraft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
+    let d = doc_holding_paths([craft_geom::shapes::line(Point::new(60.0, 300.0), Point::new(380.0, 300.0))]);
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { constrain_angle: 30.0, ..cx(&d, &s, &p) };
     let both = Mods { alt: true, shift: true, ..Mods::default() };
@@ -516,7 +743,7 @@ fn a_jittered_alt_shift_press_beside_a_path_is_a_click() {
 /// circle is not sized to touch the line.
 #[test]
 fn a_circle_from_its_center_prefers_an_anchor_or_a_crossing_at_the_pointer() {
-    let line = |a: (f64, f64), b: (f64, f64)| vectorcraft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::new(a.0, a.1), Point::new(b.0, b.1));
     let (s, p) = (Selection::default(), paint());
     let center = Point::new(200.0, 200.0);
     let base = line((60.0, 300.0), (380.0, 300.0));
@@ -534,11 +761,11 @@ fn a_circle_from_its_center_prefers_an_anchor_or_a_crossing_at_the_pointer() {
 /// onto that anchor runs smoothly through it: the circle touches it there.
 #[test]
 fn a_circle_from_its_center_touches_a_path_at_an_anchor_with_retracted_handles() {
-    let mut run = vectorcraft_geom::BezPath::new();
+    let mut run = craft_geom::BezPath::new();
     run.move_to((60.0, 300.0));
     run.curve_to((100.0, 300.0), (200.0, 300.0), (200.0, 300.0));
     run.curve_to((200.0, 300.0), (300.0, 300.0), (380.0, 300.0));
-    let d = doc_holding_paths([vectorcraft_geom::PathData::from_bezpath(&run)]);
+    let d = doc_holding_paths([craft_geom::PathData::from_bezpath(&run)]);
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let (b, o) = circle_drag(&c, Point::new(200.0, 200.0), Point::new(215.0, 102.0));
@@ -626,7 +853,7 @@ fn three_shift_clicks_with_the_ellipse_tool_run_the_circle_through_them() {
         Overlay::Path { path, dashed: true, .. } => Some(path.clone()),
         _ => None,
     });
-    let b = vectorcraft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
+    let b = craft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
     assert!(b.x0.abs() < 1e-9 && (b.y0 + 10.0).abs() < 1e-9 && (b.x1 - 100.0).abs() < 1e-9 && (b.y1 - 90.0).abs() < 1e-9, "{b:?}");
     assert_eq!(
         click(&mut t, 10.0, 70.0),
@@ -659,12 +886,43 @@ fn the_circle_preview_passes_through_the_snapped_pointer() {
         Overlay::Path { path, dashed: true, .. } => Some(path),
         _ => None,
     });
-    let b = vectorcraft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
+    let b = craft_geom::Shape::bounding_box(&preview.expect("the circle is previewed"));
     let want = [100.0, -25.0, 350.0, 225.0];
     assert!([b.x0, b.y0, b.x1, b.y1].iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-9), "{b:?}");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 98.0, 102.0).with_mods(shift));
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 98.0, 102.0).with_mods(shift));
     assert!(matches!(&a[..], [Action::Exec(_, v)] if v["points"][2] == json!([100.0, 100.0])), "{a:?}");
+}
+
+/// A circle through the Shift-clicked points more than 50,000 screen points around is previewed
+/// solid, as the Circle tool previews it: points nearly on one line give a radius of about
+/// 1,250,000 pt.
+#[test]
+fn a_huge_circle_through_shift_clicked_points_is_previewed_solid() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    let mut t = ShapeTool::new("ellipse");
+    for (x, y) in [(0.0, 0.0), (1000.0, 0.0)] {
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, x, y).with_mods(shift));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, x, y).with_mods(shift));
+    }
+    let paths = |t: &ShapeTool| {
+        t.overlays(&cx)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Path { dashed, .. } => Some(dashed),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 500.0, 0.1));
+    assert_eq!(paths(&t), vec![false]);
+    // At 100% a circle 100 pt across is dashed.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 500.0, 300.0));
+    assert_eq!(paths(&t), vec![true]);
 }
 
 /// Escape, a plain click and a drag drop the points Shift-clicks placed, so the next Shift-click
@@ -968,6 +1226,23 @@ fn corners_snap_to_smart_guides() {
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
 }
 
+/// The "anchor" label a hover shows goes when the pointer leaves the canvas, for every shape tool.
+#[test]
+fn leaving_the_canvas_drops_the_hover_label() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let label = |o: &[Overlay]| o.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor"));
+    for id in ["rectangle", "roundedRectangle", "ellipse", "polygon", "star", "lineSegment"] {
+        let mut t = ShapeTool::new(id);
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 98.0, 102.0));
+        assert!(label(&t.overlays(&cx)), "{id}");
+        t.hover_ended(&cx);
+        assert!(!label(&t.overlays(&cx)), "{id}: {:?}", t.overlays(&cx));
+    }
+}
+
 /// Line Segment Tool Options: Length and Angle are options (for a click's dialog), and Fill
 /// Line makes the drag's line take the current fill.
 #[test]
@@ -987,7 +1262,7 @@ fn line_segment_options_and_fill_line() {
 }
 
 /// A document holding the closed paths `paths`, unselected.
-fn doc_with_paths(paths: Vec<vectorcraft_geom::PathData>) -> vectorcraft_doc::Document {
+fn doc_with_paths(paths: Vec<craft_geom::PathData>) -> vectorcraft_doc::Document {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     for (k, path) in paths.into_iter().enumerate() {
@@ -998,8 +1273,8 @@ fn doc_with_paths(paths: Vec<vectorcraft_geom::PathData>) -> vectorcraft_doc::Do
 }
 
 /// The circle of radius `r` about `c`, as the Ellipse tool draws it.
-fn circle(c: Point, r: f64) -> vectorcraft_geom::PathData {
-    vectorcraft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r))
+fn circle(c: Point, r: f64) -> craft_geom::PathData {
+    craft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r))
 }
 
 /// The ends of the line a Line Segment drag from `press` through `drag` to `to` (with `mods`)
@@ -1071,6 +1346,43 @@ fn a_line_from_one_circle_to_another_lands_on_their_common_tangent() {
     assert!(t.tangent_line.line().is_none() && t.overlays(&c).is_empty());
 }
 
+/// A line's ends move onto the common tangent of two circles only while neither is a guide object
+/// hidden with the guides, before the press or during the drag.
+#[test]
+fn a_line_takes_no_tangent_of_hidden_guide_objects() {
+    let (left, right) = (circle(Point::new(100.0, 250.0), 40.0), circle(Point::new(300.0, 250.0), 60.0));
+    let (s, p) = (Selection::default(), paint());
+    let (press, to) = (Point::new(100.0, 210.0), Point::new(294.5, 190.9));
+    let begin = |down: &ToolContext| {
+        let mut t = ShapeTool::new("lineSegment");
+        t.pointer(down, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        t.pointer(down, &PointerEvent::new(PointerKind::Drag, 200.0, 200.0));
+        t
+    };
+    let tangent = |t: &mut ShapeTool, drag: &ToolContext| {
+        t.pointer(drag, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        t.tangent_line.line().is_some()
+    };
+    for (art, guide, destination) in [(&left, &right, true), (&right, &left, false)] {
+        let mut d = doc_with_paths(vec![art.clone()]);
+        add_guide_object(&mut d, guide.clone());
+        let shown = cx(&d, &s, &p);
+        let hidden = guides_hidden(&shown);
+        let mut t = begin(&shown);
+        assert!(tangent(&mut t, &shown));
+        assert!(!tangent(&mut t, &hidden), "hidden during the drag");
+        assert!(tangent(&mut t, &shown), "shown again during the drag");
+        let mut t = begin(&hidden);
+        assert!(!tangent(&mut t, &hidden), "hidden before the press");
+        assert_eq!(tangent(&mut t, &shown), destination, "shown during the drag");
+    }
+    // Nor does a hidden guide object nearer the press than a circle of the art take its place.
+    let mut d = doc_with_paths(vec![circle(Point::new(100.0, 250.0), 40.5), right]);
+    add_guide_object(&mut d, left);
+    let hidden = guides_hidden(&cx(&d, &s, &p));
+    assert!(tangent(&mut begin(&hidden), &hidden));
+}
+
 /// The tangent of a turned ellipse and a circle, against the ellipse's own closed form: the
 /// support value of the ellipse x = c + M u (|u| = 1) along n is c · n + |Mᵀ n|, touched at
 /// c + M Mᵀ n / |Mᵀ n|; the outer tangents are the n where it equals the circle's c₂ · n + r.
@@ -1078,7 +1390,7 @@ fn a_line_from_one_circle_to_another_lands_on_their_common_tangent() {
 fn a_line_from_a_turned_ellipse_lands_on_its_tangent_with_a_circle() {
     let ce = Point::new(100.0, 250.0);
     let turn = Affine::rotate_about(30f64.to_radians(), ce);
-    let ellipse = vectorcraft_geom::shapes::ellipse(Rect::new(40.0, 220.0, 160.0, 280.0)).transformed(turn);
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(40.0, 220.0, 160.0, 280.0)).transformed(turn);
     let (c2, r2) = (Point::new(320.0, 260.0), 40.0);
     let d = doc_with_paths(vec![ellipse, circle(c2, r2)]);
     let (s, p) = (Selection::default(), paint());
@@ -1121,7 +1433,7 @@ fn a_line_from_a_turned_ellipse_lands_on_its_tangent_with_a_circle() {
 /// tangent still wins over that anchor.
 #[test]
 fn a_line_keeps_its_start_without_a_tangent_snap() {
-    use vectorcraft_geom::{BezPath, PathData};
+    use craft_geom::{BezPath, PathData};
     let (c1, c2, r) = (Point::new(100.0, 250.0), Point::new(300.0, 250.0), 50.0);
     let d = doc_with_paths(vec![circle(c1, r), circle(c2, r)]);
     let (s, p) = (Selection::default(), paint());
@@ -1197,7 +1509,7 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 
     // A rounded rectangle whose top right corner is a quarter circle of radius 20 about (140, 220).
-    let rounded = vectorcraft_geom::shapes::rounded_rectangle(Rect::new(40.0, 200.0, 160.0, 300.0), 20.0);
+    let rounded = craft_geom::shapes::rounded_rectangle(Rect::new(40.0, 200.0, 160.0, 300.0), 20.0);
     let (c2, r2) = (Point::new(320.0, 260.0), 40.0);
     let d = doc_with_paths(vec![rounded, circle(c2, r2)]);
     let c = cx(&d, &s, &p);
@@ -1207,12 +1519,33 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 }
 
+/// The common tangent of a circle and an ellipse that a blend draws turned touches the ellipse where
+/// it is drawn, whichever of the two the line starts on.
+#[test]
+fn a_line_takes_the_tangent_of_a_turned_blend_key_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = doc_with_paths(vec![circle(Point::new(300.0, 100.0), 40.0)]);
+    // Stored 80 wide and 40 high about (100, 100), drawn 40 wide and 80 high.
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(60.0, 80.0, 140.0, 120.0));
+    let key = Node::path(d.alloc_id(), ellipse, Appearance::default_art());
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (on_ellipse, on_circle) = (Point::new(100.0, 60.0), Point::new(300.0, 60.0));
+    // 30° round from the top of each.
+    let (from_ellipse, from_circle) = (Point::new(110.0, 100.0 - 20.0 * 3f64.sqrt()), Point::new(280.0, 100.0 - 20.0 * 3f64.sqrt()));
+    for (press, start, end) in [(from_ellipse, on_ellipse, on_circle), (from_circle, on_circle, on_ellipse)] {
+        let ((a, b), _) = line_drag(&c, press, Point::new(200.0, 50.0), end + Vec2::new(0.4, 0.4), Mods::default());
+        assert!((a - start).hypot() < 0.05 && (b - end).hypot() < 0.05, "{a:?} {b:?}, want {start:?} {end:?}");
+    }
+}
+
 /// No tangent snap when the second path bends inward somewhere (a crescent), or when the press
 /// snapped to an anchor of other art lying beside the first circle: the start stays where the
 /// press put it.
 #[test]
 fn a_line_to_a_crescent_or_from_an_anchor_beside_the_curve_keeps_its_start() {
-    use vectorcraft_geom::{BezPath, PathData};
+    use craft_geom::{BezPath, PathData};
     let (c1, r) = (Point::new(100.0, 250.0), 50.0);
     let mut bp = BezPath::new();
     bp.move_to((260.0, 250.0));
@@ -1231,7 +1564,7 @@ fn a_line_to_a_crescent_or_from_an_anchor_beside_the_curve_keeps_its_start() {
     // A square whose corner (99, 199) lies about 1 pt outside the first circle's top; a second
     // circle to the right. The press snaps to that corner and the line starts there.
     let (c2, r2) = (Point::new(300.0, 250.0), 50.0);
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(80.0, 180.0, 99.0, 199.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(80.0, 180.0, 99.0, 199.0));
     let d = doc_with_paths(vec![circle(c1, r), square, circle(c2, r2)]);
     let c = cx(&d, &s, &p);
     let corner = Point::new(99.0, 199.0);
@@ -1298,7 +1631,7 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
     // A whole live ellipse's pie widgets sit 12 px right of (300, 150).
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert_eq!(t.cursor(&c, Point::new(312.0, 150.0), Mods::default()), Cursor::ArrowHollow);
@@ -1415,7 +1748,7 @@ fn hidden_shape_widgets_do_not_answer_a_shape_tool() {
     let xf = Affine::translate((100.0, 100.0));
     let p = paint();
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1471,7 +1804,7 @@ fn a_tool_switch_cancels_a_widget_drag() {
     };
     let xf = Affine::translate((100.0, 100.0));
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1587,7 +1920,7 @@ fn a_double_click_on_a_corner_widget_shows_the_transform_panel() {
     let mut t = ShapeTool::new("rectangle");
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y)).is_empty());
     // A live ellipse's pie widget, 12 px right of (300, 150), is not a corner widget.
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert!(double_click(&mut t, &c, Point::new(312.0, 150.0)).iter().all(Vec::is_empty));
@@ -1679,6 +2012,55 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     assert!(t.drawing_boxed() && !t.moving() && !t.transforming());
 }
 
+/// #12272: with Smart Guides › Angle Ticks While Rotating on, a shape tool's turn from a corner of
+/// the selection's box shows the angle ticks around its center and a turn near one takes its angle;
+/// off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
+    let (d, s) = unfilled_live_rect();
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(76f64.to_radians()) * (outside - centre).hypot();
+    for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+        let c = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, ticks, "{ticks_on}");
+    }
+}
+
+/// #13044: with Smart Guides › Level Guides While Rotating on, a shape tool's turn from a corner of
+/// the selection's box that comes near putting a side of the selected triangle level takes that
+/// turn and shows a line through the side; off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(28f64.to_radians()) * (outside - centre).hypot();
+    let level = -(30f64.atan2(100.0).to_degrees());
+    for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+        let c = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, lines, "{on}");
+    }
+}
+
 /// The shape tools that show the selection's bounding box report a shape being drawn once the drag
 /// has begun, until the release or Escape. The Line Segment tool shows no box and reports none.
 #[test]
@@ -1760,20 +2142,21 @@ fn a_shape_tool_scales_the_selection_by_its_bounding_box_handles() {
     assert_eq!(a.first(), Some(&Action::Begin("Line".into())), "{a:?}");
 }
 
-/// A shape tool's press scales the selection only on the drawn handle square: 3 screen points from
-/// the handle's centre along each axis at the default Anchor Size, at any zoom. A press 4 points
-/// from it draws a new shape; at Anchor Size 7 the square is 10 points wide and that press scales.
+/// A shape tool's press scales the selection only on the drawn handle square: 4 screen points from
+/// the handle's centre along each axis at the default Anchor Size (the theme's 8-point handle), at
+/// any zoom. A press 5 points from it draws a new shape; at Anchor Size 7 the square is 12 points
+/// wide and that press scales.
 #[test]
 fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
     let (d, s) = unfilled_live_rect();
     let p = paint();
     for zoom in [1.0, 4.0] {
         let c = ToolContext { zoom, ..cx(&d, &s, &p) };
-        let on = Point::new(200.0 + 3.0 / zoom, 200.0 - 3.0 / zoom);
+        let on = Point::new(200.0 + 4.0 / zoom, 200.0 - 4.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, on.x, on.y)), vec![Action::Begin("Scale".into())], "{zoom}");
-        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 4.0 / zoom);
+        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 5.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, beside, Mods::default()), Cursor::Crosshair, "{zoom}");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, beside.x, beside.y));
@@ -1783,6 +2166,20 @@ fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&big, beside, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&big, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme with a 10-point handle draws it 5 points from its centre, and the press there scales.
+        let wide = ToolContext { theme_handle_side: 10.0, ..c };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&wide, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme side that is not a positive number counts as the 8-point default.
+        for side in [f64::NAN, 0.0, -10.0] {
+            let odd = ToolContext { theme_handle_side: side, ..c };
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom} {side}");
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, beside, Mods::default()), Cursor::Crosshair, "{zoom} {side}");
+        }
+        // A 2-point theme handle at Size 1 still draws, and takes, a 1-point square.
+        let tiny = ToolContext { theme_handle_side: 2.0, anchor_size: 1, ..c };
+        let near = Point::new(200.0 + 0.4 / zoom, 200.0 - 0.4 / zoom);
+        assert_eq!(ShapeTool::new("rectangle").cursor(&tiny, near, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
     }
     // In a view turned 45°, the drawn square stays square to the screen: a press 3 screen points
     // right of and below the handle's centre, 4.24 pt along the box's x axis, scales.
@@ -1847,7 +2244,7 @@ fn a_move_from_the_centre_point_snaps_and_shows_the_hollow_arrow() {
     // Another rectangle whose left edge is at x = 300: the moved selection's right edge lands 4 pt
     // short of it, within the Smart Guides' reach.
     let (layer, id) = (d.layers[0].id, d.alloc_id());
-    d.insert(Some(layer), 1, Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 350.0, 180.0)), Appearance::default_art()))
+    d.insert(Some(layer), 1, Node::path(id, craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 350.0, 180.0)), Appearance::default_art()))
         .unwrap();
     let p = paint();
     let c = cx(&d, &s, &p);

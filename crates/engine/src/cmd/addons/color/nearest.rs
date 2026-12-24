@@ -43,7 +43,12 @@ fn candidates(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<(Swatch,
 /// The `count` swatches of `among` closest to `c`, closest first, with their difference (ΔE 2000).
 fn nearest(among: &[(Swatch, Lab)], c: Color, count: usize) -> Vec<(&Swatch, f32)> {
     let lab = c.to_lab();
-    let mut v: Vec<(&Swatch, f32)> = among.iter().map(|(w, l)| (w, delta_e2000(*l, lab))).collect();
+    let scores = among.iter().map(|(w, l)| (w, delta_e2000(*l, lab)));
+    if count == 1 {
+        // A stable sort puts the first of equally close swatches first, as min_by does.
+        return scores.min_by(|a, b| a.1.total_cmp(&b.1)).into_iter().collect();
+    }
+    let mut v: Vec<(&Swatch, f32)> = scores.collect();
     v.sort_by(|a, b| a.1.total_cmp(&b.1));
     v.truncate(count);
     v
@@ -176,7 +181,7 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // took; look up every colour if documents with more colours need their own matches.
     let to = |c: Color| -> Option<&Paint> {
         let lab = c.to_lab();
-        paints.iter().min_by(|a, b| delta_e2000(a.0, lab).total_cmp(&delta_e2000(b.0, lab))).map(|(_, p)| p)
+        paints.iter().map(|(l, p)| (p, delta_e2000(*l, lab))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(p, _)| p)
     };
     let links = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
         let Some(Paint::Solid { color, swatch, .. }) = to(*c) else { return false };

@@ -6,11 +6,11 @@
 
 use std::sync::{Mutex, MutexGuard, Once};
 
+use craft_geom::{Affine, Point};
 use serde_json::Value;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject, TextRun};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, keep_shape_plans, variable_font};

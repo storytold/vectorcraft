@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind, StrokeLayer, Symbol};
-use vectorcraft_geom::{Point, shapes};
 
 use crate::*;
 
@@ -43,7 +43,7 @@ const WHITE: u32 = 765;
 
 #[test]
 fn revolve_caps_cover_the_opening_and_match_export_and_visible_only_expansion() {
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
     let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0));
     for (angle, opacity) in [(360.0, 1.0), (90.0, 1.0), (360.0, 0.5)] {
         n.opacity = opacity;
@@ -65,7 +65,7 @@ fn revolve_caps_cover_the_opening_and_match_export_and_visible_only_expansion() 
         let mut expanded = d.clone();
         let id = expanded.layers[0].children().unwrap()[0].id;
         let source = expanded.node(id).unwrap().clone();
-        let mut stroke = |_: &mut Document, _: &vectorcraft_geom::PathData, _: vectorcraft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
+        let mut stroke = |_: &mut Document, _: &craft_geom::PathData, _: craft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
         let art = vectorcraft_effects::expand_leaf(&mut expanded, &source, &mut stroke).unwrap();
         *expanded.node_mut(id).unwrap() = art;
         let flat = render(&expanded);
@@ -79,16 +79,13 @@ fn revolve_caps_cover_the_opening_and_match_export_and_visible_only_expansion() 
 
 #[test]
 fn revolve_canvas_matches_baked_art_and_shades_its_surface() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((50.0, 15.0));
     bp.line_to((75.0, 30.0));
     bp.line_to((75.0, 75.0));
     bp.line_to((50.0, 90.0));
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0),
-    );
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0));
     n.appearance.effects.push(fx("threeD.revolve", json!({"rotationX":0,"rotationY":0})));
     let d = doc_with(Document::new(100.0, 100.0), n);
     let live = render(&d);
@@ -115,7 +112,7 @@ fn solid_effects_canvas_matches_baked_art_and_shades_their_faces() {
     ] {
         let mut n = Node::path(
             NodeId(0),
-            shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
+            shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
             Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0),
         );
         n.appearance.effects.push(fx(effect, params));
@@ -148,7 +145,7 @@ fn solid_effects_on_a_group_draw_as_exported_within_their_drawn_bounds() {
         let square = |id: u64, x: f64, c: Color| {
             Arc::new(Node::path(
                 NodeId(id),
-                shapes::rectangle(vectorcraft_geom::Rect::new(x, 35.0, x + 25.0, 60.0)),
+                shapes::rectangle(craft_geom::Rect::new(x, 35.0, x + 25.0, 60.0)),
                 Appearance::basic(Paint::solid(c), Paint::None, 0.0),
             ))
         };
@@ -170,7 +167,7 @@ fn solid_effects_on_a_group_draw_as_exported_within_their_drawn_bounds() {
 
 #[test]
 fn smooth_revolve_reduces_banding_without_changing_radial_resolution() {
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M70 20 L70 80").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 20 L70 80").unwrap());
     let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance
         .effects
@@ -189,7 +186,7 @@ fn smooth_revolve_reduces_banding_without_changing_radial_resolution() {
 #[test]
 fn revolve_rim_has_no_spikes_at_high_zoom_and_keeps_seams_covered() {
     use vectorcraft_doc::AppearanceItem;
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
     let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance.effects.push(fx("threeD.revolve", json!({"offset":20,"rotationX":-18,"segments":24,"cap":true})));
     let d = doc_with(Document::new(100.0, 100.0), n);
@@ -226,7 +223,7 @@ fn revolve_rim_has_no_spikes_at_high_zoom_and_keeps_seams_covered() {
 
 #[test]
 fn continuous_revolve_caps_keep_one_colour_along_the_curved_rim_at_high_zoom() {
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 30 L70 70").unwrap());
     for rotation in [-18.0f64, 18.0] {
         for shade in [false, true] {
             let mut n = Node::path(NodeId(0), path.clone(), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
@@ -247,8 +244,10 @@ fn continuous_revolve_caps_keep_one_colour_along_the_curved_rim_at_high_zoom() {
                 let theta = std::f64::consts::PI * step as f64 / 80.0;
                 let p = xf * Point::new(50.0 + 19.85 * theta.cos(), center_y + 19.85 * rotation.to_radians().abs().sin() * theta.sin());
                 let pixel = live.pixel(p.x.round() as u32, p.y.round() as u32);
+                let diffs: Vec<u8> = pixel.iter().zip(color).map(|(a, b)| a.abs_diff(b)).collect();
+                assert_eq!(diffs.len(), 4, "{pixel:?} vs {color:?}");
                 assert!(
-                    pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1),
+                    diffs.iter().all(|&g| g <= 1),
                     "cap rim is continuous: rotation {rotation}, shade {shade}, theta {theta}, {pixel:?} vs {color:?}"
                 );
             }
@@ -259,14 +258,11 @@ fn continuous_revolve_caps_keep_one_colour_along_the_curved_rim_at_high_zoom() {
 
 #[test]
 fn revolve_visible_surface_expansion_preserves_the_view_and_transparent_art() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((50.0, 15.0));
     bp.curve_to((80.0, 25.0), (80.0, 75.0), (50.0, 90.0));
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0),
-    );
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     for (angle, rotation, perspective, opacity, shade) in [
         (360.0, 0.0, 0.0, 1.0, false),
         (360.0, -35.0, 55.0, 1.0, false),
@@ -286,7 +282,7 @@ fn revolve_visible_surface_expansion_preserves_the_view_and_transparent_art() {
         let mut expanded = d.clone();
         let id = expanded.layers[0].children().unwrap()[0].id;
         let source = expanded.node(id).unwrap().clone();
-        let mut stroke = |_: &mut Document, _: &vectorcraft_geom::PathData, _: vectorcraft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
+        let mut stroke = |_: &mut Document, _: &craft_geom::PathData, _: craft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
         let art = vectorcraft_effects::expand_leaf(&mut expanded, &source, &mut stroke).unwrap();
         *expanded.node_mut(id).unwrap() = art;
         let flat = render(&expanded);
@@ -578,6 +574,64 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
+/// Outline view draws no effects on the sources of an envelope, with Distort Appearance off and on:
+/// a path at x 10 to 40 whose Transform effect moves it 50 points right is drawn where it is, and
+/// so is the same path as the art of a symbol whose instance the envelope holds with Distort
+/// Appearance off.
+#[test]
+fn outline_view_draws_an_envelopes_source_without_its_effects() {
+    let mut path =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 30.0, 40.0, 70.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects.push(fx("distort.transform", json!({"moveH": 50})));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    for (distort, content) in [(false, &path), (true, &path), (false, &instance)] {
+        let mut d = envelope_doc(content.clone(), distort);
+        let mut art = path.clone();
+        art.id = d.alloc_id();
+        d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+        let mut r = Renderer::new();
+        // The second frame draws from the evaluation the first one kept.
+        for frame in 0..2 {
+            let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!((9..=11).any(|x| lum(img.pixel(x, 50)) < 400), "distort {distort}, frame {frame}: the path's left edge is drawn at x 10");
+            assert!((59..=61).all(|x| lum(img.pixel(x, 50)) == 765), "distort {distort}, frame {frame}: nothing is drawn at x 60");
+        }
+    }
+}
+
+/// An envelope with Distort Appearance bakes the effects in its symbol's art into the paths it
+/// draws in Outline view too, so a view that holds only where a Transform effect in the art moves
+/// a path 50 points right still draws it there.
+#[test]
+fn an_outline_view_draws_an_envelopes_baked_symbol_art_where_its_effects_move_it() {
+    let mut art =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 30.0, 40.0, 70.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(fx("distort.transform", json!({"moveH": 50})));
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    let mut d = envelope_doc(instance, true);
+    art.id = d.alloc_id();
+    d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+    let opts = RenderOptions { background: None, outline: true, ..Default::default() };
+    let img = Renderer::new().render(&d, 20, 20, Affine::translate((-55.0, -20.0)), &opts);
+    assert!(img.pixels.chunks(4).any(|p| p[3] > 0), "the moved path's outline is drawn at x 60");
+}
+
+/// An Outline view thumbnail of an envelope whose source's Transform effect moves it 1,000 points
+/// right is fitted to the source where Outline view draws it.
+#[test]
+fn an_outline_thumbnail_fits_an_envelopes_source_moved_by_its_effects_where_it_is_drawn() {
+    let mut path =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects.push(fx("distort.transform", json!({"moveH": 1000})));
+    let d = envelope_doc(path, false);
+    let envelope = d.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
+    let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
+    assert!(drawn >= 30, "the source fills the thumbnail's width: {drawn} columns drawn");
+}
+
 #[test]
 fn type_drawn_through_its_outlines_keeps_its_pattern_tiles_on_the_type() {
     // Pattern `Checks` is a red 2 × 2 square in a 4 × 4 tile.
@@ -609,6 +663,65 @@ fn a_shadow_on_an_image_paints_offset_pixels() {
     let mt = render_threads(&d, 3);
     let worst = img.pixels.iter().zip(&mt.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(worst <= 4, "max channel difference {worst}");
+}
+
+/// A distorted opaque image is drawn opaque between its corners, where the pieces of its mesh
+/// meet too; its drop shadow is the shape between its corners moved, and nothing paints where its
+/// rectangle was.
+#[test]
+fn a_distorted_image_is_opaque_between_its_corners_and_its_shadow_follows_them() {
+    let mut d = image_doc(vec![fx("stylize.dropShadow", json!({"x": 10, "y": 10, "blur": 0, "opacity": 100, "mode": "normal"}))]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().set_image_corners([(35.0, 20.0), (45.0, 20.0), (50.0, 50.0), (20.0, 50.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    let img = render(&d);
+    let mut faded = vec![];
+    for y in 30..42 {
+        for x in 30..40 {
+            let p = img.pixel(x, y);
+            // A seam shows the white page (green) or the shadow below (darker red) through.
+            if p[0] < 200 || p[1] > 48 {
+                faded.push((x, y, p));
+            }
+        }
+    }
+    assert_eq!(faded, vec![], "the image's red, also where its pieces meet");
+    assert!(lum(img.pixel(40, 55)) < 100, "the shadow below the quad: {:?}", img.pixel(40, 55));
+    assert_eq!(lum(img.pixel(24, 28)), WHITE, "outside the quad, inside the old rectangle");
+    // The rectangle's shadow would reach (58, 36); the quad's shadow ends at x = 56 there.
+    assert_eq!(lum(img.pixel(58, 36)), WHITE, "outside the quad's shadow, inside the rectangle's");
+}
+
+/// A distorted opaque image draws opaque inside its corners at any zoom, where the pieces of its
+/// mesh meet too, and nothing of it draws outside its corners.
+#[test]
+fn a_distorted_image_is_opaque_inside_its_corners_at_every_zoom() {
+    let mut d = image_doc(vec![]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let q = [(35.0, 20.0), (45.0, 20.0), (50.0, 50.0), (20.0, 50.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(id).unwrap().set_image_corners(q).unwrap();
+    for scale in [0.5, 1.0, 3.0] {
+        let size = (100.0 * scale) as u32;
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let img = Renderer::new().render(&d, size, size, Affine::scale(scale), &opts);
+        let at = |x: f64, y: f64| img.pixel((x * scale) as u32, (y * scale) as u32);
+        let mut faded = vec![];
+        // Points at least 2.5 pt inside the corners: the left side runs from (35, 20) to (20, 50)
+        // and the right side from (45, 20) to (50, 50).
+        for y in [24.0, 30.0, 36.0, 42.0, 47.0] {
+            let t = (y - 20.0) / 30.0;
+            let (left, right) = (35.0 - 15.0 * t + 2.5, 45.0 + 5.0 * t - 2.5);
+            let mid = (left + right) / 2.0;
+            for x in [left, (left + mid) / 2.0, mid, (mid + right) / 2.0, right] {
+                let p = at(x, y);
+                if p[1] > 12 || p[2] > 12 {
+                    faded.push((x, y, p));
+                }
+            }
+        }
+        assert_eq!(faded, vec![], "the image's red at {scale}x");
+        assert_eq!(lum(at(24.0, 28.0)), WHITE, "outside the corners at {scale}x");
+        assert_eq!(lum(at(36.0, 17.0)), WHITE, "above the top edge at {scale}x");
+    }
 }
 
 #[test]
@@ -945,7 +1058,7 @@ fn a_path_with_its_own_transform_paints_each_copy_with_its_own_gradient() {
     let geom = GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(20.0, 50.0), aspect: 1.0, focal: None };
     // Fitted to the box on each render, and placed on the object.
     for paint in [ramp.clone(), GradientPaint { geom: Some(geom), ..ramp }] {
-        let square = shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 40.0, 20.0, 60.0));
+        let square = shapes::rectangle(craft_geom::Rect::new(0.0, 40.0, 20.0, 60.0));
         let mut n = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
         n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 40, "copies": 1}))];
         let img = render(&doc_with(Document::new(100.0, 100.0), n));
@@ -966,7 +1079,7 @@ fn a_paths_gradient_moves_with_its_transform_and_free_distort() {
     // Placed across the square from its left edge (red) to its right edge (blue).
     let geom = GradientGeom { start: Point::new(10.0, 50.0), end: Point::new(40.0, 50.0), aspect: 1.0, focal: None };
     let draw = |paint: &GradientPaint, e: Option<Effect>| {
-        let square = shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
+        let square = shapes::rectangle(craft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
         let mut n = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(paint.clone())), Paint::None, 0.0));
         n.appearance.effects = e.into_iter().collect();
         render(&doc_with(Document::new(100.0, 100.0), n))
@@ -997,7 +1110,7 @@ fn a_paths_gradient_moves_with_its_transform_and_free_distort() {
     let img = draw(&placed, Some(fx("distort.transform", json!({"scaleH": 50}))));
     assert!(red(rb(&img, 18, 50)) && blue(rb(&img, 31, 50)), "{:?} {:?}", rb(&img, 18, 50), rb(&img, 31, 50));
     // The fill's own Transform moves its gradient too.
-    let square = shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
+    let square = shapes::rectangle(craft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
     let mut n = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(placed.clone())), Paint::None, 0.0));
     n.appearance.items[0].effects_mut().push(fx("distort.transform", json!({"moveH": 40})));
     let img = render(&doc_with(Document::new(100.0, 100.0), n));
@@ -1011,7 +1124,7 @@ fn a_fitted_gradient_turns_and_reflects_with_its_transform_on_the_canvas() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let fitted = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
     let draw = |e: Effect, own: bool| {
-        let square = shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
+        let square = shapes::rectangle(craft_geom::Rect::new(10.0, 35.0, 40.0, 65.0));
         let mut n = Node::path(NodeId(0), square, Appearance::basic(fitted.clone(), Paint::None, 0.0));
         if own {
             n.appearance.items[0].effects_mut().push(e);
@@ -1045,7 +1158,7 @@ fn a_paths_gradient_moves_and_scales_with_its_warped_bounds() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     let draw = |paint: &GradientPaint, e: Effect| {
-        let square = shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 35.0, 60.0, 65.0));
+        let square = shapes::rectangle(craft_geom::Rect::new(30.0, 35.0, 60.0, 65.0));
         let mut n = Node::path(NodeId(0), square, Appearance::basic(Paint::Gradient(Box::new(paint.clone())), Paint::None, 0.0));
         n.appearance.effects = vec![e];
         render(&doc_with(Document::new(100.0, 100.0), n))
@@ -1066,7 +1179,7 @@ fn a_paths_gradient_moves_and_scales_with_its_warped_bounds() {
         let (got, want) = (draw(&placed, e.clone()), draw(&ramp, e));
         // The warp moves the outline's left or right edge, so a gradient left in place would not
         // run from edge to edge.
-        let square = vectorcraft_geom::Rect::new(30.0, 35.0, 60.0, 65.0);
+        let square = craft_geom::Rect::new(30.0, 35.0, 60.0, 65.0);
         let path = shapes::rectangle(square);
         let b = vectorcraft_effects::apply_geometry(&[fx(&format!("warp.{style}"), params.clone())], &path, square).bounds().unwrap();
         assert!((b.x0 - 30.0).abs() > 0.5 || (b.x1 - 60.0).abs() > 0.5, "warp.{style}: the outline spans {b:?}");
@@ -1083,8 +1196,8 @@ fn a_paths_gradient_moves_and_scales_with_its_warped_bounds() {
     // bounds before the warp to those after it, as on the warped path with that gradient.
     let geom = GradientGeom { start: Point::new(35.0, 50.0), end: Point::new(55.0, 50.0), aspect: 1.0, focal: None };
     let stroked = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp.clone() }));
-    let square = vectorcraft_geom::Rect::new(30.0, 35.0, 60.0, 65.0);
-    let follow = |p: Point, from: vectorcraft_geom::Rect, to: vectorcraft_geom::Rect| {
+    let square = craft_geom::Rect::new(30.0, 35.0, 60.0, 65.0);
+    let follow = |p: Point, from: craft_geom::Rect, to: craft_geom::Rect| {
         Point::new(to.x0 + (p.x - from.x0) / from.width() * to.width(), to.y0 + (p.y - from.y0) / from.height() * to.height())
     };
     for (style, params) in styles {
@@ -1106,7 +1219,7 @@ fn a_paths_gradient_moves_and_scales_with_its_warped_bounds() {
             });
         }
         let path = warped.unwrap();
-        let b = vectorcraft_geom::Shape::bounding_box(&path.to_bezpath());
+        let b = craft_geom::Shape::bounding_box(&path.to_bezpath());
         assert_ne!(b, square, "warp.{style}: the warp changes the bounds");
         let (from, to) = (layer.paint_bounds(square), layer.paint_bounds(b));
         let moved = GradientGeom { start: follow(geom.start, from, to), end: follow(geom.end, from, to), ..geom };
@@ -1250,8 +1363,8 @@ fn symbol_instances_with_effects_are_charged_to_the_symbol_budget() {
 
 /// A closed path of 30,000 curves along the x axis, 2 pt apart: drawn with about 420,000 lines,
 /// and with more than the effect budget's 8 million once scaled 1000 times.
-fn wavy() -> vectorcraft_geom::PathData {
-    use vectorcraft_geom::{Anchor, PathData, SubPath};
+fn wavy() -> craft_geom::PathData {
+    use craft_geom::{Anchor, PathData, SubPath};
     let anchors = (0..=30_000)
         .map(|i| {
             let x = 2.0 * f64::from(i);

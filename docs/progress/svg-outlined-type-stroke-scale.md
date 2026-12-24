@@ -1,0 +1,1 @@
+SVG export scales character stroke weights and dashes with the outlined glyphs. Stretched and sheared character strokes are filled paths that keep their shape on reopening. Aligned character strokes written separately from live text follow the same rule, and fit-to-art exports include the stroke's reach in both directions.

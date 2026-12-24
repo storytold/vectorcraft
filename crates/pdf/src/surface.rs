@@ -9,13 +9,13 @@
 
 use std::ops::{Deref, DerefMut};
 
-use craft_pdf::write::backend as krilla;
+use craft::pdf::write::backend as krilla;
+use craft_geom::Affine;
 use krilla::blend::BlendMode;
 use krilla::geom::{Path, Transform};
 use krilla::mask::Mask;
 use krilla::num::NormalizedF32;
 use krilla::paint::FillRule;
-use vectorcraft_geom::Affine;
 
 pub(crate) fn xf(a: Affine) -> Transform {
     let c = a.as_coeffs();
@@ -49,10 +49,15 @@ impl<'a> Surface<'a> {
         Self { inner, root: Affine::IDENTITY, pushes: vec![] }
     }
 
+    /// Current drawing space → the space of the page (or the form) being written.
+    pub fn page_transform(&self) -> Transform {
+        xf(self.root * affine(self.inner.ctm()))
+    }
+
     /// Current drawing space → page space, for both a form's art and its mask. A singular
     /// enclosing transform draws no area: keep that form local rather than trying to invert it.
     pub fn group_transform(&self) -> Transform {
-        let t = xf(self.root * affine(self.inner.ctm()));
+        let t = self.page_transform();
         if t.invert().is_some() { t } else { Transform::identity() }
     }
 

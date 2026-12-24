@@ -9,13 +9,13 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cancel;
+use vectorcraft_engine::{cancel, font_folder_warning_count, font_folder_warnings};
 
 use crate::backend::Backend;
 use crate::intake::{Job, Message, Shared, read_loop};
 use crate::prompts;
 use crate::resources;
-use crate::tools::{call_tool, tool_definitions};
+use crate::tools::{ToolResult, call_tool, tool_definitions};
 
 /// The MCP revision we implement.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -50,24 +50,33 @@ const OUTBOX: usize = 256;
 /// Fewest time between two `notifications/progress` of one request, the last one excepted.
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 
+/// The time since a fixed start, for the busy limit and the progress throttle.
+pub(crate) type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+fn system_clock() -> Clock {
+    let origin = Instant::now();
+    Arc::new(move || origin.elapsed())
+}
+
 /// The sink that turns the engine's progress into `notifications/progress` for the request
 /// `msg`, when the client asked for it with `_meta.progressToken`.
 /// <https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress>
-fn progress_sink(out: SyncSender<String>, msg: &Value) -> Option<cancel::ProgressSink> {
+fn progress_sink(out: SyncSender<String>, msg: &Value, clock: Clock) -> Option<cancel::ProgressSink> {
     let token = msg.get("params")?.get("_meta")?.get("progressToken").filter(|t| t.is_string() || t.is_number())?.clone();
     let last = Cell::new(None::<u64>);
-    let at = Cell::new(None::<Instant>);
+    let at = Cell::new(None::<Duration>);
     Some(Rc::new(move |done, total, what| {
         // `progress` must increase with each notification.
         if last.get().is_some_and(|l| done <= l) {
             return;
         }
         let finished = total > 0 && done >= total;
-        if !finished && at.get().is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+        let now = clock();
+        if !finished && at.get().is_some_and(|t| now.saturating_sub(t) < PROGRESS_EVERY) {
             return;
         }
         last.set(Some(done));
-        at.set(Some(Instant::now()));
+        at.set(Some(now));
         let mut params = json!({"progressToken": token, "progress": done, "message": what});
         if total > 0 {
             params["total"] = json!(total);
@@ -97,7 +106,11 @@ pub struct Server {
     /// Whether this server's client asked for log records (`logging/setLevel`). The queue is
     /// process-wide, so a server whose client didn't ask leaves it to the one that did.
     logging: bool,
+    /// How many of the font folder warnings ([`vectorcraft_engine::font_folder_warnings`]) this
+    /// server's tool results have carried.
+    font_folder_warnings_reported: usize,
     busy_after: Duration,
+    clock: Clock,
 }
 
 pub(crate) fn response(id: Value, result: Value) -> Value {
@@ -225,7 +238,15 @@ fn write_reply(output: &mut impl Write, line: &str) -> std::io::Result<()> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, modern: Arc::new(AtomicBool::new(false)), logging: false, busy_after: DEFAULT_BUSY_AFTER }
+        Self {
+            backend,
+            initialized: false,
+            modern: Arc::new(AtomicBool::new(false)),
+            logging: false,
+            font_folder_warnings_reported: 0,
+            busy_after: DEFAULT_BUSY_AFTER,
+            clock: system_clock(),
+        }
     }
 
     /// How long a call runs before [`Server::serve`] turns away a request that would have to wait
@@ -233,6 +254,13 @@ impl Server {
     /// client pipelining quick calls is answered in order.
     pub fn with_busy_after(mut self, after: Duration) -> Self {
         self.busy_after = after;
+        self
+    }
+
+    /// The clock that [`Server::serve`] measures the busy limit and the progress throttle on.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -275,7 +303,7 @@ impl Server {
     /// (the running call is then cancelled and the queue dropped; the reader thread ends with its
     /// next line, which a client that closed our output closes as well).
     pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, mut output: W) -> std::io::Result<()> {
-        let shared = Shared::new(self.modern.clone(), self.busy_after);
+        let shared = Shared::new(self.modern.clone(), self.busy_after, self.clock.clone());
         let shared = &shared;
         let (tx, rx) = sync_channel::<String>(OUTBOX);
         let reader_tx = tx.clone();
@@ -323,11 +351,13 @@ impl Server {
 
     fn run(&mut self, m: Message, out: &SyncSender<String>) {
         let Message { value, key, token, .. } = m;
-        let sink = key.is_some().then(|| progress_sink(out.clone(), &value)).flatten();
+        let sink = key.is_some().then(|| progress_sink(out.clone(), &value, self.clock.clone())).flatten();
+        let warnings_reported = self.font_folder_warnings_reported;
         let reply = cancel::scope(&token, sink, || self.handle_parsed(value));
         // A cancelled request gets no reply (MCP: the receiver should not answer it). A call that
         // finished before it noticed is dropped the same way: the client has stopped waiting.
         if key.is_some() && token.is_cancelled() {
+            self.font_folder_warnings_reported = warnings_reported;
             return;
         }
         if let Some(reply) = reply {
@@ -436,10 +466,15 @@ impl Server {
                 if let Some(arguments) = args.as_object() {
                     crate::tools::check_tool_arguments(name, arguments).map_err(|e| (INVALID_PARAMS, e))?;
                 }
-                let result = call_tool(self.backend.as_mut(), name, &args);
+                let mut result = call_tool(self.backend.as_mut(), name, &args);
                 match result.script_busy() {
                     Some(message) => Err((SERVER_BUSY, message)),
-                    None => Ok(result.to_value()),
+                    None => {
+                        if font_folder_warning_count() > self.font_folder_warnings_reported && matches!(self.backend.ui(), Ok(false)) {
+                            self.report_font_folder_warnings(&mut result, &font_folder_warnings());
+                        }
+                        Ok(result.to_value())
+                    }
                 }
             }
             "resources/read" => {
@@ -468,6 +503,16 @@ impl Server {
                 Ok(json!({}))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }
+    }
+
+    /// Adds the font folder warnings this server has not reported yet to `result`, as one text item
+    /// that starts with "Font folder:" and lists each on its own line. `warnings` is the whole list,
+    /// whose earlier entries were reported before.
+    pub(crate) fn report_font_folder_warnings(&mut self, result: &mut ToolResult, warnings: &[String]) {
+        if let Some(new_warnings) = warnings.get(self.font_folder_warnings_reported..).filter(|warnings| !warnings.is_empty()) {
+            result.content.push(json!({"type": "text", "text": format!("Font folder:\n{}", new_warnings.join("\n"))}));
+            self.font_folder_warnings_reported = warnings.len();
         }
     }
 }

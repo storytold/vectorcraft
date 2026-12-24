@@ -1,8 +1,8 @@
 //! Object › Objects on Path (#2545): objects attached to a path, spread along it and turned to
 //! follow it, kept there while the path is edited. Driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::tests_clip::{id_of, select};
 use crate::*;
@@ -71,6 +71,55 @@ fn attach_spreads_the_objects_evenly_along_an_open_path_from_left_to_right() {
     assert_eq!(center(&s, right), Point::new(350.0, 300.0));
     let b = bounds(&s, middle);
     assert!((b.width() - 20.0).abs() < 1e-9 && (b.height() - 20.0).abs() < 1e-9, "upright on a level path: {b:?}");
+}
+
+#[test]
+fn page_bounds_warn_when_placing_attached_art_snaps_it() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Marker", "alignToPixelGrid": true})).unwrap());
+    let path = line(&mut s, (50.0, 100.0), (150.0, 100.0));
+    attach(&mut s, path, &[symbol], json!({"pivot": 4}));
+    let position = |s: &Session| {
+        let NodeKind::SymbolInstance { xf, .. } = &s.doc().unwrap().doc.node(symbol).unwrap().kind else {
+            panic!("expected an attached symbol instance");
+        };
+        xf.as_coeffs()[5]
+    };
+    let initial = position(&s);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    select(&mut s, &[path]);
+    let move_to = json!({"basis": "page", "reference": 0, "y": 110.25});
+
+    let check = |s: &Session, reply: Value| {
+        assert!((bounds(s, path).y0 - 110.25).abs() < 1e-9);
+        assert!((position(s) - initial - 10.0).abs() < 1e-9);
+        assert!(reply["warning"].is_string(), "{reply}");
+    };
+    s.begin_interaction("Transform").unwrap();
+    let preview = s.preview("object.setBounds", &move_to).unwrap();
+    check(&s, preview);
+    s.cancel_interaction().unwrap();
+
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    check(&s, moved);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Both anchors keep the spine horizontal, so direct selection also re-places the symbol.
+    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    check(&s, moved);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // With alignment disabled, the symbol's artwork stays centered on the fractional spine.
+    s.execute("symbol.options", &json!({"name": "Marker", "alignToPixelGrid": false})).unwrap();
+    select(&mut s, &[path]);
+    let moved = s.execute("object.setBounds", &move_to).unwrap();
+    assert!(moved.get("warning").is_none(), "{moved}");
+    let d = &s.doc().unwrap().doc;
+    let art = d.node(symbol).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+    let spine = bounds(&s, path);
+    assert!((art.center().y - spine.y0).abs() < 1e-9, "{art:?} on {spine:?}");
 }
 
 #[test]
@@ -326,7 +375,7 @@ fn the_group_saves_and_reopens_live_and_exports_as_plain_art() {
         let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
         let mut o = Session::new();
         o.execute("document.open", &json!({"name": format!("objects.{format}"), "dataBase64": data})).unwrap();
-        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
         let c = bounds(&s, middle).center();
         assert!(r.pixel(c.x as u32, c.y as u32 - 4)[3] > 128, "{format}: the square is drawn where it is attached");
         assert!(r.pixel(130, 10)[3] < 10, "{format}: not where it was drawn");
@@ -874,4 +923,31 @@ fn objects_moved_out_together_in_the_layers_panel_all_leave_the_path() {
     assert_eq!(center(&s, right), Point::new(50.0, 300.0), "the one left takes the start");
     let (layer, at) = place_of(&s, g);
     assert_eq!((place_of(&s, left), place_of(&s, middle)), ((layer, at + 1), (layer, at + 2)), "above the group, in their order");
+}
+
+/// A restored Objects on Path member keeps the paints for new art as they are, as the journal
+/// entry that records it (`object.objectsOnPath.selectMember`) does when it is replayed.
+#[test]
+fn a_restored_member_leaves_the_same_paints_live_and_on_replay() {
+    let mut s = session();
+    let (g, [a, b, c], _) = three_on_a_line(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [a.0, b.0, c.0, g.0], "color": "#ff0000"})).unwrap();
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": b.0})).unwrap();
+    let saved = s.doc().unwrap().selection.clone();
+    let blue = rect(&mut s, 400.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [blue.0], "color": "#0000ff"})).unwrap();
+    select(&mut s, &[blue]);
+    let before = s.paint.clone();
+    let (uid, from) = (s.doc().unwrap().uid, s.journal.len());
+    s.restore_selection(uid, saved.clone()).unwrap();
+    assert_eq!(s.doc().unwrap().selection, saved);
+    assert_eq!(s.paint, before, "selecting a member keeps the paints for new art");
+    let steps = s.journal.since(from).to_vec();
+    assert_eq!(steps.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["object.objectsOnPath.selectMember"]);
+    select(&mut s, &[blue]);
+    for (cmd, p) in steps {
+        s.execute(&cmd, &p).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection, saved);
+    assert_eq!(s.paint, before, "the replay leaves the same paints");
 }

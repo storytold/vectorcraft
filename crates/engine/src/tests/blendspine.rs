@@ -2,11 +2,11 @@
 //! straight spine becomes a path on the first edit), keys picked and edited live, Release keeping
 //! the spine as a path.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::BlendSpec;
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -109,7 +109,7 @@ fn spine_anchor_conversion_preserves_keys_and_undo() {
     let sp = spec(&s, g);
     assert_eq!(sp.key_anchors, keys_before);
     let middle = sp.spine.as_ref().unwrap().subpaths[0].anchors[1];
-    assert_eq!(middle.kind, vectorcraft_geom::AnchorKind::Smooth);
+    assert_eq!(middle.kind, craft_geom::AnchorKind::Smooth);
     assert_eq!(middle.p, point_before);
     assert_eq!(middle.h_in, point_before - (Point::new(55.0, 35.0) - point_before));
     assert_eq!(middle.h_out, Point::new(55.0, 35.0));
@@ -125,7 +125,7 @@ fn spine_anchor_conversion_preserves_keys_and_undo() {
     s.execute("object.blend.spine.convertAnchor", &json!({"id": g.0, "anchor": 1, "to": "corner"})).unwrap();
     let corner = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
     assert!(!corner.has_in() && !corner.has_out());
-    assert_eq!(corner.kind, vectorcraft_geom::AnchorKind::Corner);
+    assert_eq!(corner.kind, craft_geom::AnchorKind::Corner);
 }
 
 #[test]
@@ -210,6 +210,56 @@ fn converting_anchors_of_a_replaced_spine_changes_only_its_handles() {
 }
 
 #[test]
+fn editing_a_replacement_spine_uses_the_displayed_anchor_index() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let mut s = session();
+    let mut keys = Vec::new();
+    for x in [0, 100, 200] {
+        keys.push(id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    }
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [blend.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let before = spec(&s, blend);
+    assert!(before.key_anchors.is_empty());
+    let edited = Point::new(150.0, 20.0);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 0.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, edited.x, edited.y), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, edited.x, edited.y), view).unwrap();
+    assert!(s.overlays(view).iter().any(|overlay| matches!(overlay, Overlay::Anchor { p, filled: true, .. } if p.distance(edited) < 0.01)));
+    let after = spec(&s, blend);
+    let path = after.spine.unwrap();
+    assert_eq!(path.subpaths[0].anchors[2].p, edited);
+    assert!(path.subpaths[0].anchors[1].p.distance(Point::new(100.0, 0.0)) < 0.01);
+    assert_eq!(after.key_anchors, vec![0, 1, 3]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spec(&s, blend), before);
+    assert!(!s.overlays(view).iter().any(|overlay| matches!(overlay, Overlay::Anchor { filled: true, .. })));
+
+    // Grab just to one side of where the middle key will split the first straight segment.
+    use craft_geom::ParamCurve;
+    let path = before.spine.unwrap();
+    let t = 0.60;
+    let grabbed = path.subpaths[0].segment(0).eval(t);
+    let target = Point::new(grabbed.x, grabbed.y + 3.0);
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": t, "dx": 0, "dy": 3})).unwrap();
+    let reshaped = spec(&s, blend).spine.unwrap();
+    assert!(reshaped.nearest(target).is_some_and(|(_, _, _, point, _)| point.distance(target) < 0.01));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // This grab maps almost exactly onto the inserted key. The blend's key stays put and
+    // a small drag must not send the neighboring handles thousands of points away.
+    let at_pin = 0.613_036_856_9;
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": at_pin, "dx": 0, "dy": 3})).unwrap();
+    let path = spec(&s, blend).spine.unwrap();
+    assert!(path.subpaths[0].anchors[1].p.distance(Point::new(100.0, 0.0)) < 0.01);
+    assert!(path.bounds().unwrap().height() < 150.0);
+}
+
+#[test]
 fn moving_a_key_point_moves_the_key_and_the_other_way_round() {
     let mut s = session();
     let (a, b, g) = blend(&mut s);
@@ -232,8 +282,8 @@ fn moving_a_key_point_moves_the_key_and_the_other_way_round() {
 }
 
 /// Moving a spine point refuses an `independent`, and reshaping a spine segment a `perpendicular`,
-/// given as text or as another value that is not true or false, and the blend stays as it was; null
-/// is read as the key left out.
+/// given as text or as another value that is not true or false, null included, and the blend stays
+/// as it was.
 #[test]
 fn spine_edits_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -246,15 +296,17 @@ fn spine_edits_refuse_a_boolean_given_as_text() {
         ("object.blend.spine.moveAnchor", "independent", json!({"id": g.0, "anchor": 1, "x": 55, "y": 60, "independent": 1})),
         ("object.blend.spine.reshapeSegment", "perpendicular", json!({"id": g.0, "segment": 0, "dx": 10, "dy": 40, "perpendicular": "true"})),
         ("object.blend.spine.reshapeSegment", "perpendicular", json!({"id": g.0, "segment": 0, "dy": 40, "perpendicular": [false]})),
+        ("object.blend.spine.moveAnchor", "independent", json!({"id": g.0, "anchor": 1, "handle": "out", "x": 75, "y": 40, "independent": null})),
+        ("object.blend.spine.reshapeSegment", "perpendicular", json!({"id": g.0, "segment": 0, "dy": 40, "perpendicular": null})),
     ] {
         let r = s.execute(cmd, &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == format!("`{key}` must be true or false")), "{cmd} {p}: {r:?}");
         assert_eq!(node(&s, g), before, "{cmd} {p}");
     }
-    s.execute("object.blend.spine.moveAnchor", &json!({"id": g.0, "anchor": 1, "handle": "out", "x": 75, "y": 40, "independent": null})).unwrap();
+    s.execute("object.blend.spine.moveAnchor", &json!({"id": g.0, "anchor": 1, "handle": "out", "x": 75, "y": 40})).unwrap();
     let a = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
-    assert_eq!((a.h_out, a.kind), (Point::new(75.0, 40.0), vectorcraft_geom::AnchorKind::Smooth), "the point stays smooth");
-    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "dy": 40, "perpendicular": null})).unwrap();
+    assert_eq!((a.h_out, a.kind), (Point::new(75.0, 40.0), craft_geom::AnchorKind::Smooth), "the point stays smooth");
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "dy": 40})).unwrap();
 }
 
 #[test]
@@ -292,14 +344,14 @@ fn spine_commands_refuse_an_index_that_is_not_a_whole_number() {
 
 /// Reshape Spine Segment refuses a `t`, `dx` or `dy` given as text or as another value that is not
 /// a number, instead of bending the spine by 0 or at the segment's middle, and the blend stays as
-/// it was; null is read as the key left out.
+/// it was; so is a null.
 #[test]
 fn spine_reshape_segment_refuses_a_number_given_as_text() {
     let mut s = session();
     let (_, _, g) = blend(&mut s);
     let before = node(&s, g);
     for key in ["t", "dx", "dy"] {
-        for v in [json!("10"), json!([10]), json!(true)] {
+        for v in [json!("10"), json!([10]), json!(true), json!(null)] {
             let mut p = json!({"id": g.0, "segment": 0, "t": 0.5, "dx": 0, "dy": 40});
             p[key] = v.clone();
             let r = s.execute("object.blend.spine.reshapeSegment", &p);
@@ -307,7 +359,7 @@ fn spine_reshape_segment_refuses_a_number_given_as_text() {
             assert_eq!(node(&s, g), before, "{p}");
         }
     }
-    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "t": null, "dx": null, "dy": 40})).unwrap();
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "dy": 40})).unwrap();
     assert!(center(&steps(&s, g)[1]).y > 20.0, "the step follows the bent spine");
 }
 
@@ -388,6 +440,47 @@ fn direct_selection_picks_keys_and_edits_update_the_blend_live() {
     assert_ne!(before, after, "the step redraws with the key's new colour");
 }
 
+/// With Select Blends and Envelopes by Artwork on, a text key of an isolated blend hits on the art
+/// of its inline graphics, nested ones included, and not in the spaces between its characters.
+#[test]
+fn a_text_key_hits_on_its_inline_graphics_by_artwork() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, CharStyle, Symbol, TextObject};
+
+    let inline_text = |symbol: &str| {
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle::default())];
+        Node::new(NodeId(1), NodeKind::Text(Box::new(text)))
+    };
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let square = Node::path(NodeId(1), square, Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0));
+    let symbols = [("Painted", square), ("Nested", inline_text("Painted")), ("Cycle", inline_text("Cycle"))];
+    for (symbol, draws) in [("Painted", true), ("Nested", true), ("Cycle", false)] {
+        let mut s = session();
+        let [key, other] =
+            [10, 300].map(|x| id_of(&s.execute("text.create", &json!({"x": x, "y": 100, "text": "          I", "size": 12})).unwrap()));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.symbols.extend(symbols.iter().map(|(name, art)| Symbol { name: (*name).into(), art: Arc::new(art.clone()), dynamic: false }));
+        for id in [key, other] {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+            text.runs.insert(0, TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+        }
+        let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [key.0, other.0], "steps": 1})).unwrap());
+        let by_art = HitOptions { tol: 0.25, scope: Some(blend), painted_live_art_only: true, ..Default::default() };
+        // A graphic is as tall as the font size and centered on the capitals. Nested type is measured
+        // by its line, which is taller than the graphic in it, so the nested square is drawn about
+        // 9 pt wide from x = 10, and the square itself 12 pt wide.
+        let at = |x, opt| hit_test(&s.doc().unwrap().doc, Point::new(x, 96.0), opt).map(|hit| hit.leaf);
+        assert_eq!(at(14.0, by_art), draws.then_some(key), "{symbol}: on the inline graphic");
+        if draws {
+            let bounds = HitOptions { painted_live_art_only: false, ..by_art };
+            assert_eq!(at(30.0, bounds), Some(key), "{symbol}: the space is in the text's bounds");
+            assert_eq!(at(30.0, by_art), None, "{symbol}: in the space");
+        }
+    }
+}
+
 #[test]
 fn key_anchors_round_trip() {
     let mut s = session();
@@ -409,7 +502,7 @@ fn a_straight_spine_segment_bends_into_a_curve() {
     s.execute("object.blend.spine.reshapeSegment", &json!({"segment": 0, "t": 0.5, "dx": 0, "dy": 40})).unwrap();
     let spine = spec(&s, g).spine.unwrap();
     let seg = spine.subpaths[0].segment(0);
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     assert!(seg.eval(0.5).distance(Point::new(55.0, 45.0)) < 1e-9, "{seg:?}");
     assert!(center(&steps(&s, g)[1]).y > 20.0, "the step follows the curve");
     for bad in [json!({"segment": 1, "dy": 10}), json!({"segment": 0, "dx": f64::MAX, "dy": f64::MAX}), json!({"segment": -1})] {
@@ -428,7 +521,7 @@ fn a_spine_segment_bends_with_perpendicular_handles() {
     let (a, b) = (sp.anchors[0], sp.anchors[1]);
     let (ha, hb) = (a.h_out - a.p, b.h_in - b.p);
     assert!(ha.x.abs() < 1e-9 && hb.x.abs() < 1e-9 && (ha.y - hb.y).abs() < 1e-9, "{sp:?}");
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     assert!(sp.segment(0).eval(0.5).distance(Point::new(55.0, 45.0)) < 1e-9, "{sp:?}");
 }
 
@@ -444,7 +537,7 @@ fn a_linked_spine_handle_makes_the_point_smooth() {
     let link = json!({"anchor": 1, "handle": "out", "x": 75, "y": 25, "link": true});
     s.execute("object.blend.spine.moveAnchor", &link).unwrap();
     let a = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
-    assert_eq!((a.kind, a.h_out), (vectorcraft_geom::AnchorKind::Smooth, Point::new(75.0, 25.0)));
+    assert_eq!((a.kind, a.h_out), (craft_geom::AnchorKind::Smooth, Point::new(75.0, 25.0)));
     let (din, dout) = (a.h_in - a.p, a.h_out - a.p);
     assert!(din.hypot() > 1e-6 && (din.normalize() + dout.normalize()).hypot() < 1e-9, "{a:?}");
     let st = steps(&s, g);
@@ -456,6 +549,7 @@ fn a_linked_spine_handle_makes_the_point_smooth() {
     for bad in [
         json!({"anchor": 1, "handle": "out", "x": 75, "y": 25, "link": "yes"}),
         json!({"anchor": 1, "handle": "out", "x": 75, "y": 25, "link": true, "independent": true}),
+        json!({"anchor": 1, "handle": "out", "x": 60, "y": 40, "link": true, "symmetric": true}),
         json!({"anchor": 1, "x": 75, "y": 25, "link": true}),
     ] {
         assert!(s.execute("object.blend.spine.moveAnchor", &bad).is_err(), "{bad}");

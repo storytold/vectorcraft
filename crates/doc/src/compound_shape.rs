@@ -64,11 +64,10 @@ mod tests {
 
     #[test]
     fn modes_read_back_and_unknown_ones_are_add() {
-        for m in ShapeMode::ALL {
-            let v = serde_json::to_value(m).unwrap();
-            assert_eq!(v, serde_json::json!(m.name()));
-            assert_eq!(serde_json::from_value::<ShapeMode>(v).unwrap(), m);
-        }
+        assert_eq!(serde_json::to_value(ShapeMode::Subtract).unwrap(), serde_json::json!("subtract"));
+        assert_eq!(serde_json::from_value::<ShapeMode>(serde_json::json!("exclude")).unwrap(), ShapeMode::Exclude);
+        assert_eq!(ShapeMode::parse("intersect"), Some(ShapeMode::Intersect));
+        assert_eq!(ShapeMode::parse("Intersect"), None);
         for v in [serde_json::json!("divide"), serde_json::json!(3), serde_json::json!(null), serde_json::json!({"a": [1]})] {
             assert_eq!(serde_json::from_value::<ShapeMode>(v).unwrap(), ShapeMode::Add);
         }

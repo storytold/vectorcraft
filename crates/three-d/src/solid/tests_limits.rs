@@ -1,4 +1,4 @@
-use vectorcraft_geom::{Anchor, SubPath};
+use craft_geom::{Anchor, SubPath};
 
 use super::*;
 
@@ -89,6 +89,43 @@ fn faces_at_the_limit_are_taken_and_one_past_it_is_refused_before_sampling() {
     let path = polygon(20_000, 20_000.0);
     let rounded = Extrude { bevel: Some(Bevel { shape: BevelShape::Rounded, ..Bevel::default() }), ..Extrude::default() };
     assert_eq!(extrude(&path, FillRule::NonZero, path.bounds().unwrap(), rounded, turned()), Err(SURFACE.to_string()));
+}
+
+#[test]
+fn a_material_keeps_a_rounded_bevel_within_the_face_limit() {
+    let rounded = Extrude { bevel: Some(Bevel { shape: BevelShape::Rounded, ..Bevel::default() }), ..Extrude::default() };
+    // Eight rounded bevel bands and one wall band, with two caps.
+    let bevel_bands = BevelShape::Rounded.samples().len() - 1;
+    let bands = bevel_bands + 1;
+    let caps = 2;
+    assert_eq!(bands, 9);
+    let edges = (MAX_SOLID_FACES - caps) / bands;
+    let faces = edges * bands + caps;
+    assert!(faces <= MAX_SOLID_FACES && MAX_SOLID_FACES - faces < bands);
+    assert!(edges * bands * 2 + caps > MAX_SOLID_FACES);
+    let path = polygon(edges, 20_000.0);
+    let bounds = path.bounds().unwrap();
+    let view = View { shade: true, ..turned() };
+    let material_view = View { material: crate::Material::new(0.4, 0.0).unwrap(), ..view };
+    let plain = extrude(&path, FillRule::NonZero, bounds, rounded, view);
+    let material = extrude(&path, FillRule::NonZero, bounds, rounded, material_view);
+    assert!(plain.is_ok(), "{plain:?}");
+    assert!(material.is_ok(), "{material:?}");
+    assert!(built(&plain.unwrap()));
+    assert!(built(&material.unwrap()));
+}
+
+#[test]
+fn a_material_splits_rounded_bevel_bands_with_room_below_the_face_limit() {
+    let path = polygon(256, 20_000.0);
+    let bounds = path.bounds().unwrap();
+    let rounded = Extrude { bevel: Some(Bevel { shape: BevelShape::Rounded, ..Bevel::default() }), ..Extrude::default() };
+    let view = View { shade: true, ..turned() };
+    let material_view = View { material: crate::Material::new(0.4, 0.0).unwrap(), ..view };
+    let plain = extrude(&path, FillRule::NonZero, bounds, rounded, view).unwrap();
+    let material = extrude(&path, FillRule::NonZero, bounds, rounded, material_view).unwrap();
+    assert!(built(&plain) && built(&material));
+    assert!(material.len() > plain.len(), "the material splits smoothed bands into triangles");
 }
 
 #[test]

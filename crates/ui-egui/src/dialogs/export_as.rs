@@ -2,8 +2,8 @@
 //! artboard, after a central file of the whole document for EPS with two or more when art shows,
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
 //! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
-//! Options, Text Export Options, DXF Options, EPS Options, HP-GL Options, and Save PDF),
-//! else the file is written. DWG is listed, greyed out, with what to use instead. The formats of
+//! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
+//! PDF), else the file is written. The formats of
 //! installed exporter plug-ins come after the built-in ones: they write the whole document (from
 //! Export Selection, the selection), and one with parameters asks for them before writing
 //! (`plugin::open_export`). Export Selection ([`export_selection`]) takes the same route after its
@@ -11,22 +11,73 @@
 
 use std::sync::LazyLock;
 
+use craft::ui::contract::{Bind, Show as _};
+use craft::ui::dialog::DialogHost;
+use craft::ui::display::{Shade, Text};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, set_param_field};
+use craft::ui::runtime::env::Label;
+use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, Format};
 
-use super::{DialogSpec, dxf_options, eps_options, form, hpgl_options, plugin, png_options, save_pdf, svg_options, text_export};
-use crate::state::Dialog;
-use crate::theme::Tokens;
-use crate::{VectorcraftApp, io, widgets};
+use super::export_host::{self, After, Export};
+use super::{dxf_options, eps_options, form, hpgl_options, plugin, png_options, save_pdf, svg_options, text_export};
+use crate::{VectorcraftApp, io};
 
-pub(super) const SPEC: DialogSpec =
-    DialogSpec { heading: |_| tl!("Export As").into(), body, confirm, ok: Some("Export…"), min_width: 380.0, ..DialogSpec::FORM };
+/// The dialog's key.
+pub(super) const KIND: &str = "exportAs";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LastExport {
+    pub(crate) format: String,
+    pub(crate) use_artboards: bool,
+    #[serde(skip)]
+    pub(crate) written: u64,
+}
+
+/// An Export As run: what the export remembers once its file is written.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scope {
+    pub(crate) use_artboards: bool,
+    /// `UiState::svg_options_generation` when the choices were confirmed, kept through every question the export asks:
+    /// SVG Options confirmed directly since then stay the default.
+    pub(crate) svg_generation: u64,
+}
+
+impl Scope {
+    pub(crate) fn new(app: &VectorcraftApp, use_artboards: bool) -> Self {
+        Self { use_artboards, svg_generation: app.ui.svg_options_generation }
+    }
+}
+
+/// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
+pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<Scope>, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let previous = std::mem::replace(&mut app.export_as_scope, scope);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(app)));
+    app.export_as_scope = previous;
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error))
+}
+
+/// Run `write`, and number it when it belongs to Export As (`scope`). The number is taken as the write starts, on the
+/// thread that writes, so the successful write that started last is the one [`remember`] keeps and no write waits for another.
+pub(crate) fn record_write<T, E>(scope: Option<Scope>, write: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = scope.map(|_| NEXT.fetch_add(1, Ordering::Relaxed));
+    write().map(|written| (written, sequence))
+}
+
+pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<Scope>, format: &str, written: u64) {
+    if let Some(Scope { use_artboards, .. }) = scope
+        && app.ui.export_as_last.as_ref().is_none_or(|last| last.written < written)
+    {
+        app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards, written });
+    }
+}
 
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
-/// Formats listed after them that can't be written (`fileio::unsupported` ids), greyed out.
-const UNAVAILABLE: [(&str, &str); 1] = [("dwg", "DWG (use DXF)")];
 
 /// The formats Export As writes: the built-in ones, then those of the installed exporter plug-ins.
 pub(super) fn formats() -> Vec<&'static Format> {
@@ -38,101 +89,242 @@ fn from_plugin(f: &Format) -> bool {
     vectorcraft_plugins::export::by_format(f.id).is_some()
 }
 
-/// What to use instead when the field names a format that can't be written (DWG).
-fn unavailable(d: &Dialog) -> Option<(&'static str, &'static str)> {
-    let id = d.str("format");
-    let (_, label) = UNAVAILABLE.iter().find(|u| u.0 == id)?;
-    Some((label, fileio::unsupported(&id)?.hint))
-}
-
-/// Open the dialog on `format` (an id or extension, default PNG); `p` may preset `useArtboards`
-/// and `range`.
-pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) {
-    let n = app.session.active().map_or(0, |s| s.doc.artboards.len());
-    let missing = format.and_then(|f| UNAVAILABLE.iter().find(|u| u.0.eq_ignore_ascii_case(f.trim_start_matches('.'))));
-    let format = match missing {
-        Some((id, _)) => id,
-        None => format.and_then(fileio::format).filter(|f| formats().iter().any(|g| g.id == f.id)).map_or("png", |f| f.id),
-    };
-    let range = p.get("range").and_then(Value::as_str);
-    app.ui.dialog = Some(Dialog::new(
-        "exportAs",
-        json!({
-            "format": format,
-            "useArtboards": p.get("useArtboards").and_then(Value::as_bool).unwrap_or(false),
-            "all": range.is_none(),
-            "range": range.map_or_else(|| if n > 1 { format!("1-{n}") } else { "1".into() }, str::to_string),
-        }),
-    ));
-}
-
 /// The chosen format (PNG when the field names none Export As writes).
-fn chosen(d: &Dialog) -> Option<&'static Format> {
-    let id = d.str("format");
+fn chosen(fields: &DialogFields) -> Option<&'static Format> {
     let all = formats();
     let find = |id: &str| all.iter().copied().find(|f| f.id == id);
-    find(&id).or_else(|| find("png"))
+    find(fields.text("format").unwrap_or("png")).or_else(|| find("png"))
 }
 
-fn body(_: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let Some(f) = chosen(d) else { return false };
-    let missing = unavailable(d);
-    egui::Grid::new("export-as").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-        ui.label(egui::RichText::new(tl!("Format:")).color(t.text_dim));
-        let shown = missing.map_or(f.label, |(label, _)| label);
-        let all = formats();
-        let labels: Vec<&str> = all.iter().map(|f| f.label).chain(UNAVAILABLE.iter().map(|u| u.1)).collect();
-        if let Some(g) = widgets::dropdown_with(ui, "export-as-format", shown, &labels, 160.0, |i| i < all.len()).and_then(|i| all.get(i)) {
-            d.fields.insert("format".into(), json!(g.id));
-        }
-        ui.end_row();
-    });
-    if let Some((_, hint)) = missing {
-        ui.add_space(6.0);
-        form::caption(ui, hint);
-    }
-    ui.add_space(10.0);
+/// Whether the artboard choice is All; the radio's ids are `true` and `false`.
+fn is_all(fields: &DialogFields) -> bool {
+    fields.bool("all").or_else(|| fields.text("all").map(|t| t == "true")).unwrap_or(true)
+}
+
+/// The rows, from the formats installed now.
+fn params() -> Vec<Param> {
+    let all = formats();
+    let choices = all.iter().map(|f| (f.id, f.label));
     // An exporter plug-in writes the whole document: Use Artboards is not its to apply.
+    let artboard_formats: Vec<&str> = all.iter().filter(|f| !from_plugin(f)).map(|f| f.id).collect();
+    vec![
+        Param::new(
+            "format",
+            tl!("Format:"),
+            ParamKind::choice(choices.map(|(id, label)| (id.to_string(), Label::from(label))).collect(), Some("png".into())),
+        ),
+        Param::new("useArtboards", tl!("Use Artboards"), ParamKind::bool(false)).enabled_when_in("format", artboard_formats.iter().copied()),
+        Param::new(
+            "all",
+            tl!("Artboards"),
+            ParamKind::radio(vec![("true".into(), Label::from(tl!("All"))), ("false".into(), Label::from(tl!("Range:")))], Some("true".into())),
+        )
+        .enabled_when_in("format", artboard_formats.iter().copied())
+        .enabled_when("useArtboards", true),
+        Param::new("range", tl!("Range:"), ParamKind::text(""))
+            .hide_caption()
+            .hint("1-3, 5")
+            .enabled_when_in("format", artboard_formats)
+            .enabled_when("useArtboards", true)
+            .enabled_when("all", "false"),
+    ]
+}
+
+/// The line under the rows: what the export writes.
+fn summary(fields: &DialogFields) -> String {
+    let Some(f) = chosen(fields) else { return String::new() };
     let whole = from_plugin(f);
-    ui.add_enabled_ui(!whole, |ui| form::check(ui, d, "useArtboards", tl!("Use Artboards")));
-    let use_artboards = d.bool("useArtboards") && !whole;
-    ui.add_enabled_ui(use_artboards, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_space(22.0);
-            let mut all = d.bool("all");
-            if ui.radio_value(&mut all, true, tl!("All")).changed() | ui.radio_value(&mut all, false, tl!("Range:")).changed() {
-                d.fields.insert("all".into(), json!(all));
-            }
-            let mut range = d.str("range");
-            let field = egui::TextEdit::singleline(&mut range).align(egui::Align2::LEFT_CENTER).desired_width(90.0).hint_text("1-3, 5");
-            if ui.add_enabled(!all, field).changed() {
-                d.fields.insert("range".into(), json!(range));
-            }
-        });
-    });
-    ui.add_space(8.0);
-    let ext = f.extensions[0];
-    let hint = match (use_artboards, f.id) {
+    let use_artboards = fields.bool("useArtboards").unwrap_or(false) && !whole;
+    match (use_artboards, f.id) {
         _ if whole => tl!("The plug-in writes the whole document.").to_string(),
         (true, "pdf") => tl!("One page per artboard.").to_string(),
-        (true, _) => crate::i18n::fmt(tl!("One file per artboard: <name>-<artboard>.{ext}"), &[("ext", ext)]),
+        (true, _) => crate::i18n::fmt(tl!("One file per artboard: <name>-<artboard>.{ext}"), &[("ext", f.extensions[0])]),
         (false, _) => tl!("The bounds of the visible art.").to_string(),
-    };
-    ui.label(egui::RichText::new(hint).color(t.text_dim).size(11.5));
-    false
+    }
 }
 
-/// Check the artboard range, pick the file, then show the format's options or write the file.
-fn confirm(app: &mut VectorcraftApp, d: &Dialog) -> Result<Value, String> {
-    if let Some((_, hint)) = unavailable(d) {
-        return Err(hint.into());
+/// Open the dialog on `format` (an id or extension); `p` may preset `useArtboards` and `range`. A `format` or
+/// `useArtboards` left out starts as in the last Export As that wrote its file, else as PNG and off.
+pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) {
+    if let Err(e) = open_dialog(app, format, p) {
+        app.status(e);
     }
-    let f = chosen(d).ok_or("no format to export to")?;
+}
+
+fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Result<(), String> {
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let source = app.session.active();
+    let document = source.map(|source| (source.uid, source.reverts));
+    let n = source.map_or(0, |source| source.doc.artboards.len());
+    let previous = app.ui.export_as_last.as_ref();
+    let format = format
+        .or_else(|| previous.map(|last| last.format.as_str()))
+        .and_then(fileio::format)
+        .filter(|f| formats().iter().any(|g| g.id == f.id))
+        .map_or("png", |f| f.id);
+    let range = p.get("range").and_then(Value::as_str);
+    let initial = json!({
+        "format": format,
+        "useArtboards": p.get("useArtboards").and_then(Value::as_bool).or_else(|| previous.map(|last| last.use_artboards)).unwrap_or(false),
+        "all": range.is_none(),
+        "range": range.map_or_else(|| if n > 1 { format!("1-{n}") } else { "1".into() }, str::to_string),
+    });
+    let mut fields = form::fields_of(&params(), &initial.as_object().cloned().unwrap_or_default());
+    let raster = app.session.prefs.export_as_raster_options && source.is_some();
+    let sizes = if raster {
+        let defaults: serde_json::Map<String, Value> = BUILT_IN
+            .iter()
+            .filter(|format| format.raster)
+            .map(|format| (format.id.into(), Value::Object(png_options::defaults(app, format))))
+            .collect();
+        fields.set("__rasterDefaults", FieldValue::Json(Value::Object(defaults)));
+        reset_raster_fields(&mut fields);
+        source.map(|source| RasterSizes::for_document(&source.doc))
+    } else {
+        None
+    };
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        let rows = dialog_rows(fields, sizes.as_ref());
+        ParamDialog::new(KIND, tl!("Export As"), rows)
+            .values(Bind::bound(fields))
+            .below(|ui, fields| {
+                Text::new(summary(fields)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            })
+            .ok_label(Label::from("Export…"))
+    });
+    export_host::open(app, Export::As { document }, false, dialog).map(|_| ()).ok_or_else(|| "no window".into())
+}
+
+/// Size estimates come from the artwork and artboards that opened the modal form.
+struct RasterSizes {
+    artwork: Option<[f64; 2]>,
+    artboards: Vec<[f64; 2]>,
+}
+
+impl RasterSizes {
+    fn for_document(doc: &vectorcraft_doc::Document) -> Self {
+        let size = |rect: craft_geom::Rect| [rect.width(), rect.height()];
+        Self {
+            artwork: fileio::export_art_bounds(doc, "png").map(size),
+            artboards: doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
+        }
+    }
+
+    fn selected(&self, fields: &DialogFields) -> Option<[f64; 2]> {
+        if !fields.bool("useArtboards").unwrap_or(false) {
+            return self.artwork;
+        }
+        if is_all(fields) {
+            return match self.artboards.as_slice() {
+                [size] => Some(*size),
+                _ => None,
+            };
+        }
+        let pick = ArtboardPick { range: fields.text("range").map(str::to_owned), ..Default::default() };
+        self.artboards.get(pick.one(self.artboards.len()).ok()?).copied()
+    }
+}
+
+fn raster_format(fields: &DialogFields) -> Option<&'static Format> {
+    BUILT_IN.iter().copied().find(|format| format.raster && Some(format.id) == fields.text("format"))
+}
+
+/// Whether Export As with the values `fields` writes CMYK colors through the raster options it shows. `None` when it
+/// shows none.
+pub(super) fn inline_cmyk(fields: &DialogFields) -> Option<bool> {
+    raster_format(fields).filter(|_| fields.contains("__rasterDefaults"))?;
+    Some(fields.text("colorModel").is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+}
+
+fn reset_raster_fields(fields: &mut DialogFields) {
+    let Some(FieldValue::Json(Value::Object(defaults))) = fields.get("__rasterDefaults").cloned() else { return };
+    for key in defaults.values().filter_map(Value::as_object).flat_map(|values| values.keys()) {
+        fields.remove(key);
+    }
+    fields.remove("ppi");
+    fields.remove("__otherPpi");
+    let Some(format) = raster_format(fields) else { return };
+    let Some(initial) = defaults.get(format.id).and_then(Value::as_object) else { return };
+    let rows = png_options::raster_params(format.id, false, None);
+    for (key, value) in form::fields_of(&rows, initial).iter() {
+        fields.set(key, value.clone());
+    }
+    fields.set("ppi", 72.0);
+}
+
+fn dialog_rows(fields: &mut DialogFields, sizes: Option<&RasterSizes>) -> Vec<Param> {
+    let mut rows = params();
+    if fields.contains("__rasterDefaults") {
+        if let Some(format_row) = rows.first_mut() {
+            *format_row = format_row.clone().on_change(reset_raster_fields);
+        }
+        if let Some(format) = raster_format(fields) {
+            png_options::normalize(format.id, fields);
+            rows.push(Param::section(tl!("Format Options")));
+            rows.extend(png_options::raster_rows(format.id, false, sizes.and_then(|size| size.selected(fields)), fields));
+        }
+    }
+    rows
+}
+
+/// Sets a batch against the rows each edit leaves behind. The generic host checks an entire batch
+/// against its opening row schema, which cannot describe a format selected partway through it.
+pub(crate) fn set_inline_batch(host: &mut DialogHost, request: &Value) -> Option<Result<Value, String>> {
+    if !request.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "fields")) {
+        return None;
+    }
+    let list = request.get("fields")?.as_array()?;
+    if list.len() < 2 || list.len() > craft::automation::dialogs::MAX_DIALOG_FIELDS {
+        return None;
+    }
+    let id = craft::automation::dialogs::dialog_id(host, request).ok()?;
+    let dialog = host.get_mut_by_id::<HostedParamDialog>(id)?;
+    let before = dialog.fields().clone();
+    if !before.contains("__rasterDefaults") {
+        return None;
+    }
+    let read = |item: &Value| Some((item.get("field")?.as_str()?.to_owned(), item.get("value").cloned().unwrap_or(Value::Null)));
+    let edits = list.iter().map(read).collect::<Option<Vec<_>>>()?;
+    let mut staged = before.clone();
+    let mut named = std::collections::HashSet::with_capacity(edits.len());
+    for (field, value) in edits {
+        let rows = dialog_rows(&mut staged, None);
+        if let Err(error) = set_param_field(&rows, &mut staged, &field, value) {
+            return Some(Err(error));
+        }
+        named.insert(field);
+    }
+    // A named field replaces its on-screen draft even when its stored value is unchanged.
+    let removed: std::collections::HashSet<_> =
+        before.iter().map(|(key, _)| key).chain(named.iter().map(String::as_str)).filter(|key| !staged.contains(key)).collect();
+    for key in removed {
+        dialog.clear_field(key);
+    }
+    for (key, value) in staged.iter().filter(|(key, value)| named.contains(*key) || before.get(key) != Some(*value)) {
+        dialog.set_field(key, value.clone());
+    }
+    Some(Ok(Value::Null))
+}
+
+fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<(), String> {
+    let (uid, reverts) = document.ok_or_else(|| tl!("Open Export As from the drawing you want to export").to_owned())?;
+    let source =
+        app.session.active().filter(|source| source.uid == uid).ok_or_else(|| tl!("Return to the original drawing to export it").to_owned())?;
+    if source.reverts != reverts {
+        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+    }
+    Ok(())
+}
+
+/// Check the artboard range and that there is something to export; the save panel and the format's options or
+/// the file follow once the dialog has closed.
+pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fields: &DialogFields) -> Result<After, String> {
+    require_source(app, document)?;
+    let f = chosen(fields).ok_or("no format to export to")?;
     let plugin = vectorcraft_plugins::export::by_format(f.id);
-    let use_artboards = d.bool("useArtboards") && plugin.is_none();
-    let all = d.bool("all");
-    let range = d.str("range");
+    let use_artboards = fields.bool("useArtboards").unwrap_or(false) && plugin.is_none();
+    let all = is_all(fields);
+    let range = fields.text("range").unwrap_or_default().to_string();
     if use_artboards && !all {
         // A bad range keeps the dialog open.
         let n = app.session.active().map_or(0, |s| s.doc.artboards.len());
@@ -146,25 +338,41 @@ fn confirm(app: &mut VectorcraftApp, d: &Dialog) -> Result<Value, String> {
     {
         return Err("nothing to export: the document has no visible art (or turn on Use Artboards)".into());
     }
-    app.ui.dialog = None;
-    let path = io::export_path(app, None, f)?;
     let range = if all { "all".to_string() } else { range };
-    let r = options_or_write(app, f, plugin, path, Pages { use_artboards, all, range, selection: false });
-    // The options follow the save panel: the Enter that closed it isn't theirs (as in Save As).
-    super::opened_by_panel(app);
-    r
+    let raster = raster_format(fields).filter(|_| fields.contains("__rasterDefaults")).map(|format| {
+        let mut options = fields.clone();
+        png_options::normalize(format.id, &mut options);
+        for key in ["format", "useArtboards", "all", "range"] {
+            options.remove(key);
+        }
+        let mut params = png_options::export_params(format.id, &options);
+        params["useArtboards"] = json!(use_artboards);
+        if use_artboards {
+            params["range"] = json!(range);
+        }
+        params
+    });
+    let pages = Pages { use_artboards, all, range, selection: false };
+    Ok(Some(Box::new(move |app| {
+        require_source(app, document)?;
+        io::export_path(app, None, f, move |app, path| {
+            require_source(app, document)?;
+            let scope = Scope::new(app, use_artboards);
+            scoped(app, Some(scope), |app| {
+                if let Some(params) = raster {
+                    io::export(app, Some(f.id), Some(path), &params)
+                } else {
+                    options_or_write(app, f, plugin, path, pages)
+                }
+            })
+        })
+    })))
 }
 
-/// The options dialogs' field that is true when Export Selection opened them: OK then writes the
-/// selection alone ([`exported`]). Not remembered with the dialog's options.
-pub(super) const SELECTION_FIELD: &str = "__selection";
-
-/// `params` of an options dialog `d` for [`io::export`]: with [`io::EXPORT_SELECTION`] when
-/// Export Selection opened `d`.
-pub(super) fn exported(d: &Dialog, mut params: Value) -> Value {
-    if d.bool(SELECTION_FIELD)
-        && let Some(o) = params.as_object_mut()
-    {
+/// `params` of an options dialog for [`io::export`]: with [`io::EXPORT_SELECTION`] when
+/// Export Selection opened the dialog (`selection`).
+pub(super) fn exported(selection: bool, mut params: Value) -> Value {
+    if selection && let Some(o) = params.as_object_mut() {
         o.insert(io::EXPORT_SELECTION.into(), json!(true));
     }
     params
@@ -177,13 +385,12 @@ pub(super) fn exported(d: &Dialog, mut params: Value) -> Value {
 pub fn export_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?;
-    let path = io::selection_path(app)?;
-    let f = fileio::writable_format(None, Some(&path))?;
-    let plugin = vectorcraft_plugins::export::by_format(f.id);
-    let pages = Pages { use_artboards: false, all: true, range: String::new(), selection: true };
-    let r = options_or_write(app, f, plugin, path, pages);
-    super::opened_by_panel(app);
-    r
+    io::selection_path(app, |app, path| {
+        let f = fileio::writable_format(None, Some(&path))?;
+        let plugin = vectorcraft_plugins::export::by_format(f.id);
+        let pages = Pages { use_artboards: false, all: true, range: String::new(), selection: true };
+        options_or_write(app, f, plugin, path, pages)
+    })
 }
 
 /// What an export writes: with `use_artboards` the artboards (`all`, else the 1-based `range`),
@@ -205,24 +412,27 @@ fn options_or_write(
     pages: Pages,
 ) -> Result<Value, String> {
     let Pages { use_artboards, all, range, selection } = pages;
-    let r = match f.id {
+    match f.id {
         "svg" | "svgz" => {
-            svg_options::open(app, svg_options::Mode::Export, Some(&path));
-            if let Some(o) = app.ui.dialog.as_mut() {
-                o.fields.extend([("useArtboards".into(), json!(use_artboards)), ("allArtboards".into(), json!(all)), ("range".into(), json!(range))]);
+            svg_options::open_with(app, svg_options::Mode::Export, Some(&path), selection);
+            // Export Selection shows no artboard choice: the selection is one page.
+            if !selection && let Some(id) = app.export_dialogs.last_id() {
+                // Each row as the user sets it: All or Range holds its choice's id, and a greyed-out row takes nothing.
+                let mut rows = vec![("useArtboards", json!(use_artboards))];
+                if use_artboards {
+                    rows.push(("allArtboards", json!(all.to_string())));
+                    if !all {
+                        rows.push(("range", json!(range)));
+                    }
+                }
+                export_host::set_fields(app, id, &rows)?;
             }
             Ok(Value::Null)
         }
         // Save PDF writes the artboards as pages, or one page of the art's bounds or the selection.
-        "pdf" if use_artboards => save_pdf::open(app, &json!({ "path": path, "range": (!all).then_some(range) })),
-        "pdf" => save_pdf::open(app, &json!({ "path": path, "useArtboards": false })),
-        "txt" => {
-            text_export::open(app, &path);
-            if let Some(o) = app.ui.dialog.as_mut().filter(|_| selection) {
-                o.fields.insert("selectionOnly".into(), json!(true));
-            }
-            Ok(Value::Null)
-        }
+        "pdf" if use_artboards => save_pdf::open_with(app, &json!({ "path": path, "range": (!all).then_some(range) }), selection),
+        "pdf" => save_pdf::open_with(app, &json!({ "path": path, "useArtboards": false }), selection),
+        "txt" => text_export::open(app, &path, selection).map(|()| Value::Null),
         _ => {
             let mut params = json!({ "format": f.id, "path": path });
             // A format that holds the whole document (a template) has no Use Artboards: the
@@ -234,37 +444,26 @@ fn options_or_write(
                 }
             }
             let plugin = plugin.filter(|p| !p.manifest().params.is_empty());
-            let dialog = plugin.is_none() && (f.raster || matches!(f.id, "dxf" | "eps" | "hpgl"));
-            if selection {
-                // An options dialog keeps the mark as a field of its own, which OK hands on.
-                params[if dialog { SELECTION_FIELD } else { io::EXPORT_SELECTION }] = json!(true);
+            // A raster format's dialog is told about Export Selection by its record; the others read the param.
+            let raster_dialog = plugin.is_none() && f.raster;
+            if selection && !raster_dialog {
+                params[io::EXPORT_SELECTION] = json!(true);
             }
             if let Some(plugin) = plugin {
                 plugin::open_export(app, &plugin, params);
                 return Ok(Value::Null);
             }
             if f.raster {
-                png_options::open(app, f, params);
+                png_options::open_with(app, f, params, selection);
                 return Ok(Value::Null);
             }
-            if f.id == "dxf" {
-                dxf_options::open(app, &params);
-                return Ok(Value::Null);
+            match f.id {
+                "dxf" | "dwg" => dxf_options::open(app, &params),
+                "eps" => eps_options::open(app, &params),
+                "hpgl" => hpgl_options::open(app, &params),
+                _ => return io::export(app, Some(f.id), Some(path), &params),
             }
-            if f.id == "eps" {
-                eps_options::open(app, &params);
-                return Ok(Value::Null);
-            }
-            if f.id == "hpgl" {
-                hpgl_options::open(app, &params);
-                return Ok(Value::Null);
-            }
-            return io::export(app, Some(f.id), Some(path), &params);
+            Ok(Value::Null)
         }
-    };
-    // Export Selection's mark on the options dialog that opened.
-    if let Some(o) = app.ui.dialog.as_mut().filter(|_| selection) {
-        o.fields.insert(SELECTION_FIELD.into(), json!(true));
     }
-    r
 }

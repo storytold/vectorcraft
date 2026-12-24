@@ -3,8 +3,8 @@
 //! report mixed values, and saves and exports never carry the editing layer. Mask editing is not
 //! entered in isolation mode, and isolation mode is not entered while a mask is edited.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -153,8 +153,7 @@ fn mask_options_already_set_record_no_undo_step() {
 
 /// Make Opacity Mask, Opacity Mask Options and the New Opacity Masks and page toggles refuse a
 /// param of the wrong type with an error naming it, and leave the document, the selection, the
-/// undo history and the defaults for new masks as they were. Null counts as a param left out,
-/// which keeps its default.
+/// undo history and the defaults for new masks as they were. A param left out keeps its default.
 #[test]
 fn mask_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -187,20 +186,23 @@ fn mask_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(state(&s) == before, "{cmd} {p}: nothing changes");
     }
-    // Null params take their defaults: a new mask clips and is not inverted, a null flag stays as
-    // it is, and a null value toggles.
-    let id = s.execute("transparency.makeOpacityMask", &json!({"clip": null, "invert": null})).unwrap()["id"].as_u64().unwrap();
+    // A null is refused; params left out take their defaults: a new mask clips and is not
+    // inverted, a flag left out stays as it is, and a value left out toggles.
+    let r = s.execute("transparency.makeOpacityMask", &json!({"clip": null}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == switch("clip")), "{r:?}");
+    assert!(state(&s) == before, "a null changes nothing");
+    let id = s.execute("transparency.makeOpacityMask", &json!({})).unwrap()["id"].as_u64().unwrap();
     let made = mask(&s, NodeId(id)).unwrap();
     assert!(made.clip && !made.invert);
-    s.execute("transparency.setOpacityMask", &json!({"id": a.0, "clip": null, "invert": true, "disabled": null, "linked": null})).unwrap();
+    s.execute("transparency.setOpacityMask", &json!({"id": a.0, "invert": true})).unwrap();
     let set = mask(&s, a).unwrap();
     assert!(set.clip && set.invert && !set.disabled && set.linked);
-    assert!(s.execute("transparency.setOpacityMask", &json!({"id": a.0, "clip": null})).is_err(), "no flag given");
-    assert_eq!(s.execute("transparency.toggleNewMasksClipping", &json!({"value": null})).unwrap(), json!({"value": false}));
-    assert_eq!(s.execute("transparency.toggleNewMasksInverted", &json!({"value": null})).unwrap(), json!({"value": true}));
+    assert!(s.execute("transparency.setOpacityMask", &json!({"id": a.0})).is_err(), "no flag given");
+    assert_eq!(s.execute("transparency.toggleNewMasksClipping", &json!({})).unwrap(), json!({"value": false}));
+    assert_eq!(s.execute("transparency.toggleNewMasksInverted", &json!({})).unwrap(), json!({"value": true}));
     assert_eq!(s.new_mask_defaults(), (false, true));
-    assert_eq!(s.execute("transparency.togglePageKnockoutGroup", &json!({"value": null})).unwrap(), json!({"value": true}));
-    assert_eq!(s.execute("transparency.togglePageIsolatedBlending", &json!({"value": null})).unwrap(), json!({"value": true}));
+    assert_eq!(s.execute("transparency.togglePageKnockoutGroup", &json!({})).unwrap(), json!({"value": true}));
+    assert_eq!(s.execute("transparency.togglePageIsolatedBlending", &json!({})).unwrap(), json!({"value": true}));
     assert!(doc(&s).page_knockout && doc(&s).page_isolate);
 }
 
@@ -417,7 +419,7 @@ fn one_object_gets_an_empty_mask_drawn_in_editing_mode() {
     assert_eq!(s.doc().unwrap().isolation, Some(me.layer));
     assert!(s.doc().unwrap().selection.is_empty());
     // An empty clipping mask hides the object; drawing white in editing mode reveals it there.
-    let render = |s: &Session| vectorcraft_render::Renderer::new().render(doc(s), 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let render = |s: &Session| vectorcraft_render::Renderer::new().render(doc(s), 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
     assert_eq!(render(&s).pixel(50, 100)[3], 0);
     let m = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 200})).unwrap()["id"].as_u64().unwrap();
     s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [m]})).unwrap();
@@ -684,4 +686,32 @@ fn undo_and_redo_walk_in_and_out_of_mask_editing() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(state(&s), (None, None, false, false));
     assert_eq!(mask(&s, obj).unwrap().art.geometric_bounds().unwrap().x1, 100.0);
+}
+
+#[test]
+fn mask_flags_refuse_live_null_and_keep_saved_defaults() {
+    for key in ["clip", "invert", "disabled", "linked"] {
+        let mut s = session();
+        let (a, m) = (rect(&mut s, 0.0, 100.0), rect(&mut s, 0.0, 50.0));
+        s.execute("select.set", &json!({"ids": [a.0, m.0]})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        let other = if key == "invert" { "clip" } else { "invert" };
+        s.execute("transparency.setOpacityMask", &json!({"id": a.0, key: true, other: false})).unwrap();
+        let params = json!({"id": a.0, key: null, other: true});
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("transparency.setOpacityMask", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        s.replay("transparency.setOpacityMask", &params).unwrap();
+        let mask = mask(&s, a).unwrap();
+        assert!(match key {
+            "clip" => mask.clip,
+            "invert" => mask.invert,
+            "disabled" => mask.disabled,
+            _ => mask.linked,
+        });
+        assert!(if other == "clip" { mask.clip } else { mask.invert });
+    }
 }

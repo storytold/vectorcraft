@@ -40,9 +40,10 @@ const MAX_FACE_FILES: u32 = 8;
 /// The longest file path taken, in UTF-16 units (Windows' own limit).
 const MAX_PATH: u32 = 32_767;
 
-/// Have the font scans read the font files DirectWrite and GDI list.
+/// Have the font scans read the font files DirectWrite and GDI list, in place of asking the font
+/// service for DirectWrite's collection a second time.
 pub fn install() {
-    vectorcraft_text::set_platform_font_files(font_files);
+    vectorcraft_text::set_platform_font_files_complete(font_files);
 }
 
 /// The local files of the fonts in DirectWrite's system font collection as it is now (fonts

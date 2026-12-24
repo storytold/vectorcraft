@@ -94,7 +94,7 @@ fn triangulate(mut points: Vec<Point>, epsilon: f64, work: &mut usize, depth: us
 /// Triangles covering a flat face drawn as several straight-edged contours, such as a cut side of a
 /// partial Revolve whose profile has holes: outlines one way round and holes the other, the holes
 /// left uncovered. The work is checked before the face is cut, at four times its corners squared.
-fn with_holes(outline: &vectorcraft_geom::PathData, epsilon: f64, work: &mut usize) -> Result<Vec<Vec<Point>>, String> {
+fn with_holes(outline: &craft_geom::PathData, epsilon: f64, work: &mut usize) -> Result<Vec<Vec<Point>>, String> {
     const LIMIT: &str = "Revolve visibility exceeds its geometry work limit";
     let rings: Vec<Vec<crate::V3>> = outline.subpaths.iter().map(|s| s.anchors.iter().map(|a| crate::V3(a.p.x, a.p.y, 0.0)).collect()).collect();
     let corners: usize = rings.iter().map(Vec::len).sum();

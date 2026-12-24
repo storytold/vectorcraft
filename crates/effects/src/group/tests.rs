@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -196,6 +196,49 @@ fn shape_modes_follow_the_pathfinder_panel() {
     assert_eq!(div.len(), 3);
 }
 
+/// An Intersect effect draws nothing when a group member's art has no area left at the effect's
+/// precision, and so do Minus Back when that group is in front and Subtract when it is at the
+/// back. Add, and Subtract with the group in front, leave such a member out.
+#[test]
+fn intersect_with_a_group_that_collapses_at_its_precision_draws_nothing() {
+    let thin_pair = |width: f64| {
+        let bar = |id: u64, x: f64| {
+            let fill = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + width, 30.0)), fill))
+        };
+        Node::group(NodeId(5), vec![bar(3, 10.0), bar(4, 50.0)])
+    };
+    let with_precision = |front: Node, effect: &str| {
+        let mut g = square_and(Some(front), effect);
+        g.appearance.effects[0].params = serde_json::json!({"precision": 1.0});
+        g
+    };
+    let int = results(&with_precision(thin_pair(0.5), "pathfinder.intersect"));
+    assert!(int.is_empty(), "{int:#?}");
+    // Bars wider than the precision keep their area.
+    let int = results(&with_precision(thin_pair(2.0), "pathfinder.intersect"));
+    let total: f64 = int.iter().map(|n| area(n)).sum();
+    assert!((total - 80.0).abs() < 1.0, "{total}: {int:#?}");
+    // Add keeps the square alone.
+    let add = results(&with_precision(thin_pair(0.5), "pathfinder.add"));
+    assert_eq!(add.len(), 1);
+    assert!((area(&add[0]) - 10_000.0).abs() < 1.0, "{add:#?}");
+    // Minus Back cuts the square from the empty group in front, and Subtract cuts nothing from
+    // the square.
+    let minus_back = results(&with_precision(thin_pair(0.5), "pathfinder.minusBack"));
+    assert!(minus_back.is_empty(), "{minus_back:#?}");
+    let subtract = results(&with_precision(thin_pair(0.5), "pathfinder.subtract"));
+    assert_eq!(subtract.len(), 1);
+    assert!((area(&subtract[0]) - 10_000.0).abs() < 1.0, "{subtract:#?}");
+    // With the group at the back, Subtract cuts the square from it and leaves nothing.
+    let mut back = with_precision(thin_pair(0.5), "pathfinder.subtract");
+    if let NodeKind::Group { children, .. } = &mut back.kind {
+        children.reverse();
+    }
+    let subtract = results(&back);
+    assert!(subtract.is_empty(), "{subtract:#?}");
+}
+
 /// Divide and Outline draw no piece of a member without fill or stroke, the same as when such
 /// pieces are left out.
 #[test]
@@ -213,11 +256,215 @@ fn divide_and_outline_draw_nothing_for_unpainted_members() {
     }
 }
 
+/// With Remove Unpainted Artwork, Divide and Outline keep the area of a compound shape whose own
+/// appearance has a visible fill and leave out the area of one without.
+#[test]
+fn remove_unpainted_keeps_a_filled_compound_shapes_area() {
+    for effect in ["pathfinder.divide", "pathfinder.outline"] {
+        for filled in [true, false] {
+            let mut g = compound_shape(ShapeMode::Add);
+            if !filled {
+                g.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            }
+            g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({"removeUnpainted": true}), visible: true });
+            let out = pathfinder_children(None, &g, None).unwrap();
+            assert_eq!(!out.is_empty(), filled, "{effect}, filled {filled}: {out:#?}");
+        }
+    }
+}
+
+/// Outline strokes a compound shape's area in the shape's own fill (its top visible one that
+/// paints), with Remove Unpainted Artwork on or off, and Divide leaves the area's pieces
+/// unpainted for the shape's fill to paint.
+#[test]
+fn outline_strokes_a_compound_shapes_area_in_its_fill() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    for (remove, covered) in [(false, false), (true, false), (false, true), (true, true)] {
+        for effect in ["pathfinder.divide", "pathfinder.outline"] {
+            let mut g = compound_shape(ShapeMode::Add);
+            if covered {
+                // A hidden fill and an unpainted fill above the green one.
+                let mut hidden = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                hidden.visible = false;
+                let mut a = (*g.appearance).clone();
+                a.insert_item(a.items.len(), AppearanceItem::Fill(hidden));
+                a.insert_item(a.items.len(), AppearanceItem::Fill(FillLayer::new(Paint::None)));
+                g.appearance = a.into();
+            }
+            g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({"removeUnpainted": remove}), visible: true });
+            let out = pathfinder_children(None, &g, None).unwrap();
+            assert!(!out.is_empty(), "{effect}, remove {remove}");
+            for n in &out {
+                if effect == "pathfinder.outline" {
+                    assert_eq!(n.appearance.stroke_paint(), green, "{effect}, remove {remove}: {n:#?}");
+                    assert!(n.appearance.fill_paint().is_none(), "{effect}, remove {remove}: {n:#?}");
+                } else {
+                    assert!(n.appearance.items.is_empty(), "{effect}, remove {remove}: {n:#?}");
+                }
+            }
+        }
+    }
+}
+
+/// Outline of a compound shape with no fill gives the edges no paint of their own when Remove
+/// Unpainted Artwork is off. The shape's own appearance strokes the result, so the shape's stroke
+/// is not copied onto the edges.
+#[test]
+fn outline_of_an_unfilled_compound_shape_adds_no_stroke() {
+    let mut g = compound_shape(ShapeMode::Add);
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    if let Some(AppearanceItem::Stroke(s)) = a.items.last_mut() {
+        s.opacity = 0.5;
+    }
+    g.appearance = a.into();
+    g.appearance.effects.push(Effect { id: "pathfinder.outline".into(), params: serde_json::json!({"removeUnpainted": false}), visible: true });
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert!(!out.is_empty(), "{out:#?}");
+    for n in &out {
+        assert!(!n.appearance.items.iter().any(paints), "{n:#?}");
+    }
+}
+
+/// With Remove Unpainted Artwork, Divide keeps the pieces of an unfilled member when its group's
+/// own visible fill paints them and leaves them out when the group has no fill. Outline leaves out
+/// the member's segments either way.
+#[test]
+fn remove_unpainted_keeps_members_a_groups_own_fill_paints() {
+    let unfilled = Arc::new(Node::path(
+        NodeId(2),
+        shapes::rectangle(Rect::new(5.0, 0.0, 15.0, 10.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    ));
+    for effect in ["pathfinder.divide", "pathfinder.outline"] {
+        for filled in [true, false] {
+            let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), unfilled.clone()]);
+            if filled {
+                g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+            }
+            g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({"removeUnpainted": true}), visible: true });
+            let out = pathfinder_children(None, &g, None).unwrap();
+            assert!(out.iter().any(|n| n.id == NodeId(1)), "{effect}, filled {filled}: {out:#?}");
+            let kept = filled && effect == "pathfinder.divide";
+            assert_eq!(out.iter().any(|n| n.id == NodeId(2)), kept, "{effect}, filled {filled}: {out:#?}");
+        }
+    }
+}
+
 /// Returns an "H" in blue type at 100 pt on a baseline at y = 80, with its stems on either
 /// side of x = 100.
 fn type_h() -> Node {
     let style = CharStyle { size: 100.0, fill: Paint::solid(Color::rgb(0.0, 0.0, 1.0)), ..CharStyle::default() };
     Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))))
+}
+
+/// A frame paints behind outlined characters but never adds area to their clipping region.
+#[test]
+fn type_path_review_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(false);
+}
+
+/// The geometry-effect route must use the same glyph-only clipping geometry.
+#[test]
+fn type_path_review_effected_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(true);
+}
+
+/// Frame effects must finish before the enclosing type scales the resulting artwork.
+#[test]
+fn type_path_review_frame_effects_precede_text_effects() {
+    check_frame_effect_order(false);
+}
+
+/// Fill effects on the frame use the same ordering as frame stack effects.
+#[test]
+fn type_path_review_frame_row_effects_precede_text_effects() {
+    check_frame_effect_order(true);
+}
+
+fn effect_order_type(on_path: bool) -> Node {
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0));
+    text.kind =
+        if on_path { vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None } } else { vectorcraft_doc::TextKind::Area { frame: path } };
+    text.type_path_paint = Some(Box::new(Appearance::default_art()));
+    Node::new(NodeId(70), NodeKind::Text(Box::new(text)))
+}
+
+fn check_frame_effect_order(row: bool) {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        let turn_frame = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90.0}), visible: true };
+        if row {
+            ap.items[0].effects_mut().push(turn_frame);
+        } else {
+            ap.effects.push(turn_frame);
+        }
+        let frame = crate::reshape::own_effects_art(None, &text.type_path_shape().unwrap()).unwrap();
+        let mut expected = Node::group(NodeId(71), vec![Arc::new(frame)]);
+        let scale = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200.0}), visible: true };
+        expected.appearance.effects.push(scale.clone());
+        text.appearance.effects.push(scale);
+        let expected = evaluate_container(None, &expected).unwrap().geometric_bounds().unwrap();
+        let mut drawn = crate::reshape::as_art(None, &text, None).unwrap();
+        members_as_drawn(None, &mut drawn);
+        let actual = drawn.geometric_bounds().unwrap();
+        assert!(
+            (actual.origin() - expected.origin()).hypot() < 1e-6
+                && (actual.size().width - expected.size().width).abs() < 1e-6
+                && (actual.size().height - expected.size().height).abs() < 1e-6,
+            "frame then text effects: {actual:?}, expected {expected:?}; on_path={on_path}, row={row}"
+        );
+    }
+}
+
+/// Export preparation must preserve the original text's single knockout element.
+#[test]
+fn type_path_review_baked_frame_stays_one_knockout_element() {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        t.runs = TextObject::point(Point::ZERO, "H", CharStyle::default()).runs;
+        t.type_path_paint.as_deref_mut().unwrap().effects.push(Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 5.0}),
+            visible: true,
+        });
+        text.appearance = Appearance::default_art().into();
+        let AppearanceItem::Fill(fill) = &mut text.appearance.items[0] else { panic!("fill fixture") };
+        fill.opacity = 0.5;
+        let mut knockout = Node::group(NodeId(71), vec![Arc::new(text)]);
+        knockout.knockout = vectorcraft_doc::Knockout::On;
+        let mut doc = Document::new(400.0, 400.0);
+        doc.insert(Some(doc.layers[0].id), 0, knockout).unwrap();
+        let baked = crate::bake_document(&doc).unwrap();
+        let group = baked.node(NodeId(71)).unwrap();
+        let elements = Node::knockout_elements(group.children().unwrap());
+        assert_eq!(elements.len(), 1, "frame and translucent characters composite together");
+        assert!(elements[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "characters stay editable");
+    }
+}
+
+fn check_frame_clipping(effected: bool) {
+    let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut unpainted = Node::new(NodeId(70), NodeKind::Text(Box::new(text)));
+    if effected {
+        unpainted.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    }
+    let mut painted = unpainted.clone();
+    let NodeKind::Text(t) = &mut painted.kind else { panic!("text fixture") };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let drawable = crate::outline_text(&painted).unwrap();
+    assert!(drawable.geometric_bounds().unwrap().width() >= 500.0, "drawable outlines keep the frame");
+    let outline = crate::reshape::clipping_text_outline(&painted).unwrap();
+    let expected = crate::reshape::clipping_text_outline(&unpainted).unwrap();
+    assert_eq!(crate::clip_outline(&outline), crate::clip_outline(&expected), "frame paint must not widen outlined clipping text");
+    assert_eq!(crate::clip_outline(&painted), crate::clip_outline(&unpainted), "direct clipping uses the same glyph region");
+    let mut nested = Node::group(NodeId(71), vec![Arc::new(painted)]);
+    crate::reshape::outline_nested_text(None, &mut nested, true);
+    assert_eq!(crate::clip_outline(&nested.children().unwrap()[0]), crate::clip_outline(&expected));
 }
 
 /// Returns a group with `effect` that holds a red 100 x 100 square and `front` in front of it.
@@ -299,7 +546,7 @@ fn a_random_transform_on_a_group_moves_its_members_together() {
 /// in a group with a square and Offset Path 0, which leaves every path as it is.
 fn type_in_group(style: impl FnOnce(&mut Node)) -> Node {
     let ts = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", ts);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", ts);
     let mut t = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
     style(&mut t);
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(t)]);
@@ -350,7 +597,7 @@ fn a_transform_on_a_group_moves_the_gradients_of_its_type_and_those_placed_on_it
     let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     // The type's characters fit the gradient to its layout; the square has it placed across itself.
     let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::Gradient(Box::new(ramp.clone())), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style);
     let t = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(text))));
     let geom = GradientGeom { start: (0.0, 5.0).into(), end: (10.0, 5.0).into(), aspect: 1.0, focal: None };
     let placed = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp }));
@@ -434,7 +681,7 @@ fn shape_art_moves_the_gradient_of_a_symbol_instances_art_with_its_transform() {
     let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
     art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed)));
     let hook = move |_: &Node| Some(art.clone());
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
     let out = shape_art(None, &instance, Some(&hook)).unwrap();
     let Paint::Gradient(g) = out.appearance.fill_paint() else { panic!("a gradient: {:?}", out.appearance) };
@@ -468,7 +715,7 @@ fn shape_art_moves_the_gradients_of_a_symbol_instances_art_and_a_compound_shape_
         let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
         art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed.clone())));
         let hook = move |_: &Node| Some(art.clone());
-        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance.effects.push(warp());
         check(&shape_art(None, &instance, Some(&hook)).unwrap(), Rect::new(0.0, 0.0, 10.0, 10.0), &format!("warp.{style} on a symbol instance"));
         let mut shape = compound_shape(ShapeMode::Add);
@@ -791,8 +1038,7 @@ fn shape_art_of_a_group_applies_its_members_effects_first() {
 #[test]
 fn a_symbol_instances_effects_run_after_its_symbols_members_own() {
     let art = Node::group(NodeId(20), vec![Arc::new(with_effect(square_at_100(), offset_10()))]);
-    let instance =
-        with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY }), scaled(50.0));
+    let instance = with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }), scaled(50.0));
     let drawn = crate::reshape(None, &instance, Some(&art)).unwrap();
     let w = drawn_bounds(&drawn).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "drawn: {w}");
@@ -964,6 +1210,42 @@ fn clipping_path_members_past_the_member_limit_stay_as_they_are() {
     assert!((widths[0] - 120.0).abs() < 0.5 && (widths[1] - 120.0).abs() < 0.5 && (widths[2] - 100.0).abs() < 0.5, "{widths:?}");
 }
 
+/// The members a clipping group's Pathfinder effect takes count toward the member limit: with room
+/// for both of them it leaves its result, and with room for one the group keeps them and the effect.
+#[test]
+fn a_clipping_groups_pathfinder_effect_stays_live_past_the_member_limit() {
+    let member = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    // Room for a result of the two members, visited after them, as well.
+    for (room, cut) in [(4, true), (1, false)] {
+        let subtract = Effect { id: "pathfinder.subtract".into(), params: serde_json::json!({}), visible: true };
+        let clipping = with_effect(Node::group(NodeId(20), vec![member(2, 100.0), member(3, 150.0)]), subtract);
+        let mut clipped = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clipping), Arc::new(square_at_100())], clip: true });
+        let _outer = DrawnFrame::enter().unwrap();
+        DRAWN.with(|d| d.set((1, crate::SYMBOL_ART_MAX_NODES - room)));
+        members_as_drawn(None, &mut clipped);
+        let clipping = clipped.children().unwrap()[0].clone();
+        assert_eq!(has_pathfinder(&clipping), !cut, "room for {room} members");
+        assert_eq!(clipping.children().unwrap().len(), if cut { 1 } else { 2 }, "room for {room} members");
+    }
+}
+
+/// The art that a nested clip group clips takes part in the Pathfinder effect of the clipping group
+/// around it, so it counts toward the member limit too: this effect takes four members.
+#[test]
+fn a_clipping_groups_pathfinder_effect_counts_the_art_of_a_nested_clip_group() {
+    let member = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    for (room, cut) in [(8, true), (3, false)] {
+        let subtract = Effect { id: "pathfinder.subtract".into(), params: serde_json::json!({}), visible: true };
+        let nested = Node::new(NodeId(6), NodeKind::Group { children: vec![member(3, 150.0), member(4, 160.0)], clip: true });
+        let clipping = with_effect(Node::group(NodeId(20), vec![member(2, 100.0), Arc::new(nested)]), subtract);
+        let mut clipped = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clipping), Arc::new(square_at_100())], clip: true });
+        let _outer = DrawnFrame::enter().unwrap();
+        DRAWN.with(|d| d.set((1, crate::SYMBOL_ART_MAX_NODES - room)));
+        members_as_drawn(None, &mut clipped);
+        assert_eq!(has_pathfinder(&clipped.children().unwrap()[0]), !cut, "room for {room} members");
+    }
+}
+
 /// A compound clipping path with an effect of its own takes that effect when the member limit is
 /// reached among its paths: with room for one more member, the first path (at 100 to 200) takes
 /// its Offset Path, the second (at 300 to 400) goes in as it is, and the compound path's Offset
@@ -1005,13 +1287,13 @@ fn a_groups_transform_moves_the_gradients_placed_on_an_images_own_fills() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,
         }))
     };
-    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY };
     let starts = |kind: NodeKind, params: serde_json::Value| {
         let mut object = Node::new(NodeId(1), kind);
         object.appearance = Appearance::basic(placed.clone(), Paint::None, 0.0).into();
@@ -1051,7 +1333,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::translate((30.0, 0.0)),
+            xf: craft_geom::Affine::translate((30.0, 0.0)),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1060,7 +1342,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
     image.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // A symbol instance whose symbol is not in a document is measured as the 20 pt square about
     // its origin: here 22.5..27.5 across and 2.5..7.5 down.
-    let at = vectorcraft_geom::Affine::translate((25.0, 5.0)) * vectorcraft_geom::Affine::scale(0.25);
+    let at = craft_geom::Affine::translate((25.0, 5.0)) * craft_geom::Affine::scale(0.25);
     let mut instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: at });
     instance.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // Ends of each gradient by object id; none for a gradient still fitted.
@@ -1176,6 +1458,390 @@ fn a_groups_geometry_effects_reshape_a_members_linked_mask_with_it() {
             assert_eq!(mask.linked, linked);
         }
     }
+}
+
+/// A geometry effect on a graph, or on a group around one, reshapes the unlinked masks of the graph's
+/// copies of its designs with the copies, also where a copy has an effect of its own, and leaves
+/// them unlinked. Other unlinked masks in the graph, and those of copies outside a graph, stay.
+#[test]
+fn a_graphs_geometry_effects_reshape_the_unlinked_masks_of_its_design_copies() {
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    let effects = reshaping_effects().into_iter().chain([transform(serde_json::json!({"moveH": 30, "copies": 2}))]);
+    for e in effects {
+        for (in_graph, design, around, own) in [
+            (true, true, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let mut copy = masked_by(white_square(1), masked_by(white_square(4), white_square(5), false), false);
+            if own {
+                copy.appearance.effects.push(transform(serde_json::json!({"moveH": 0, "moveV": 0, "rotate": 0})));
+            }
+            copy.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+            graph.extras_mut().graph = in_graph.then(Default::default);
+            let mut n = if around { Node::group(NodeId(11), vec![Arc::new(graph)]) } else { graph };
+            n.appearance.effects.push(e.clone());
+            let art = evaluate_container(None, &n).unwrap();
+            let what = format!("{} {}, graph: {in_graph}, design: {design}, around: {around}, own: {own}", e.id, e.params);
+            let mut seen = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+                let Some(mask) = n.extras().mask.as_deref() else { return };
+                seen += 1;
+                assert!(!mask.linked, "{what}: the mask stays unlinked");
+                let want = if in_graph && design { n.geometric_bounds() } else { white_square(4).geometric_bounds() };
+                let (want, at) = (want.unwrap(), mask.art.geometric_bounds().unwrap());
+                let off = (want.x0 - at.x0).abs() + (want.y0 - at.y0).abs() + (want.x1 - at.x1).abs() + (want.y1 - at.y1).abs();
+                assert!(off < 1e-9, "{what}: the mask is at {at:?}, not {want:?}");
+            });
+            assert!(seen >= 2, "{what}: the masks are kept");
+        }
+    }
+}
+
+/// A Transform with Scale Strokes & Effects moves a member's mask with the member, including the
+/// mask of a graph's design copy whose own effect reshapes the art inside the mask.
+#[test]
+fn a_groups_transform_with_scaled_strokes_moves_masks_of_members_with_their_own_effects() {
+    for linked in [true, false] {
+        let mut member = masked_by(white_square(1), white_square(4), linked);
+        member.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 5})));
+        member.extras_mut().graph_design_art = !linked;
+        let mut g = Node::group(NodeId(10), vec![Arc::new(member), sq(2, 20.0, Color::BLACK)]);
+        g.extras_mut().graph = (!linked).then(Default::default);
+        g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30, "strokes": true})));
+        let art = evaluate_container(None, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        let mask = member.extras().mask.as_deref().unwrap();
+        // The linked member keeps its own effect live, and the design copy applies its own effect
+        // inside the mask. Each mask's stored art takes the group's horizontal move only.
+        assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)), "linked: {linked}");
+        assert_eq!(mask.linked, linked);
+    }
+}
+
+/// A Transform with Scale Strokes & Effects moves the linked mask of type in the group with the
+/// type, whose outlines have its id.
+#[test]
+fn a_groups_transform_with_scaled_strokes_moves_the_linked_mask_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let text = masked_by(type_h(), white_square(4), true);
+    let mut g = Node::group(NodeId(10), vec![Arc::new(text), sq(1, 20.0, Color::BLACK)]);
+    g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30, "strokes": true})));
+    let art = evaluate_container(None, &g).unwrap();
+    let outlines = &art.children().unwrap()[0];
+    assert!(outlines.children().unwrap().iter().any(|c| c.id == outlines.id), "the outlines have the id of the type");
+    let mask = outlines.extras().mask.as_deref().unwrap();
+    assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)));
+    assert!(mask.linked);
+}
+
+/// In generated art, whose objects share one id, only the unlinked masks of a graph's copies of its
+/// designs take the effect with the linked ones. Every mask keeps its Link setting and every object
+/// its id.
+#[test]
+fn masks_of_graph_designs_are_told_apart_in_art_that_shares_ids() {
+    for e in reshaping_effects() {
+        let mut copy = masked_by(white_square(0), white_square(0), false);
+        copy.name = Some("design".into());
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(0), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = Some(Default::default());
+        let members = [graph, masked_by(white_square(0), white_square(0), true), masked_by(white_square(0), white_square(0), false)];
+        let mut n = Node::group(NodeId(10), members.into_iter().map(Arc::new).collect());
+        n.appearance.effects.push(e.clone());
+        let art = evaluate_container(None, &n).unwrap();
+        let [graph, linked, unlinked] = art.children().unwrap().as_slice() else { panic!("{}: three members", e.id) };
+        let copy = &graph.children().unwrap()[0];
+        assert_eq!(copy.name.as_deref(), Some("design"));
+        for (n, link, moves) in [(copy, false, true), (linked, true, true), (unlinked, false, false)] {
+            let mask = n.extras().mask.as_deref().unwrap();
+            let still = white_square(0);
+            assert_eq!((n.id, mask.art.id, mask.linked), (NodeId(0), NodeId(0), link), "{}", e.id);
+            assert!(n.path_data() != still.path_data(), "{}: the object is reshaped", e.id);
+            let want = if moves { n.path_data() } else { still.path_data() };
+            assert!(mask.art.path_data() == want, "{}: linked {link}, moves {moves}", e.id);
+        }
+    }
+}
+
+/// The copies that a Repeat in the art of a design's mask draws have no ids. The unlinked masks of
+/// its objects stay unlinked when a geometry effect or a projection evaluates it, and the linked
+/// ones stay linked.
+#[test]
+fn unlinked_masks_in_a_repeat_in_a_designs_mask_stay_unlinked() {
+    let graph = || {
+        let mut source = [5, 7].map(|id| Arc::new(masked_by(white_square(id), white_square(id + 1), id == 7)));
+        for (n, name) in source.iter_mut().zip(["unlinked", "linked"]) {
+            Arc::make_mut(n).name = Some(name.into());
+        }
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(source.to_vec(), 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut copy = masked_by(white_square(1), repeat, false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+        graph.extras_mut().graph = Some(Default::default());
+        graph
+    };
+    let mut results: Vec<(String, Node)> = reshaping_effects()
+        .into_iter()
+        .map(|e| {
+            let mut n = graph();
+            n.appearance.effects.push(e.clone());
+            (format!("{} {}", e.id, e.params), evaluate_container(None, &n).unwrap())
+        })
+        .collect();
+    let mut projected = graph();
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut projected, &map, None);
+    results.push(("projection".into(), projected));
+    for (what, art) in results {
+        let design = &art.children().unwrap()[0];
+        let mask = design.extras().mask.as_deref().unwrap();
+        assert!(!mask.linked, "{what}: the design's mask");
+        let mut links = [vec![], vec![]];
+        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+            assert_eq!(n.extras().design_mask_link, None, "{what}: no mark is left");
+            let Some(m) = n.extras().mask.as_deref() else { return };
+            match n.name.as_deref() {
+                Some("unlinked") => links[0].push(m.linked),
+                Some("linked") => links[1].push(m.linked),
+                other => panic!("{what}: a mask on {other:?}"),
+            }
+        });
+        assert_eq!(links, [vec![false; 2], vec![true; 2]], "{what}");
+    }
+}
+
+/// The live art in the mask of a design is evaluated with the masks in it as they are, and the
+/// result takes the effect or the projection with its unlinked masks: an envelope bends a square and
+/// leaves the square's unlinked mask, and a placed document brings both.
+#[test]
+fn unlinked_masks_of_live_art_in_a_designs_mask_only_follow_the_graph() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let masked = || {
+        let mut n = masked_by(white_square(5), white_square(6), false);
+        n.name = Some("masked".into());
+        n
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(masked())],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/design-mask.vectorcraft"),
+        key: "design-mask-with-unlinked-mask".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(masked())]), Rect::new(0.0, 0.0, 10.0, 10.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    let moved = |n: &Node| {
+        let b = n.geometric_bounds().unwrap();
+        (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs() < 1e-9
+    };
+    for (what, kind, bends) in [("an envelope", envelope, true), ("a placed document", NodeKind::PlacedDocument(Box::new(placed)), false)] {
+        let mut copy = masked_by(white_square(1), Node::group(NodeId(3), vec![Arc::new(Node::new(NodeId(4), kind))]), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+        graph.extras_mut().graph = Some(Default::default());
+        let mut projected = graph.clone();
+        let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        crate::reshape::project_leaves(&mut projected, &map, None);
+        graph.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+        for (how, art) in [("Transform", evaluate_container(None, &graph).unwrap()), ("projection", projected)] {
+            let mut seen = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+                if n.name.as_deref() != Some("masked") {
+                    return;
+                }
+                seen += 1;
+                let mask = n.extras().mask.as_deref().unwrap();
+                assert!(!mask.linked, "{what}, {how}");
+                assert!(moved(&mask.art), "the mask in {what}, {how}: {:?}", mask.art.geometric_bounds());
+                assert_eq!(!moved(n), bends, "the square in {what}, {how}: {:?}", n.geometric_bounds());
+            });
+            assert_eq!(seen, 1, "{what}, {how}");
+        }
+    }
+}
+
+/// The linked mask of an image and the unlinked one of a group can share their art, a graph with a
+/// masked design copy. Only the image's mask follows a Transform effect; the other keeps the shared
+/// art with its Link settings.
+#[test]
+fn a_mask_that_stays_keeps_the_art_it_shares_with_one_that_moves() {
+    let graph = |id: u64| {
+        let mut copy = masked_by(white_square(id + 1), white_square(id + 2), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(id), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = Some(Default::default());
+        Arc::new(graph)
+    };
+    let shared = graph(20);
+    let share = |mut n: Node, linked: bool| {
+        let mut mask = vectorcraft_doc::OpacityMask::new(white_square(0), true);
+        (mask.art, mask.linked) = (shared.clone(), linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        Arc::new(n)
+    };
+    let holder = Node::group(NodeId(3), vec![graph(30)]);
+    let mut group = Node::group(NodeId(1), vec![share(image_node(2), true), share(holder, false)]);
+    group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+    let art = evaluate_container(None, &group).unwrap();
+    let mask = |i: usize| &art.children().unwrap()[i].extras().mask.as_deref().unwrap().art;
+    assert_eq!(mask(1), &shared, "the art of the mask that stays");
+    let copy = &mask(0).children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(!design.linked);
+    let moved = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+    assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
+}
+
+/// A projected image takes its linked mask along, with the unlinked masks of the design copies of a
+/// graph in that mask's art.
+#[test]
+fn unlinked_masks_of_a_graph_in_a_projected_images_mask_follow_the_projection() {
+    let mut copy = masked_by(white_square(1), white_square(4), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy)]);
+    graph.extras_mut().graph = Some(Default::default());
+    let mut image = masked_by(image_node(2), graph, true);
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut image, &map, None);
+    let mask = image.extras().mask.as_deref().unwrap();
+    let copy = &mask.art.children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(mask.linked && !design.linked, "the masks keep their Link settings");
+    // The projection rounds in the last bits.
+    for (what, n) in [("the copy", copy), ("the design's mask", &design.art)] {
+        let b = n.geometric_bounds().unwrap();
+        let off = (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs();
+        assert!(off < 1e-9, "{what} moves with the image: {b:?}");
+    }
+}
+
+/// Linking the masks of a graph's design copies and unlinking them again copies the objects that
+/// hold those masks and the outlined art of the masks that move, and no other object.
+#[test]
+fn linking_design_masks_copies_only_the_objects_that_hold_them() {
+    let parts = |id: u64| Node::group(NodeId(id), vec![Arc::new(white_square(id + 1)), Arc::new(white_square(id + 2))]);
+    let mut copy = masked_by(parts(20), white_square(30), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), Arc::new(parts(40))]);
+    graph.extras_mut().graph = Some(Default::default());
+    let linked = masked_by(parts(50), parts(60), true);
+    let still = masked_by(parts(70), masked_by(parts(80), parts(90), true), false);
+    let source = Node::group(NodeId(1), vec![Arc::new(graph), Arc::new(linked), Arc::new(still)]);
+    let mut shared = std::collections::HashSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(&source, &mut |n| {
+        shared.insert(std::ptr::from_ref(n));
+    });
+    let mut art = source.clone();
+    crate::reshape::linking_design_masks(&mut art, None, &Node::clone, |_| ());
+    let mut copied = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+        if !shared.contains(&std::ptr::from_ref(n)) {
+            copied.push(n.id.0);
+        }
+    });
+    copied.sort_unstable();
+    assert_eq!(copied, [1, 10, 20, 30, 50, 60], "the objects that hold a mask that moves, and its art");
+    assert_eq!(art, source, "every mask has its Link setting again");
+}
+
+/// Masked objects that share an id take a Transform effect's copies each by the art of its own mask,
+/// in either order and through a second effect: as objects with ids of their own do. The masks are
+/// linked ones, or the unlinked ones of a graph's design copies. Side by side, the objects are
+/// copied whole with their masks. One in the other, they hold one path, which is copied in its
+/// place, and each mask takes the copies on its own.
+#[test]
+fn masks_of_objects_that_share_an_id_are_copied_each_by_their_own_art() {
+    let transform = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by, "copies": 1, "strokes": true}));
+    for (in_graph, flip, nested) in [false, true].into_iter().flat_map(|g| [(g, false, false), (g, true, false), (g, false, true), (g, true, true)]) {
+        let what = format!("in a graph: {in_graph}, flipped: {flip}, nested: {nested}");
+        let masks = |[first, second]: [u64; 2]| -> Vec<Node> {
+            let mut art = [white_square(4), Node::group(NodeId(5), vec![Arc::new(white_square(6)), sq(7, 5.0, Color::WHITE)])];
+            if flip {
+                art.reverse();
+            }
+            let [a, b] = art;
+            let member = |id: u64, child: Node, art: Node| {
+                let mut n = masked_by(Node::group(NodeId(id), vec![Arc::new(child)]), art, !in_graph);
+                n.extras_mut().graph_design_art = in_graph;
+                n
+            };
+            let members = if nested {
+                vec![Arc::new(member(first, member(second, white_square(1), b), a))]
+            } else {
+                vec![Arc::new(member(first, white_square(1), a)), Arc::new(member(second, white_square(1), b))]
+            };
+            let mut g = Node::group(NodeId(10), members);
+            g.extras_mut().graph = in_graph.then(Default::default);
+            g.appearance.effects.extend([transform(30.0), transform(100.0)]);
+            let out = evaluate_container(None, &g).unwrap();
+            let mut found = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&out, &mut |n| {
+                assert_eq!(n.extras().mask_copied_whole, None, "no mark is left, {what}");
+                found.extend(n.extras().mask.as_deref().map(|m| (*m.art).clone()));
+            });
+            found
+        };
+        let apart = masks([2, 3]);
+        // Copied whole, the two objects are there twice after the first effect and four times after
+        // the second.
+        assert_eq!(apart.len(), if nested { 2 } else { 8 }, "the masks of the result, {what}");
+        assert_ne!(apart[0], apart[1], "{what}");
+        if nested {
+            // Each mask holds the squares of its art four times.
+            for (mask, squares) in apart.iter().zip(if flip { [2, 1] } else { [1, 2] }) {
+                let mut count = 0;
+                vectorcraft_doc::swatches::walk_with_masks(mask, &mut |n| count += usize::from(n.path_data().is_some()));
+                assert_eq!(count, 4 * squares, "the copies in a mask, {what}");
+            }
+        }
+        for id in [0, 2] {
+            assert!(masks([id, id]) == apart, "objects with id {id}, {what}");
+        }
+    }
+}
+
+/// Reshaping a graph does not copy the art of the other unlinked masks around it, which stay where
+/// they are: the result shares it with the source.
+#[test]
+fn reshaping_a_graph_shares_the_art_of_masks_that_stay() {
+    let mut copy = masked_by(white_square(1), white_square(4), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy)]);
+    graph.extras_mut().graph = Some(Default::default());
+    let still = masked_by(white_square(2), white_square(5), false);
+    let source = Node::group(NodeId(11), vec![Arc::new(graph), Arc::new(still)]);
+    let mut art = source.clone();
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut art, &map, None);
+    let mask = |n: &Node| n.children().unwrap()[1].extras().mask.as_deref().unwrap().art.clone();
+    assert!(Arc::ptr_eq(&mask(&source), &mask(&art)), "the mask that stays is not copied");
+    let copy = &art.children().unwrap()[0].children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(!design.linked);
+    assert_eq!(design.art.path_data(), copy.path_data(), "the design's mask moves with the copy");
+    assert_ne!(copy.path_data(), white_square(1).path_data());
 }
 
 /// The mask of a group inside the group, the mask of a path in it, a mask inside that mask's art and
@@ -1357,7 +2023,7 @@ fn a_groups_transform_moves_an_image_members_linked_mask() {
                 key: "k".into(),
                 width: 10,
                 height: 10,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -1487,7 +2153,7 @@ fn a_compound_paths_and_a_layers_members_masks_take_the_effects() {
 /// A group's Transform effect moves a symbol instance member's linked mask with the instance.
 #[test]
 fn a_groups_transform_moves_a_symbol_instance_members_linked_mask() {
-    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut g = Node::group(NodeId(10), vec![Arc::new(masked_by(instance, white_square(4), true)), sq(2, 20.0, Color::BLACK)]);
     g.appearance.effects.push(reshaping_effects()[0].clone());
     let art = evaluate_container(None, &g).unwrap();
@@ -1508,7 +2174,7 @@ fn a_transform_with_scale_strokes_scales_the_masks_of_images_and_paths_alike() {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1571,7 +2237,7 @@ fn image_node(id: u64) -> Node {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1631,7 +2297,7 @@ fn art_with_a_masked_image_keeps_its_shape_under_a_warp() {
 #[test]
 fn perspective_projects_the_masks_in_a_symbols_art() {
     let art = Node::group(NodeId(20), vec![Arc::new(masked_by(white_square(21), white_square(22), true))]);
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut at = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
     at.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
     instance.extras_mut().perspective = Some(Box::new(at));
@@ -1641,6 +2307,44 @@ fn perspective_projects_the_masks_in_a_symbols_art() {
     let [(path, mask)] = masked.as_slice() else { panic!("one masked path: {masked:?}") };
     assert!(path != &white_square(21).path_data().cloned(), "the path is projected");
     assert_eq!(mask, path, "and so is its mask");
+}
+
+/// The images in the art of a symbol instance drawn through a projection have their corners where
+/// the projection takes them, beside a path, in a group and in the art of a linked mask, and an
+/// image's own linked mask is projected with it.
+#[test]
+fn a_projection_puts_the_corners_of_the_images_in_a_symbols_art_where_it_takes_them() {
+    let masked = masked_by(white_square(22), image_node(23), true);
+    let art = Node::group(NodeId(20), vec![Arc::new(image_node(21)), Arc::new(Node::group(NodeId(24), vec![Arc::new(masked)]))]);
+    // An image with a linked mask of its own, whose path has a linked mask too.
+    let inner = masked_by(white_square(32), white_square(33), true);
+    let own = Node::group(NodeId(30), vec![Arc::new(masked_by(image_node(31), inner, true))]);
+    let at = vectorcraft_doc::PerspectiveAttachment { projection: Some([1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0]), ..Default::default() };
+    let h = at.homography().unwrap();
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "t".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at.clone()));
+    let out = crate::reshape::reshape(None, &instance, Some(&own)).unwrap();
+    let mut masks = vec![];
+    out.walk(&mut |c| masks.extend(c.image_corners().and(c.extras().mask.as_deref()).map(|m| m.art.clone())));
+    let [mask] = masks.as_slice() else { panic!("one masked image: {out:?}") };
+    assert!(mask.path_data() != white_square(32).path_data(), "the image's mask is projected");
+    let inner = mask.extras().mask.as_deref().map(|m| m.art.path_data().cloned());
+    assert_eq!(inner, Some(mask.path_data().cloned()), "and so is the mask on that mask's path");
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at));
+    let out = crate::reshape::reshape(None, &instance, Some(&art)).unwrap();
+    let want = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| h.apply(craft_geom::Point::new(x, y)).unwrap());
+    let mut images = vec![];
+    out.walk(&mut |c| {
+        images.extend(c.image_corners());
+        images.extend(c.extras().mask.as_deref().and_then(|m| m.art.image_corners()));
+    });
+    assert_eq!(images.len(), 2, "{out:?}");
+    for q in images {
+        for (got, want) in q.iter().zip(want) {
+            assert!(got.distance(want) < 1e-9, "{q:?} against {want:?}");
+        }
+    }
 }
 
 /// A group with `effect` holding `n` vertical then `n` horizontal bars, 2 wide on a 4-unit
@@ -1675,6 +2379,46 @@ fn pathfinder_past_its_budget_draws_the_source_art() {
         assert_eq!(ids, src, "{n} x {n} bars");
         assert!(out.iter().zip(g.children().unwrap()).all(|(a, b)| a.path_data() == b.path_data()));
     }
+}
+
+/// Baking a Pathfinder or Trap effect past its budget would drop it, so an evaluation that requires
+/// whole effects fails there, and only there.
+#[test]
+fn an_effect_on_a_group_past_its_budget_is_incomplete() {
+    for effect in ["pathfinder.divide", crate::trap::TRAP] {
+        let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &crossing_bars(n, effect), None).is_some());
+        assert_eq!(evaluate(130), Err(crate::IncompleteEffect), "{effect}");
+        assert_eq!(evaluate(4), Ok(true), "{effect}");
+    }
+    let mut shape = crossing_bars(130, "pathfinder.divide");
+    shape.extras_mut().compound_shape = true;
+    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &shape, None).is_some()), Err(crate::IncompleteEffect), "compound shape");
+}
+
+/// A Trap effect has a limit of its own, on the pairs of shapes near each other, which shapes that
+/// don't overlap can pass: it then adds no traps and is incomplete.
+#[test]
+fn a_trap_effect_with_too_many_near_shapes_is_incomplete() {
+    let squares = |n: usize| {
+        let children = (0..n)
+            .map(|i| {
+                let (x, y) = (20.0 * (i % 40) as f64, 20.0 * (i / 40) as f64);
+                let paint = Paint::solid(Color::gray(if i % 2 == 0 { 0.2 } else { 0.8 }));
+                let square = shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+                Arc::new(Node::path(NodeId(100 + i as u64), square, Appearance::basic(paint, Paint::None, 0.0)))
+            })
+            .collect();
+        let mut g = Node::group(NodeId(10), children);
+        // Wide enough that every two of the squares are near each other.
+        let params = serde_json::json!({"thickness": 5000});
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+        g
+    };
+    let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &squares(n), None).map(|c| c.len()));
+    // 1,480 squares make 1,094,460 pairs, more than `MAX_NEAR_PAIRS`.
+    assert_eq!(evaluate(1_480), Err(crate::IncompleteEffect));
+    assert_eq!(pathfinder_children(None, &squares(1_480), None).map(|c| c.len()), Some(1_480));
+    assert!(evaluate(3).is_ok());
 }
 
 #[test]
@@ -1796,7 +2540,7 @@ fn nested_compound_shapes_take_part_as_their_area() {
 #[test]
 fn a_layers_ruler_guides_stay_last_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, artboard: None }));
+    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, angle: 0.0, artboard: None }));
     let layer = |effect: &str, params: serde_json::Value| {
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
         if let Some(ch) = l.children_mut() {
@@ -1844,7 +2588,7 @@ fn a_sublayers_ruler_guides_survive_its_layers_effects() {
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, angle: 0.0, artboard: None })),
             ];
         }
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
@@ -1884,7 +2628,7 @@ fn a_sublayers_ruler_guide_in_a_hidden_or_locked_group_stays_hidden_or_locked() 
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, angle: 0.0, artboard: None })),
             ];
         }
         let mut group = Node::group(NodeId(12), vec![Arc::new(sub)]);
@@ -1908,7 +2652,7 @@ fn gathering_sublayer_ruler_guides_looks_at_each_member_once() {
     use std::cell::Cell;
     use vectorcraft_doc::LayerColor;
     const CHAIN: u64 = 6;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, angle: 0.0, artboard: None }));
     let layer = |id, children: Vec<Arc<Node>>| {
         let mut l = Node::layer(NodeId(id), "Sub", LayerColor::Preset(1));
         if let Some(ch) = l.children_mut() {
@@ -2015,7 +2759,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
         (g.visible, g.locked) = (!hidden, locked);
         Arc::new(g)
     };
-    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, angle: 0.0, artboard: None };
     let states = [(false, false), (true, false), (false, true)];
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for depth in 1..=3_u64 {
@@ -2056,7 +2800,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
 #[test]
 fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
     use vectorcraft_doc::LayerColor;
-    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, angle: 0.0, artboard: None };
     let guide = || Arc::new(Node::new(NodeId(20), kind.clone()));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for (hidden, locked) in [(false, false), (true, false), (false, true)] {
@@ -2096,7 +2840,7 @@ fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
 #[test]
 fn a_containers_ruler_guides_keep_their_order_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, angle: 0.0, artboard: None }));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         let members = || vec![sq(1, 0.0, Color::BLACK), guide(20), sq(2, 5.0, Color::BLACK), guide(21)];
         let fx = Effect { id: effect.into(), params: params.clone(), visible: true };
@@ -2153,4 +2897,356 @@ fn a_groups_own_fill_follows_a_clip_groups_clipping_path_not_its_hidden_art() {
     assert_eq!(member_shapes(None, &own).len(), 1);
     let b = member_shapes(None, &own)[0].0.bounds().unwrap();
     assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "the clipping path's region: {b:?}");
+}
+
+#[test]
+fn type_path_review_frame_only_effect_preserves_baked_clip() {
+    let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    let expected = crate::clip_outline(&text);
+    let frame_bounds = text.type_path_shape().unwrap().geometric_bounds().unwrap();
+    for layer in [false, true] {
+        let children = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+        let mut group = Node::group(NodeId(72), children);
+        if layer {
+            let mut doc = Document::new(600.0, 600.0);
+            group = (*doc.layers.remove(0)).clone();
+            *group.children_mut().unwrap() = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+            group.id = NodeId(72);
+        }
+        match &mut group.kind {
+            NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } => *clip = true,
+            _ => panic!("container fixture"),
+        }
+        let mut doc = Document::new(600.0, 600.0);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let result = crate::bake_document(&doc).unwrap();
+        let baked = result.node(NodeId(72)).unwrap();
+        let children = baked.children().unwrap();
+        let background = children.first().unwrap();
+        assert!(background.visual_bounds().unwrap().x0 > frame_bounds.x0, "the frame moves independently");
+        let inner = children.iter().find(|n| n.clips()).expect("glyph clipping group");
+        let clip = inner.children().unwrap().first().unwrap();
+        assert_eq!(crate::clip_outline(clip), expected, "frame effects must not enlarge the clip");
+    }
+}
+
+#[test]
+fn type_path_review_hidden_frame_is_not_a_solid_profile() {
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    for item in &mut ap.items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = false,
+            AppearanceItem::Stroke(s) => s.visible = false,
+        }
+    }
+    t.type_path_paint = Some(Box::new(ap));
+    let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    assert!(crate::solids::profile(&text).is_none(), "hidden frame cannot supply a solid profile");
+    assert!(crate::solids::solid_paints(&text).is_empty(), "hidden frame cannot supply solid paint");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+    for item in &mut t.type_path_paint.as_mut().unwrap().items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = true,
+            AppearanceItem::Stroke(s) => s.visible = true,
+        }
+    }
+    assert!(crate::solids::profile(&text).is_some(), "visible frame still contributes geometry");
+}
+
+#[test]
+fn clipping_preview_retains_plain_frame_beside_effected_strokes() {
+    check_clipping_preview_paint(false);
+}
+
+#[test]
+fn clipping_preview_retains_plain_strokes_beside_effected_frame() {
+    check_clipping_preview_paint(true);
+}
+
+fn check_clipping_preview_paint(frame_effect: bool) {
+    let doc = Document::new(600.0, 600.0);
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "H", style);
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut frame = Appearance::default_art();
+    if frame_effect {
+        frame.effects.push(offset_10());
+    }
+    t.type_path_paint = Some(Box::new(frame));
+    let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    if !frame_effect {
+        text.appearance.items = vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+        text.appearance.items[0].effects_mut().push(offset_10());
+    }
+    let paint = text.clip_paint();
+    let plain = if frame_effect { paint.stroke.unwrap() } else { paint.background.unwrap() };
+    assert!(crate::preview::drawn_art(&doc.symbol_boxes(), &plain).is_none());
+    let group = Node::new(NodeId(72), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+    let art = crate::preview::drawn_art(&doc.symbol_boxes(), &group).unwrap();
+    let children = art.children().unwrap();
+    assert!(!children.is_empty());
+    assert!(children.iter().any(|part| **part == plain), "unchanged paint must remain in replacement geometry");
+    if !frame_effect {
+        let bounds = crate::preview::visual_bounds(&doc.symbol_boxes(), &group).unwrap();
+        assert!(bounds.x1 >= plain.visual_bounds().unwrap().x1, "frame must contribute to preview bounds");
+    }
+}
+
+#[test]
+fn separating_empty_type_clip_preserves_trailing_guides() {
+    check_empty_type_clip_guides(false);
+}
+
+#[test]
+fn outlining_empty_type_clip_preserves_trailing_guides() {
+    check_empty_type_clip_guides(true);
+}
+
+fn check_empty_type_clip_guides(outline: bool) {
+    for painted_frame in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+        if painted_frame {
+            let mut frame = Appearance::default_art();
+            frame.effects.push(offset_10());
+            t.type_path_paint = Some(Box::new(frame));
+        }
+        let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        text.appearance.effects.push(offset_10());
+        assert!(crate::reshape::clip_region_path(&text).is_none());
+        let guides = vec![
+            Arc::new(Node::new(NodeId(80), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+            Arc::new(Node::new(NodeId(81), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
+        ];
+        let mut layer = Node::layer(NodeId(72), "Test", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(text), sq(71, 0.0, Color::BLACK)].into_iter().chain(guides.iter().cloned()).collect();
+        layer.set_clips(true);
+        let result = if outline {
+            let mut result = layer.clone();
+            crate::reshape::paint_type_clip(None, &mut result);
+            result
+        } else {
+            crate::reshape::separate_type_clip(&layer).unwrap()
+        };
+        let children = result.children().unwrap();
+        assert!(children.len() >= guides.len(), "guides survive an empty glyph region");
+        assert_eq!(&children[children.len() - guides.len()..], guides.as_slice());
+        assert!(!children.iter().any(|n| n.id == NodeId(71)), "hidden artwork is removed");
+        assert_eq!(children.iter().any(|n| n.id == NodeId(70)), painted_frame, "frame paint survives independently");
+        assert!(!result.clips());
+    }
+}
+
+#[test]
+fn outlining_nonempty_type_clip_preserves_plain_and_effected_frames() {
+    for effected in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+        let mut frame = Appearance::default_art();
+        if effected {
+            frame.effects.push(offset_10());
+        }
+        t.type_path_paint = Some(Box::new(frame));
+        let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        let original = text.clip_paint().background.unwrap();
+        let mut group = Node::new(NodeId(72), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+        crate::reshape::paint_type_clip(None, &mut group);
+        let children = group.children().unwrap();
+        assert!(!children.is_empty());
+        let background = &children[0];
+        assert_eq!(background.id, original.id, "frame stays behind the glyph clip");
+        assert!(!group.clips(), "frame is outside the glyph clip");
+        assert!(children.iter().any(|n| n.clips()), "glyph clipping survives");
+        if effected {
+            assert!(background.visual_bounds().unwrap().width() > original.visual_bounds().unwrap().width(), "frame effect is evaluated");
+        } else {
+            assert_eq!(**background, original, "plain frame is retained unchanged");
+        }
+    }
+}
+
+/// Baking keeps a clipping layer's guides outside wrappers for frame and character paint.
+#[test]
+fn baking_nonempty_type_clip_keeps_guides_at_the_outer_level() {
+    for frame in [false, true] {
+        for stroke in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let paint = if stroke { Paint::solid(Color::BLACK) } else { Paint::None };
+            let style = CharStyle { stroke: paint, stroke_width: 2.0, ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "H", style);
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+            if frame {
+                t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            }
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance.effects.push(offset_10());
+            assert!(crate::reshape::clip_region_path(&text).is_some(), "fixture has a nonempty glyph clip");
+            let guides = vec![
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
+            ];
+            let mut layer = Node::layer(doc.alloc_id(), "Test", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = std::iter::once(Arc::new(text)).chain(guides.iter().cloned()).collect();
+            layer.set_clips(true);
+            let baked = crate::bake_art(&mut doc, &layer).unwrap();
+            let children = baked.children().unwrap();
+            assert!(children.len() >= guides.len(), "guides survive baking");
+            assert_eq!(&children[children.len() - guides.len()..], guides.as_slice(), "guides stay last, outside the glyph clip");
+            assert_eq!(baked.clips(), !frame && !stroke, "only painted wrappers remove outer clipping");
+            let mut all = vec![];
+            ruler_guides_in(&baked, &mut all);
+            assert_eq!(all.len(), guides.len(), "guides occur once");
+        }
+    }
+}
+
+/// Clipping backgrounds keep frame row effects inside the enclosing text effects in both bake routes.
+#[test]
+fn review11_clipping_frame_effect_order() {
+    for row in [false, true] {
+        let mut text = effect_order_type(false);
+        let turn = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90}), visible: true };
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        ap.items.retain(|i| i.is_fill());
+        if row {
+            ap.items[0].effects_mut().push(turn);
+        } else {
+            ap.effects.push(turn);
+        }
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200}), visible: true });
+        let background = text.clip_paint().background.unwrap();
+        let expected = Rect::new(0.0, 0.0, 80.0, 100.0).size();
+        for bake in [false, true] {
+            let art = if bake {
+                crate::bake_art(&mut Document::new(400.0, 400.0), &background).unwrap()
+            } else {
+                evaluate_container(None, &background).or_else(|| crate::reshape::own_effects_art(None, &background)).unwrap()
+            };
+            let b = art.geometric_bounds().unwrap();
+            assert!((b.width() - expected.width).abs() < 1e-6 && (b.height() - expected.height).abs() < 1e-6, "row={row}, bake={bake}: {b:?}");
+        }
+    }
+}
+
+/// A transformed clipping group's own paint goes inside the glyph clip, above its frame background.
+#[test]
+fn review11_clipping_container_keeps_own_paint() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = type_h();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut group = Node::group(NodeId(81), vec![Arc::new(text)]);
+    group.set_clips(true);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    group.appearance.set_fill(red.clone());
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let art = evaluate_container(None, &group).unwrap();
+    let mut found = false;
+    art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
+    assert!(found, "container fill survives the frame-first wrapper");
+}
+
+/// Art of a symbol in perspective that holds a graph takes the unlinked masks of the graph's copies
+/// of its designs through the projection.
+#[test]
+fn unlinked_masks_of_graph_designs_follow_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for in_graph in [true, false] {
+        let mut copy = masked_by(white_square(1), white_square(4), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(3), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = in_graph.then(Default::default);
+        crate::reshape::project_leaves(&mut graph, &h, None);
+        let copy = &graph.children().unwrap()[0];
+        let mask = copy.extras().mask.as_deref().unwrap();
+        assert!(!mask.linked);
+        let square = white_square(4);
+        assert_ne!(copy.path_data(), square.path_data(), "the copy is projected");
+        let expected = if in_graph { copy.path_data() } else { square.path_data() };
+        assert_eq!(mask.art.path_data(), expected, "in a graph: {in_graph}");
+    }
+}
+
+/// The masks that an envelope around an image gives the image's pieces stay linked when it is
+/// evaluated in the art of a design's mask, also when the image shares the id of the design's object
+/// or is masked itself. The masks of the design are unlinked again.
+#[test]
+fn masks_of_image_pieces_in_the_masks_of_graph_designs_stay_linked() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for [copy, art, envelope, own] in [[5, 6, 7, 8], [0; 4]] {
+        for masked in [false, true] {
+            let design = |n: Node, art: Node| {
+                let mut n = masked_by(n, art, false);
+                n.name = Some("design".into());
+                n
+            };
+            let image = if masked { design(image_node(copy), white_square(own)) } else { image_node(copy) };
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+            let options = live::EnvelopeOptions { preserve_shape: live::PreserveShape::Transparency, ..Default::default() };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(image)],
+                kind: Box::new(warp),
+                fidelity: 100.0,
+                editing: false,
+                options,
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            let art = Node::group(NodeId(art), vec![Arc::new(Node::new(NodeId(envelope), kind))]);
+            let mut member = design(white_square(copy), art);
+            member.extras_mut().graph_design_art = true;
+            let mut graph = Node::group(NodeId(3), vec![Arc::new(member)]);
+            graph.extras_mut().graph = Some(Default::default());
+            crate::reshape::project_leaves(&mut graph, &h, None);
+            let (mut designs, mut pieces) = (0, 0);
+            vectorcraft_doc::swatches::walk_with_masks(&graph, &mut |n| {
+                let Some(mask) = n.extras().mask.as_deref() else { return };
+                let design = n.name.as_deref() == Some("design");
+                *(if design { &mut designs } else { &mut pieces }) += 1;
+                assert_eq!(mask.linked, !design, "one id {}, masked image {masked}", copy == 0);
+            });
+            assert_eq!(designs, 1 + usize::from(masked), "the masks of the design are kept");
+            assert!(pieces > 0, "the image is cut into masked pieces");
+        }
+    }
+}
+
+#[test]
+fn a_symbol_in_linked_mask_art_follows_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    let square = white_square(4);
+    let mut projected_square = square.clone();
+    crate::reshape::project_leaves(&mut projected_square, &h, None);
+    for (owner, linked) in [(white_square(1), true), (image_node(1), true), (white_square(1), false)] {
+        for inner_linked in [true, false] {
+            let symbol = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: craft_geom::Affine::IDENTITY });
+            let symbol = masked_by(symbol, square.clone(), inner_linked);
+            let art = masked_by(owner.clone(), symbol, linked);
+            let mut group = Node::group(NodeId(3), vec![Arc::new(art)]);
+            crate::reshape::project_leaves(&mut group, &h, None);
+            let [owner] = group.children().unwrap().as_slice() else { panic!("the projected group keeps its one member") };
+            let mask = owner.extras().mask.as_ref().expect("the opacity mask is retained");
+            assert_eq!(mask.art.projection().map(|p| p.to_array()), linked.then_some(projection));
+            let inner = mask.art.extras().mask.as_ref().expect("the symbol mask is retained");
+            let expected = if linked && inner_linked { &projected_square } else { &square };
+            assert_eq!(inner.art.path_data(), expected.path_data(), "outer link {linked}, inner link {inner_linked}");
+        }
+    }
 }

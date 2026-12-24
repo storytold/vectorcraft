@@ -1,5 +1,6 @@
-//! Live shape widgets through MCP: a shape tool's double-click on a selected live shape's corner
-//! widget, whose gesture's `requests` carry the Transform panel, and a drag on a live polygon's
+//! Live shape widgets through MCP: a shape tool's or the Selection tool's double-click on a
+//! selected live shape's corner widget, whose gesture's `requests` carry the Transform panel, and a
+//! drag on a live polygon's
 //! side widget.
 
 use serde_json::{Value, json};
@@ -28,10 +29,41 @@ fn a_corner_widget_double_click_with_a_shape_tool_requests_the_transform_panel()
     // Off the widgets, the double-click asks for nothing.
     let off = ok(&mut h, "pointer_gesture", json!({"events": [{"kind": "doubleclick", "x": 280, "y": 280}]}));
     assert_eq!(off["requests"], json!([]), "{off}");
+    // The Selection tool's double-click on the widget asks for the panel too.
+    let sel = ok(&mut h, "pointer_gesture", json!({"tool": "selection", "events": [{"kind": "doubleclick", "x": at.x, "y": at.y}]}));
+    assert_eq!(sel["requests"], json!([{"panel": "transform"}]), "{sel}");
+    assert_eq!(h.session.doc().unwrap().history.undo.len(), steps, "no undo step");
+}
+
+/// `draw_shape` hands `live` to the ellipse: with 6 anchors it is a plain path without it and a live
+/// ellipse with it, and a `live` that is not true or false draws nothing.
+#[test]
+fn draw_shape_keeps_an_ellipse_of_six_anchors_live_when_asked() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 300, "height": 300}})).unwrap();
+    let args = |live: Option<Value>| {
+        let mut a = json!({"shape": "ellipse", "x": 50, "y": 50, "width": 100, "height": 60, "anchors": 6});
+        if let Some(live) = live {
+            a["live"] = live;
+        }
+        a
+    };
+    let drawn = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().live_shape().cloned()
+    };
+    ok(&mut h, "draw_shape", args(None));
+    assert_eq!(drawn(&h), None);
+    ok(&mut h, "draw_shape", args(Some(json!(true))));
+    assert!(matches!(drawn(&h), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", drawn(&h));
+    let objects = |h: &Headless| h.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+    let before = objects(&h);
+    assert!(call_tool(&mut h, "draw_shape", &args(Some(json!("yes")))).is_error);
+    assert_eq!(objects(&h), before);
 }
 
 /// The selected live polygon's sides, radius and transform.
-fn polygon(h: &mut Headless) -> (u32, f64, vectorcraft_geom::Affine) {
+fn polygon(h: &mut Headless) -> (u32, f64, craft_geom::Affine) {
     let st = h.session.doc().unwrap();
     let id = st.selection.objects[0];
     let vectorcraft_doc::NodeKind::Path { live, .. } = &st.doc.node(id).unwrap().kind else { panic!("not a path") };
@@ -92,6 +124,8 @@ fn a_batch_that_switches_documents_during_a_side_widget_drag_keeps_its_steps() {
         {"command": "document.activate", "params": {"index": 0}}
     ]});
     h.call("engine.execute", json!({"command": "command.batch", "params": batch})).unwrap();
+    assert_eq!(h.session.active_index(), Some(0), "the batch activates document 0");
+    assert_ne!(h.session.doc().unwrap().uid, uid, "the batch leaves the polygon's document");
     let st = h.session.documents().iter().find(|d| d.uid == uid).expect("the polygon's document");
     let vectorcraft_doc::NodeKind::Path { live, .. } = &st.doc.node(id).unwrap().kind else { panic!("not a path") };
     assert!(matches!(live.as_deref(), Some(vectorcraft_doc::LiveShape::Polygon { sides: 7, .. })), "the settled drag: {live:?}");

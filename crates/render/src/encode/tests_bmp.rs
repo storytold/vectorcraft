@@ -133,6 +133,7 @@ fn greys_and_impossible_combinations() {
     let px = art(w, h);
     for depth in [8, 24] {
         let img = decode(&bmp(&px, w, h, &BmpOptions { depth, gray: true, ..Default::default() }), craft_image_codecs::Format::Bmp);
+        assert_eq!(img.dimensions(), (w, h), "depth {depth}");
         assert!(img.pixels().all(|p| p[0] == p[1] && p[1] == p[2]), "depth {depth}: greys");
     }
     let bad = [

@@ -1,9 +1,9 @@
 //! Strokes a PDF stroke can't draw — width profiles, brushes — are written as the canvas's filled
 //! outlines; aligned strokes are clipped like on the canvas, open paths stroke centred.
 
+use craft_geom::{PathData, Point, SubPath};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineJoin, Node, NodeId, StrokeAlign, StrokeLayer, WidthProfile};
-use vectorcraft_geom::{PathData, Point, SubPath};
 use vectorcraft_testkit::raster::render_artboard;
 
 use crate::tests_stroke::{line_doc, painted_boxes};

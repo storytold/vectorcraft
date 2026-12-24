@@ -1,0 +1,551 @@
+//! Graphic style libraries and brushes: the brushes the styles' strokes use are saved with them and
+//! come along into a document.
+
+use serde_json::{Value, json};
+use vectorcraft_brush::{Brush, DOC_KEY};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::shaper::EdgeEdit;
+use vectorcraft_doc::{AppearanceItem, Document, NodeId, OpacityMask};
+
+use crate::*;
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s
+}
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+fn doc(s: &Session) -> &Document {
+    &s.doc().unwrap().doc
+}
+
+fn undo_len(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn rect(s: &mut Session) -> NodeId {
+    NodeId(run(s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 100, "height": 100}))["id"].as_u64().unwrap())
+}
+
+/// A calligraphic brush `name` with a flat nib `size` pt wide.
+fn nib(s: &mut Session, name: &str, size: f64) {
+    run(s, "brush.new", json!({"type": "calligraphic", "name": name, "params": {"angle": 30, "roundness": 20, "size": size}}));
+}
+
+/// Graphic style `style`, made from a rectangle stroked with `brush`.
+fn brushed_style(s: &mut Session, style: &str, brush: &str) -> NodeId {
+    let id = rect(s);
+    run(s, "paint.setFill", json!({"color": "#ffffff", "ids": [id.0]}));
+    run(s, "brush.apply", json!({"ids": [id.0], "name": brush}));
+    run(s, "graphicStyle.new", json!({"name": style, "id": id.0}));
+    id
+}
+
+/// The library file of the document's styles `names`.
+fn saved(s: &mut Session, names: &[&str]) -> String {
+    run(s, "graphicStyle.saveLibrary", json!({"names": names, "name": "Inks"}))["data"].as_str().unwrap().to_string()
+}
+
+/// Library file `data` loaded; its id.
+fn loaded(s: &mut Session, data: &str) -> String {
+    run(s, "graphicStyle.loadLibrary", json!({"data": data, "name": "inks.vcstyles"}))["library"].as_str().unwrap().to_string()
+}
+
+fn library_brushes(s: &Session, id: &str) -> Vec<String> {
+    let (_, lib) = cmd::stylelib::library(s, id).unwrap();
+    lib.brushes.iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// The brush the stroke of style `name` uses.
+fn style_brush(s: &Session, name: &str) -> Option<String> {
+    doc(s).graphic_style(name)?.brushes().next().map(str::to_string)
+}
+
+fn brush(s: &Session, name: &str) -> Option<Brush> {
+    vectorcraft_brush::find(doc(s), name)
+}
+
+fn render(s: &Session) -> Vec<u8> {
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    vectorcraft_render::Renderer::new().render(doc(s), 200, 200, craft_geom::Affine::IDENTITY, &opts).pixels
+}
+
+/// A style whose stroke uses a custom brush draws the same in another document as in the one its
+/// library was saved from, and the brush comes and goes in the same undo step.
+#[test]
+fn a_saved_style_brings_its_brush_into_another_document() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    nib(&mut source, "Unused Nib", 9.0);
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    let drawn = render(&source);
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let library = loaded(&mut target, &data);
+    assert_eq!(library_brushes(&target, &library), ["Wide Nib"], "only the brush the style uses");
+    let shape = rect(&mut target);
+    let undo = undo_len(&target);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [shape.0]}));
+    assert_eq!((&r["added"], r.get("warning")), (&json!(["Inked"]), None));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    assert!(brush(&target, "3 pt. Round").is_some(), "the document keeps its other brushes");
+    assert!(render(&target) == drawn, "the styled rectangle draws as the one the style was made from");
+    assert_eq!(undo_len(&target), undo + 1);
+
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Inked"]), &json!([])));
+    assert_eq!(undo_len(&target), undo + 1, "a style and brush the document has are no step");
+    run(&mut target, "edit.undo", json!({}));
+    assert!(brush(&target, "Wide Nib").is_none() && doc(&target).graphic_style("Inked").is_none());
+}
+
+/// Applying a library style to new art brings its brush along; undoing the add leaves no brush
+/// the next object can draw with and no style link.
+#[test]
+fn new_art_uses_a_library_brush_until_the_add_is_undone() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let library = loaded(&mut target, &data);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true}));
+    assert_eq!(r["newArt"], json!(true));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    let id = rect(&mut target);
+    let n = doc(&target).node(id).unwrap();
+    assert_eq!(n.appearance.stroke().unwrap().brush.as_deref(), Some("Wide Nib"));
+
+    let mut target = session();
+    let library = loaded(&mut target, &data);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true}));
+    assert_eq!(r["newArt"], json!(true));
+    run(&mut target, "edit.undo", json!({}));
+    assert!(brush(&target, "Wide Nib").is_none() && doc(&target).graphic_style("Inked").is_none());
+    let id = rect(&mut target);
+    let n = doc(&target).node(id).unwrap();
+    assert!(n.appearance.stroke().and_then(|st| st.brush.as_deref()).is_none_or(|name| brush(&target, name).is_none()));
+    assert_eq!(n.extras().graphic_style, None);
+}
+
+/// A brush whose name another brush of the document has comes in under a number, and entries of
+/// the document's brush list that can't be read stay.
+#[test]
+fn a_library_brush_whose_name_is_taken_gets_a_number() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    brushed_style(&mut source, "Inked Too", "Nib");
+    let data = saved(&mut source, &["Inked", "Inked Too"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    brushed_style(&mut target, "Inked", "Nib");
+    let junk = json!({"name": "Unreadable", "kind": 7});
+    let d = std::sync::Arc::make_mut(&mut target.doc_mut().unwrap().doc);
+    d.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut).unwrap().push(junk.clone());
+    let own = brush(&target, "Nib");
+    let library = loaded(&mut target, &data);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["added"], json!(["Inked 2", "Inked Too"]), "a style drawn with another brush is another style");
+    assert_eq!(style_brush(&target, "Inked 2").as_deref(), Some("Nib 2"));
+    assert_eq!(style_brush(&target, "Inked Too").as_deref(), Some("Nib 2"), "a brush two styles use comes once");
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib"));
+    assert_eq!(brush(&target, "Nib"), own);
+    assert_eq!(brush(&target, "Nib 2").map(|b| b.kind), brush(&source, "Nib").map(|b| b.kind));
+    assert!(brush(&target, "Nib 3").is_none());
+    assert!(doc(&target).unknown[DOC_KEY].as_array().unwrap().contains(&junk));
+}
+
+/// The number a library brush gets skips the names of missing brushes, so a style that uses one
+/// keeps its warning and isn't drawn with the brush that came in.
+#[test]
+fn a_numbered_brush_does_not_take_the_name_of_a_missing_one() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    nib(&mut source, "Nib 2", 14.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    brushed_style(&mut source, "Lost", "Nib 2");
+    let mut data: Value = serde_json::from_str(&saved(&mut source, &["Inked", "Lost"])).unwrap();
+    data["brushes"].as_array_mut().unwrap().retain(|b| b["name"] == "Nib");
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let library = loaded(&mut target, &data.to_string());
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
+    assert_eq!(style_brush(&target, "Lost").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib 2").is_none());
+    assert!(r["warning"].as_str().unwrap().contains("`Nib 2`"), "{r}");
+}
+
+/// The number a library brush gets also skips a missing brush that an object of the document,
+/// not a style, names, so that object isn't drawn with the brush that came in.
+#[test]
+fn a_numbered_brush_does_not_take_a_name_the_documents_art_uses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let lost = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib 2"}));
+    assert!(brush(&target, "Nib 2").is_none());
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
+    assert!(brush(&target, "Nib 2").is_none(), "the object's missing brush stays missing");
+    let n = doc(&target).node(lost).unwrap();
+    assert_eq!(n.appearance.stroke().and_then(|st| st.brush.as_deref()), Some("Nib 2"));
+}
+
+/// A library brush whose own name a missing brush of the document's art has comes in under a
+/// number, so that art isn't drawn with it; only a reused style gets its missing brush back.
+#[test]
+fn a_library_brush_does_not_take_the_name_of_a_brush_the_documents_art_misses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let lost = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib"}));
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib").is_none(), "the object's missing brush stays missing");
+    let n = doc(&target).node(lost).unwrap();
+    assert_eq!(n.appearance.stroke().and_then(|st| st.brush.as_deref()), Some("Nib"));
+}
+
+#[test]
+fn a_library_brush_does_not_fill_a_missing_reference_in_unused_brush_art() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let art = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib"}));
+    run(&mut target, "brush.new", json!({"type": "art", "name": "Idle", "ids": [art.0]}));
+    run(&mut target, "edit.clear", json!({"ids": [art.0]}));
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib 2").is_some());
+    assert!(brush(&target, "Nib").is_none(), "the reference in the unused brush's art stays unresolved");
+}
+
+#[test]
+fn a_numbered_brush_skips_a_missing_name_used_by_text_on_a_path() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let path = run(&mut target, "path.create", json!({"d": "M20 160 L180 160"}))["id"].clone();
+    let text = run(&mut target, "text.createInPath", json!({"path": path, "mode": "onPath", "text": "Ink", "at": [80, 160]}))["id"].clone();
+    run(&mut target, "select.typePath", json!({"ids": [text]}));
+    run(&mut target, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib 2"}));
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
+    assert!(brush(&target, "Nib 2").is_none());
+}
+
+/// The missing brush a Shaper group's edit names for an edge that no visible piece shows keeps its
+/// name, so the edge isn't drawn with the brush that came in when it reappears.
+#[test]
+fn a_library_brush_does_not_take_a_name_a_hidden_shaper_edge_misses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let square = NodeId(run(&mut target, "shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut target, "shape.rectangle", json!({"x": 70, "y": 20, "width": 100, "height": 100}));
+    let mut look = (*doc(&target).node(square).unwrap().appearance).clone();
+    look.items.iter_mut().for_each(|it| {
+        if let AppearanceItem::Stroke(stroke) = it {
+            stroke.brush = Some("Nib".into());
+        }
+    });
+    assert!(look.stroke().is_some_and(|stroke| stroke.brush.is_some()));
+    let group = NodeId(run(&mut target, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap());
+    let n = std::sync::Arc::make_mut(&mut target.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    n.extras_mut().shaper.as_mut().unwrap().edges.push(EdgeEdit {
+        source: 0,
+        sides: [vec![], vec![]],
+        anchor: craft_geom::Point::new(0.5, 0.5),
+        erase: false,
+        paint: Some(look),
+    });
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib").is_none(), "the hidden edge's missing brush stays missing");
+}
+
+/// A brush the document already has is used as it is, whatever its name there, and a style that
+/// uses it is the library's style.
+#[test]
+fn a_library_brush_the_document_has_under_another_name_is_reused() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "My Nib", 28.0);
+    let library = loaded(&mut target, &data);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["added"], json!(["Inked"]));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("My Nib"));
+    assert!(brush(&target, "Nib").is_none());
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["existing"], json!(["Inked"]));
+}
+
+/// The art of a library's brush is unlinked from the swatches and graphic styles of its document,
+/// and still matches the document's own brush.
+#[test]
+fn a_library_brushs_art_stands_alone() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Tone", "color": "#cc3300", "global": true}));
+    let art = rect(&mut s);
+    run(&mut s, "paint.setFill", json!({"swatch": "Tone", "ids": [art.0]}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Art Look", "id": art.0}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Art Look", "ids": [art.0]}));
+    run(&mut s, "brush.new", json!({"type": "art", "name": "Slab", "ids": [art.0]}));
+    let own = brush(&s, "Slab").unwrap();
+    let linked = own.art()[0];
+    assert!(linked.extras().graphic_style.is_some());
+    assert!(matches!(linked.appearance.fill_paint(), Paint::Solid { swatch: Some(_), .. }));
+    brushed_style(&mut s, "Slabbed", "Slab");
+    let data = saved(&mut s, &["Slabbed"]);
+    let library = loaded(&mut s, &data);
+    let (_, lib) = cmd::stylelib::library(&s, &library).unwrap();
+    let held = Brush::from_json(lib.brushes[0].clone()).unwrap();
+    let art = held.art()[0];
+    assert_eq!((art.id, art.extras().graphic_style), (linked.id, None), "the id seeds the art's random effects");
+    assert_eq!(art.appearance.fill_paint(), Paint::solid(linked.appearance.fill_paint().color().unwrap()));
+
+    let undo = undo_len(&s);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["existing"], json!(["Slabbed"]), "the document's brush is the library's");
+    assert_eq!(undo_len(&s), undo);
+    assert_eq!(brush(&s, "Slab"), Some(own), "the document's own brush keeps its links");
+}
+
+/// The swatch colors a Shaper group's recipe gives its faces are unlinked in a library's brush art too.
+#[test]
+fn a_library_brushs_shaper_recipe_stands_alone() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Tone", "color": "#cc3300", "global": true}));
+    for x in [20, 70] {
+        run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 100, "height": 100}));
+    }
+    let group = run(&mut s, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap();
+    run(&mut s, "shaper.select", json!({"point": [95, 70]}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Tone"}));
+    let recipe_swatches = |art: &vectorcraft_doc::Node| {
+        let spec = art.extras().shaper.as_deref().unwrap();
+        let looks = spec.faces.iter().filter_map(|f| f.paint.as_ref()).chain(spec.edges.iter().filter_map(|e| e.paint.as_ref()));
+        looks.flat_map(|look| look.items.iter()).filter(|item| matches!(item.paint(), Paint::Solid { swatch: Some(_), .. })).count()
+    };
+    run(&mut s, "brush.new", json!({"type": "art", "name": "Cut", "ids": [group]}));
+    assert!(recipe_swatches(brush(&s, "Cut").unwrap().art()[0]) > 0, "the face takes the swatch");
+    brushed_style(&mut s, "Cut Out", "Cut");
+    let data = saved(&mut s, &["Cut Out"]);
+    let library = loaded(&mut s, &data);
+    let (_, lib) = cmd::stylelib::library(&s, &library).unwrap();
+    let held = Brush::from_json(lib.brushes[0].clone()).unwrap();
+    assert_eq!(recipe_swatches(held.art()[0]), 0);
+}
+
+#[test]
+fn a_library_pattern_brush_keeps_its_tiles_without_their_source_swatches() {
+    let mut source = session();
+    let tile = rect(&mut source);
+    run(&mut source, "brush.new", json!({"type": "pattern", "name": "Trim", "ids": [tile.0]}));
+    let swatch = run(&mut source, "object.pattern.make", json!({"ids": [tile.0], "edit": false}))["name"].clone();
+    run(
+        &mut source,
+        "brush.options",
+        json!({"name": "Trim", "params": {
+            "side_tile": swatch, "outer_corner_tile": swatch, "inner_corner_tile": swatch, "start_tile": swatch, "end_tile": swatch
+        }}),
+    );
+    brushed_style(&mut source, "Trimmed", "Trim");
+    let original = brush(&source, "Trim").unwrap();
+    let mut data: Value = serde_json::from_str(&saved(&mut source, &["Trimmed"])).unwrap();
+    let sources = ["side_swatch", "outer_corner_swatch", "inner_corner_swatch", "start_swatch", "end_swatch"];
+    let saved_brush = &data["brushes"][0];
+    assert!(sources.iter().all(|key| saved_brush.get(*key).is_none()));
+
+    // A file carrying old source names must also lose them when its style is imported.
+    data["brushes"][0] = serde_json::to_value(&original).unwrap();
+    let mut target = session();
+    let library = loaded(&mut target, &data.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    let imported = brush(&target, "Trim").unwrap();
+    assert_eq!(imported.art(), original.art());
+    let imported = serde_json::to_value(imported).unwrap();
+    assert!(sources.iter().all(|key| imported.get(*key).is_none()));
+}
+
+/// A library file saved before libraries held brushes still adds its styles, naming each brush
+/// that the document doesn't have once.
+#[test]
+fn a_style_whose_brush_is_missing_is_added_with_a_warning() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    nib(&mut source, "Thin Nib", 3.0);
+    for (style, brush) in [("A", "Wide Nib"), ("B", "Thin Nib"), ("C", "Wide Nib"), ("D", "3 pt. Round")] {
+        brushed_style(&mut source, style, brush);
+    }
+    let mut old: Value = serde_json::from_str(&saved(&mut source, &["A", "B", "C", "D"])).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("brushes").is_some());
+
+    let mut target = session();
+    let library = loaded(&mut target, &old.to_string());
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["added"], json!(["A", "B", "C", "D"]));
+    let warning = |b: &str| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it");
+    assert_eq!(r["warningDetails"], json!([warning("Wide Nib"), warning("Thin Nib")]));
+    assert_eq!(r["warning"], json!(format!("{}; {}", warning("Wide Nib"), warning("Thin Nib"))));
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "B"}));
+    assert_eq!((&again["existing"], &again["warningDetails"]), (&json!(["B"]), &json!([warning("Thin Nib")])));
+    let found = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "D"}));
+    assert_eq!(found.get("warning"), None, "a brush every new document has is there");
+}
+
+#[test]
+fn adding_a_style_again_restores_its_missing_brush_in_one_step() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    let data = saved(&mut source, &["Inked"]);
+    let mut old: Value = serde_json::from_str(&data).unwrap();
+    old.as_object_mut().unwrap().remove("brushes");
+
+    let mut target = session();
+    let shape = rect(&mut target);
+    let library = loaded(&mut target, &old.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [shape.0]}));
+    let existing = doc(&target).graphic_style("Inked").unwrap().clone();
+    let dark_pixels = |s: &Session| render(s).as_chunks::<4>().0.iter().filter(|pixel| pixel[0] < 128).count();
+    let without = dark_pixels(&target);
+    assert!(brush(&target, "Wide Nib").is_none());
+    // An equivalent brush under another name does not satisfy the existing reference.
+    nib(&mut target, "Spare Nib", 28.0);
+
+    let library = loaded(&mut target, &data);
+    let undo = undo_len(&target);
+    let result = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(result["existing"], json!(["Inked"]));
+    assert_eq!(result["added"], json!([]));
+    assert!(result.get("warning").is_none());
+    assert_eq!(doc(&target).graphic_style("Inked"), Some(&existing));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    assert!(dark_pixels(&target) > without);
+    assert_eq!(undo_len(&target), undo + 1);
+
+    run(&mut target, "edit.undo", json!({}));
+    assert_eq!(doc(&target).graphic_style("Inked"), Some(&existing));
+    assert!(brush(&target, "Wide Nib").is_none());
+}
+
+/// A brush whose art paints with another brush, with a pattern in its opacity mask or with a
+/// symbol mapped onto a 3D face can't go into a library: saving the style is refused, and the
+/// document loaded as a library leaves the brush out.
+#[test]
+fn a_brush_whose_art_needs_other_resources_stays_out_of_libraries() {
+    let nested = |s: &mut Session| {
+        let art = rect(s);
+        run(s, "brush.apply", json!({"ids": [art.0], "name": "3 pt. Round"}));
+        art
+    };
+    let masked = |s: &mut Session| {
+        let art = rect(s);
+        s.edit("Mask", |d, _| {
+            let n = d.node_mut(art).unwrap();
+            let mut mask = n.clone();
+            mask.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: Default::default() });
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            Ok(())
+        })
+        .unwrap();
+        art
+    };
+    let mapped = |s: &mut Session| {
+        let mark = rect(s);
+        run(s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark.0]}));
+        let art = rect(s);
+        run(s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"graphics": [{"symbol": "Mark", "face": "front"}]}}));
+        art
+    };
+    let makers: [&dyn Fn(&mut Session) -> NodeId; 3] = [&nested, &masked, &mapped];
+    for make in makers {
+        let mut source = session();
+        let art = make(&mut source);
+        run(&mut source, "brush.new", json!({"type": "art", "name": "Rich", "ids": [art.0]}));
+        brushed_style(&mut source, "Richly", "Rich");
+        let error = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Richly"]})).unwrap_err().to_string();
+        assert!(error.contains("`Richly` uses brush `Rich`"), "{error}");
+        run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Sunshine"]}));
+
+        let file = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(&source)));
+        let mut target = session();
+        let r = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "rich.vectorcraft"}));
+        assert!(library_brushes(&target, r["library"].as_str().unwrap()).is_empty());
+        let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": r["library"], "name": "Richly"}));
+        assert_eq!(r["added"], json!(["Richly"]));
+        assert!(r["warning"].as_str().unwrap().contains("`Rich`"), "{r}");
+    }
+}
+
+/// A document loaded as a library gives its styles' brushes, and entries of a library file's brush
+/// list that can't be read, that no style uses or whose art holds type are left out.
+#[test]
+fn loaded_libraries_hold_only_brushes_their_styles_can_use() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    // "Typed" names a brush the document doesn't have.
+    brushed_style(&mut source, "Typed", "3 pt. Round");
+    let typed = std::sync::Arc::make_mut(&mut source.doc_mut().unwrap().doc).graphic_styles.last_mut().unwrap();
+    typed.appearance.stroke_mut().unwrap().brush = Some("Lettered".into());
+    let file = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(&source)));
+    let mut target = session();
+    let r = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "inks.vectorcraft"}));
+    assert_eq!(library_brushes(&target, r["library"].as_str().unwrap()), ["Wide Nib"]);
+
+    let type_art = {
+        let id = run(&mut source, "text.create", json!({"x": 20, "y": 20, "text": "Ink"}))["id"].as_u64().unwrap();
+        serde_json::to_value(doc(&source).node(NodeId(id)).unwrap()).unwrap()
+    };
+    let mut lib: Value = serde_json::from_str(&saved(&mut source, &["Inked", "Typed"])).unwrap();
+    let held = lib["brushes"].as_array_mut().unwrap();
+    let unused = json!({"name": "Unused", "type": "calligraphic", "size": 5});
+    held.extend([json!(7), json!({"name": "Inked"}), unused, json!({"name": "Lettered", "type": "art", "art": type_art})]);
+    let library = loaded(&mut target, &lib.to_string());
+    assert_eq!(library_brushes(&target, &library), ["Wide Nib"]);
+}

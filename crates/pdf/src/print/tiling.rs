@@ -30,21 +30,22 @@ fn arr(r: Rect) -> [f64; 4] {
 /// The pages of the job `pv` previews (printed with `set`), in document space: every tile of each
 /// artboard when tiling, else each page once (not once per ink).
 pub fn tiling(pv: &PrintPreview, set: &PrintSettings) -> Vec<TilingPage> {
-    let m = set.margin;
     if set.scaling.tiles() {
         // Tiles are the paper (full pages) or its imageable area, at the print scale.
         let (sx, sy) = (set.scale.width / 100.0, set.scale.height / 100.0);
-        let inset = (m / sx, m / sy);
         return pv
             .tiles
             .iter()
             .flat_map(|g| {
-                g.tiles.iter().enumerate().map(move |(i, t)| {
-                    let tile = Rect::new(t[0], t[1], t[2], t[3]);
+                // The paper's edges before its turns, in document points.
+                let [l, t, r, b] = g.edges;
+                let (l, t, r, b) = (l / sx, t / sy, r / sx, b / sy);
+                g.tiles.iter().enumerate().map(move |(i, tr)| {
+                    let tile = Rect::new(tr[0], tr[1], tr[2], tr[3]);
                     let (page, imageable) = if set.scaling == PrintScaling::TileFull {
-                        (tile, tile.inflate(-inset.0, -inset.1))
+                        (tile, Rect::new(tile.x0 + l, tile.y0 + t, tile.x1 - r, tile.y1 - b))
                     } else {
-                        (tile.inflate(inset.0, inset.1), tile)
+                        (Rect::new(tile.x0 - l, tile.y0 - t, tile.x1 + r, tile.y1 + b), tile)
                     };
                     TilingPage {
                         artboard: g.artboard,
@@ -73,7 +74,7 @@ pub fn tiling(pv: &PrintPreview, set: &PrintSettings) -> Vec<TilingPage> {
         let back = to_page.inverse();
         let paper = Rect::new(0.0, 0.0, s.width, s.height);
         let page = back.transform_rect_bbox(paper);
-        let imageable = back.transform_rect_bbox(paper.inflate(-m, -m));
+        let imageable = back.transform_rect_bbox(Rect::new(s.imageable[0], s.imageable[1], s.imageable[2], s.imageable[3]));
         out.push(TilingPage { artboard: s.artboard, number: out.len() + 1, printed: true, page: arr(page), imageable: arr(imageable) });
     }
     out

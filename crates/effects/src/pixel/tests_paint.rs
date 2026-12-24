@@ -1,8 +1,8 @@
 //! Artistic › Smudge Stick, Sponge and Watercolor.
 
+use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, Point};
 
 use super::*;
 use crate::{RasterFx, raster_effects};
@@ -14,7 +14,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
-        size: vectorcraft_geom::Vec2::new(w, h),
+        size: craft_geom::Vec2::new(w, h),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),

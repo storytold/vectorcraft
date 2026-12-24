@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use crate::*;
 
@@ -28,6 +28,28 @@ fn raster_effects_warn_on_fills_strokes_and_objects() {
     for item in [None, Some(0), Some(1)] {
         assert!(warnings(item).iter().any(|w| w.starts_with("raster effects")), "{item:?}");
     }
+}
+
+/// A visible stack effect on a type path reports the same unsupported effect as a path object;
+/// hiding that effect removes the warning.
+#[test]
+fn type_path_stack_effects_are_reported() {
+    let mut d = Document::new(200.0, 120.0);
+    let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 100.0)) };
+    let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    ap.effects.push(Effect { id: "stylize.outerGlow".into(), params: Default::default(), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let id = d.alloc_id();
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("raster effects") && w.contains("path objects")), "{:?}", report.warnings);
+    if let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind {
+        t.type_path_paint.as_mut().unwrap().effects[0].visible = false;
+    }
+    let hidden = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(!hidden.warnings.iter().any(|w| w.contains("raster effects")), "{:?}", hidden.warnings);
 }
 
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a

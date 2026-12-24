@@ -1,0 +1,193 @@
+//! The `silent-font-skip` rule: a test that returns without a message when a font is missing.
+//!
+//! A test that needs a font and returns when it is not there passes without checking anything. When
+//! nothing is printed, neither the log nor the result shows it, and a build that loses its fonts
+//! keeps passing. A test of a bundled font can require it. A test of a font that some builds lack
+//! prints `SKIPPED: …` before it returns, and asserts that `CRAFT_FONTS_REQUIRED` is not set where
+//! the craft-fonts checkout supplies the font.
+//!
+//! The rule reads the bare `return`s of a test whose condition looks a font up: directly
+//! (`db.has_family(…)`, `db.face(family, style)`, `db.face_covering(…)`, `db.loaded_faces()`), or
+//! through one function of the file that does (`let Some(family) = installed_family() else { return };`).
+//! A print or an assertion in the block that returns or in that function is a message. A comment is
+//! not, since no run shows it.
+//!
+//! A `return` whose condition calls a function of another file is not reported, and neither is one
+//! that `early-return` reports.
+
+use super::{
+    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, macro_calls, matching, nested, panel_dialog::called_fn, runs_with_assertion_within,
+    skip_guard, skip_ws, split_args, words,
+};
+
+type Span = (usize, usize);
+
+/// Methods of the font database that say whether a font is there.
+const LOOKUPS: &[&str] = &["has_family", "has_installed_family", "face_covering", "loaded_faces"];
+
+pub(super) fn hits(file: &File) -> Vec<Hit> {
+    let m = &file.m;
+    let mut hits = vec![];
+    for t in &file.tests {
+        for at in words(m, b"return", t.open, t.close) {
+            let Some(end) = bare_return_end(m, at + "return".len()) else { continue };
+            // A return at the end of the test skips nothing. A return whose condition
+            // [`skip_guard`] does not take for a skip is a hit of `early-return` already.
+            let rest_empty = m[end..t.close].iter().all(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'}'));
+            if rest_empty || nested(m, t.open, at) || !skip_guard(file, t.open, at, end) {
+                continue;
+            }
+            let block = m[t.open..at].iter().rposition(|&c| c == b'{').map_or(t.open, |p| p + t.open);
+            let start = guard_start(m, t.open, block);
+            if start >= block || says_why(m, (block, at)) {
+                continue;
+            }
+            let guard = (start, block);
+            let helper = if looks_up(m, guard) { None } else { silent_lookup(m, guard) };
+            if helper.is_none() && !looks_up(m, guard) {
+                continue;
+            }
+            let mut hit = file.hit(at, Rule::SilentFontSkip, &t.name, "returns without a message when a font is missing".into());
+            hit.first = file.lines.of(skip_ws(m, start));
+            // The function can be what lost its message.
+            if let Some((from, to)) = helper {
+                hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
+            }
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+/// Where the statement that `block` belongs to starts, past the blocks of closures in its arguments.
+fn guard_start(m: &[u8], open: usize, block: usize) -> usize {
+    let mut depth = 0usize;
+    for at in (open + 1..block).rev() {
+        match m[at] {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' => depth = depth.saturating_sub(1),
+            b';' | b'{' | b'}' if depth == 0 => return at + 1,
+            _ => {}
+        }
+    }
+    open + 1
+}
+
+/// Whether the block opened at `open` prints or asserts something before `to`, in code that can run.
+fn says_why(m: &[u8], (open, to): Span) -> bool {
+    // To the end of the block: an arm before the one that returns can say why.
+    let close = matching(m, open).unwrap_or(to);
+    macro_calls(m, open, to).iter().any(|c| {
+        (c.name.ends_with("print") || c.name.ends_with("println") || c.name == "panic" || is_assert_macro(&c.name))
+            && runs_with_assertion_within(m, open + 1, close, c.at, &[], true)
+    })
+}
+
+/// Whether `m[from..to]` asks the font database for a font itself.
+fn looks_up(m: &[u8], (from, to): Span) -> bool {
+    calls_at(m, from, to).iter().any(|(at, name, method)| {
+        let open = skip_ws(m, at + name.len());
+        // `face` is also the name of other methods: the database's takes a family and a style.
+        *method && (LOOKUPS.contains(&name.as_str()) || (name == "face" && matching(m, open).is_some_and(|c| split_args(m, open + 1, c).len() == 2)))
+    })
+}
+
+/// The one function of the file that the condition `m[from..to]` calls and that looks a font up
+/// without a message, from its `fn` to its closing brace.
+fn silent_lookup(m: &[u8], (from, to): Span) -> Option<Span> {
+    calls_at(m, from, to).into_iter().filter(|(.., method)| !method).find_map(|(at, name, _)| {
+        let (f, open, close) = called_fn(m, at, &name)?;
+        (looks_up(m, (open, close)) && !says_why(m, (open, close))).then_some((f, close))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+
+    fn hits(src: &str) -> Vec<super::Hit> {
+        lint_file("crates/x/src/tests.rs", src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "silent-font-skip").collect()
+    }
+
+    /// How many hits a test that starts with `guard` has.
+    fn guarded(guard: &str) -> usize {
+        hits(&format!("#[test]\nfn t() {{\n{guard}\nassert_eq!(draw(), 1);\n}}\n")).len()
+    }
+
+    /// A lookup that says nothing when it finds no font.
+    const HELPER: &str = "fn installed_family() -> Option<String> {\n    let db = FontDb::global();\n    \
+         [\"Arial\"].into_iter().find(|f| db.has_family(f)).map(String::from)\n}\n";
+
+    #[test]
+    fn a_return_that_only_a_missing_font_explains_is_found() {
+        for guard in [
+            "if !FontDb::global().has_family(\"Arial\") {\n    return;\n}",
+            "if !db.has_family(\"Arial\") {\n    return; // No such font here.\n}",
+            "let Some(face) = FontDb::global().face_covering('x') else { return };",
+            "let Some(face) = [\"Arial\"].into_iter().filter_map(|f| db.face(f, \"Regular\")).next() else {\n    return;\n};",
+            "let Some(face) = [\"Arial\"].into_iter().find_map(|f| { db.face(f, \"Regular\") }) else {\n    return; // No such font here.\n};",
+            "let Some(face) = FontDb::global().loaded_faces().into_iter().find(|f| f.family == \"Arial\") else { return };",
+        ] {
+            assert_eq!(guarded(guard), 1, "{guard}");
+        }
+    }
+
+    #[test]
+    fn a_skip_that_says_why_and_a_required_font_pass() {
+        for guard in [
+            "if !db.has_family(\"Arial\") {\n    eprintln!(\"SKIPPED: needs Arial\");\n    return;\n}",
+            "let Some(face) = db.face(\"Arial\", \"Regular\") else {\n    assert!(!required(), \"Arial is required\");\n    return;\n};",
+            "let face = match db.face(\"Arial\", \"Regular\") {\n    Some(face) => face,\n    None if required() => panic!(\"Arial is required\"),\n    None => return, // No such font here.\n};",
+            "let face = db.face_covering('x').expect(\"a bundled font has it\");",
+            // Other reasons to return.
+            "if !in_own_process(\"tests::t\") {\n    return;\n}",
+            "let Some(face) = solid.face(0) else { return };",
+            "db.each(|f| {\n    if !db.has_family(f) {\n        return;\n    }\n    draw();\n});",
+        ] {
+            assert_eq!(guarded(guard), 0, "{guard}");
+        }
+    }
+
+    #[test]
+    fn a_function_of_the_file_that_looks_the_font_up_is_followed() {
+        let test = "#[test]\nfn t() {\n    let Some(family) = installed_family() else { return };\n    assert_eq!(draw(&family), 1);\n}\n";
+        let src = format!("{HELPER}{test}");
+        let found = hits(&src);
+        assert_eq!(found.iter().map(|h| (h.line, h.test.as_str())).collect::<Vec<_>>(), [(7, "t")]);
+        assert!(touches(&found[0], Some(&[3].into())), "the line of the lookup");
+        assert!(!touches(&found[0], Some(&[8].into())), "the line after the return");
+        let told = src.replace("    let db", "    eprintln!(\"looking for a font\");\n    let db");
+        assert_ne!(told, src);
+        assert!(hits(&told).is_empty(), "the function prints");
+        let untold = src.replace("    let db", "    let later = || eprintln!(\"no font\");\n    drop(later);\n    let db");
+        assert_ne!(untold, src);
+        assert_eq!(hits(&untold).len(), 1, "the function drops the closure that prints");
+        for around in ["impl Fonts", "trait Fonts"] {
+            assert!(hits(&format!("{around} {{\n{HELPER}}}\n{test}")).is_empty(), "{around}: a name without a type");
+            let with_self = test.replace("= installed", "= self::installed");
+            assert!(hits(&format!("{around} {{\n{HELPER}}}\n{with_self}")).is_empty(), "{around}: a path without a type");
+        }
+        let within = test.replace("fn t() {\n", &format!("fn t() {{\n{HELPER}"));
+        assert_eq!(hits(&within).len(), 1, "a function inside the test");
+        assert!(hits(test).is_empty(), "a function of another file");
+        assert!(hits(&format!("mod a {{\n{HELPER}}}\n{src}")).is_empty(), "two functions of one name");
+        let with_path = |path: &str| src.replace("= installed", &format!("= {path}installed"));
+        assert_eq!(hits(&with_path("self::")).len(), 1);
+        assert!(hits(&with_path("super::")).is_empty(), "the module above is another file");
+        assert!(hits(&with_path("fonts::")).is_empty(), "another module");
+        let inline = |path: &str| format!("{HELPER}mod tests {{\n{}}}\n", test.replace("= installed", &format!("= {path}installed")));
+        assert_eq!(hits(&inline("super::")).len(), 1, "the module above is in the file");
+        assert!(hits(&inline("self::")).is_empty(), "the test's own module gets it from elsewhere");
+        assert!(hits(&inline("super::super::")).is_empty(), "two modules above is another file");
+    }
+
+    #[test]
+    fn a_reason_allows_the_skip_and_a_bare_hit_fails_the_run() {
+        let src = "#[test]\nfn t() {\n    if !db.has_family(\"Arial\") { return; }\n    assert_eq!(draw(), 1);\n}\n";
+        let failed = finish(&hits(src), 0, 1, "main").unwrap_err();
+        assert!(failed.contains("silent-font-skip") && failed.contains("SKIPPED"), "{failed}");
+        let allowed = src.replace("    if", "    // test-lint: allow silent-font-skip the next test covers it\n    if");
+        assert_ne!(src, allowed);
+        assert!(hits(&allowed).is_empty());
+    }
+}

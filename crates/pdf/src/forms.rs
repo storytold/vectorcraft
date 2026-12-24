@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-use craft_pdf::write::backend as krilla;
+use craft::pdf::write::backend as krilla;
 use krilla::geom::PathBuilder;
 use krilla::graphic::Graphic;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ pub(crate) fn form(s: &mut Surface, mark: Mark, draw: impl FnOnce(&mut Surface))
 /// layer's. The mark's other two points are the corners of `paper` (the page's paper in the
 /// form's drawing space), rounded outwards to whole units: [`finish`] gives the form a box that
 /// covers the paper and the art.
-pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: vectorcraft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
+pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: craft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
     // The art and its box move into page space together; keeping the old local paper here
     // would clip layers on translated artboards or give the importer a spurious clipping group.
     let paper = affine(s.group_transform()).transform_rect_bbox(paper);
@@ -137,14 +137,14 @@ fn bad(why: &str) -> PdfError {
 }
 
 /// An object of the written file with a dictionary, and its stream's [`StreamSpans`].
-struct Object<'a> {
-    dict: Obj<'a>,
+pub(crate) struct Object<'a> {
+    pub dict: Obj<'a>,
     stream: Option<StreamSpans>,
 }
 
 impl Object<'_> {
     /// The stream's data, decoded (Flate or none), at most `limit` bytes.
-    fn data(&self, pdf: &[u8], limit: u64) -> Option<Vec<u8>> {
+    pub fn data(&self, pdf: &[u8], limit: u64) -> Option<Vec<u8>> {
         let (_, (start, end)) = self.stream?;
         let data = pdf.get(start..end)?;
         let mut out = vec![];
@@ -159,7 +159,7 @@ impl Object<'_> {
     }
 
     /// Replace the stream's data with `content` (compressed as before).
-    fn rewrite(&self, patch: &mut Patch, content: &[u8]) -> Result<(), PdfError> {
+    pub fn rewrite(&self, patch: &mut Patch, content: &[u8]) -> Result<(), PdfError> {
         let ((len_start, len_end), (start, end)) = self.stream.ok_or_else(|| bad("a content stream isn't a stream"))?;
         let data = if self.dict.get(b"Filter").is_some() { deflate(content).map_err(|e| bad(&e.to_string()))? } else { content.to_vec() };
         patch.replace(len_start, len_end, data.len().to_string().into_bytes());
@@ -214,7 +214,7 @@ fn unmarked(content: &[u8]) -> Option<&[u8]> {
 }
 
 /// The objects of the written file that have a dictionary, by number.
-fn objects<'a>(pdf: &'a [u8], xref: &Xref) -> HashMap<u32, Object<'a>> {
+pub(crate) fn objects<'a>(pdf: &'a [u8], xref: &Xref) -> HashMap<u32, Object<'a>> {
     (1..xref.count())
         .filter_map(|n| {
             let n = u32::try_from(n).ok()?;
@@ -229,7 +229,7 @@ fn objects<'a>(pdf: &'a [u8], xref: &Xref) -> HashMap<u32, Object<'a>> {
 }
 
 /// The resource dictionary of the content of `o` (a page or a form).
-fn resources<'o>(objects: &'o HashMap<u32, Object<'_>>, o: &'o Object<'_>) -> Option<&'o Obj<'o>> {
+pub(crate) fn resources<'o>(objects: &'o HashMap<u32, Object<'_>>, o: &'o Object<'_>) -> Option<&'o Obj<'o>> {
     match o.dict.get(b"Resources")? {
         Obj::Ref(n, _) => objects.get(n).map(|r| &r.dict),
         d => Some(d),

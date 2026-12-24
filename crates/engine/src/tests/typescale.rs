@@ -1,8 +1,8 @@
 //! #1034: Character sizes and horizontal scales account for the object's affine transform.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, TextObject};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -346,6 +346,170 @@ fn scale_text_attributes_bakes_group_scale_and_undoes() {
     near(text(&s, id).runs[0].style.size, 12.0);
 }
 
+#[test]
+fn scale_text_attributes_reports_contour_refusals() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let fill = create(&mut s, 12.0);
+    let stroke = create(&mut s, 12.0);
+    let plain = create(&mut s, 12.0);
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Contour,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    for id in [fill, stroke] {
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        if id == fill {
+            style.fill = contour.clone();
+        } else {
+            style.stroke = contour.clone();
+            style.stroke_width = 2.0;
+        }
+    }
+    s.execute("object.scale", &json!({"ids": [fill.0, stroke.0, plain.0], "sx": 200, "sy": 300})).unwrap();
+    let before = [text(&s, fill), text(&s, stroke)];
+    let error = s.execute("type.scaleTextAttributes", &json!({"ids": [fill.0, stroke.0]})).unwrap_err().to_string();
+    assert!(error.contains("character contour"), "{error}");
+
+    let result = s.execute("type.scaleTextAttributes", &json!({"ids": [fill.0, stroke.0, plain.0]})).unwrap();
+    assert_eq!(result["changed"], 1);
+    assert!(result["warning"].as_str().unwrap().contains("character contour"));
+    assert_eq!(result["skipped"][0]["id"], fill.0);
+    assert_eq!(result["skipped"][1]["id"], stroke.0);
+    assert!(result["skipped"].as_array().unwrap().iter().all(|entry| entry["reason"].as_str().unwrap().contains("character contour")));
+    assert_eq!([text(&s, fill), text(&s, stroke)], before);
+    assert!(text(&s, plain).runs[0].style.size > 12.0);
+}
+
+/// A radial gradient fitted to unevenly scaled type is drawn as an ellipse, and Scale Text
+/// Attributes keeps that ellipse.
+#[test]
+fn scale_text_attributes_keeps_a_fitted_radial_gradient_as_drawn() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let id = create(&mut s, 12.0);
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    t.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Radial, stops))));
+    s.execute("object.scale", &json!({"ids": [id.0], "sx": 300, "sy": 100})).unwrap();
+    let drawn = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().proxy_gradient(false, None).unwrap().1;
+    let (before, ellipse) = (text(&s, id), drawn(&s));
+    near(ellipse.aspect, 1.0 / 3.0);
+    s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+    let after = drawn(&s);
+    assert!(after.start.distance(ellipse.start) < 1e-8 && after.end.distance(ellipse.end) < 1e-8, "{after:?} != {ellipse:?}");
+    near(after.aspect, ellipse.aspect);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), before);
+
+    // Type without measured bounds is measured first: its estimated box is another one.
+    assert!((before.estimate_bounds().center().x - before.cached_bounds.unwrap().center().x).abs() > 1e-3);
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    t.cached_bounds = None;
+    s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+    let after = drawn(&s);
+    assert!(after.start.distance(ellipse.start) < 1e-8 && after.end.distance(ellipse.end) < 1e-8, "{after:?} != {ellipse:?}");
+    near(after.aspect, ellipse.aspect);
+}
+
+/// Scale Text Attributes leaves a fitted gradient fitted on type that draws nothing, also when the
+/// type was not measured before the command: text typed into it later is fitted anew.
+#[test]
+fn scale_text_attributes_leaves_a_gradient_fitted_on_blank_type() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let radial = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Radial, stops))));
+    let mut s = session();
+    for blank in ["", "   "] {
+        let id = create(&mut s, 12.0);
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": 300, "sy": 100})).unwrap();
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.runs[0].text = blank.into();
+        t.runs[0].style.fill = radial.clone();
+        (t.cached_bounds, t.cached_ink) = (None, None);
+        let size = t.runs[0].style.h_scale;
+        s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+        let style = text(&s, id).runs[0].style.clone();
+        near(style.h_scale, 3.0 * size);
+        assert_eq!(style.fill, radial, "{blank:?}");
+    }
+}
+
+/// Scaling type without its strokes keeps the character stroke's weight on the page, and Scale Text
+/// Attributes then keeps that weight and the size of the pattern tiles on the characters.
+#[test]
+fn scale_text_attributes_keeps_character_strokes_and_pattern_tiles() {
+    use vectorcraft_color::{Color, Paint};
+
+    for (sx, sy) in [(200, 200), (300, 100)] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        style.stroke = Paint::solid(Color::BLACK);
+        style.stroke_width = 2.0;
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy, "strokes": false})).unwrap();
+        let tiles = |t: &TextObject| match &t.runs[0].style.fill {
+            Paint::Pattern { xf, .. } => (t.xf * *xf).as_coeffs(),
+            p => panic!("not a pattern: {p:?}"),
+        };
+        let before = text(&s, id);
+        s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+        let after = text(&s, id);
+        near(after.runs[0].style.stroke_width, 2.0);
+        for (a, b) in tiles(&after).into_iter().zip(tiles(&before)) {
+            near(a, b);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), before);
+    }
+}
+
+/// A Type tool Copy from scaled type holds point type whose pattern tiles and strokes have the size
+/// they are drawn at, with a contour distance that draws.
+#[test]
+fn copied_type_keeps_the_drawn_size_of_paints_and_strokes_as_art() {
+    use crate::cmd::clipboard::Clipboard;
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    for (sx, sy) in [(200, 200), (300, 100)] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        contour.contour = Some(ContourGradient { distance: ContourGradient::MAX_DISTANCE, direction: ContourDirection::Inward });
+        style.stroke = Paint::Gradient(Box::new(contour));
+        style.stroke_width = 2.0;
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy, "strokes": false})).unwrap();
+        let clip = Clipboard::of_type(s.doc().unwrap(), id, None).unwrap();
+        let NodeKind::Text(copied) = &clip.nodes[0].kind else { panic!("expected text") };
+        let tiles = |t: &TextObject| match &t.runs[0].style.fill {
+            Paint::Pattern { xf, .. } => (t.xf * *xf).as_coeffs(),
+            p => panic!("not a pattern: {p:?}"),
+        };
+        for (a, b) in tiles(copied).into_iter().zip(tiles(&text(&s, id))).take(4) {
+            near(a, b);
+        }
+        near(copied.runs[0].style.stroke_width, 2.0);
+        let Paint::Gradient(g) = &copied.runs[0].style.stroke else { panic!("expected a gradient") };
+        assert!(g.contour().unwrap().valid());
+    }
+}
+
 /// Scale Text Attributes bakes a horizontal stretch into the Horizontal Scale: tracked type stays
 /// where the stretch drew it, as tracking is measured in the em the Horizontal Scale draws
 /// (`vectorcraft_text::spacing_scale`). It used to lose the stretch's share of the tracking.
@@ -374,7 +538,7 @@ fn scale_text_attributes_keeps_tracked_type_where_it_was() {
 /// or a path type's path, each line's text, whether the text overflows, and where each glyph
 /// starts on the page.
 struct Placed {
-    outline: Option<vectorcraft_geom::Rect>,
+    outline: Option<craft_geom::Rect>,
     lines: Vec<(usize, usize)>,
     overflow: bool,
     pens: Vec<Point>,

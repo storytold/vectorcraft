@@ -19,19 +19,19 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point};
 use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharStyle, Document, FirstBaseline, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId,
-    NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TextKind, TextObject, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, DocSetup, Document, FirstBaseline, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
+    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, TextKind, TextObject, VerticalAlign,
 };
-use vectorcraft_geom::{Affine, PathData, Point};
 
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -177,15 +177,32 @@ fn set(resources: Vec<V>, display: bool) -> V {
 
 /// A paint: kind 0 gray (`[alpha, lightness]`), 1 RGB, 2 CMYK, as the reader's `paint` reads them.
 /// RGB values are an RGB color's own (in the working RGB space) and a Lab color's converted into
-/// the working RGB space ([`ai_ops::rgb_values`]).
-fn paint(c: &Color) -> V {
+/// the working RGB space ([`ai_ops::rgb_values`]). With `style`, the art style that links the color
+/// to its swatch (key 5, [`TextDoc::link`]): the reader takes the style's color, at its tint, in
+/// place of these values.
+fn paint(c: &Color, style: Option<&str>) -> V {
     let (kind, values) = match *c {
         Color::Gray { k } => (0, vec![1.0 - f64::from(k.clamp(0.0, 1.0))]),
         Color::Cmyk { c, m, y, k } => (2, [c, m, y, k].iter().map(|v| f64::from(v.clamp(0.0, 1.0))).collect()),
         Color::Rgb { .. } | Color::Lab { .. } => (1, ai_ops::rgb_values(*c).iter().map(|v| f64::from(*v)).collect()),
     };
     let values: Vec<f64> = std::iter::once(1.0).chain(values).collect();
-    dict(vec![(99, V::Name("SimplePaint")), (0, dict(vec![(0, V::Int(kind)), (1, reals(&values))]))])
+    let color = dict(vec![(0, V::Int(kind)), (1, reals(&values))]);
+    match style {
+        Some(name) => dict(vec![(99, V::Name("CAITextPaint")), (5, V::Str(name.to_owned())), (0, color)]),
+        None => dict(vec![(99, V::Name("SimplePaint")), (0, color)]),
+    }
+}
+
+/// A color linked to a swatch, by the swatch's name and its tint ([`TextDoc::links`]).
+pub(in crate::ai_editing) type LinkKey = (String, u32);
+
+/// The swatch and tint paint `p` is linked to, if it is.
+pub(in crate::ai_editing) fn link_key(p: &Paint) -> Option<LinkKey> {
+    match p {
+        Paint::Solid { swatch: Some(name), tint, .. } => Some((name.clone(), tint.to_bits())),
+        _ => None,
+    }
 }
 
 /// The color of paint `p` when the text document can hold it (a solid color or none).
@@ -408,8 +425,8 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
     let painted = || match super::visible_items(n).as_slice() {
         [] => true,
         [AppearanceItem::Fill(f)] => solid(&f.paint),
-        [AppearanceItem::Stroke(s)] => solid(&s.paint) && vectorcraft_effects::stroke::is_plain(s),
-        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && vectorcraft_effects::stroke::is_plain(s),
+        [AppearanceItem::Stroke(s)] => solid(&s.paint) && crate::ai_ops::plain_stroke(s),
+        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s),
         _ => false,
     };
     let whole = |p: &PathData| p.subpaths.iter().all(|sp| sp.anchors.len() >= 2);
@@ -445,16 +462,28 @@ fn held_aki(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, MAX_AKI) }
 }
 
+/// Character Rotation `v` as the reader reads key 10 back: its remainder after whole turns
+/// (exact), written to eight decimals; one that reaches a whole turn there comes back as 0 (360°
+/// is upright), and below that the rounding is within the tolerance of the other lengths. 0 for
+/// a value that is not finite.
+fn held_turn(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let turn = v % 360.0;
+    if ((turn * 1e8).round() / 1e8).abs() >= 360.0 { 0.0 } else { turn }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
-/// fonts already resolved.
-fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
-    // Small capitals are read back at Document Setup's default size.
-    let default_small_caps = vectorcraft_doc::DocSetup::default().small_caps_size;
+/// fonts already resolved; `scripts` are the proportions the text settings hold.
+fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
+    // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
+    let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
     // A run's style as the text document holds it: every other attribute at its default. A color
-    // is held without its swatch link.
+    // is held without its swatch link, unless an art style holds the link.
     let held_char = |s: &CharStyle| {
         let unlinked = |p: &Paint| match p {
-            Paint::Solid { color, .. } => Paint::solid(*color),
+            Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
             other => other.clone(),
         };
         let stroked = !s.stroke.is_none();
@@ -463,10 +492,17 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
             font_style: s.font_style.clone(),
             // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
             font_version: s.font_version.clone(),
+            // A kept PostScript name is the font record's name, which the reader keeps again.
+            font_postscript: s.font_postscript.clone(),
             size: s.size,
             leading: s.leading,
             tracking: s.tracking.round(),
             baseline_shift: s.baseline_shift,
+            rotation: held_turn(s.rotation),
+            // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
+            // place of the optical kerning.
+            kerning: s.kerning.filter(|k| *k == 0.0),
+            optical_kerning: s.optical_kerning && s.kerning.is_none(),
             h_scale: s.h_scale,
             v_scale: s.v_scale,
             fill: unlinked(&s.fill),
@@ -475,8 +511,15 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
             stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
             stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
             stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
+            overprint_stroke: stroked && s.overprint_stroke,
             all_caps: s.all_caps,
-            small_caps: s.small_caps.filter(|v| *v == default_small_caps),
+            // Small capitals and a position are read back at the text settings' proportions.
+            small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
+            position: match s.position {
+                p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
+                p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
+                _ => CharPosition::Normal,
+            },
             tate_chu_yoko: s.tate_chu_yoko,
             // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
             standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
@@ -487,7 +530,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
     };
     let mut run_lost = |s: &CharStyle| {
         let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join and miter limit draw nothing: nothing is lost.
+        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
+        // is lost.
         let unstroked = CharStyle::default();
         let s = if stroked {
             s.clone()
@@ -497,11 +541,12 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
                 stroke_cap: unstroked.stroke_cap,
                 stroke_join: unstroked.stroke_join,
                 stroke_miter_limit: unstroked.stroke_miter_limit,
+                overprint_stroke: unstroked.overprint_stroke,
                 ..s.clone()
             }
         };
-        // A Lab color is written as RGB.
-        let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. });
+        // A Lab color is written as RGB, unless an art style holds it with its link.
+        let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
         s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
     // A paragraph's style as the text document holds it, and its text: aligned to the start of
@@ -544,6 +589,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts) -> bool {
         || t.optical_margin
         || t.system_layout
         || !t.fractional_widths
+        || t.type_path_appearance().is_some()
         || (matches!(t.kind, TextKind::Area { .. })
             && (t.area.inset != area.inset
                 || t.area.vertical_align != VerticalAlign::default()
@@ -582,40 +628,72 @@ struct FontRecord {
     truetype: bool,
     /// For a variable font, where in its design space the type is set (`/4`): each `fvar` axis in
     /// the font's order, in the axis's own units. Empty for a static font, which has none: without
-    /// it, an app that opens the file takes a variable font's default instance (#6388).
+    /// it, an app that opens the file takes a variable font's default instance (#6388). A static
+    /// face whose PostScript name an installed variable font's named instance also has is written
+    /// as that instance, with its design vector, unless the run selects the static version (#6756).
     design: Vec<f32>,
-    /// Its version string (`/5`, name ID 5): for a variable font, and for a static font whose
-    /// PostScript name alone gives the reader another installed copy (two copies of one font, see
-    /// the reader's `document_font`); else empty.
+    /// Its version string (`/5`, name ID 5): for a variable font (including the variable instance
+    /// a static face is written as, #6756), and for a static font whose PostScript name alone gives
+    /// the reader another installed copy (two copies of one font, see the reader's
+    /// `document_font`); else empty.
     version: String,
 }
 
-/// The font the font set names for style `st`: an installed face's PostScript name, its version
+/// The font the font set names for style `st`: the PostScript name the style keeps
+/// ([`CharStyle::font_postscript`]), when it keeps one and has no Variable Font settings; else an installed face's PostScript name, its version
 /// for a variable font or when the name alone gives the reader another installed copy, and for a
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
 /// `family-style` (the family alone for Regular), the form the reader's `family_style` splits.
+/// A static face whose PostScript name an installed variable font's named instance also has is
+/// written as that instance, with its design vector and the variable font's version, unless the run
+/// selects the static version, which keeps the static face's own record (#6756).
+/// A family named by another of its names (a localized family name, a full name or a PostScript
+/// name) is the installed face that name gives, as [`FontDb::canonical`] finds it. When another of
+/// a family's names asks for a style the family has no face in, the record keeps the name and
+/// style the style gives.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_name(st: &CharStyle) -> FontRecord {
-    let db = vectorcraft_text::FontDb::global();
-    // The face of that family and style (the font database gives a fallback face for others).
     let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
-    match db
-        .face_version(&st.font_family, &st.font_style, st.font_version.as_deref())
-        .filter(|f| f.family == st.font_family && f.style == st.font_style)
-    {
+    // Type that keeps the name an opened file gave a font that isn't installed names that font,
+    // unless it has Variable Font settings: those are written with the face it is drawn in.
+    if let Some(name) = st.font_postscript.as_ref().filter(|_| st.font_axes.is_empty()) {
+        return record(name.clone());
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let (family, style) = db.canonical(&st.font_family, &st.font_style);
+    // The face of that family and style (the font database gives a fallback face for others).
+    match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
+            // A static face whose PostScript name is also an installed variable font's named
+            // instance's: an app that opens the file takes the name for that instance and, without
+            // its design vector, sets the variable font's default instance (#6756). So the record
+            // names the instance, at its own setting, unless the run selects that static version.
+            // VectorCraft's own reader takes that record for the variable face, so `font_kept`
+            // reports the change. Only a family whose traits are variable has its installed files
+            // loaded for the search; before the font catalog scan has run, only loaded faces count.
+            let instance =
+                if st.font_version.as_deref() != Some(face.version.as_str()) && face.axes().is_empty() && db.family_traits(&face.family).variable {
+                    let name = face.postscript_name();
+                    db.versions(&face).into_iter().find(|f| !f.axes().is_empty() && f.postscript_name().eq_ignore_ascii_case(&name))
+                } else {
+                    None
+                };
+            let own_face = instance.is_none();
+            let face = instance.unwrap_or(face);
             let axes = face.axes();
             let design: Vec<f32> = axes
                 .iter()
                 .map(|a| {
                     let own = face.axis_value(a.tag).unwrap_or(a.default);
-                    let set = st.font_axes.get(String::from_utf8_lossy(&a.tag).as_ref()).copied().filter(|v| v.is_finite());
+                    let set = st.font_axes.get(String::from_utf8_lossy(&a.tag).as_ref()).copied().filter(|v| own_face && v.is_finite());
                     set.map_or(own, |v| (v as f32).clamp(a.min.min(a.max), a.max.max(a.min)))
                 })
                 .collect();
             let name = face.postscript_name();
             // The reader takes the face of a name alone as `postscript_face` finds it.
-            let by_name = crate::import::postscript_face(&name, None).is_some_and(|f| f.id() == face.id());
+            let by_name = crate::import::postscript_face(&name, None, None).is_some_and(|f| f.id() == face.id());
             let version = if design.is_empty() && by_name { String::new() } else { face.version.clone() };
             FontRecord { name, truetype: face.is_truetype(), design, version }
         }
@@ -659,25 +737,34 @@ fn fixed(v: f32) -> i64 {
 /// the record it is written as (its name, and its version as the reader takes it, as its
 /// `char_style` does) the style's own, and the face they and the version read back resolve to the
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
+/// A static face whose record names a variable instance (#6756) reads back as that variable face,
+/// so it isn't kept. A family named by another of its names may come back under the family's own
+/// name ([`FontDb::canonical`]), which counts as itself. A style that keeps a PostScript name
+/// ([`CharStyle::font_postscript`]) comes back as itself only when the reader keeps that name too.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {
     let record = font_name(st);
     let version = crate::import::record_version(&record.version);
-    let (family, style, read) = crate::import::document_font(&record.name, version);
+    let (family, style, read, kept) = crate::import::document_font_kept(&record.name, version, None);
     let db = vectorcraft_text::FontDb::global();
     let face = |family: &str, style: &str, version: Option<&str>| db.face_version(family, style, version).map(|f| f.id());
-    family == st.font_family
-        && style == st.font_style
+    let named = |f: &str, s: &str| family == f && style == s;
+    let (own_family, own_style) = db.canonical(&st.font_family, &st.font_style);
+    (named(&st.font_family, &st.font_style) || named(&own_family, &own_style))
         && face(&family, &style, read.as_deref()) == face(&st.font_family, &st.font_style, st.font_version.as_deref())
+        && (st.font_postscript.is_none() || kept == st.font_postscript)
 }
 
 /// The font fields of a style, as [`ResolvedFonts`] keeps what they resolve to: the family, style
-/// and version, and each Variable Font setting as the bits of its value, so two settings that
+/// version and kept PostScript name, and each Variable Font setting as the bits of its value, so two settings that
 /// differ are two keys even where they are written as one number.
 #[derive(PartialEq, Eq, Hash)]
 struct FontKey {
     family: String,
     style: String,
     version: Option<String>,
+    postscript: Option<String>,
     axes: Vec<(String, u64)>,
 }
 
@@ -687,6 +774,7 @@ impl FontKey {
             family: st.font_family.clone(),
             style: st.font_style.clone(),
             version: st.font_version.clone(),
+            postscript: st.font_postscript.clone(),
             axes: st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect(),
         }
     }
@@ -842,16 +930,94 @@ pub(in crate::ai_editing) struct TextDoc {
     doc_values: usize,
     /// The fonts of the styles written so far, as they resolve.
     resolved: ResolvedFonts,
+    /// The swatch links of type's colors looked at so far, by swatch and tint: the art style that
+    /// holds each (a style of one paint, the color with its swatch, which key 5 of a run's paint
+    /// names), `None` when the editing data can't hold it ([`super::Writer::link_type_colors`]).
+    links: HashMap<LinkKey, Option<String>>,
+    /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
+    /// which type is read back at.
+    scripts: Scripts,
+}
+
+/// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scripts {
+    superscript: ScriptMetrics,
+    subscript: ScriptMetrics,
+    small_caps: f64,
+}
+
+impl Scripts {
+    fn of(setup: &DocSetup) -> Self {
+        Scripts { superscript: setup.superscript, subscript: setup.subscript, small_caps: setup.small_caps_size }
+    }
+}
+
+impl Default for Scripts {
+    fn default() -> Self {
+        Self::of(&DocSetup::default())
+    }
 }
 
 impl TextDoc {
+    /// The text document of a document whose Document Setup is `setup`.
+    pub(in crate::ai_editing) fn for_setup(setup: &DocSetup) -> Self {
+        TextDoc { scripts: Scripts::of(setup), ..TextDoc::default() }
+    }
+
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
         self.stories.is_empty()
     }
 
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
-        loses(t, &mut self.resolved)
+        loses(t, &mut self.resolved, &self.links, self.scripts)
+    }
+
+    /// The colors of type whose swatch links are still to be looked at: the fills and strokes of
+    /// `texts`' runs that are linked to a swatch and not in [`Self::links`] yet, each once.
+    pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<&'t Paint> {
+        let mut seen = HashSet::new();
+        texts
+            .iter()
+            .flat_map(|t| t.runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+            .filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k)))
+            .collect()
+    }
+
+    /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or
+    /// `None` when none does ([`Self::links`]).
+    pub(in crate::ai_editing) fn set_link(&mut self, p: &Paint, style: Option<String>) {
+        if let Some(k) = link_key(p) {
+            self.links.insert(k, style);
+        }
+    }
+
+    /// The art styles the stories written name for their runs' colors (key 5 of a paint).
+    pub(in crate::ai_editing) fn named_styles(&self) -> HashSet<&str> {
+        fn walk<'v>(v: &'v V, out: &mut HashSet<&'v str>) {
+            match v {
+                V::Dict(d) => {
+                    if d.iter().any(|(k, v)| *k == 99 && matches!(v, V::Name("CAITextPaint"))) {
+                        out.extend(d.iter().filter_map(|(k, v)| match (k, v) {
+                            (5, V::Str(s)) => Some(s.as_str()),
+                            _ => None,
+                        }));
+                    }
+                    d.iter().for_each(|(_, v)| walk(v, out));
+                }
+                V::List(l) => l.iter().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = HashSet::new();
+        self.stories.iter().for_each(|v| walk(v, &mut out));
+        out
+    }
+
+    /// The art style that holds the swatch link of `p`, if one does.
+    fn link(&self, p: &Paint) -> Option<&str> {
+        self.links.get(&link_key(p)?)?.as_deref()
     }
 
     /// The index of the font of `st` in the font set.
@@ -889,6 +1055,19 @@ impl TextDoc {
             (8, V::Int(num(st.tracking, 0.0).round() as i64)),
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
+        // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
+        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        let turn = held_turn(st.rotation);
+        if turn != 0.0 {
+            d.push((10, real(turn)));
+        }
+        // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
+        // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        match st.kerning {
+            Some(0.0) => d.push((11, V::Int(0))),
+            None if st.optical_kerning => d.push((11, V::Int(2))),
+            _ => {}
+        }
         let caps = if st.all_caps {
             2
         } else if st.small_caps.is_some() {
@@ -897,6 +1076,13 @@ impl TextDoc {
             0
         };
         d.push((12, V::Int(caps)));
+        // The position at the document's proportions, which the text settings' keys 3 to 6 hold.
+        let position = match st.position {
+            CharPosition::Normal => 0,
+            CharPosition::Superscript(_) => 1,
+            CharPosition::Subscript(_) => 2,
+        };
+        d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
         // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
@@ -909,14 +1095,20 @@ impl TextDoc {
         let fill = solid(&st.fill).flatten();
         // A stroke of no width keeps its paint.
         let stroke = solid(&st.stroke).flatten();
+        // A color linked to a swatch names the art style that holds the link, the fill's for a
+        // stroke too (the reader's `Texts::with_paints`).
         if let Some(c) = &fill {
-            d.push((53, paint(c)));
+            d.push((53, paint(c, self.link(&st.fill))));
         }
         if let Some(c) = &stroke {
-            d.push((54, paint(c)));
+            d.push((54, paint(c, self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
+            // Overprint Stroke, as the reader reads key 60.
+            if st.overprint_stroke {
+                d.push((60, V::Bool(true)));
+            }
             d.extend([
                 (61, V::Int(cap_code(st.stroke_cap))),
                 (62, V::Int(join_code(st.stroke_join))),
@@ -1243,7 +1435,7 @@ impl TextDoc {
                 if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
                     return None;
                 }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved));
+                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
                 let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
                 let story = self.story(&whole, &frames, scale);
                 if !self.fits(mark) {
@@ -1296,7 +1488,7 @@ impl TextDoc {
         let packed: String = ps::ascii85(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
         let mut s = String::from("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n");
         // Each line starts with `%`, no line's data starts with `_` (a `%_` line is content), and the
-        // end marker `~>` stays on one line (the reader looks for it before it joins the lines).
+        // end marker `~>` stays on one line (earlier versions of the reader look for it before they join the lines).
         let mut col = 0;
         s.push('%');
         for ch in packed.chars() {
@@ -1357,7 +1549,7 @@ impl TextDoc {
             (12, V::Int(0)),
             // Every run writes its own key 35, so this only sets where new type starts: Standard (1).
             (35, V::Int(1)),
-            (53, paint(&Color::gray(1.0))),
+            (53, paint(&Color::gray(1.0), None)),
             (56, V::Bool(true)),
             (57, V::Bool(false)),
             (63, real(1.0)),

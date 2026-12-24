@@ -89,6 +89,15 @@ pub(crate) struct GState {
     pub(super) show_center: Option<bool>,
 }
 
+impl GState {
+    /// Take the fill, the stroke, its attributes and the fill rule of `from`.
+    pub(super) fn take_paint(&mut self, from: &Self) {
+        (self.fill, self.stroke, self.dash) = (from.fill.clone(), from.stroke.clone(), from.dash.clone());
+        (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
+        (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
+    }
+}
+
 impl Default for GState {
     fn default() -> Self {
         let black = Paint::solid(vectorcraft_color::Color::BLACK);
@@ -180,6 +189,8 @@ pub(super) enum Kind {
     Compound,
     Clip,
     Mask,
+    /// The art that stands for text that was never updated ([`super::legacy_object`]).
+    LegacyText,
     Obj(Box<Obj>),
 }
 
@@ -191,6 +202,10 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::legacy_apart`] when it opened.
+    pub(super) legacy_apart: Option<(NodeId, bool)>,
+    /// [`Reader::legacy_clip`] when it opened.
+    pub(super) legacy_clip: Option<NodeId>,
     /// [`Reader::mesh_ended`] when it opened.
     pub(super) mesh_ended: bool,
     /// The state when it opened (a container's lock and visibility; a dictionary's state to go
@@ -201,6 +216,8 @@ pub(super) struct Frame {
     pub(super) pending_unread_stroke: bool,
     /// The operand stack's height when it opened.
     pub(super) base: usize,
+    /// Where what it holds starts in the data.
+    pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -244,9 +261,12 @@ pub(super) struct PatternHead {
 pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
-    /// Art the reader left out (type, a placed file, non-native art, an image it can't read or
-    /// place, a gradient it can't read): the symbol isn't kept, and its instances come in as the
-    /// page draws them, within the box of the rest.
+    pub(super) dynamic: bool,
+    /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
+    pub(super) pattern_space: bool,
+    /// Art the reader left out (type it can't place, a placed file, non-native art, an image it
+    /// can't read or place, a gradient it can't read): the symbol isn't kept, and its instances come
+    /// in as the page draws them, within the box of the rest.
     pub(super) left_out: bool,
     /// A gradient instance the reader can't make a paint of (a gradient the file doesn't define,
     /// or one it can't place) is the next path's fill or stroke: the art is left out when that
@@ -265,6 +285,8 @@ pub(super) struct BrushArtColors {
     /// Its colors set in each model.
     pub(super) cmyk: usize,
     pub(super) rgb: usize,
+    /// It lost inks that its colors mix ([`super::Structure::mixed_inks`]).
+    pub(super) mixed_inks: bool,
 }
 
 impl BrushArtColors {
@@ -288,6 +310,8 @@ pub(super) struct Raster {
     /// `XI`'s operands when its samples follow as hex in comment lines (`%FF00…`) up to
     /// `%AI5_EndRaster`, the form the version 7 specification documents (§8).
     pub(super) operands: Option<Vec<V>>,
+    /// A binary `XI` or linked `XF` header was read directly, without pending hex samples.
+    pub(super) header_read: bool,
     /// The bytes of those hex digits, up to `max`.
     pub(super) samples: Vec<u8>,
     /// The bytes of samples the image reads (0 when it isn't read).
@@ -311,6 +335,9 @@ pub(super) struct Place {
     pub(super) folder: Option<String>,
     /// The operand stack's height at `%AI28_BeginPlacedRelativePath`, until its end.
     pub(super) folder_at: Option<usize>,
+    /// The file's bytes, when the data includes them between `%%BeginDocument:` and
+    /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
+    pub(super) document: Option<Vec<u8>>,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -344,6 +371,19 @@ pub(super) struct PlacedTail {
     pub(super) depth: usize,
 }
 
+/// Type whose art style wasn't taken as its appearance and whose drawn look was copies of the type,
+/// which are gone. The importer notes it ([`TYPE_STYLE_UNREAD`]) when the type comes in, unless
+/// type in `beside` does too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeLeftPlain {
+    /// The type's text slot.
+    pub slot: NodeId,
+    /// The text slots its look showed beside a single copy: with one of them filled, that copy was
+    /// the characters themselves, not the style's drawing. Empty when the look had several copies,
+    /// which are noted whatever is beside them, and past the reader's budget for these lists.
+    pub beside: Vec<NodeId>,
+}
+
 /// A placed file the dictionary after it says is a page of a PDF or `.ai` file. Its linked image
 /// becomes a placed document once the layers have been compared with the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,8 +400,26 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
+/// An included EPS whose linked preview becomes a placed document after variable binding.
+#[derive(Debug)]
+pub struct PlacedEps {
+    /// The linked image.
+    pub id: NodeId,
+    /// The document that replaces the image unless an image variable binds it.
+    pub placed: vectorcraft_doc::PlacedDocument,
+    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    pub blob: vectorcraft_doc::ImageBlob,
+}
+
+/// The largest placed file kept from the bytes the data includes (the largest file File › Place
+/// reads).
+pub(super) const MAX_PLACED_DOCUMENT: usize = 256 << 20;
+
+/// The type a placed EPS file's bytes are stored with.
+pub(super) const EPS_MIME: &str = "application/postscript";
+
 /// What the open result says of placed files: they show the preview the file keeps of them.
-pub(super) const LINKED_PREVIEWS: &str =
+pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a
@@ -427,6 +485,14 @@ pub(super) const SKIPPED: &[(&str, &str)] = &[
 /// The note for versioned content whose `%AI17_End_Versioned_Content` is missing: every
 /// alternative after the first is read too, so some art may come in twice.
 pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read whole: some art may come in twice";
+
+/// The note for a style list (`%AI9_BeginArtStyleList`) that lists something but yields no graphic
+/// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
+pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
+
+/// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
+/// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
+pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.

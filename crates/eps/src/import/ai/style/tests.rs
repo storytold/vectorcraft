@@ -876,6 +876,28 @@ fn close(a: &serde_json::Value, want: f64) -> bool {
     a.as_f64().is_some_and(|a| (a - want).abs() < 1e-6)
 }
 
+#[test]
+fn a_warp_keeps_its_typed_settings_and_leaves_bad_settings_as_drawn() {
+    let valid = "4 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n-0.2 /Real (DeformHoriz) ,\n1 /Bool (Rotate) ,\n";
+    let style = distort_effect_style(DEFORM, valid);
+    assert!(style.plain, "{style:?}");
+    let [effect] = style.effects.as_slice() else { panic!("{style:?}") };
+    assert_eq!(effect.id, "warp.arch");
+    assert_eq!(
+        (&effect.params["bend"], &effect.params["horizontal"], &effect.params["orientation"]),
+        (&json!(40.0), &json!(-20.0), &json!("vertical"))
+    );
+
+    for malformed in [
+        valid.replace("4 /Int", "4.5 /Int"),
+        valid.replace("4 /Int", "-1e30 /Int"),
+        valid.replace("0.4 /Real", "2 /Real"),
+        valid.replace("1 /Bool", "2 /Bool"),
+    ] {
+        assert!(!distort_effect_style(DEFORM, &malformed).plain, "{malformed}");
+    }
+}
+
 /// Every switch of the Transform effect, as files write them.
 const SWITCHES: &str = "0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
 
@@ -1548,18 +1570,70 @@ fn only_a_style_of_one_pattern_paint_holds_a_pattern_for_type() {
     }
 }
 
+/// A style that is one paint holds a swatch colour for type when its paint is a fill colour with a
+/// swatch: the paint at its tint and the named colour that makes the swatch. A process colour,
+/// another paint after the colour, a stroke's colour before it, a fill that is off, or filters
+/// beside it give none.
+#[test]
+fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
+    let painted = |paint: &str, xd: &str| format!("/SimpleStyle :\n0 O\n{paint}\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n{xd}/Paint ;\n");
+    let simple = |paint: &str| painted(paint, "0 1 Xd\n");
+    let active = "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+        /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+        /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let color = |body: &str| {
+        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+        styles.get("S").and_then(|s| s.simple_color.clone())
+    };
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let ink = "0 1 1 0 (Red Ink) 0.25 x";
+    let linked = Paint::Solid { color: red.tinted(0.75), swatch: Some("Red Ink".into()), tint: 0.75 };
+    let named = |spot: bool| paint::Named { name: "Red Ink".into(), color: red, tint: 0.75, spot };
+    assert_eq!(color(&simple(ink)), Some((linked.clone(), Some(named(true)))));
+    // A global process colour is no ink of its own.
+    assert_eq!(color(&simple("0 1 1 0 (Red Ink) 0.25 0 Xk")), Some((linked, Some(named(false)))));
+    // Registration has the built-in swatch.
+    let registration = color(&simple("1 1 1 1 ([Registration]) 0 Xs"));
+    assert!(matches!(&registration, Some((p, None)) if p.is_registration()), "{registration:?}");
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    for body in [
+        simple("0 1 1 0 k"),
+        simple(&format!("{ink}\n{dots}")),
+        simple(&format!("{ink}\n0 0 0 1 K")),
+        simple(&format!("{ink}\n0 1 1 0 k")),
+        // The order of the paints doesn't matter: a stroke's colour before the fill's.
+        simple(&format!("0 0 0 1 K\n{ink}")),
+        simple(&format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n{ink}")),
+        // The fill is off, both are off, the stroke is on too, or nothing says which is on.
+        painted(ink, "1 0 Xd\n"),
+        painted(ink, "0 0 Xd\n"),
+        painted(ink, "1 1 Xd\n"),
+        painted(ink, ""),
+        format!("{}{active}", simple(ink)),
+        format!("{active}{}", simple(ink)),
+    ] {
+        assert_eq!(color(&body), None, "{body}");
+    }
+    // The last fill colour is the style's.
+    assert!(color(&simple(&format!("{dots}\n{ink}"))).is_some());
+}
+
+fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
+    let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
+    art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
+}
+
 /// A style that is one paint reads as the fill and stroke its `Xd` turns on, in the paint's colors
 /// and the stroke's style; one that turns on a paint not read here, or has no `Xd`, isn't read.
 #[test]
 fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
-    let one = |paint: &str| {
-        let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
-        art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)
-    };
+    let one = simple_style_paint;
     let stroke = "0 R\n0 1 1 0 K\n1 J 2 j 3 w 4 M [2 1]0 d\n";
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
-    let [StyleItem::Fill(fill), StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None }] =
-        items.as_slice()
+    let [
+        StyleItem::Fill(fill),
+        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _, pattern: None },
+    ] = items.as_slice()
     else {
         panic!("{items:?}")
     };
@@ -1581,22 +1655,74 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     assert!(matches!(fill_and_stroke_gradient, Some(Ok(i)) if matches!(i.as_slice(), [StyleItem::Fill(_)])));
     // A gradient instance's fill is its swatch at its angle; its stroke, after a solid one too, is a
     // gradient naming its swatch at its angle, at the stroke's weight.
-    let gradient_fill = one("0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB\n0 1 Xd\n");
-    assert_eq!(gradient_fill, Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }])));
+    let gradient = "0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB";
+    let gradient_fill = Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }]));
+    assert_eq!(one(&format!("{gradient}\n0 1 Xd\n")), gradient_fill);
     let gradient_stroke = one("0 R\n0 1 1 0 K\n1 Bb\n0 0 0 0 Bh\n2 (Ramp) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n2 w\n1 0 Xd\n");
     let Some(Ok(items)) = &gradient_stroke else { panic!("{gradient_stroke:?}") };
     let [StyleItem::Stroke { paint: Paint::Gradient(g), width, .. }] = items.as_slice() else { panic!("{items:?}") };
     assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 90.0, None, 2.0));
-    // Not read: no `Xd`, a pattern fill, a pattern stroke, a gradient outside a gradient instance, a
-    // paint turned on with no color.
+    // A pattern stroke names its swatch, as a stroke filter's does; the stroke's last paint counts.
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let ramp = "1 Bb\n2 (Ramp) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for (paint, patterned) in [(dots.to_string(), true), (format!("{ramp}\n{dots}"), true), (format!("{dots}\n{ramp}"), false)] {
+        let stroke = one(&format!("{paint}\n1 0 Xd\n"));
+        let Some(Ok(items)) = &stroke else { panic!("{paint}: {stroke:?}") };
+        let [StyleItem::Stroke { paint: p, pattern, .. }] = items.as_slice() else { panic!("{paint}: {items:?}") };
+        assert_eq!(pattern.as_ref().map(|(name, ..)| name.as_str()), patterned.then_some("Dots"), "{paint}");
+        assert_eq!(matches!(p, Paint::Pattern { .. }), patterned, "{paint}");
+    }
+    // Reject incomplete or unsupported paint operations.
     for paint in [
         format!("0 0 1 0 k\n{stroke}"),
-        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
-        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
+        "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
+        "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
         "2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 1 Xd\n".to_string(),
-        "0 Bb\n2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 BB\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
         "0 0 1 0 k\n1 1 Xd\n".to_string(),
     ] {
         assert_eq!(one(&paint), Some(Err(())), "{paint}");
     }
+}
+
+#[test]
+fn a_simple_style_uses_its_last_named_fill_and_keeps_the_pattern_placement() {
+    let gradient = "0 Bb\n2 (Sky) 0 0 30 100 1 0 0 1 0 0 Bg\n0 BB";
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    for paint in [format!("{dots}\n0 1 Xd\n"), format!("{gradient}\n{dots}\n0 1 Xd\n")] {
+        let Some(Ok(items)) = simple_style_paint(&paint) else { panic!("the pattern should be read: {paint}") };
+        assert!(
+            matches!(items.as_slice(), [StyleItem::Pattern { name, matrix: Some(matrix), .. }]
+                if name == "Dots" && *matrix == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            "{paint}"
+        );
+    }
+    let gradient_fill = Some(Ok(vec![StyleItem::Gradient { name: Some("Sky".into()), angle: 30.0 }]));
+    assert_eq!(simple_style_paint(&format!("{dots}\n{gradient}\n0 1 Xd\n")), gradient_fill);
+}
+
+/// A `/SymbolArt` entry cut short (no `; (key)` after it) leaves what follows to be read: here the
+/// next style.
+#[test]
+fn a_symbol_entry_cut_short_leaves_the_next_style_read() {
+    let stroke = "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                  /StrokeStyle : 0 R\n0 0 0 1 0 0 0 XA\n0 J 0 j 1 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n";
+    let text = format!(
+        "/KnownStyle :\n(Cut) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}/GObjRef : (W) /SymbolArt\n\
+         /KnownStyle :\n(Next) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}; /Dict ;\n /Part ,\n;\n"
+    );
+    let styles = art_styles(text.as_bytes());
+    assert!(styles.contains_key("Cut") && styles.contains_key("Next"), "{:?}", styles.keys().collect::<Vec<_>>());
+    assert!(matches!(styles["Next"].items.as_slice(), [StyleItem::Stroke { arrows: None, .. }]), "{:?}", styles["Next"].items);
+}
+
+/// A comment line inside a `/SymbolArt` entry is skipped: the entry is still read.
+#[test]
+fn a_comment_inside_a_symbol_entry_is_skipped() {
+    let text = "/KnownStyle :\n(Arrowed) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+                /BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                /GObjRef : (W) /SymbolArt\n%a comment\n; (BSArrowEndSymbol) ,\n\
+                /StrokeStyle : 0 R\n0 0 0 1 0 0 0 XA\n0 J 0 j 1 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let styles = art_styles(text.as_bytes());
+    let [StyleItem::Stroke { arrows: Some(arrows), .. }] = styles["Arrowed"].items.as_slice() else { panic!("{:?}", styles["Arrowed"].items) };
+    assert_eq!(arrows.end, Some(("W".to_string(), 100.0)));
 }

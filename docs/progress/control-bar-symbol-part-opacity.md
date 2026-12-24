@@ -1,0 +1,1 @@
+With a part of a dynamic symbol instance selected with Direct Selection, the Control bar's Opacity field shows the part's opacity and a value typed or scrubbed there changes only that part, as the Transparency panel does. Selecting the whole instance shows the instance's own opacity again.

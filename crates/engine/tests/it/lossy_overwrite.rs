@@ -76,10 +76,18 @@ fn a_file_the_import_left_things_out_of_is_not_written_over_unasked() {
 fn a_file_the_import_read_whole_is_written_over_as_before() {
     let d = dir("b");
     let src = d.join("plain.eps");
-    std::fs::write(&src, "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 1 0 setcmykcolor 10 10 moveto 14 10 lineto 14 14 lineto closepath fill\nshowpage\n%%EOF\n").unwrap();
+    let original = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 1 0 setcmykcolor 10 10 moveto 14 10 lineto 14 14 lineto closepath fill\nshowpage\n%%EOF\n";
+    std::fs::write(&src, original).unwrap();
     let mut s = Session::new();
-    s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
     s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "eps" })).unwrap();
+    let written = std::fs::read(&src).unwrap();
+    assert_ne!(written, original.as_bytes(), "the export wrote over the file");
+    let mut again = Session::new();
+    again.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    let doc = &again.doc().unwrap().doc;
+    assert!(doc.layers.iter().any(|l| l.children().is_some_and(|c| !c.is_empty())), "the square is in the file written");
     std::fs::remove_dir_all(d).ok();
 }
 

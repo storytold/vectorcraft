@@ -1,9 +1,9 @@
 //! The Shared Edge Merge Tool's command and Keep Shared Points Together: one undo step each, bad
 //! params refused, the tool's click through the session, and only the add-on's commands affected.
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{PathData, Point};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::{Session, ViewInfo};

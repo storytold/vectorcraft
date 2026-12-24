@@ -1,12 +1,18 @@
 //! Mirror Repeat's on-canvas axis. Drawing and hit testing share document-space geometry;
 //! gestures preview the existing Repeat Options command and commit as one undo step.
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection, pattern::RepeatKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::{Action, Cursor, Mods, ToolContext};
 
 pub const HANDLE_RADIUS: f32 = 6.0;
+
+/// How near (screen points) a press must come to an end of the axis to take it.
+pub const END_REACH: f32 = 9.0;
+
+/// How near (screen points) a press must come to the axis's centre or line to take it.
+pub const REACH: f32 = 7.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MirrorAxis {
@@ -20,13 +26,14 @@ impl MirrorAxis {
     /// A single editable mirror repeat selected whole. Multi-selection keeps ordinary transforms.
     pub fn of(doc: &Document, selection: &Selection, zoom: f64) -> Option<Self> {
         let [id] = selection.objects.as_slice() else { return None };
-        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !doc.is_editable(*id) || !zoom.is_finite() || zoom <= 0.0 {
+        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Mirror { angle, center } = spec.kind else { return None };
-        if !angle.is_finite() || !finite(center) {
+        // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
+        if !angle.is_finite() || !finite(center) || !doc.is_editable(*id) {
             return None;
         }
         let bounds = n.geometric_bounds_with(&doc.symbol_boxes())?;
@@ -53,22 +60,40 @@ impl MirrorAxis {
             return None;
         }
         let axis = Self::of(cx.doc, cx.selection, cx.zoom)?;
-        if axis.ends.iter().any(|q| q.distance(p) <= cx.tol(9.0)) {
-            return Some((axis, true));
+        let rotate = axis.hit_rotation(cx, p)?;
+        Some((axis, rotate))
+    }
+
+    fn hit_rotation(&self, cx: &ToolContext, p: Point) -> Option<bool> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        if self.ends.iter().any(|q| q.distance(p) <= cx.tol(f64::from(END_REACH))) {
+            return Some(true);
         }
         // The center is its own move handle. Keep it ahead of bounding-box handles when the two
         // happen to overlap; the rest of the axis line yields to those handles below.
-        if axis.center.distance(p) <= cx.tol(7.0) {
-            return Some((axis, false));
+        if self.center.distance(p) <= cx.tol(f64::from(REACH)) {
+            return Some(false);
         }
-        let d = axis.ends[1] - axis.ends[0];
+        let d = self.ends[1] - self.ends[0];
         let length = d.hypot();
         if !length.is_finite() || length <= 0.0 {
             return None;
         }
         let unit = d / length;
-        let along = (p - axis.ends[0]).dot(unit).clamp(0.0, length);
-        ((axis.ends[0] + unit * along).distance(p) <= cx.tol(7.0) && !crate::select::bbox_handle_at(cx, p)).then_some((axis, false))
+        let along = (p - self.ends[0]).dot(unit).clamp(0.0, length);
+        ((self.ends[0] + unit * along).distance(p) <= cx.tol(f64::from(REACH)) && !crate::select::bbox_handle_at(cx, p)).then_some(false)
+    }
+
+    /// The cursor at `p` for this already measured axis.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        let rotate = self.hit_rotation(cx, p)?;
+        Some(self.part_cursor(cx, p, rotate))
+    }
+
+    fn part_cursor(&self, cx: &ToolContext, p: Point, rotate: bool) -> Cursor {
+        if rotate { Cursor::rotate_about_in_view(self.center, p, cx.view_angle()) } else { Cursor::Move }
     }
 }
 
@@ -78,7 +103,7 @@ fn finite(p: Point) -> bool {
 
 pub fn cursor(cx: &ToolContext, p: Point) -> Option<Cursor> {
     let (axis, rotate) = MirrorAxis::hit(cx, p)?;
-    Some(if rotate { Cursor::rotate_about_in_view(axis.center, p, cx.view_angle()) } else { Cursor::Move })
+    Some(axis.part_cursor(cx, p, rotate))
 }
 
 #[derive(Clone, Debug)]
@@ -103,7 +128,7 @@ impl MirrorDrag {
     }
 
     pub fn cursor(&self, cx: &ToolContext, p: Point) -> Cursor {
-        if self.rotate { Cursor::rotate_about_in_view(self.axis.center, p, cx.view_angle()) } else { Cursor::Move }
+        self.axis.part_cursor(cx, p, self.rotate)
     }
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> Vec<Action> {
@@ -166,8 +191,10 @@ mod tests {
             cx.zoom = zoom;
             let axis = MirrorAxis::of(&doc, &selection, zoom).unwrap();
             assert_eq!(cursor(&cx, axis.center), Some(Cursor::Move));
+            assert_eq!(axis.cursor_at(&cx, axis.center), cursor(&cx, axis.center));
             for end in axis.ends {
                 assert!(MirrorAxis::hit(&cx, end).unwrap().1);
+                assert_eq!(axis.cursor_at(&cx, end), cursor(&cx, end));
             }
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(6.0 / zoom, 0.0)).is_some());
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(10.0 / zoom, 0.0)).is_none());
@@ -176,6 +203,7 @@ mod tests {
             assert!(!drag.adjusting());
             cx.show_bbox = false;
             assert!(MirrorAxis::hit(&cx, axis.center).is_none());
+            assert!(axis.cursor_at(&cx, axis.center).is_none());
         }
         for zoom in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(MirrorAxis::of(&doc, &selection, zoom).is_none());
@@ -183,30 +211,5 @@ mod tests {
         let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!() };
         spec.kind = RepeatKind::Mirror { angle: f64::NAN, center: Point::ZERO };
         assert!(MirrorAxis::of(&doc, &selection, 1.0).is_none());
-    }
-
-    #[test]
-    fn a_tool_switch_cancels_a_mirror_axis_drag() {
-        use crate::{PointerEvent, PointerKind, Tool};
-        let (mut doc, id) = doc_with_rect();
-        let mut source = doc.node(id).unwrap().clone();
-        source.id = doc.alloc_id();
-        doc.node_mut(id).unwrap().kind = NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(source)], 90.0, 10.0));
-        let mut selection = Selection::default();
-        selection.set([id]);
-        let paint = paint();
-        let c = cx(&doc, &selection, &paint);
-        let axis = MirrorAxis::of(&doc, &selection, c.zoom).unwrap();
-        let mut t = crate::select::SelectionTool::default();
-        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, axis.center.x, axis.center.y)).is_empty());
-        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, axis.center.x + 20.0, axis.center.y));
-        assert!(matches!(a.first(), Some(Action::Begin(l)) if l == "Repeat Options"), "{a:?}");
-        assert_eq!(t.deactivate(&c), vec![Action::Cancel]);
-        assert!(!t.busy());
-        // A press that has not moved the axis leaves nothing to cancel.
-        t.pointer(&c, &PointerEvent::new(PointerKind::Down, axis.center.x, axis.center.y));
-        assert!(t.busy());
-        assert!(t.deactivate(&c).is_empty());
-        assert!(!t.busy());
     }
 }

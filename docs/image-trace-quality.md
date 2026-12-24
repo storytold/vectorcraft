@@ -1512,6 +1512,27 @@ The graph stage does not reconnect separate blobs. Raw graph tests cover straigh
 angles, junctions and 20–90° crossings; these do not replace the emitted-path measurements above.
 The remaining spur/extra-junction target is not met by this graph-only change.
 
+## Current implementation and performance (2026-12-22)
+
+The quality measurements above describe their dated VectorCraft implementation
+and inputs. VectorCraft currently builds `vectorcraft-trace` under `crates/trace`;
+the separate Craft Libs `craft-trace` crate has received recent logo contour,
+palette, smoothing and centerline performance work. Examples include merged
+[craft-libs#10303](https://github.com/storytold/craft-libs/pull/10303),
+[craft-libs#10307](https://github.com/storytold/craft-libs/pull/10307),
+[craft-libs#10313](https://github.com/storytold/craft-libs/pull/10313) and
+[craft-libs#10316](https://github.com/storytold/craft-libs/pull/10316).
+The shared work in [#10417](https://github.com/storytold/craft-libs/pull/10417),
+[#10418](https://github.com/storytold/craft-libs/pull/10418) and
+[#10420](https://github.com/storytold/craft-libs/pull/10420) was still open in this
+review.
+
+A Craft Libs pin update alone does not switch VectorCraft to the shared tracer.
+Adoption is planned with comparison of existing presets, trace geometry and
+output quality. Until that integration is validated, the improvements belong
+to the shared crate's own output. The dated quality measurements and
+VectorCraft parity estimates have not been rerun or revised here.
+
 ## Revision history
 
 | date | change |

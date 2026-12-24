@@ -1,6 +1,6 @@
 //! Graphic style libraries: named, read-only sets of graphic styles (Window → Graphic Style
 //! Libraries). The built-in ones are generated here in code ([`STYLE_LIBRARIES`]); user libraries
-//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern
+//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern and brush
 //! definitions they paint with.
 //!
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
@@ -8,17 +8,17 @@
 
 use std::sync::{Arc, OnceLock};
 
+use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::Point;
 
 use crate::{
     Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, PatternDef, StrokeAlign,
     StrokeLayer, WidthProfile,
 };
 
-/// A graphic style library: its name, its styles and the patterns they paint with.
+/// A graphic style library: its name, its styles and the patterns and brushes they paint with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleLibrary {
     pub name: String,
@@ -27,6 +27,10 @@ pub struct StyleLibrary {
     /// The pattern swatches the styles' fills and strokes paint with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternDef>,
+    /// The definitions of the brushes the styles' strokes name, as a document stores its brush
+    /// library (its `brushes` value). Files written before libraries held brushes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brushes: Vec<Value>,
 }
 
 impl StyleLibrary {
@@ -41,7 +45,8 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with.
+    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
+    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
@@ -56,7 +61,7 @@ impl StyleLibrary {
                 patterns.push(def.clone());
             }
         }
-        Ok(Self { name, styles, patterns })
+        Ok(Self { name, styles, patterns, brushes: vec![] })
     }
 }
 
@@ -71,17 +76,17 @@ impl GraphicStyle {
     pub fn standalone(&self) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            match it.paint_mut() {
-                // The colour shown stays, unlinked.
-                Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
-                Paint::Gradient(gp) => {
-                    gp.swatch = None;
-                    gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
-                }
-                Paint::None | Paint::Pattern { .. } => {}
-            }
+            unlink_paint(it.paint_mut());
         }
         g
+    }
+
+    /// The names of the document's brushes the style's strokes use.
+    pub fn brushes(&self) -> impl Iterator<Item = &str> {
+        self.appearance.items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(s) if s.brush_placement.is_none() => s.brush.as_deref(),
+            _ => None,
+        })
     }
 
     /// The names of the patterns the style's fills and strokes paint with.
@@ -90,6 +95,18 @@ impl GraphicStyle {
             Paint::Pattern { pattern, .. } => Some(pattern.as_str()),
             _ => None,
         })
+    }
+}
+
+/// Unlink `paint` from the swatches it names: the color or gradient it shows stays.
+pub fn unlink_paint(paint: &mut Paint) {
+    match paint {
+        Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
+        Paint::Gradient(gp) => {
+            gp.swatch = None;
+            gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
+        }
+        Paint::None | Paint::Pattern { .. } => {}
     }
 }
 
@@ -117,6 +134,38 @@ pub fn write(lib: &StyleLibrary) -> String {
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
+/// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
+fn rarity_tiers() -> Vec<GraphicStyle> {
+    vec![
+        style("Common Fill", vec![F(fill("#95a5a6")), S(stroke("#5d6d7e", 1.0))], vec![]),
+        style(
+            "Rare Glow",
+            vec![F(fill("#3498db"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 80.0, "blur": 6.0, "color": "#5dade2"}))],
+        ),
+        style(
+            "Epic Edge",
+            vec![F(fill("#9b59b6")), S(stroke("#6c3483", 2.0))],
+            vec![fx("stylize.innerGlow", json!({"mode": "screen", "opacity": 70.0, "blur": 5.0, "color": "#d2b4de", "source": "edge"}))],
+        ),
+        style(
+            "Legendary Aura",
+            vec![F(fill("#f39c12"))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 85.0, "blur": 8.0, "color": "#f7dc6f"}))],
+        ),
+        style(
+            "Mythic Pulse",
+            vec![F(fill("#e74c3c")), S(round("#922b21", 2.0))],
+            vec![fx("stylize.outerGlow", json!({"mode": "normal", "opacity": 75.0, "blur": 7.0, "color": "#f1948a"}))],
+        ),
+        style(
+            "Unique Shine",
+            vec![F(fill("#1abc9c")), S(stroke("#0e6655", 1.5))],
+            vec![fx("stylize.dropShadow", json!({"mode": "multiply", "opacity": 45.0, "x": 2.0, "y": 3.0, "blur": 4.0, "color": "#1d1b2a"}))],
+        ),
+    ]
+}
+
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated.
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
@@ -134,11 +183,21 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     Ok(lib)
 }
 
-/// Does `text` look like a `.vcstyles` file (its header names the format)?
+/// Does `text` look like a `.vcstyles` file? It must be a JSON object (after a BOM and leading
+/// whitespace) that has `"vcstyles"` in its first 256 characters, where [`write`] puts the
+/// header, or whose top-level `format` is `"vcstyles"`, as in a file saved with its keys sorted.
 pub fn sniff(text: &str) -> bool {
+    /// The top-level `format` of a JSON object; every other value is skipped.
+    #[derive(Deserialize)]
+    struct Header {
+        format: Option<String>,
+    }
     let t = text.trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('{') {
+        return false;
+    }
     let head = t.char_indices().nth(256).map_or(t, |(i, _)| &t[..i]);
-    t.starts_with('{') && head.contains(&format!("\"{STYLES_EXT}\""))
+    head.contains(&format!("\"{STYLES_EXT}\"")) || serde_json::from_str::<Header>(t).is_ok_and(|h| h.format.as_deref() == Some(STYLES_EXT))
 }
 
 // ---------- built-in libraries ----------
@@ -164,13 +223,14 @@ pub const STYLE_LIBRARIES: &[BuiltinStyleLibrary] = &[
     BuiltinStyleLibrary { id: "game-hud", name: "Game HUD", make: game_hud },
     BuiltinStyleLibrary { id: "status-effects", name: "Status Effects", make: status_effects },
     BuiltinStyleLibrary { id: "neon-glow", name: "Neon & Glow", make: neon_glow },
+    BuiltinStyleLibrary { id: "rarity-tiers", name: "Rarity Tiers", make: rarity_tiers },
 ];
 
 /// Built-in library `id`, made once.
 pub fn builtin_style_library(id: &str) -> Option<Arc<StyleLibrary>> {
     static LIBS: OnceLock<Vec<Arc<StyleLibrary>>> = OnceLock::new();
     let libs = LIBS.get_or_init(|| {
-        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), patterns: vec![] })).collect()
+        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), ..Default::default() })).collect()
     });
     STYLE_LIBRARIES.iter().position(|b| b.id == id).map(|i| libs[i].clone())
 }
@@ -801,6 +861,20 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    #[test]
+    fn a_library_saved_with_sorted_keys_is_still_a_library() {
+        let lib = (*builtin_style_library("gradient-finishes").unwrap()).clone();
+        // serde_json's Value sorts keys, so `brushes` and `name` come before `format`.
+        let mut v: Value = serde_json::from_str(&write(&lib)).unwrap();
+        v["brushes"] = json!([{"name": "x".repeat(300)}]);
+        let text = v.to_string();
+        assert!(text.find("\"vcstyles\"").unwrap() > 256);
+        assert!(sniff(&text));
+        // Outside the prefix, a nested format cannot override the top-level format.
+        let nested = json!({"brushes": [{"name": "x".repeat(300)}], "inner": {"format": "vcstyles"}, "format": "vectorcraft"});
+        assert!(!sniff(&nested.to_string()));
     }
 
     #[test]

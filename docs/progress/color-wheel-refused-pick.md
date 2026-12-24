@@ -1,0 +1,2 @@
+### Checks
+As VectorCraft's own rule, a Color Wheel panel color picked on the wheel, the box, the slider rows or the contrast row, an opacity set with the Show Opacity row, a value typed into the hex field and a Show Document Colors color that can't be applied, as while a plug-in run holds the documents, show their error in the status line and leave the paint unchanged. Once no run holds the documents, the refusal leaves the status line. Tests: `crates/ui-egui/src/panels/tests_color_wheel.rs`. Headline numbers unchanged.

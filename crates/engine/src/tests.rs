@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 mod actionset;
@@ -15,13 +15,16 @@ mod assets;
 mod assets_3d;
 mod attributes;
 mod bboxrotate;
-mod blendfidelity;
+mod bevels;
+pub(crate) mod blendfidelity;
 mod blendopts;
+mod blendpaint;
 mod blendspine;
 mod brushlib;
 mod brushsym;
 mod build;
 mod cancel;
+mod canvas;
 mod caret_kerning;
 mod charstroke;
 mod circle_through;
@@ -31,6 +34,7 @@ mod clipflavours;
 mod clippaint;
 mod cmdsplit;
 mod cmykflatten;
+mod colorcontrast;
 mod colorguide;
 mod colorguidelib;
 mod colorize;
@@ -46,26 +50,35 @@ mod containers;
 mod css;
 mod curvature_circle;
 mod cut;
+mod cutjob;
 mod dashalign;
-mod dcs;
+pub(super) mod dcs;
+mod delete_keeps_joined;
 mod distort;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod double_click_adds_anchor;
+mod drag_tool_switch;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod ease_arc_ends;
 mod editcolors;
 mod effectedit;
 mod emptytype;
 mod envelope;
 mod envelope_distort;
 mod envelope_edit;
+mod escape_during_drag;
 pub(super) mod expand;
+mod expand_incomplete_effects;
+mod expand_own_effects;
 mod expand_symbols;
 mod eyedropper;
 mod file;
 mod fileinfo;
+mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
@@ -81,14 +94,19 @@ mod gradpresets;
 mod gradspan;
 mod guide_clipboard;
 mod halftone;
+mod history_bookmarks;
 mod history_document;
 mod history_mem;
 mod ids_without_selection;
 mod inline;
+mod interaction_commands;
 mod interactivity;
 mod interpolate_handles;
 mod intertwine;
+mod isolation_removed;
+mod isolation_scope;
 mod journal;
+mod keep_handle_angles;
 mod keyanchor;
 mod keyguide;
 mod knockout;
@@ -107,9 +125,13 @@ pub(super) mod linkspanel;
 mod linkwatch;
 mod liquify;
 mod live;
+mod live_ellipse_anchors;
 mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
+mod mesh_picks;
+mod missing_links;
+mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
@@ -118,8 +140,14 @@ mod objexpand;
 mod opacitymask;
 mod outlineobject;
 pub(super) mod outlinestroke;
+mod outside_align;
 mod overprint;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
+mod paintbrush_click_dot;
+mod paintbrush_pressure_status;
+mod paintopacity;
 mod paintproxy;
 mod panelcmds;
 mod paragraphs;
@@ -127,6 +155,7 @@ mod params;
 mod params_cache;
 mod path_menu_enabled;
 mod pathfinder_clip;
+mod pathlength;
 mod pathops;
 mod pathtype;
 mod pattern;
@@ -142,6 +171,10 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
+mod plugin_events;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -149,12 +182,14 @@ mod prefs_roots;
 mod previewbounds;
 mod print;
 mod printadvanced;
+mod printppd;
 mod printpresets;
 mod printpreview;
 mod printps;
 mod printtiling;
 mod proxyitems;
 mod puppetwarp;
+mod push_together;
 mod quickpen;
 mod rasterfilters;
 mod rastersettings;
@@ -163,18 +198,45 @@ mod recovery;
 mod reflecthit;
 mod registration;
 mod repeat_edit;
+mod repeater;
 mod save;
 mod saveoptions;
+mod scale_symbol_art_strokes;
 mod scalestrokes;
+mod script_actions;
 mod script_console;
 mod script_dialogs;
 mod script_dollar;
+mod script_dom;
+mod script_dom_defaults;
+mod script_dom_images;
+mod script_dom_paths;
+mod script_dom_perspective;
+mod script_dom_prefs;
+mod script_dom_resources;
+mod script_dom_tracing;
+mod script_dom_transform;
 mod script_engines;
 mod script_folder;
 mod script_include;
 mod script_io;
+mod script_modules;
+mod script_palettes;
+mod script_plugins;
+mod script_print;
+mod script_raster_capture;
 mod script_run;
+mod script_save_open;
+mod script_screens;
+mod script_scriptui;
+mod script_styles;
+mod script_tags;
+mod script_text;
+mod script_threads;
+mod script_variables;
+mod script_xmp;
 mod scripts;
+mod segment_nudge;
 mod select_effects;
 mod select_ids_first;
 mod shaper;
@@ -185,6 +247,8 @@ mod slices;
 mod smartguides;
 mod smooth_path;
 mod spelling;
+mod splitkeys;
+mod step_subjects;
 mod store;
 mod stored_path;
 mod strokegeom;
@@ -192,6 +256,7 @@ mod strokegradient;
 mod strokereach;
 mod strokeux;
 mod stylelib;
+mod stylelib_brushes;
 mod stylepanel;
 mod styles;
 mod svgfilter;
@@ -202,23 +267,31 @@ mod symbol_nine_slice;
 mod symbolbounds;
 mod symboledit;
 mod symbolism_options;
+mod symbolism_shift;
 mod symbollib;
 mod tangent_line;
 mod targeting;
 mod textcombos;
 mod textedit;
 pub(super) mod textimport;
+mod three_point_arc;
 mod tileedge;
 mod tints;
 mod toolsettings;
+mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;
 mod turn_direction;
+mod turnedkeys;
 mod typearea;
+pub(super) mod typeclip;
 mod typeglyphbounds;
+mod typepath;
 mod typescale;
 mod typeundo;
+mod undo_during_drag;
+mod ungroup_keeps_clips;
 mod units;
 mod variables;
 mod warp_images;
@@ -237,6 +310,14 @@ fn session() -> Session {
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
+}
+
+/// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
+pub(crate) fn unapply_typing(s: &mut Session) {
+    let st = s.active_mut().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    st.doc = it.doc.clone();
+    st.revision = it.revision;
 }
 
 /// The active document's selected ruler guides, by their `guide.list` indexes.
@@ -339,6 +420,63 @@ fn clear_history_keeps_a_drag_in_progress_in_the_document() {
 }
 
 #[test]
+fn preview_count_increases_for_every_call_including_errors() {
+    let mut s = session();
+    let before = s.preview_count();
+    assert!(s.preview("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a call without an interaction still counts");
+
+    s.begin_interaction("Rectangle").unwrap();
+    for x in [1, 2] {
+        let before = s.preview_count();
+        s.preview("shape.rectangle", &json!({"x": x, "y": 0, "width": 5, "height": 5})).unwrap();
+        assert_eq!(s.preview_count(), before + 1, "each successful call counts once");
+    }
+    let before = s.preview_count();
+    assert!(s.preview("nope", &json!({})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a failed command still counts");
+}
+
+#[test]
+fn preview_count_increases_for_deferred_pointer_previews() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    for x in [60.0, 90.0] {
+        let before = s.preview_count();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, x, 35.0), v).unwrap();
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+        assert!(s.preview_count() > before, "each queued preview increases the count");
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0, 10.0, "the move waits for release");
+    }
+    s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "release applies the queued move");
+}
+
+#[test]
+fn preview_count_is_unchanged_by_deferred_preview_overlays() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+
+    let before = s.preview_count();
+    assert!(!s.overlays(v).is_empty(), "the canvas draws feedback for the queued preview");
+    assert_eq!(s.preview_count(), before, "drawing the canvas leaves the preview count unchanged");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "measuring feedback leaves the move queued for release");
+}
+
+#[test]
 fn unknown_and_disabled() {
     let mut s = Session::new();
     assert!(matches!(s.execute("nope", &json!({})), Err(EngineError::UnknownCommand(_))));
@@ -360,15 +498,23 @@ fn unknown_command_names_the_nearest_id() {
     assert!(e.to_string().contains("did you mean `select.all`?"), "{e}");
 }
 
+/// An unknown command id or parameter key of 200,000 characters is answered without measuring
+/// its distance to every id and key: it takes no more character comparisons than one of 20.
 #[test]
 fn a_long_unknown_command_id_is_answered_at_once() {
+    use crate::cmd::params::DISTANCE_CELLS;
     let mut s = session();
-    let long = "x".repeat(200_000);
-    let start = std::time::Instant::now();
-    assert!(matches!(s.execute(&long, &json!({})), Err(EngineError::UnknownCommand(_))));
-    let e = crate::check_params("file.new", &json!({ long.as_str(): 1 })).unwrap_err();
-    assert!(e.to_string().contains("the command takes:"), "{e}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    let mut compared = |id: &str| {
+        DISTANCE_CELLS.set(0);
+        assert!(matches!(s.execute(id, &json!({})), Err(EngineError::UnknownCommand(_))), "{}", id.len());
+        let e = crate::check_params("file.new", &json!({ id: 1 })).unwrap_err();
+        assert!(e.to_string().contains("the command takes:"), "{e}");
+        DISTANCE_CELLS.get()
+    };
+    let short = compared(&"x".repeat(20));
+    let long = compared(&"x".repeat(200_000));
+    assert!(short > 0, "a 20-character id is measured against the ids near its length");
+    assert!(long <= short, "200,000 characters: {long} comparisons, 20 characters: {short}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -786,10 +932,12 @@ fn align_without_a_direction_is_refused() {
     s.execute("edit.undo", &json!({})).unwrap();
     let stacks = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
     let before = stacks(&s);
-    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"}), json!({"horizontal": null, "vertical": null})] {
+    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"})] {
         let e = s.execute("object.align", &p).expect_err(&p.to_string());
         assert_eq!(e.to_string(), "invalid parameters for `object.align`: give horizontal or vertical", "{p}");
     }
+    let error = s.execute("object.align", &json!({"horizontal": null, "vertical": null})).unwrap_err().to_string();
+    assert!(error.contains("horizontal"), "{error}");
     assert_eq!(stacks(&s), before, "no undo step, and the redo step is kept");
     assert_eq!(s.doc().unwrap().doc.node(b).unwrap().geometric_bounds().unwrap().x0, 50.0, "nothing moved");
 }
@@ -813,13 +961,14 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
         ("object.align", json!({"horizontal": "left", "patterns": "true"})),
         ("object.distribute", json!({"horizontal": "left", "patterns": "false"})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "spacing": 5, "patterns": 1})),
+        ("object.align", json!({"horizontal": "left", "patterns": null})),
     ];
     for (cmd, p) in calls {
         let r = s.execute(cmd, &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`patterns` must be true or false"), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.align", &json!({"horizontal": "left", "patterns": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "left"})).unwrap();
     s.execute("object.distribute", &json!({"vertical": "top", "patterns": false})).unwrap();
     s.execute("object.distributeSpacing", &json!({"axis": "vertical", "patterns": true})).unwrap();
     assert_eq!(state(&s).1, [0.0, 0.0]);
@@ -827,7 +976,7 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
 
 /// Align, Distribute and Distribute Spacing to an artboard refuse an `artboard` given as text or as
 /// another value that is not a number, naming the key: nothing moves and no undo step is recorded.
-/// A null is read as the key left out.
+/// A null is refused too, and a key left out uses the active artboard.
 #[test]
 fn align_and_distribute_refuse_an_artboard_given_as_text() {
     let mut s = session();
@@ -839,11 +988,12 @@ fn align_and_distribute_refuse_an_artboard_given_as_text() {
         ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": "0"})),
         ("object.distribute", json!({"horizontal": "left", "to": "artboard", "artboard": [0]})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard", "artboard": true})),
+        ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": null})),
     ]
     .map(|(cmd, p)| not_a_number(cmd, p, "artboard"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard", "artboard": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard"})).unwrap();
     let right = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x1;
     assert_eq!([right(a), right(b), right(c)], [s.doc().unwrap().doc.artboards[0].rect.x1; 3]);
 }
@@ -861,16 +1011,18 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     let undo = s.doc().unwrap().history.undo.len();
     let h = "`horizontal` must be one of left, center, right";
     let v = "`vertical` must be one of top, center, bottom";
+    let align_h = "`horizontal` must be one of left, center, right, outsideLeft, outsideRight";
+    let align_v = "`vertical` must be one of top, center, bottom, outsideTop, outsideBottom";
     let to = "`to` must be one of selection, artboard, key";
     let align_to = "`to` must be one of selection, artboard, key, auto";
     for (cmd, p, msg) in [
-        ("object.align", json!({"horizontal": "middle"}), h),
-        ("object.align", json!({"vertical": "centre"}), v),
-        ("object.align", json!({"horizontal": true}), h),
+        ("object.align", json!({"horizontal": "middle"}), align_h),
+        ("object.align", json!({"vertical": "centre"}), align_v),
+        ("object.align", json!({"horizontal": true}), align_h),
         ("object.align", json!({"horizontal": "left", "to": "page"}), align_to),
         ("object.align", json!({"horizontal": "left", "to": 0}), align_to),
         ("object.align", json!({"horizontal": "left", "bounds": false}), "`bounds` must be one of preview, geometric"),
-        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), v),
+        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), align_v),
         ("object.distribute", json!({"horizontal": "middle"}), h),
         ("object.distribute", json!({"vertical": "centre"}), v),
         ("object.distribute", json!({"horizontal": "left", "vertical": "middle"}), v),
@@ -885,9 +1037,10 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     }
     assert_eq!(bounds(&s), before, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    s.execute("object.align", &json!({"horizontal": null, "vertical": "top", "to": null, "bounds": null})).unwrap();
+    assert!(s.execute("object.align", &json!({"vertical": "top", "bounds": null})).is_err());
+    s.execute("object.align", &json!({"vertical": "top"})).unwrap();
     assert!(bounds(&s).iter().all(|b| b.y0 == 0.0), "aligned to the top");
-    s.execute("object.distributeSpacing", &json!({"axis": null, "spacing": null})).unwrap();
+    s.execute("object.distributeSpacing", &json!({})).unwrap();
     assert_eq!(bounds(&s).iter().map(|b| b.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "equal horizontal gaps");
 }
 
@@ -1041,7 +1194,11 @@ fn distribute_with_a_spacing_spaces_the_objects_from_the_key_object() {
         s.select(|_, sel| sel.key = Some(ids[1])).unwrap();
         for (line, at) in lines.into_iter().zip([[140.0, 150.0, 160.0], [160.0, 150.0, 170.0], [180.0, 150.0, 180.0]]) {
             for to in [json!("key"), json!("artboard"), json!(null)] {
-                s.execute("object.distribute", &json!({axis: line, "spacing": 10, "to": to})).unwrap();
+                let mut params = json!({axis: line, "spacing": 10});
+                if !to.is_null() {
+                    params["to"] = to.clone();
+                }
+                s.execute("object.distribute", &params).unwrap();
                 assert_eq!(starts(&s, &ids, vertical), at, "{axis} {line} to {to}: 10 pt from the key");
                 s.execute("edit.undo", &json!({})).unwrap();
             }
@@ -1306,10 +1463,18 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the frame a scale acted in, so a replay acts in the same one.
+        // The journal adds the scale frame, the rotation pivot and the guide box and guide line defaults for
+        // every transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
+        if !matches!(id, "object.move" | "object.nudge") {
+            recorded["guideBox"] = json!(true);
+            recorded["guideLines"] = json!(true);
+        }
         if id == "object.scale" {
             recorded["basis"] = json!("box");
+        }
+        if id == "object.rotate" {
+            recorded["pivot"] = json!("shape");
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -1453,14 +1618,16 @@ fn a_string_for_an_optional_transform_number_is_an_error() {
         assert_eq!(history(&s), before, "{cmd} {p}");
         assert_eq!(bounds(&s), box0, "{cmd} {p}");
     }
-    // Numbers (and null, as when the key is left out) still work.
-    s.execute("object.setBounds", &json!({"width": 60, "height": null})).unwrap();
+    // A null is refused too; numbers and a key left out still work.
+    assert!(s.execute("object.setBounds", &json!({"width": 60, "height": null})).is_err());
+    assert_eq!(bounds(&s), box0);
+    s.execute("object.setBounds", &json!({"width": 60})).unwrap();
     assert!((bounds(&s).width() - 60.0).abs() < 1e-9);
 }
 
 /// A transform option given as text or as another value that is not true or false (`"false"`, 1)
 /// is an error naming the key, with Scale Strokes & Effects on. The object, its stroke and its undo
-/// history stay as they were, and no copy is made. False and null still work: `object.scale` with
+/// history stay as they were, and no copy is made. So is a null. False still works: `object.scale` with
 /// `strokes: false` scales the object and leaves its stroke width as it is.
 #[test]
 fn a_boolean_given_as_text_for_a_transform_is_an_error() {
@@ -1481,9 +1648,11 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.move", json!({"dx": 5, "copy": "true"}), "copy"),
         ("object.move", json!({"dx": 5, "objects": 0}), "objects"),
         ("object.nudge", json!({"dx": 1, "big": "true"}), "big"),
+        ("object.nudge", json!({"dx": 1, "fine": "true"}), "fine"),
         ("object.rotate", json!({"angle": 45, "absolute": "true"}), "absolute"),
         ("object.scale", json!({"sx": 200, "strokes": "false"}), "strokes"),
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
+        ("object.scale", json!({"sx": 200, "corners": null}), "corners"),
         ("object.reflect", json!({"patterns": "true"}), "patterns"),
         ("object.shear", json!({"angle": 10, "typeAreas": 1}), "typeAreas"),
         ("object.transformAgain", json!({"copy": "true"}), "copy"),
@@ -1496,7 +1665,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         assert!(matches!(&r, Err(EngineError::BadParams { cmd: c, msg }) if c == cmd && *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "corners": null, "copy": false})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "copy": false})).unwrap();
     let (b, w) = (bounds(&s), s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width());
     assert_eq!((b.width(), w), (100.0, before.2));
 }
@@ -1504,7 +1673,8 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
 /// Object Properties' opacity, Live Shape Properties' corner radius and polygon sides, and the
 /// Transform panel's reference point given as text or as another value that is not a number are an
 /// error naming the key, and so is Live Shape Properties' relative rounding given as anything but
-/// true or false; the objects and the undo history stay as they were. Numbers and null still work.
+/// true or false; the objects and the undo history stay as they were. A null is refused the same
+/// way, and numbers still work.
 #[test]
 fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1516,6 +1686,7 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
         ("object.setLiveShape", json!({"ids": [a.0], "radius": "5"}), "radius"),
         ("object.setLiveShape", json!({"ids": [poly.0], "sides": "8"}), "sides"),
         ("object.setBounds", json!({"width": 40, "reference": "0"}), "reference"),
+        ("object.setBounds", json!({"width": 40, "reference": 0, "x": null}), "x"),
     ]
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
     .to_vec();
@@ -1523,14 +1694,13 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
-    s.execute("object.setBounds", &json!({"width": 40, "reference": 0, "x": null})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 40, "reference": 0})).unwrap();
     let n = s.doc().unwrap().doc.node(a).unwrap().clone();
-    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
+    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
 }
 
 /// The shape tools' commands and the Pen's `path.create` refuse a number or an on/off option given
-/// as text or as another value of the wrong kind, naming the key, and draw nothing; null is read as
-/// the key left out.
+/// as text or as another value of the wrong kind, null included, naming the key, and draw nothing.
 #[test]
 fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1560,6 +1730,8 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
         ("shape.flare", with(&flare, "ringSeed", json!("7")), "ringSeed"),
         ("shape.spiral", with(&spiral, "decay", json!("80")), "decay"),
         ("shape.spiral", with(&spiral, "segments", json!("10")), "segments"),
+        ("shape.star", with(&star, "radius2", json!(null)), "radius2"),
+        ("shape.flare", with(&flare, "x2", json!(null)), "x2"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -1574,22 +1746,22 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20, "radius2": null, "points": null, "rotation": null})).unwrap();
-    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "x2": null, "seed": 7})).unwrap();
+    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20})).unwrap();
+    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "seed": 7})).unwrap();
     s.execute("shape.arc", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50, "closed": false})).unwrap();
 }
 
-/// `path.create` given path data (`d`) refuses a `closed` other than true, false or null, as it does
-/// with `anchors`, and draws nothing; with true, false or null it draws the path data, which alone
-/// decides whether the path is closed.
+/// `path.create` given path data (`d`) refuses a `closed` other than true or false, as it does with
+/// `anchors`, and draws nothing; with true or false it draws the path data, which alone decides
+/// whether the path is closed.
 #[test]
 fn path_create_with_path_data_refuses_closed_given_as_text() {
     let mut s = session();
     let d = "M0 0 L10 0 L10 10";
-    let calls = [json!("true"), json!(1), json!([true])].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
+    let calls = [json!("true"), json!(1), json!([true]), json!(null)].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    for closed in [json!(true), json!(false), json!(null)] {
+    for closed in [json!(true), json!(false)] {
         let id = NodeId(s.execute("path.create", &json!({"d": d, "closed": closed})).unwrap()["id"].as_u64().unwrap());
         let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
         assert_eq!((path.subpaths.len(), path.anchor_count(), path.is_closed()), (1, 3, false), "closed: {closed}");
@@ -1893,7 +2065,8 @@ fn object_properties_already_set_record_no_undo_step() {
 
 /// Object Properties refuses `visible`, `locked`, `isolate` or `knockoutShape` given as text or as
 /// another value that is not true or false, naming the key, and leaves the object and the undo
-/// history as they were. True and false still set the value, and null leaves it as it is.
+/// history as they were; so is a null. True and false still set the value, and a key left out
+/// leaves it as it is.
 #[test]
 fn object_properties_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -1906,6 +2079,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
     for (key, p) in [
         ("visible", json!({"id": a.0, "visible": "false"})),
         ("locked", json!({"id": a.0, "locked": "true"})),
+        ("locked", json!({"id": a.0, "locked": null})),
         ("isolate", json!({"id": a.0, "opacity": 50, "isolate": 1})),
         ("knockoutShape", json!({"id": a.0, "knockoutShape": [true]})),
     ] {
@@ -1914,7 +2088,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((history(&s), props(&s)), before, "{p}");
     }
-    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "locked": null, "isolate": true, "knockoutShape": null})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "isolate": true})).unwrap();
     assert_eq!(props(&s), (false, false, true, false));
 }
 
@@ -2043,7 +2217,7 @@ fn pen_click_on_a_selected_path_adds_an_anchor_unless_disabled() {
 /// Pen interactions exercised through the real preview/commit and undo machinery.
 mod pen_interactions {
     use super::*;
-    use vectorcraft_geom::{AnchorKind, PathData, Point};
+    use craft_geom::{AnchorKind, PathData, Point};
     use vectorcraft_tools::{Cursor, Mods};
 
     fn gesture(s: &mut Session, pts: &[(f64, f64)], mods: Mods, v: ViewInfo) {
@@ -2194,7 +2368,7 @@ mod pen_interactions {
         let moved = path(&s, id);
         let last = moved.subpaths[0].anchors[1];
         assert_eq!(last.h_in, before.subpaths[0].anchors[1].h_in);
-        assert_eq!(last.h_out, last.p + vectorcraft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
+        assert_eq!(last.h_out, last.p + craft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
         assert_eq!(moved.to_bezpath(), before.to_bezpath());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "all previews are one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -2243,7 +2417,7 @@ mod pen_interactions {
         let a = extended.subpaths[0].anchors[2];
         assert_eq!(a.p, Point::new(320.0, 450.0));
         assert_eq!(a.h_in, Point::new(290.0, 430.0), "Alt freezes the incoming handle and Space translates it");
-        assert_eq!(a.h_out, a.p + vectorcraft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
+        assert_eq!(a.h_out, a.p + craft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
         assert_eq!(a.kind, AnchorKind::Corner);
         assert!(!s.in_interaction());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
@@ -2408,8 +2582,8 @@ fn direct_selection_moves_one_anchor() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 90.0, 90.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 90.0), v).unwrap();
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
-    assert_eq!(p.subpaths[0].anchors[0].p, vectorcraft_geom::Point::new(90.0, 90.0));
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(200.0, 100.0));
+    assert_eq!(p.subpaths[0].anchors[0].p, craft_geom::Point::new(90.0, 90.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(200.0, 100.0));
 }
 
 /// #1816: with Snap to Grid on, a dragged anchor lands on the grid's subdivisions, not on whole
@@ -2429,7 +2603,7 @@ fn direct_selection_snaps_anchors_to_the_grid() {
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
     let moved = p.subpaths[0].anchors[0].p;
     assert!(on_grid(moved.x) && on_grid(moved.y), "anchor at {moved:?}, grid step {step}");
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(201.0, 101.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(201.0, 101.0));
 }
 
 /// #2054: with Snap to Grid on, a bounding-box handle dragged with the Selection tool or the Free
@@ -2533,7 +2707,7 @@ fn direct_selection_drags_segments() {
     drag(&mut s, (200.0, 125.0), (200.0, 85.0));
     let sp = s.doc().unwrap().doc.node(arch).unwrap().path_data().unwrap().subpaths[0].clone();
     let (a, b) = (sp.anchors[0], sp.anchors[1]);
-    assert_eq!((a.p, b.p), (vectorcraft_geom::Point::new(100.0, 200.0), vectorcraft_geom::Point::new(300.0, 200.0)), "the anchors stay");
+    assert_eq!((a.p, b.p), (craft_geom::Point::new(100.0, 200.0), craft_geom::Point::new(300.0, 200.0)), "the anchors stay");
     assert!(a.h_out.y < 100.0 && b.h_in.y < 100.0, "the curve bent up: {a:?} {b:?}");
     assert_eq!(steps(&s), before + 1);
     // The square's top edge, 40 up: its two anchors move, the bottom two stay.
@@ -2563,6 +2737,24 @@ fn inspect_lists_everything() {
     let v = s.execute("document.inspect", &json!({})).unwrap();
     assert_eq!(v["layers"][0]["children"][0]["kind"], "Rectangle");
     assert!(s.commands().len() > 100);
+}
+
+#[test]
+fn inspect_point_ruby_keeps_the_existing_point_text_shape() {
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢字", "size": 24})).unwrap()["id"].as_u64().unwrap();
+    let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢字".len(), "かんじ")];
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": "漢字".len(), "insert": "漢字", "ruby": ruby})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text.create returns point text") };
+    assert_eq!(text.plain_text(), "漢字");
+    assert_eq!(text.ruby, ruby, "the fixture's benign annotation is stored");
+
+    let v = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
+    let summary = &v["nodes"][0];
+    assert_eq!(summary["text"], "漢字");
+    assert!(summary.get("overflow").is_none(), "point text keeps its existing summary fields: {summary}");
+    assert!(summary.get("fitScale").is_none(), "point text has no fit scale: {summary}");
+    assert!(summary.get("rubyOmitted").is_none(), "ordinary Ruby remains present in layout: {summary}");
 }
 
 /// A compound path reports the paint that lives on it, and any node reports a blend other than Normal.
@@ -3374,7 +3566,7 @@ fn flare_tool_two_step_gesture_is_one_undo() {
 /// center and the rings as they are.
 #[test]
 fn flare_rotation_turns_only_the_rays() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut s = session();
     let parts = |s: &mut Session, rotation: f64| {
         let p = json!({"cx": 200, "cy": 200, "diameter": 60, "rays": 9, "rings": 4, "x2": 400, "y2": 300, "seed": 3, "rotation": rotation});
@@ -3485,6 +3677,58 @@ fn flare_counts_are_whole_numbers() {
     let rays = g.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Rays")).unwrap();
     assert_eq!(rays.path_data().unwrap().subpaths.len(), 4);
     assert!(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rays": 2.5})).is_err());
+}
+
+/// `shape.flare` given only one of `x2` and `y2`, the other left out, refuses the call naming the
+/// missing one, draws nothing and adds no undo step. A null one is refused as not a number.
+#[test]
+fn flare_requires_both_endpoint_coordinates() {
+    let mut s = session();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.node_count(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    for (p, msg) in [
+        (json!({"cx": 100, "cy": 100, "x2": 300}), "missing number `y2`"),
+        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "`y2` must be a number, not null"),
+        (json!({"cx": 100, "cy": 100, "y2": 300}), "missing number `x2`"),
+        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "`x2` must be a number, not null"),
+    ] {
+        let err = s.execute("shape.flare", &p).expect_err(&p.to_string()).to_string();
+        assert_eq!(err, format!("invalid parameters for `shape.flare`: {msg}"), "{p}");
+        assert_eq!(state(&s), before, "{p}");
+    }
+}
+
+/// `shape.flare` with neither `x2` nor `y2` places the rings' end point from `pathLength` and
+/// `direction`; with both it uses them.
+#[test]
+fn flare_omitted_endpoint_coordinates_use_path_fallback() {
+    let mut s = session();
+    let mut end = |p: serde_json::Value| {
+        let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
+        let spec = flare_settings(&s.doc().unwrap().doc, id).expect("a flare");
+        Point::new(spec.params["x2"].as_f64().unwrap(), spec.params["y2"].as_f64().unwrap())
+    };
+    let e = end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}));
+    assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{e:?}");
+    assert_eq!(end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": 40, "y2": 70})), Point::new(40.0, 70.0));
+}
+
+/// Settings a file holds with only one of `x2` and `y2` are not a flare's: the group stays as art,
+/// but is not a flare that can be edited.
+#[test]
+fn flare_settings_with_a_lone_endpoint_coordinate_are_not_a_flare() {
+    let mut s = session();
+    let id = NodeId(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    let mut d = (*s.doc().unwrap().doc).clone();
+    assert!(flare_settings(&d, id).is_some());
+    let mut extras = d.node_mut(id).unwrap().extras_mut();
+    let spec = extras.flare.as_deref_mut().expect("flare settings");
+    spec.params.as_object_mut().unwrap().remove("y2");
+    drop(extras);
+    assert!(flare_settings(&d, id).is_none());
 }
 
 /// `shape.editFlare` on a flare scaled far down: a `pathLength`, an end point or a center that,
@@ -3672,7 +3916,7 @@ fn ellipse_anchors_draw_that_many_anchors_on_the_ellipse() {
         assert!(sp.closed, "{n}");
         assert_eq!(sp.anchors.len() as u64, n);
         for a in &sp.anchors {
-            assert_eq!(a.kind, vectorcraft_geom::AnchorKind::Smooth, "{n}");
+            assert_eq!(a.kind, craft_geom::AnchorKind::Smooth, "{n}");
             let on = ((a.p.x - c.x) / rx).powi(2) + ((a.p.y - c.y) / ry).powi(2);
             assert!((on - 1.0).abs() < 0.01, "{n}: {:?} is off the ellipse ({on})", a.p);
         }
@@ -3781,7 +4025,7 @@ fn reshape_open_path(s: &mut Session, anchors: Value) -> NodeId {
 }
 
 /// The anchors of the path's first subpath.
-fn reshape_anchors(s: &Session, id: NodeId) -> Vec<vectorcraft_geom::Anchor> {
+fn reshape_anchors(s: &Session, id: NodeId) -> Vec<craft_geom::Anchor> {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.to_vec()
 }
 
@@ -3803,12 +4047,13 @@ fn reshape_of_an_end_stretches_an_open_path_to_its_other_end() {
     s.execute("path.reshape", &json!({"id": id.0, "x": 300.0, "y": 80.0, "dx": 20.0, "dy": 50.0})).unwrap();
     let after = reshape_anchors(&s, id);
     assert_eq!(after.len(), 6);
-    let moved: Vec<vectorcraft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
-    assert_eq!(moved[0], vectorcraft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
+    let moved: Vec<craft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
+    assert_eq!(moved[0], craft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
     for (i, m) in moved.iter().enumerate() {
         let share = reshape_share(i as f64 / 5.0);
         assert!((m.x - 20.0 * share).abs() < 1e-9 && (m.y - 50.0 * share).abs() < 1e-9, "anchor {i} takes {share} of the drag: {moved:?}");
     }
+    assert_eq!(moved.len(), 6, "{moved:?}");
     assert!(moved.windows(2).all(|w| w[0].y < w[1].y), "each anchor moves less than the one after it: {moved:?}");
     // The path has no handles, and gets none.
     assert!(after.iter().all(|a| a.h_in == a.p && a.h_out == a.p), "{after:?}");
@@ -3916,7 +4161,7 @@ fn reshape_keeps_smooth_anchors_on_both_sides_of_the_grabbed_one_in_line() {
     let before = reshape_anchors(&s, id);
     s.execute("path.reshape", &json!({"id": id.0, "x": 250.0, "y": 0.0, "dx": 35.0, "dy": -80.0})).unwrap();
     let a = reshape_anchors(&s, id);
-    let drag = vectorcraft_geom::Vec2::new(35.0, -80.0);
+    let drag = craft_geom::Vec2::new(35.0, -80.0);
     assert_eq!((a[2].p - before[2].p, a[2].h_in - before[2].h_in, a[2].h_out - before[2].h_out), (drag, drag, drag));
     for i in [1, 3] {
         let (to_in, to_out) = (a[i].h_in - a[i].p, a[i].h_out - a[i].p);
@@ -4002,7 +4247,7 @@ fn reshape_of_a_closed_path_selected_whole_moves_all_of_it() {
     s.execute("path.reshape", &json!({"id": r.0, "x": 0.0, "y": 0.0, "dx": 15.0, "dy": -40.0, "focal": []})).unwrap();
     let after = s.doc().unwrap().doc.node(r).unwrap().path_data().unwrap().clone();
     assert_eq!(after.anchor_count(), before.anchor_count(), "a grab on an anchor adds none");
-    let drag = vectorcraft_geom::Vec2::new(15.0, -40.0);
+    let drag = craft_geom::Vec2::new(15.0, -40.0);
     for ((_, _, a), (_, _, b)) in after.anchors().zip(before.anchors()) {
         assert_eq!((a.p - b.p, a.h_in - b.h_in, a.h_out - b.h_out), (drag, drag, drag), "{after:?}");
     }
@@ -4333,7 +4578,7 @@ fn reshape_tool_shift_drag_from_an_anchor_that_is_not_highlighted_moves_only_it(
 fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
     // Points on the curve from 0 to 300, away from its anchors, each clicked from off it on a
     // new copy of the path.
-    let c = vectorcraft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
+    let c = craft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
     for k in 1..60 {
         let t = 0.05 + 0.015 * f64::from(k);
         for off in [(0.3, -0.2), (-2.1, 1.7), (2.6, 2.2)] {
@@ -4349,7 +4594,7 @@ fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
             );
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             s.select_tool("reshape", ViewInfo::default()).unwrap();
-            let q = vectorcraft_geom::ParamCurve::eval(&c, t);
+            let q = craft_geom::ParamCurve::eval(&c, t);
             reshape_gesture(&mut s, (q.x + off.0, q.y + off.1), (q.x + off.0, q.y + off.1), false);
             let a = reshape_anchors(&s, id);
             assert_eq!(a.len(), 4, "t {t}, {off:?}");
@@ -4387,7 +4632,7 @@ fn graph_tool_drag_creates_a_graph_and_asks_for_data() {
     assert_eq!(st.history.undo.len(), undo_before + 1);
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert_eq!(g.extras().graph.as_ref().unwrap().kind, vectorcraft_doc::GraphKind::Pie);
-    assert_eq!(g.extras().graph.as_ref().unwrap().rect, vectorcraft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
+    assert_eq!(g.extras().graph.as_ref().unwrap().rect, craft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
 }
 
 #[test]
@@ -4401,15 +4646,221 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let c = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     assert_eq!(c, layer, "precondition: id reused");
+    // Undo gives back the layer that was current before New Layer; a remembered id left over
+    // from elsewhere still names the compound path now.
+    s.doc_mut().unwrap().active_layer = Some(c);
     let d = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
     s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(c).unwrap().children().unwrap().iter().all(|n| n.path_data().is_some()));
+    assert_eq!(doc.node(c).unwrap().children().unwrap().len(), 2, "the compound path holds only the two rectangles it was made from");
     assert!(doc.parent_of(d).is_some_and(|p| doc.node(p).unwrap().is_layer()));
     // layer.delete without an id must not delete the compound path.
     s.execute("layer.delete", &json!({})).ok();
     assert!(s.doc().unwrap().doc.node(c).is_some());
+}
+
+/// An untagged PNG supplies display RGB, including when Mosaic turns it into gray tiles.
+fn mosaic_preserves_display_samples(gray: bool) {
+    use vectorcraft_color::{Color, Paint, cms};
+    let rgb = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+    let want = if gray { [0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]; 3] } else { rgb };
+    let raster = vectorcraft_trace::Raster::from_fn(12, 4, |x, _| {
+        if x < 4 {
+            [200, 60, 40, 255]
+        } else if x < 8 {
+            [200, 60, 40, 128]
+        } else {
+            [0, 255, 0, 0]
+        }
+    });
+    let png = raster.encode_png();
+    for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+        let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = session();
+            s.execute("edit.assignProfile", &json!({"rgb": profile})).unwrap();
+            s.execute("file.place", &json!({"name": "tiles.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+            assert_eq!(cms::active_settings().rgb, profile);
+            let st = s.doc().unwrap();
+            let vectorcraft_doc::NodeKind::Image(image) = &st.doc.node(st.selection.objects[0]).unwrap().kind else {
+                panic!("expected a placed image")
+            };
+            let source = &st.doc.images[&image.key];
+            let (_, icc, _) = source.grid_samples_with_profile(1, 1).unwrap();
+            assert!(icc.is_none(), "the fixture is untagged");
+            let decoded = vectorcraft_trace::Raster::decode(&source.bytes).unwrap();
+            assert_eq!(decoded.pixel(0, 0), [200, 60, 40, 255]);
+            assert_eq!(decoded.pixel(4, 0), [200, 60, 40, 128]);
+            assert_eq!(decoded.pixel(8, 0)[3], 0);
+            if profile == cms::PROPHOTO_RGB {
+                let misread = Color::rgb(want[0], want[1], want[2]).to_rgb();
+                assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+            }
+            let result = s.execute("object.createObjectMosaic", &json!({"columns": 3, "rows": 1, "gray": gray})).unwrap();
+            assert_eq!(result["tiles"], json!(2));
+            let st = s.doc().unwrap();
+            let group = st.doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+            let tiles = group.children().unwrap();
+            assert_eq!(tiles.len(), 2);
+            for (tile, alpha) in tiles.iter().zip([1.0, 128.0 / 255.0]) {
+                assert!((tile.opacity - alpha).abs() < 1e-6);
+                let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("expected a solid tile") };
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}, gray={gray}: {shown:?} vs {want:?}");
+            }
+        });
+    }
+}
+
+// Shared synthetic tagged image fixture for the image-to-vector color guards.
+pub(crate) const TAGGED_INK: [u8; 3] = [140, 75, 60];
+
+pub(crate) fn prophoto_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+
+    let pixels = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(cms::icc_bytes(cms::PROPHOTO_RGB).unwrap().to_vec()).unwrap();
+    image::DynamicImage::ImageRgba8(pixels).write_with_encoder(encoder).unwrap();
+    png
+}
+
+pub(crate) fn tagged_working_display(blob: &vectorcraft_doc::ImageBlob) -> [f32; 3] {
+    use vectorcraft_color::cms::{self, IccProfile, Intent, ProfileKind};
+
+    let (_, bytes, kind) = blob.grid_samples_with_profile(1, 1).unwrap();
+    assert_eq!(kind, ProfileKind::Rgb);
+    let bytes = bytes.expect("placement retained the ICC profile");
+    assert_eq!(bytes[..], cms::icc_bytes(cms::PROPHOTO_RGB).unwrap()[..]);
+    assert!(vectorcraft_doc::cmyk::valid_icc(&bytes, *b"RGB "));
+    let source = IccProfile::from_bytes(None, &bytes).unwrap();
+    assert_eq!(cms::active().uses_rgb_icc(&source), cms::active_settings().rgb == cms::PROPHOTO_RGB);
+    let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
+    let shown = source.to_srgb_into(&native, Intent::RelativeColorimetric).unwrap();
+    assert!(shown.iter().zip(native).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
+    shown
+}
+
+pub(crate) fn assert_tagged_ink(color: vectorcraft_color::Color, expected: [f32; 3]) {
+    use vectorcraft_color::Color;
+
+    let shown = color.to_rgb();
+    assert!(shown.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{shown:?} vs {expected:?}");
+    let Color::Rgb { r, g, b } = color else { panic!("expected working RGB") };
+    if vectorcraft_color::cms::active_settings().rgb == vectorcraft_color::cms::PROPHOTO_RGB {
+        let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
+        assert!([r, g, b].iter().zip(native).all(|(a, b)| (a - b).abs() <= 1.0 / 25_500.0), "working RGB: {color:?} vs {native:?}");
+    }
+}
+
+#[test]
+fn object_mosaic_preserves_tagged_working_rgb() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_other_rgb_profiles() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::SRGB);
+    mosaic_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::{Paint, cms};
+
+    let mut profile = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    let be = |bytes: &[u8], at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&profile, 128)).map(|i| 132 + i * 12).find(|&i| &profile[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&profile, entry + 4);
+    assert!(be(&profile, entry + 8) >= 14);
+    // A one-entry curve tag holds its gamma in unsigned 8.8 fixed point: 1.0 here.
+    profile[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    profile[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+    let source = vectorcraft_doc::source_icc::source_profile(Some(&profile), false).expect("non-sRGB gray");
+    let shown = source.to_srgb_into(&[128.0 / 255.0], cms::Intent::RelativeColorimetric).unwrap();
+    let gray = shown.iter().sum::<f32>() / 3.0;
+    assert!(gray > 0.65);
+    let pixels = image::ImageBuffer::from_pixel(4, 4, image::LumaA([128u8, 128]));
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(profile).unwrap();
+    image::DynamicImage::ImageLumaA8(pixels).write_with_encoder(encoder).unwrap();
+
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        s.execute("file.place", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        let result = s.execute("object.createObjectMosaic", &json!({"columns": 1, "rows": 1})).unwrap();
+        let group = s.doc().unwrap().doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+        let tile = &group.children().unwrap()[0];
+        assert!((tile.opacity - 128.0 / 255.0).abs() < 1e-6);
+        let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("a solid tile") };
+        for component in color.to_rgb() {
+            assert!((component - gray).abs() <= 2.0 / 255.0, "{color:?} vs {gray}");
+        }
+    });
+}
+
+fn mosaic_tagged_rgb(working: &str) {
+    use vectorcraft_color::{Paint, cms};
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
+    let [r, g, b] = TAGGED_INK;
+    let png = prophoto_png(12, 4, |x, _| {
+        if x < 4 {
+            [r, g, b, 255]
+        } else if x < 8 {
+            [r, g, b, 128]
+        } else {
+            [0, 255, 0, 0]
+        }
+    });
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+        s.execute("file.place", &json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        let st = s.doc().unwrap();
+        let id = st.selection.objects[0];
+        let vectorcraft_doc::NodeKind::Image(image) = &st.doc.node(id).unwrap().kind else { panic!("expected a placed image") };
+        let expected = tagged_working_display(&st.doc.images[&image.key]);
+        let undo = st.history.undo.len();
+        let result = s.execute("object.createObjectMosaic", &json!({"columns": 3, "rows": 1})).unwrap();
+        assert_eq!(result["tiles"], json!(2));
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        let group = st.doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+        let tiles = group.children().unwrap();
+        assert_eq!(tiles.len(), 2);
+        for (tile, alpha) in tiles.iter().zip([1.0, 128.0 / 255.0]) {
+            assert!((tile.opacity - alpha).abs() < 1e-6);
+            let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("expected a solid tile") };
+            assert_tagged_ink(color, expected);
+        }
+    });
+}
+
+#[test]
+fn object_mosaic_preserves_display_rgb_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_rgb_in_working_space") {
+        return;
+    }
+    mosaic_preserves_display_samples(false);
+}
+
+#[test]
+fn object_mosaic_preserves_display_gray_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_gray_in_working_space") {
+        return;
+    }
+    mosaic_preserves_display_samples(true);
 }
 
 #[test]
@@ -4434,6 +4885,69 @@ fn object_mosaic_tiles_follow_the_image_colours() {
     // 4 pt spacing: each 50 pt tile shrinks to 46 pt; the image is gone.
     assert!((tiles[0].geometric_bounds().unwrap().width() - 46.0).abs() < 1e-6);
     assert!(!st.doc.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+}
+
+/// On an image changed by Perspective Distort, each tile is its cell placed between the image's corners: its four
+/// anchors are the cell's corners mapped as the image's pixels are, in one undo step. A new size resizes the warped
+/// tiles as it resizes the image's bounds, and spacing is measured at the mean length of the image's sides.
+#[test]
+fn object_mosaic_tiles_of_a_distorted_image_follow_its_corners() {
+    use craft_geom::Point;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [a.0]})).unwrap();
+    let b = rect(&mut s, 50.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [b.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[20, 0], [80, 0], [100, 50], [0, 50]]})).unwrap();
+    let image = s.doc().unwrap().selection.objects.clone();
+    let node = s.doc().unwrap().doc.node(image[0]).unwrap().clone();
+    assert!(node.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("not an image") };
+    let (w, h) = (f64::from(im.width), f64::from(im.height));
+    let map = node.image_map().unwrap();
+    let at = |x: f64, y: f64| map.apply(Point::new(x, y)).unwrap();
+    let anchors = |n: &vectorcraft_doc::Node| n.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.distance(*w) < 1e-6);
+    let tiles_of = |s: &Session, r: &serde_json::Value| {
+        s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().children().unwrap().iter().map(|t| (**t).clone()).collect::<Vec<_>>()
+    };
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let tiles = tiles_of(&s, &r);
+    assert_eq!(tiles.len(), 4);
+    for (i, t) in tiles.iter().enumerate() {
+        let (x0, y0) = ((i % 2) as f64 * w / 2.0, (i / 2) as f64 * h / 2.0);
+        let want = [at(x0, y0), at(x0 + w / 2.0, y0), at(x0 + w / 2.0, y0 + h / 2.0), at(x0, y0 + h / 2.0)];
+        assert!(near(&anchors(t), &want), "tile {i}: {:?} against {want:?}", anchors(t));
+    }
+    // The first tile starts at the image's top left corner and its right side halves the top edge; the row line is
+    // nearer the narrow top, as the perspective puts the image's middle row there.
+    assert!(anchors(&tiles[0])[0].distance(Point::new(20.0, 0.0)) < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!((anchors(&tiles[0])[1].x - 50.0).abs() < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!(anchors(&tiles[0])[2].y < 24.0, "{:?}", anchors(&tiles[0]));
+    let fill = |n: &vectorcraft_doc::Node| n.appearance.fill_paint();
+    assert_eq!(fill(&tiles[0]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(fill(&tiles[1]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+    // Twice the width: the warped tiles stretch from the left of the image's bounds.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2, "width": 200, "percentages": true})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let stretched = |p: Point| Point::new(p.x * 2.0, p.y);
+    assert!(near(&anchors(&tiles[3]), &[at(w / 2.0, h / 2.0), at(w, h / 2.0), at(w, h), at(w / 2.0, h)].map(stretched)), "{:?}", anchors(&tiles[3]));
+    // 8 pt between columns: the image's top and bottom sides are 60 and 100 pt long, so a pixel is 80 / w pt across
+    // and the gap is w / 10 pixels, half of it on each side of a tile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "spacingX": 8})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let g = w / 20.0;
+    assert!(near(&anchors(&tiles[0]), &[at(g, 0.0), at(w / 2.0 - g, 0.0), at(w / 2.0 - g, h), at(g, h)]), "{:?}", anchors(&tiles[0]));
 }
 
 /// Columns and rows that are not whole numbers (a fraction, a negative number, a string or another value) are an
@@ -4473,17 +4987,18 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
         (json!({"columns": 2, "height": "50 pt"}), "`height` must be a number, not \"50 pt\""),
         (json!({"spacingX": "4"}), "`spacingX` must be a number, not \"4\""),
         (json!({"spacingY": [4]}), "`spacingY` must be a number, not [4]"),
+        (json!({"spacingX": null}), "`spacingX` must be a number, not null"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200, "spacingX": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200})).unwrap();
     assert_eq!(r["tiles"], json!(2));
 }
 
 /// Gray or Delete Raster given as text or as another value that is not true or false is an error naming the key. No
-/// mosaic is made and the image stays. True and null still work.
+/// mosaic is made and the image stays; so is a null. True still works.
 #[test]
 fn object_mosaic_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -4499,12 +5014,13 @@ fn object_mosaic_refuses_a_boolean_given_as_text() {
         (json!({"columns": 2, "gray": 1}), "`gray` must be true or false"),
         (json!({"deleteRaster": "false"}), "`deleteRaster` must be true or false"),
         (json!({"deleteRaster": [true]}), "`deleteRaster` must be true or false"),
+        (json!({"deleteRaster": null}), "`deleteRaster` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!((undo(&s), images(&s)), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true, "deleteRaster": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true})).unwrap();
     assert_eq!((r["tiles"].clone(), images(&s)), (json!(2), 1));
 }
 
@@ -4617,12 +5133,13 @@ fn object_mosaic_refuses_a_bad_ratio_side_size_or_switch() {
         (json!({"useRatio": "true"}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"useRatio": 1}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"percentages": 1}), "`percentages` must be true or false"),
+        (json!({"percentages": null}), "`percentages` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null, "percentages": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null})).unwrap();
     assert_eq!(r["tiles"], json!(100));
 }
 
@@ -4835,21 +5352,129 @@ fn a_panic_after_an_edit_leaves_undo_and_redo_as_they_were() {
 #[test]
 fn a_panic_rolls_back_other_documents_and_keeps_the_active_one() {
     let mut s = session();
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let second = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let second = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let second_uid = s.doc().unwrap().uid;
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     let first_uid = s.doc().unwrap().uid;
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    let picks = s.draw_mode_picks;
+    // Give the other document a parked target eligible to resume on the same mode pick.
+    let second_left = Some((second, picks));
+    s.docs[1].draw_inside_left = second_left;
     let second_before = s.docs[1].doc.clone();
     let steps = s.docs[1].history.undo.len();
     let r = s.run_guarded("test.panic", |s| {
-        s.docs[1].history.undo.clear();
-        Arc::make_mut(&mut s.docs[1].doc).remove(second)?;
+        s.execute("document.activate", &json!({"index": 1}))?;
+        assert_eq!(s.doc()?.uid, second_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(second)));
+        assert_eq!(s.docs[0].draw_inside_left, Some((first, picks)));
+        assert_eq!(s.doc()?.draw_inside_left, None);
+        s.execute("view.drawMode", &json!({"mode": "normal"}))?;
+        let st = s.doc_mut()?;
+        st.history.undo.clear();
+        Arc::make_mut(&mut st.doc).remove(second)?;
         s.run_nested(|_| panic!("boom"))
     });
-    assert!(matches!(r, Err(EngineError::Internal { .. })));
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
     assert!(Arc::ptr_eq(&s.docs[1].doc, &second_before));
     assert_eq!(s.docs[1].history.undo.len(), steps);
     assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(first)));
+    assert_eq!(s.draw_mode_picks, picks);
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+    assert_eq!(s.docs[1].draw_inside_left, second_left);
+}
+
+/// A document opened by a command stays open after the command panics, and its parked Draw
+/// Inside target is cleared so a later Draw Normal pick cannot bring it back on activation.
+#[test]
+fn a_panic_clears_draw_inside_parked_in_a_new_document() {
+    let mut s = session();
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.new", &json!({"width": 400, "height": 400}))?;
+        let target = rect(s, 10.0, 10.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [target.0]}))?;
+        s.execute("view.drawMode", &json!({"mode": "inside"}))?;
+        s.execute("document.activate", &json!({"index": 0}))?;
+        assert_eq!(s.docs[1].draw_inside_left, Some((target, s.draw_mode_picks)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 2);
+    assert_eq!(s.docs[1].draw_inside_left, None);
+    s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+}
+
+/// When a command closes the active document and then panics, the closed tab stays closed and
+/// the fallback tab resumes Draw Inside on its parked target.
+#[test]
+fn a_panic_resumes_draw_inside_on_the_fallback_document() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let target = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    assert_eq!(s.active, Some(1));
+    assert_eq!(s.docs[0].draw_inside_left, Some((target, s.draw_mode_picks)));
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        assert_eq!(s.doc()?.uid, first_uid);
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+    assert_eq!(s.doc().unwrap().draw_inside_left, None);
+}
+
+/// When a command closes the document in Draw Inside and then panics, the closed document stays
+/// closed and Draw Inside ends: the object with the same id in the document left in front is not
+/// drawn into.
+#[test]
+fn a_panic_discards_draw_inside_when_its_document_stays_closed() {
+    let mut s = session();
+    let first_uid = s.doc().unwrap().uid;
+    let first = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let target = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    assert_eq!(first, target);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+
+    let r = s.run_guarded("test.panic", |s| {
+        s.execute("file.close", &json!({}))?;
+        s.run_nested(|_| panic!("boom"))
+    });
+    match r {
+        Err(EngineError::Internal { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), ("test.panic", "boom")),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(s.doc().unwrap().uid, first_uid);
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+    let shape = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.parent_of(shape).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()));
+    assert!(matches!(d.node(first).unwrap().kind, NodeKind::Path { clipping: false, .. }));
 }
 
 /// New layers and sublayers share one "Layer N" numbering, whatever art the document holds, and
@@ -4967,20 +5592,22 @@ fn malformed_ids_are_refused_by_commands_that_default_to_the_selection() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// An omitted or null `id` still means the selection, and an object id names that object.
-/// `effect.apply` with the effect given as `id` (its older key) still applies it to the selection,
-/// as one undo step.
+/// An omitted `id` still means the selection, a null one is refused, and an object id names that
+/// object. `effect.apply` with the effect given as `id` (its older key) still applies it to the
+/// selection, as one undo step.
 #[test]
 fn an_omitted_id_still_means_the_selection_and_effect_apply_takes_an_effect_as_id() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 80.0, 60.0);
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    for p in [json!({}), json!({"id": null}), json!({"id": a.0})] {
+    for p in [json!({}), json!({"id": a.0})] {
         assert_eq!(s.execute("layer.locate", &p).unwrap()["id"], a.0, "{p}");
     }
-    for p in [json!({"unnamed": true}), json!({"id": null, "unnamed": true}), json!({"id": a.0, "unnamed": true})] {
+    for p in [json!({"unnamed": true}), json!({"id": a.0, "unnamed": true})] {
         assert_eq!(s.execute("css.export", &p).unwrap()["rules"], 1, "{p}");
     }
+    assert!(s.execute("layer.locate", &json!({"id": null})).is_err());
+    assert!(s.execute("css.export", &json!({"id": null, "unnamed": true})).is_err());
     let undo = s.doc().unwrap().history.undo.len();
     let r = s.execute("effect.apply", &json!({"id": "stylize.dropShadow"})).unwrap();
     assert_eq!(r["ids"], json!([a.0]));
@@ -5020,6 +5647,123 @@ fn malformed_anchor_selection_never_replaces_or_partially_changes_selection() {
     assert!(!s.doc().unwrap().selection.contains(b));
 }
 
+/// The selection commands and Curvature edits refuse a mode or op they do not know, and leave the
+/// selection, the document and the undo history as they were.
+#[test]
+fn an_unknown_selection_mode_or_curvature_op_is_refused_without_changes() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 30.0, 20.0);
+    let b = rect(&mut s, 50.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut wrong = vec![];
+    for (cmd, p, says) in [
+        ("select.segments", json!({"id": a.0, "segments": [[0, 0]], "mode": "bogus"}), "unknown mode"),
+        ("select.anchorsMany", json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "bogus"}), "unknown mode"),
+        ("select.magicWand", json!({"id": a.0, "mode": "bogus"}), "unknown mode"),
+        ("path.curvatureEdit", json!({"id": a.0, "op": "bogus", "anchor": 0, "x": 0, "y": 0}), "unknown op"),
+    ] {
+        match s.execute(cmd, &p) {
+            Err(e) if e.to_string().contains(says) => {}
+            other => wrong.push(format!("{cmd}: {other:?}")),
+        }
+        let st = s.doc().unwrap();
+        let changed = st.selection.objects != objects || st.selection.anchors != anchors || st.doc != doc || st.history.undo.len() != undo;
+        if changed {
+            wrong.push(format!("{cmd} changed the selection, the document or the undo history"));
+            s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1232: through the session, Direct Selection's corner widgets pick corners across paths. With
+/// a corner of `a` picked and `b` selected whole, a Shift-click on a widget of `b` deselects that
+/// corner and keeps `b`'s other corners and `a`'s pick; one on a widget of `a` that is not picked
+/// adds its corner. A Ctrl/Cmd-click (the Selection tool, lent) leaves the picks as they are.
+#[test]
+fn corner_widgets_pick_corners_across_paths_through_the_session() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let all = json!([[0, 0], [0, 1], [0, 2], [0, 3]]);
+    let start = json!({"items": [{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": all}]});
+    s.select_tool("directSelection", v).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64, mods: vectorcraft_tools::Mods| {
+        s.execute("select.anchorsMany", &start).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, x, y).with_mods(mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y).with_mods(mods), v).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert!(sel.contains(a) && sel.contains(b), "both stay selected");
+        (sel.partial(a).cloned(), sel.partial(b).cloned())
+    };
+    let shift = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+    // The top-right widget of b.
+    assert_eq!(click(&mut s, 390.0, 110.0, shift), (Some([(0, 0)].into()), Some([(0, 0), (0, 2), (0, 3)].into())));
+    // The top-right widget of a, not picked.
+    assert_eq!(click(&mut s, 190.0, 110.0, shift), (Some([(0, 0), (0, 1)].into()), None));
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
+}
+
+/// Through the session, with a rounded corner of an octagon still picked, dragging the widget of
+/// another corner rounds that corner alone: the picked corner keeps its radius, at the start of
+/// the drag and after it.
+#[test]
+fn dragging_another_corner_keeps_a_rounded_picked_corner() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let c = Point::new(400.0, 300.0);
+    let anchors: Vec<serde_json::Value> = (0..8)
+        .map(|k| {
+            let a = (22.5 + 45.0 * k as f64).to_radians();
+            json!({"x": c.x + 150.0 * a.cos(), "y": c.y + 150.0 * a.sin()})
+        })
+        .collect();
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.select_tool("directSelection", v).unwrap();
+    let radius = |s: &Session, k: usize| vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().radius(k);
+    // The center of corner `k`'s widget, and whether it is picked.
+    let widget = |s: &Session, k: usize| {
+        let st = s.doc().unwrap();
+        let w = vectorcraft_tools::corners::CornerWidgets::of(&st.doc, &st.selection, v.zoom, true).unwrap();
+        let i = w.corners().iter().position(|&c| c == k).unwrap();
+        w.visible_on().nth(i).map(|(_, at, picked)| (at, picked)).unwrap()
+    };
+    // Presses corner `k`'s widget and drags it 20 pt toward the center in steps, checking corner
+    // `keep`'s radius after each step.
+    let drag = |s: &mut Session, k: usize, keep: Option<(usize, f64)>| {
+        let (at, _) = widget(s, k);
+        let dir = (c - at).normalize();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        for step in [5.0, 10.0, 20.0] {
+            let p = at + dir * step;
+            s.pointer(&PointerEvent::new(PointerKind::Drag, p.x, p.y), v).unwrap();
+            if let Some((other, r)) = keep {
+                assert!((radius(s, other) - r).abs() < 1e-9, "corner {other} keeps radius {r} at step {step}, not {}", radius(s, other));
+            }
+        }
+        let p = at + dir * 20.0;
+        s.pointer(&PointerEvent::new(PointerKind::Up, p.x, p.y), v).unwrap();
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    drag(&mut s, 0, None);
+    let first = radius(&s, 0);
+    assert!(first > 0.0, "the first corner rounds");
+    // Pick the rounded corner again by its anchors, as the user leaves it selected.
+    let picked: Vec<(usize, usize)> =
+        vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().anchors_of(&[0].into()).into_iter().collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    assert!(widget(&s, 0).1 && !widget(&s, 2).1, "corner 0 picked, corner 2 not");
+    drag(&mut s, 2, Some((0, first)));
+    assert!(radius(&s, 2) > 0.0, "the dragged corner rounds");
+    assert!((radius(&s, 0) - first).abs() < 1e-9, "the picked corner keeps its radius");
+}
+
 #[test]
 fn path_commands_reject_bad_anchors_before_modifying_geometry() {
     let mut s = session();
@@ -5048,6 +5792,27 @@ fn path_commands_reject_bad_anchors_before_modifying_geometry() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
     s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": [{"anchors": [{"x": 0, "y": 0}, {"x": 30, "y": 40}], "closed": false}]})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().anchor_count(), 2);
+}
+
+/// `path.setAnchors` refuses points past the canvas whether the path is selected, unselected, or
+/// selected only by anchors that the new points no longer have.
+#[test]
+fn set_anchors_refuses_points_past_the_canvas_on_any_path() {
+    let far = json!([{"anchors": [{"x": 0, "y": 0}, {"x": 5.0e6, "y": 0}], "closed": false}]);
+    for selection in ["none", "whole", "lost anchor"] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 50.0, 30.0);
+        match selection {
+            "none" => s.execute("select.none", &json!({})).unwrap(),
+            "lost anchor" => s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 3]], "mode": "set"})).unwrap(),
+            _ => Value::Null,
+        };
+        let points = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": far})).is_err(), "{selection}");
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths, points, "{selection}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history, "{selection}");
+    }
 }
 
 /// #1163: `file.list` lists a folder's files and folders by name, held to the automation read root
@@ -5217,4 +5982,803 @@ fn a_compound_path_has_holes_where_its_paths_overlap() {
     assert_eq!(hit(50.0, 50.0), None, "the overlap is a hole");
     assert_eq!(hit(3.0, 3.0), Some(c), "the square's corner is filled");
     assert_eq!(hit(110.0, 50.0), Some(c), "the diamond's point outside the square is filled");
+}
+
+/// Direct commands in a panel preview replay with that preview, or disappear when it is replaced or canceled.
+#[test]
+fn panel_preview_journals_direct_commands_only_when_kept() {
+    for preview in ["none", "single", "batch"] {
+        for ending in ["commit", "cancel", "replace", "failed preview"] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            s.begin_interaction("Move").unwrap();
+            let batch = json!({
+                "label": "Panel move", "fileAccess": false, "requireSavePath": true, "artboard": 0,
+                "commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]
+            });
+            match preview {
+                "single" => {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                "batch" => {
+                    s.preview("command.batch", &batch).unwrap();
+                }
+                _ => {}
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            let journal = s.journal.len();
+            assert!(s.execute("object.move", &json!({"dx": "invalid"})).is_err());
+            assert_eq!(s.doc().unwrap().doc, shown, "a refused direct edit leaves the preview unchanged");
+            assert_eq!(s.journal.len(), journal, "a refused edit adds no journal entry");
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "replace" => {
+                    s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                    s.commit_interaction().unwrap();
+                }
+                "failed preview" => {
+                    assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+                    s.commit_interaction().unwrap();
+                }
+                _ => s.commit_interaction().unwrap(),
+            }
+            if preview == "batch" && ending == "commit" {
+                let (_, params) = s.journal.since(0).last().unwrap();
+                let mut options = params.clone();
+                let commands = options.as_object_mut().unwrap().remove("commands").unwrap();
+                let mut expected_options = batch.clone();
+                expected_options.as_object_mut().unwrap().remove("commands");
+                for key in ["artboard", "fileAccess", "requireSavePath"] {
+                    expected_options.as_object_mut().unwrap().remove(key);
+                }
+                assert_eq!(options, expected_options, "only the label applies to the combined batch");
+                let steps = commands.as_array().unwrap();
+                assert_eq!(steps[0]["fileAccess"], batch["fileAccess"]);
+                assert_eq!(steps[0]["requireSavePath"], batch["requireSavePath"]);
+                assert!(steps[1..].iter().all(|step| step.get("fileAccess").is_none() && step.get("requireSavePath").is_none()));
+                assert!(
+                    commands.as_array().unwrap().iter().all(|step| step["command"] != "command.batch"),
+                    "the committed steps can replay without nesting"
+                );
+            }
+            let mut replay = Session::new();
+            for (command, params) in s.journal.since(0) {
+                replay.replay(command, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay reproduces the document after {ending}");
+            if ending != "commit" {
+                assert_ne!(s.doc().unwrap().doc, shown, "{ending} discards the direct edits with the old preview");
+            }
+        }
+    }
+}
+
+/// Direct commands that a canceled or replaced panel preview drops are journaled, so a replay keeps
+/// what they did outside the previewed document (here the clipboard) and still drops their edits.
+#[test]
+fn panel_preview_journals_dropped_direct_commands() {
+    for preview in ["none", "single", "batch"] {
+        for ending in ["cancel", "replace", "failed preview"] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let before = s.doc().unwrap().doc.clone();
+            s.begin_interaction("Move").unwrap();
+            match preview {
+                "single" => {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                "batch" => {
+                    let batch = json!({"commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+                    s.preview("command.batch", &batch).unwrap();
+                }
+                _ => {}
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "replace" => {
+                    s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                    s.commit_interaction().unwrap();
+                }
+                _ => {
+                    assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+                    s.commit_interaction().unwrap();
+                }
+            }
+            if ending != "replace" {
+                assert_eq!(s.doc().unwrap().doc, before, "{preview} {ending}: the direct move is dropped with the preview");
+            }
+            s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+            let mut replay = Session::new();
+            for (command, params) in s.journal.since(0) {
+                replay.replay(command, params).unwrap_or_else(|e| panic!("{preview} {ending}: {command} fails on replay: {e}"));
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{preview} {ending}: replay pastes what the live session copied");
+            assert_eq!(replay.paint, s.paint, "{preview} {ending}: replay keeps the same new-art paints");
+            let entry = s.journal.since(0).iter().find(|(id, p)| id == "command.batch" && p["discard"] == true);
+            let (_, entry) = entry.unwrap_or_else(|| panic!("{preview} {ending}: the dropped commands are journaled"));
+            assert_eq!(entry["preview"].is_object(), preview != "none", "{preview} {ending}: the entry names the preview they ran on");
+            assert!(
+                s.journal_for_action(0).iter().all(|(id, p)| !(id == "command.batch" && p["discard"] == true)),
+                "{preview} {ending}: an action leaves the dropped commands out"
+            );
+        }
+    }
+}
+
+/// An undo group begun inside a panel's preview is journaled where it began, and the Copy that the
+/// canceled preview drops stays in the journal when the group is canceled, as it stays on the clipboard.
+#[test]
+fn a_dropped_preview_copy_replays_around_undo_groups() {
+    for begin_inside in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if !begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        if begin_inside {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (command, params) in s.journal.since(0) {
+            replay.replay(command, params).unwrap_or_else(|e| panic!("begin inside {begin_inside}: {command} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "begin inside {begin_inside}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group with an edit drops the dropped preview's Copy from the journal with the
+/// group's other commands, as it drops a Copy run in the group outside a preview.
+#[test]
+fn a_canceled_undo_group_drops_the_dropped_preview_copy_like_a_copy() {
+    for in_preview in [false, true] {
+        let mut s = session();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        if in_preview {
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        if in_preview {
+            s.cancel_interaction().unwrap();
+        }
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        let copies = s.journal.since(0).iter().filter(|(id, p)| id == "edit.copy" || (id == "command.batch" && p["discard"] == true)).count();
+        assert_eq!(copies, 0, "in preview {in_preview}: the group's Copy is dropped with it");
+    }
+}
+
+/// The steps of a batch with `discard: true` run as they ran in the live preview: a Document Color
+/// Mode step leaves the new-art paints to the preview's end, so a shape drawn after it and copied keeps
+/// the paints it was drawn with, and the paints stay as they were.
+#[test]
+fn a_discarding_batch_runs_its_steps_as_the_preview_ran_them() {
+    let mut s = session();
+    let paint = s.paint.clone();
+    let steps = json!([
+        {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+        {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}},
+        {"command": "edit.copy"}
+    ]);
+    s.execute("command.batch", &json!({"discard": true, "commands": steps})).unwrap();
+    assert_eq!(s.paint, paint, "the new-art paints stay as they were");
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().find_map(|item| match item {
+        vectorcraft_doc::AppearanceItem::Fill(fill) => Some(fill.paint.clone()),
+        _ => None,
+    });
+    assert_eq!(fill.as_ref(), Some(&paint.fill), "the copy has the paints the shape was drawn with");
+}
+
+/// The undo group of another document does not take the dropped preview's Copy: canceling that group
+/// keeps it in the journal, as on the clipboard.
+#[test]
+fn another_documents_undo_group_keeps_the_dropped_preview_copy() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("file.new", &json!({})).unwrap();
+    rect(&mut s, 50.0, 50.0, 20.0, 20.0);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert!(s.journal.since(0).iter().any(|(id, p)| id == "command.batch" && p["discard"] == true), "the dropped Copy stays journaled");
+}
+
+/// `command.batch` with `discard: true` runs its steps on the preview and cancels them: the document
+/// and its undo history stay as they were, and the clipboard keeps what a step copied.
+#[test]
+fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let (doc, history) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let discard = |steps: Value| {
+        json!({
+            "discard": true, "preview": {"command": "object.move", "params": {"dx": 10, "dy": 0}},
+            "commands": steps
+        })
+    };
+    let copy = json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(copy)).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc, "the steps' edits are undone");
+    assert_eq!(s.doc().unwrap().history.undo.len(), history, "no undo step is added");
+    assert_eq!(
+        s.journal.since(0).last().unwrap().1,
+        discard(json!([{"command": "object.move", "params": {"dx": 0, "dy": 15}}, {"command": "edit.copy"}]))
+    );
+    let pasted = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert_eq!((bounds.x0, bounds.y0), (20.0, 25.0), "the copy holds the object as the preview and the steps left it");
+    for (params, error) in [
+        (json!({"discard": true, "commands": []}), "requires a nonempty `commands`"),
+        (json!({"discard": 1, "commands": [{"command": "edit.copy"}]}), "`discard` must be true or false"),
+        (json!({"preview": {"command": "edit.copy"}, "commands": [{"command": "edit.copy"}]}), "`preview` requires `discard: true`"),
+        (discard(json!([{"command": "edit.undoGroup.begin"}])), "is not a step of a batch with `discard: true`"),
+        (
+            discard(json!([{"command": "shape.drawTrail", "params": {"commands": [
+                {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 40, "height": 40}}
+            ]}}])),
+            "`shape.drawTrail` is not a step of a batch with `discard: true`",
+        ),
+        (
+            discard(json!([{"command": "plugin.panelEvent", "params": {"id": "panel", "event": {"type": "click", "target": "go"}}}])),
+            "`plugin.panelEvent` is not a step of a batch with `discard: true`",
+        ),
+        (
+            json!({"discard": true, "preview": {"command": "edit.undoGroup.end", "params": {"cancel": true}}, "commands": [{"command": "edit.copy"}]}),
+            "is not the preview of a batch with `discard: true`",
+        ),
+        (
+            json!({
+                "discard": true, "preview": {"command": "command.batch", "params": {"commands": [{"command": "edit.undoGroup.end"}]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "`edit.undoGroup.end` is not the preview of a batch with `discard: true`",
+        ),
+        (discard(json!([{"command": "view.drawMode", "params": {"mode": "behind"}}, {"command": "file.new"}])), "cannot switch documents"),
+        (
+            discard(json!([{"command": "paint.setFill", "params": {"color": "#ff0000", "defaultsOnly": true}}, {"command": "file.new"}])),
+            "cannot switch documents",
+        ),
+        (discard(json!([{"command": "edit.clearHistory"}])), "it ended the preview it ran in"),
+        (
+            json!({
+                "discard": true,
+                "preview": {"command": "command.batch", "params": {"commands": [
+                    {"command": "edit.clearHistory"}, {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+                ]}},
+                "commands": [{"command": "edit.copy"}]
+            }),
+            "the preview `command.batch` ended the preview it ran in",
+        ),
+        (
+            json!({"discard": true, "requireSavePath": true, "commands": [{"command": "document.save"}]}),
+            "the document has no file of its own to save to",
+        ),
+        (discard(json!([{"command": "view.capsLock", "params": {"on": true}}, {"command": "file.new"}])), "cannot switch documents"),
+        (json!({"discard": true, "artboard": 0, "commands": [{"command": "edit.copy"}]}), "`artboard` is not accepted with `discard: true`"),
+    ] {
+        let state = |s: &Session| {
+            let (draw_mode, picks) = (s.draw_mode, s.draw_mode_picks);
+            (
+                s.docs.len(),
+                s.doc().unwrap().doc.clone(),
+                s.doc().unwrap().history.undo.len(),
+                s.journal.len(),
+                s.paint.clone(),
+                s.caps_lock,
+                draw_mode,
+                picks,
+            )
+        };
+        let before = state(&s);
+        let e = s.execute("command.batch", &params).unwrap_err().to_string();
+        assert!(e.contains(error), "{params}: {e}");
+        assert_eq!(state(&s), before, "{params}: nothing changes");
+    }
+    // The entry records what a step took from the preferences, as a batch's own steps do.
+    let arc = json!([{"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}}, {"command": "edit.copy"}]);
+    s.execute("command.batch", &discard(arc)).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["commands"][0]["params"].get("easeEnds").is_some(), "{entry}");
+    // So does the preview.
+    let previewed = json!({
+        "discard": true, "preview": {"command": "shape.arc", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 50}},
+        "commands": [{"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &previewed).unwrap();
+    let (_, entry) = s.journal.since(0).last().unwrap();
+    assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
+}
+
+/// An undo group neither begins nor ends in a preview, a batch's steps included, so the commands a
+/// canceled preview drops are never journaled with one as their preview, and a replay runs them.
+#[test]
+fn an_undo_group_does_not_begin_or_end_in_a_preview() {
+    let in_batch = |id: &str| json!({"commands": [{"command": id}, {"command": "object.move", "params": {"dx": 10, "dy": 0}}]});
+    for (command, params) in [
+        ("edit.undoGroup.begin", json!({})),
+        ("edit.undoGroup.end", json!({})),
+        ("command.batch", in_batch("edit.undoGroup.begin")),
+        ("command.batch", in_batch("edit.undoGroup.end")),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Move").unwrap();
+        let e = s.preview(command, &params).unwrap_err().to_string();
+        assert!(e.contains("in a preview"), "{params}: {e}");
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{params}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{params}: replay pastes what the live session copied");
+    }
+}
+
+/// Canceling an undo group drops a batch with `discard: true` whole, also when its preview is a batch
+/// of its own, whose steps are not the entry's.
+#[test]
+fn a_canceled_undo_group_drops_a_discarding_batch_with_a_batch_preview_whole() {
+    let mut s = session();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let discard = json!({
+        "discard": true,
+        "preview": {"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dy": 0}}]}},
+        "commands": [{"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 10, "height": 10}}, {"command": "edit.copy"}]
+    });
+    s.execute("command.batch", &discard).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    let left: Vec<_> = s.journal.since(0).iter().filter(|(id, _)| id == "command.batch").map(|(_, p)| p.clone()).collect();
+    assert!(left.is_empty(), "the group's discarding batch is dropped whole: {left:?}");
+}
+
+/// A dropped Document Color Mode preview, on its own or as a step of a batch preview, replays with the
+/// new-art paints the live preview left: the preview puts back the paints it started from, so the
+/// steps after it draw with those paints.
+#[test]
+fn a_dropped_color_mode_preview_replays_with_the_live_new_art_paints() {
+    let mode = json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}});
+    for (command, params) in [("file.documentColorMode", mode["params"].clone()), ("command.batch", json!({"commands": [mode.clone()]}))] {
+        let mut s = session();
+        s.prefs.new_art_basic = false;
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.begin_interaction("Document Color Mode").unwrap();
+        s.preview(command, &params).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = false;
+        for (id, p) in s.journal.since(0) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{command}: {id} fails on replay: {e}"));
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{command}: replay pastes the shape with the paints it was drawn with live");
+        assert_eq!(replay.paint, s.paint, "{command}: replay keeps the same new-art paints");
+    }
+}
+
+/// A dropped preview that selected art with other paints, begun with a dot selected (which gives new
+/// art no look), replays with the new-art paints the live cancel put back, while a shape drawn in the
+/// preview has the paints of the art it selected.
+#[test]
+fn a_dropped_preview_begun_from_a_dot_replays_with_the_opening_new_art_paints() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let other = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("path.freehand", &json!({"points": [[100, 100]], "dot": true, "style": "brush"})).unwrap();
+    let opening = s.paint.clone();
+    s.begin_interaction("Select").unwrap();
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert_ne!(s.paint.fill, opening.fill, "the preview gives new art the paints of the art it selects");
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint, opening, "the cancel puts back the opening paints");
+    let mut replay = Session::new();
+    let replay_journal = |replay: &mut Session, s: &Session, from: usize| {
+        for (id, p) in s.journal.since(from) {
+            replay.replay(id, p).unwrap_or_else(|e| panic!("{id} fails on replay: {e}"));
+        }
+    };
+    replay_journal(&mut replay, &s, 0);
+    assert_eq!(replay.paint, s.paint, "replay puts back the opening paints");
+    let replayed = s.journal.len();
+    s.execute("edit.paste", &json!({"dx": 5, "dy": 5})).unwrap();
+    replay_journal(&mut replay, &s, replayed);
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "replay pastes the shape with the paints it was drawn with live");
+}
+
+/// A batch with `discard: true` whose preview has an unknown key, in the preview, in its params or in
+/// a step of a batch preview, or that names an unknown command, as its preview, as a step of a batch
+/// preview or as a step, fails before it ends a preview that is open: that preview stays open and can
+/// still be canceled.
+#[test]
+fn a_discarding_batch_checks_its_preview_before_it_ends_an_open_preview() {
+    let copy = json!([{"command": "edit.copy"}]);
+    for (preview, commands) in [
+        (json!({"command": "object.move", "param": {"dx": 5}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5, "dz": 1}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.move", "params": {"dx": 5, "dz": 1}}]}}), copy.clone()),
+        (json!({"command": "object.mvoe", "params": {}}), copy.clone()),
+        (json!({"command": "command.batch", "params": {"commands": [{"command": "object.mvoe", "params": {"dx": 5}}]}}), copy.clone()),
+        (json!({"command": "object.move", "params": {"dx": 5}}), json!([{"command": "edit.copy"}, {"command": "edit.cpoy"}])),
+    ] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        let before = s.doc().unwrap().doc.clone();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        let batch = json!({"discard": true, "preview": preview, "commands": commands});
+        let e = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(e.contains("unknown"), "{preview}: {e}");
+        assert!(s.doc().unwrap().interaction.is_some(), "{preview}: the open preview stays open");
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{preview}: the open preview's Move is canceled");
+    }
+}
+
+/// Preview restrictions apply to its steps while later standalone saves keep their original options.
+#[test]
+fn panel_preview_direct_saves_keep_standalone_options() {
+    for file_access in [false, true] {
+        for require_path in [false, true] {
+            for to_file in [false, true] {
+                let dir = vectorcraft_testkit::TempDir::new("preview-save-options");
+                let path = dir.join("copy.vectorcraft");
+                let mut s = session();
+                rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+                s.begin_interaction("Panel move").unwrap();
+                s.preview(
+                    "command.batch",
+                    &json!({
+                        "fileAccess": file_access, "requireSavePath": require_path,
+                        "commands": [{"command": "object.move", "params": {"dx": 10, "dy": 0}}]
+                    }),
+                )
+                .unwrap();
+                let params = if to_file { json!({"path": path}) } else { json!({}) };
+                let saved = s.execute("document.save", &params).unwrap();
+                assert!(saved.get(if to_file { "path" } else { "dataBase64" }).is_some());
+                s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+                s.commit_interaction().unwrap();
+                if to_file {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let mut replay = Session::new();
+                for (id, params) in s.journal.since(0) {
+                    replay.replay(id, params).unwrap();
+                }
+                assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone save replays with its original options");
+                assert_eq!(replay.doc().unwrap().path, s.doc().unwrap().path);
+                assert_eq!(path.exists(), to_file, "replay writes a standalone file save");
+            }
+        }
+    }
+}
+
+/// Appended standalone commands keep their own artboard defaults when a batch preview names another board.
+#[test]
+fn panel_preview_direct_commands_keep_standalone_artboards() {
+    for command in
+        ["select.allOnArtboard", "artboard.fitToArt", "artboard.fitToSelection", "edit.pasteInPlace", "edit.pasteInFront", "edit.pasteInBack"]
+    {
+        let key = if command.starts_with("artboard.") { "index" } else { "artboard" };
+        for params in [json!({}), json!({key: 0}), json!({key: 1})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+            for board in &boards {
+                rect(&mut s, board.x0 + 10.0, board.y0 + 10.0, 20.0, 20.0);
+            }
+            s.execute("edit.copy", &json!({})).unwrap();
+            s.begin_interaction("Panel move").unwrap();
+            s.preview(
+                "command.batch",
+                &json!({"artboard": 1, "commands": [
+                    {"command": "select.allOnArtboard", "params": {}},
+                    {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+                ]}),
+            )
+            .unwrap();
+            s.execute(command, &params).unwrap();
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            s.commit_interaction().unwrap();
+            let mut replay = Session::new();
+            for (id, params) in s.journal.since(0) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().selection, s.doc().unwrap().selection, "{command}: selection replays");
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{command}: standalone defaults and explicit boards replay");
+        }
+    }
+}
+
+/// Restoring either an owned or joined scope invalidates preview snapshots; accepting it keeps them usable.
+#[test]
+fn scope_restoration_discards_stale_panel_interactions() {
+    for joined in [false, true] {
+        for cancel in [false, true] {
+            let mut s = session();
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let original = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            s.end_undo_scope(scope, cancel);
+            if cancel {
+                assert!(!s.in_interaction(), "restoring the scope discards its preview snapshot");
+                assert!(s.preview("object.move", &json!({"dx": 30, "dy": 0})).is_err(), "a late update cannot revive the canceled scope");
+                s.commit_interaction().unwrap();
+                s.cancel_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, original, "late terminal events keep the restored document");
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo, "late terminal events add no stale undo target");
+            } else {
+                assert!(s.in_interaction(), "accepting the scope keeps its preview snapshot valid");
+                s.commit_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().doc, shown, "commit keeps the valid preview");
+            }
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// A standalone Fit keeps board 0 when replayed beside direct edits, even with several boards selected.
+#[test]
+fn panel_preview_fit_targets_survive_batch_conversion() {
+    for source in ["preview", "direct", "batch"] {
+        for params in [json!({}), json!(null), json!({"index": 1}), json!({"indices": [0, 1]})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+            for board in &boards {
+                rect(&mut s, board.x0 + 10.0, board.y0 + 10.0, 20.0, 20.0);
+            }
+            s.select_tool("artboard", ViewInfo::default()).unwrap();
+            s.set_tool_option("selected", &json!([0, 1]));
+            s.begin_interaction("Fit").unwrap();
+            if source == "preview" {
+                s.preview("artboard.fitToArt", &params).unwrap();
+            } else {
+                if source == "batch" {
+                    s.preview("command.batch", &json!({"commands": [{"command": "object.move", "params": {"dx": 1, "dy": 0}}]})).unwrap();
+                } else {
+                    s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+                }
+                s.execute("artboard.fitToArt", &params).unwrap();
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert!(s.execute("artboard.fitToArt", &json!({"index": 99})).is_err());
+            assert_eq!(s.doc().unwrap().doc, shown, "a refused fit leaves the shown document alone");
+            s.commit_interaction().unwrap();
+            let mut replay = Session::new();
+            replay.select_tool("artboard", ViewInfo::default()).unwrap();
+            replay.set_tool_option("selected", &json!([0, 1]));
+            for (id, params) in s.journal.since(0) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{source} {params}: fit targets survive conversion");
+        }
+    }
+}
+
+/// Scope rollback restores tentative defaults without bringing back the preview's obsolete document.
+#[test]
+fn scope_restoration_cleans_up_tentative_paints() {
+    for joined in [false, true] {
+        for ending in ["cancel", "accept", "failed preview"] {
+            let mut s = session();
+            s.prefs.new_art_basic = true;
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let original = s.doc().unwrap().doc.clone();
+            let paint = s.paint.clone();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.begin_interaction("Fill").unwrap();
+            s.preview("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+            assert_ne!(s.paint.fill, paint.fill, "the preview changes the new-art fill");
+            if ending == "failed preview" {
+                assert!(s.preview("paint.setFill", &json!({"color": "invalid", "defaultsOnly": true})).is_err());
+            }
+            let identity = Arc::downgrade(&s.doc().unwrap().interaction.as_ref().unwrap().selection);
+            s.end_undo_scope(scope, ending != "accept");
+            if ending == "accept" {
+                assert!(s.in_interaction(), "accepting the scope leaves the preview open");
+                assert!(!s.doc().unwrap().was_canceled(&identity), "accepting records no cancellation");
+                assert_ne!(s.paint.fill, paint.fill, "accepting keeps its tentative paint");
+            } else {
+                assert!(!s.in_interaction(), "canceling the scope discards its obsolete preview");
+                let state = s.doc().unwrap();
+                assert!(state.was_canceled(&identity), "scope rollback records the discarded preview's cancellation");
+                assert_eq!(state.canceled_paints(&identity), Some((&paint.fill, &paint.stroke)), "the record retains the starting paints");
+                assert_eq!(s.doc().unwrap().doc, original, "the scope baseline stays restored");
+                assert_eq!(s.paint.fill, paint.fill, "scope cancellation restores the tentative fill");
+                assert!(s.pending_paint.is_none(), "a discarded preview leaves no paint waiting to be remembered");
+            }
+            s.cancel_interaction().unwrap();
+            assert!(s.doc().unwrap().was_canceled(&identity), "the final cancel keeps the cancellation identity");
+            assert_eq!(s.paint.fill, paint.fill, "a late cancel keeps the original fill");
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// A queued tool preview replaces earlier panel edits just as an eager tool preview does.
+#[test]
+fn deferred_tool_previews_discard_replaced_panel_edits() {
+    use vectorcraft_tools::Action;
+    for (previous, params) in [("object.move", json!({"dx": 10, "dy": 0})), ("shape.rectangle", json!({"x": 30, "y": 30, "width": 20, "height": 20}))]
+    {
+        for realtime in [false, true] {
+            for ending in ["commit", "cancel", "failed preview"] {
+                let mut s = session();
+                let moved_id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+                let original = s.doc().unwrap().doc.clone();
+                s.prefs.real_time_drawing = realtime;
+                s.begin_interaction("Panel scrub").unwrap();
+                s.preview(previous, &params).unwrap();
+                s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+                let rollbacks = s.doc().unwrap().rollbacks;
+                s.apply_actions(vec![Action::Begin("Tool move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+                assert_eq!(s.doc().unwrap().rollbacks > rollbacks, previous == "shape.rectangle", "discarding allocated nodes advances rollbacks");
+                if !realtime {
+                    assert_eq!(s.doc().unwrap().doc, original, "queuing a replacement restores the snapshot before discarding direct edits");
+                }
+                match ending {
+                    "cancel" => {
+                        s.apply_actions(vec![Action::Cancel]).unwrap();
+                    }
+                    "failed preview" => {
+                        s.apply_actions(vec![Action::Preview("object.move".into(), json!({"dx": "invalid"})), Action::Commit]).unwrap();
+                    }
+                    _ => {
+                        s.apply_actions(vec![Action::Commit]).unwrap();
+                    }
+                }
+                let mut replay = Session::new();
+                for (id, params) in s.journal.since(0) {
+                    replay.replay(id, params).unwrap();
+                }
+                assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{realtime} {ending}: replay matches the tool result");
+                if ending != "commit" {
+                    assert_eq!(s.doc().unwrap().doc, original, "cancellation or failure discards every preview edit");
+                } else {
+                    let before = original.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    let after = s.doc().unwrap().doc.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    assert!((after.x0 - before.x0 - 30.0).abs() < 1e-9, "release applies the queued move to the original shape");
+                    assert_eq!(after.y0, before.y0, "replacement discards the earlier vertical move");
+                }
+            }
+        }
+    }
+}
+
+/// A direct edit replaces an unapplied tool preview without adding phantom replay commands.
+#[test]
+fn review_queued_preview_before_direct_edit() {
+    use vectorcraft_tools::Action;
+    for realtime in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+        s.prefs.real_time_drawing = realtime;
+        s.begin_interaction("Panel").unwrap();
+        s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+        let shown = s.doc().unwrap().doc.clone();
+        s.apply_actions(vec![Action::Commit]).unwrap();
+        assert_eq!(s.doc().unwrap().doc, shown);
+        let mut replay = Session::new();
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, shown);
+    }
+}
+
+#[test]
+fn review_copy_is_not_a_queued_preview() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let b = rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copies = s.copies;
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("command.batch", &json!({"commands": []})).unwrap();
+    assert_eq!(s.copies, copies, "settling does not execute Copy again");
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+}
+
+#[test]
+fn review_combined_selection_paints() {
+    for basic in [true, false] {
+        let mut s = session();
+        s.prefs.new_art_basic = basic;
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let red = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.execute("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+        rect(&mut s, 150.0, 10.0, 40.0, 40.0);
+        s.take_shape_drawn();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.commit_interaction().unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = basic;
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone selection paints survive replay");
+        assert!(!replay.take_shape_drawn(), "replay suppresses shape notifications");
+    }
+}
+
+#[test]
+fn review_appended_shape_notifies_transform_panel() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.take_shape_drawn();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    assert!(s.take_shape_drawn(), "the appended rectangle notifies the panel");
+}
+
+#[test]
+fn review_combined_appearance_updates_keep_new_art_inheritance() {
+    let mut s = session();
+    s.prefs.new_art_basic = false;
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    let mut replay = Session::new();
+    replay.prefs.new_art_basic = false;
+    for (id, params) in s.journal.since(0) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone appearance edits update the next shape on replay");
 }

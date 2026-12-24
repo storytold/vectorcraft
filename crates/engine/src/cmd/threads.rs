@@ -6,7 +6,7 @@
 //! thread order. After every edit, threads whose frames changed are re-flowed ([`reflow`]).
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, TypeFragment};
 
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
@@ -59,6 +59,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             break_thread
         ),
+        cmd!(
+            "text.thread.setNeighbor",
+            "Thread Text",
+            [],
+            None,
+            "{id, side: \"next\"|\"previous\", neighbor: id|null} link area type or type on a path `id` to the frame that follows it (`next`) or comes before it (`previous`) in its story, or with null break that one link, as a script's `nextFrame` and `previousFrame` assignments do. Linking joins two stories: `id` must be the last frame of its story for `next` (the first for `previous`) and `neighbor` the first (the last) of another one, and the second story's text flows on after the first's. Breaking a link makes each side of it a story of its own: no text moves across the break, and the frames after it flow their own text again from their first frame, which now starts a paragraph. An error, with nothing changed, for point type or other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a frame of either story that is hidden or locked; a link that is already there, or a break where there is no link, changes nothing and records no undo step; the selection is kept → {changed: bool, threads: [[id…]] (the stories of the frames involved, after the change, a one-frame story as [id])}",
+            has_doc,
+            set_neighbor
+        ),
         cmd!(query "text.thread.info", "Threads", [], None, "{} → [[id…]] every thread in order", has_doc, |s, _| {
             Ok(json!(s.doc()?.doc.text_threads.iter().map(|t| t.iter().map(|i| i.0).collect::<Vec<_>>()).collect::<Vec<_>>()))
         }),
@@ -73,7 +82,7 @@ fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
-fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
+pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
     match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
@@ -88,6 +97,12 @@ thread_local! {
     static MARK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many lookups and insertions [`Ids`] made on this thread.
     static ID_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many nodes [`restart_unthreaded_counts`] looked at on this thread.
+    static COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many nodes [`walk_changed`] indexed by id on this thread.
+    static COUNT_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`walk_changed`] looked at a node its look-ahead passed over on this thread.
+    static COUNT_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A set of node ids, for the threaded-text commands to test whether a frame is selected, already
@@ -123,6 +138,16 @@ fn continued_marks(frames: &[&TextObject]) -> Vec<bool> {
     vectorcraft_text::thread::continued(frames)
 }
 
+/// Is a node of `thread` in `doc` not the same node as in `before` (changed, added or removed)?
+/// [`reflow`] flows such a thread again.
+pub(crate) fn frames_changed(before: &Document, doc: &Document, thread: &[NodeId]) -> bool {
+    thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
+        (Some(a), Some(b)) => !std::ptr::eq(a, b),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
 /// frame that is now point type leaves its thread with the text it holds.
@@ -144,12 +169,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         .collect();
     let mut kept = vec![];
     for (thread, lost) in threads {
-        let changed = lost
-            || thread.iter().any(|id| match (before.node(*id), doc.node(*id)) {
-                (Some(a), Some(b)) => !std::ptr::eq(a, b),
-                (None, None) => false,
-                _ => true,
-            });
+        let changed = lost || frames_changed(before, doc, &thread);
         // When no frame changed, the thread keeps its area-type frames and their text is not copied.
         if !changed {
             let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();
@@ -224,38 +244,13 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             })
             .collect();
         let refs: Vec<&TextObject> = frames.iter().collect();
-        let parts = vectorcraft_text::thread::distribute(vectorcraft_text::FontDb::global(), &refs, &story, &paras);
-        let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
-        let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>());
-        for ((id, part), lead) in live.iter().zip(parts).zip(leads) {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) {
-                let mut next = (**t).clone();
-                next.runs = part.runs;
-                next.set_paragraph_styles(part.paras);
-                let optical = optical.unwrap_or(t.optical_margin);
-                let vertical = vertical.unwrap_or(t.vertical);
-                let continues = part.continues;
-                if next.runs != t.runs
-                    || next.para != t.para
-                    || next.paras != t.paras
-                    || optical != t.optical_margin
-                    || vertical != t.vertical
-                    || part.list_count != t.list_count
-                    || part.list_level_counts != t.list_level_counts
-                    || continues != t.first_para_continues
-                    || lead != t.first_para_lead
-                {
-                    t.runs = next.runs;
-                    t.para = next.para;
-                    t.paras = next.paras;
-                    t.optical_margin = optical;
-                    t.vertical = vertical;
-                    t.list_count = part.list_count;
-                    t.list_level_counts = part.list_level_counts;
-                    t.first_para_continues = continues;
-                    t.first_para_lead = lead;
-                    refresh_bounds(t);
-                }
+        let fragment = TypeFragment { runs: story, paras, ruby: vectorcraft_text::thread::story_ruby(&source_refs) };
+        for (id, (part, lead)) in live.iter().zip(fitted_slices(&refs, &fragment, None)) {
+            if let Some(t) = text_of(doc, *id)
+                && let Some(next) = fitted_frame(t, part, lead, optical.unwrap_or(t.optical_margin), vertical.unwrap_or(t.vertical))
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
+            {
+                **t = next;
             }
         }
         if live.len() >= 2 {
@@ -265,12 +260,91 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
     doc.text_threads = kept;
 }
 
+/// Distribute a story with the target frames' layout settings.
+pub(super) fn fitted_slices(
+    frames: &[&TextObject],
+    fragment: &TypeFragment,
+    first: Option<&TextObject>,
+) -> impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)> + use<> {
+    let continues = first.is_some_and(|t| t.first_para_continues);
+    let counts = first.map(TextObject::list_counts).unwrap_or_default();
+    let parts = vectorcraft_text::thread::distribute_fragment(vectorcraft_text::FontDb::global(), frames, fragment, continues, counts);
+    let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
+    let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>(), first.and_then(|t| t.first_para_lead));
+    parts.into_iter().zip(leads)
+}
+
+/// Build a replacement only when the fitted slice or its layout settings changed.
+pub(super) fn fitted_frame(
+    t: &TextObject,
+    part: vectorcraft_text::thread::Slice,
+    lead: Option<char>,
+    optical: bool,
+    vertical: bool,
+) -> Option<TextObject> {
+    let mut next = t.clone();
+    next.runs = part.runs;
+    next.ruby = part.ruby;
+    next.set_paragraph_styles(part.paras);
+    if next.runs == t.runs
+        && next.ruby == t.ruby
+        && next.para == t.para
+        && next.paras == t.paras
+        && optical == t.optical_margin
+        && vertical == t.vertical
+        && part.list_count == t.list_count
+        && part.list_level_counts == t.list_level_counts
+        && part.continues == t.first_para_continues
+        && lead == t.first_para_lead
+    {
+        return None;
+    }
+    next.optical_margin = optical;
+    next.vertical = vertical;
+    next.list_count = part.list_count;
+    next.list_level_counts = part.list_level_counts;
+    next.first_para_continues = part.continues;
+    next.first_para_lead = lead;
+    refresh_bounds(&mut next);
+    Some(next)
+}
+
 /// Type that is not a frame of a thread is a story of its own: its numbered list paragraphs count
 /// from 1. Each such type object with another [`TextObject::list_count`] or
 /// [`TextObject::list_level_counts`] (a copy of a frame, a frame taken out of its thread, a frame
 /// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and is
 /// laid out again.
-pub(crate) fn restart_unthreaded_counts(doc: &mut std::sync::Arc<Document>) {
+///
+/// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
+/// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
+/// otherwise every node is.
+pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::Arc<Document>) {
+    let mut stale = vec![];
+    let mut visit = |n: &Node| {
+        #[cfg(test)]
+        COUNT_VISITS.with(|c| c.set(c.get() + 1));
+        if let NodeKind::Text(t) = &n.kind
+            && (t.list_count != 0 || !t.list_level_counts.is_empty())
+        {
+            stale.push(n.id);
+        }
+    };
+    if before.text_threads == doc.text_threads {
+        walk_changed(&before.layers, &doc.layers, &mut visit);
+    } else {
+        doc.walk(visit);
+    }
+    let stale = unthreaded(stale, doc);
+    if !stale.is_empty() {
+        restart_counts(&stale, std::sync::Arc::make_mut(doc));
+    }
+}
+
+/// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
+/// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
+/// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
+/// shapes it gives.
+pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
@@ -282,13 +356,121 @@ pub(crate) fn restart_unthreaded_counts(doc: &mut std::sync::Arc<Document>) {
     if stale.is_empty() {
         return;
     }
+    // As in [`reflow`]: a frame counts in its thread's first place only, and a thread with fewer
+    // than two area or path frames left is no thread.
+    let mut seen = std::collections::HashSet::new();
+    let mut threaded = std::collections::HashSet::new();
+    for thread in &doc.text_threads {
+        let live: Vec<NodeId> = thread.iter().copied().filter(|id| seen.insert(*id)).filter(|id| text_of(doc, *id).is_some()).collect();
+        if live.len() >= 2 {
+            threaded.extend(live);
+        }
+    }
+    stale.retain(|id| !threaded.contains(id));
+    for id in stale {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.list_count = 0;
+            t.list_level_counts.clear();
+            t.first_para_continues = false;
+            t.first_para_lead = None;
+            t.cached_bounds = None;
+            t.cached_baselines.clear();
+        }
+    }
+}
+
+/// How many nodes of `before` [`walk_changed`] looks past for the next node of `after` (deleted
+/// or moved nodes) before it indexes `before` by id.
+const LOOKAHEAD: usize = 8;
+
+/// Visit the nodes of `after` that are not in `before` (the same list before an edit) as the same
+/// nodes. The nodes the lists share at their start and at their end are skipped by pointer, and
+/// between them the lists are compared in order: a node of `after` is skipped when it is the next
+/// node of `before`, or one of the [`LOOKAHEAD`] nodes after it (the ones passed over were deleted
+/// or moved later). Otherwise its counterpart is the next node of `before` when that has its id,
+/// the first or last node of `before` when that is the same node, a node the look-ahead passed over
+/// with its id, or else the node of `before` with its id, found by an index of `before` built once.
+/// The comparison carries on after the counterpart when the next nodes of both lists match there.
+/// A node that is not its counterpart is visited with the nodes below it that changed, or with
+/// every node below it when it has no counterpart (it is new or moved in from another list).
+fn walk_changed<'a>(before: &'a [std::sync::Arc<Node>], after: &'a [std::sync::Arc<Node>], f: &mut impl FnMut(&'a Node)) {
+    let same = |b: Option<&std::sync::Arc<Node>>, a: &std::sync::Arc<Node>| b.is_some_and(|b| std::sync::Arc::ptr_eq(b, a));
+    let start = before.iter().zip(after).take_while(|(b, a)| std::sync::Arc::ptr_eq(b, a)).count();
+    let (before, after) = (&before[start..], &after[start..]);
+    let end = before.iter().rev().zip(after.iter().rev()).take_while(|(b, a)| std::sync::Arc::ptr_eq(b, a)).count();
+    let (before, after) = (&before[..before.len() - end], &after[..after.len() - end]);
+    let mut by_id: Option<std::collections::HashMap<NodeId, usize>> = None;
+    // The nodes of `before` the look-ahead passed over, by id, for a node moved later in the list to
+    // find.
+    let mut passed: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
+    let mut j = 0;
+    for (i, node) in after.iter().enumerate() {
+        if same(before.get(j), node) {
+            j += 1;
+            continue;
+        }
+        if let Some(k) = (j + 1..before.len().min(j + 1 + LOOKAHEAD)).find(|&k| same(before.get(k), node)) {
+            for (p, b) in (j..).zip(&before[j..k]) {
+                passed.entry(b.id).or_insert(p);
+            }
+            j = k + 1;
+            continue;
+        }
+        let passed_over = || {
+            #[cfg(test)]
+            COUNT_PASSED.with(|c| c.set(c.get() + 1));
+            passed.get(&node.id).copied()
+        };
+        let at = match before.get(j) {
+            Some(b) if b.id == node.id => Some(j),
+            _ if before.is_empty() => None,
+            // Bring to Front and Send to Back move one node from one end of the list to the other.
+            _ if same(before.first(), node) => Some(0),
+            _ if same(before.last(), node) => Some(before.len() - 1),
+            _ => passed_over().or_else(|| {
+                by_id
+                    .get_or_insert_with(|| {
+                        #[cfg(test)]
+                        COUNT_INDEXED.with(|c| c.set(c.get() + before.len()));
+                        before.iter().enumerate().map(|(k, b)| (b.id, k)).collect()
+                    })
+                    .get(&node.id)
+                    .copied()
+            }),
+        };
+        let Some(at) = at else {
+            node.walk(f);
+            continue;
+        };
+        // Carry on from the counterpart when the list goes on from there (the nodes passed over
+        // were deleted); a node moved from elsewhere in the list leaves the place as it is.
+        if at == j || (at > j && after.get(i + 1).is_some_and(|next| same(before.get(at + 1), next))) {
+            j = at + 1;
+        }
+        let old = &before[at];
+        if std::sync::Arc::ptr_eq(old, node) {
+            continue;
+        }
+        f(node);
+        if let Some(children) = node.children() {
+            walk_changed(old.children().map_or(&[][..], Vec::as_slice), children, f);
+        }
+    }
+}
+
+/// The ids of `stale` that are not frames of a thread in `doc`.
+fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
+    if stale.is_empty() {
+        return stale;
+    }
     let threaded: std::collections::HashSet<NodeId> = doc.text_threads.iter().flatten().copied().filter(|id| text_of(doc, *id).is_some()).collect();
     stale.retain(|id| !threaded.contains(id));
-    if stale.is_empty() {
-        return;
-    }
-    let doc = std::sync::Arc::make_mut(doc);
-    for id in stale {
+    stale
+}
+
+/// Give each type object of `stale` 0 at every list level, and lay it out again.
+fn restart_counts(stale: &[NodeId], doc: &mut Document) {
+    for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             t.list_count = 0;
             t.list_level_counts.clear();
@@ -351,8 +533,8 @@ pub(crate) fn share_optical_margin(doc: &mut Document) {
         let live: Vec<NodeId> = thread.into_iter().filter(|id| text_of(doc, *id).is_some()).collect();
         let Some(on) = optical_margin(doc, doc, &live) else { continue };
         for id in &live {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                && t.optical_margin != on
+            if text_of(doc, *id).is_some_and(|t| t.optical_margin != on)
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
             {
                 t.optical_margin = on;
                 refresh_bounds(t);
@@ -389,10 +571,10 @@ pub(crate) fn mark_continued(doc: &mut Document) {
         let frames: Vec<&TextObject> = live.iter().filter_map(|id| text_of(doc, *id)).collect();
         let marks = vectorcraft_text::thread::continued(&frames);
         let texts: Vec<String> = frames.iter().map(|t| t.plain_text()).collect();
-        let leads = first_para_leads(&texts, &marks);
+        let leads = first_para_leads(&texts, &marks, None);
         for ((id, on), lead) in live.iter().zip(marks).zip(leads) {
-            if let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                && (t.first_para_continues != on || t.first_para_lead != lead)
+            if text_of(doc, *id).is_some_and(|t| t.first_para_continues != on || t.first_para_lead != lead)
+                && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
             {
                 t.first_para_continues = on;
                 t.first_para_lead = lead;
@@ -406,9 +588,8 @@ pub(crate) fn mark_continued(doc: &mut Document) {
 /// whether each one's first paragraph `continues` from the frame before: the last character of
 /// that paragraph in the frames before that a repeat mark could stand for, or None. One pass over
 /// the frames: each frame's lead is carried forward to the next.
-fn first_para_leads(texts: &[String], continues: &[bool]) -> Vec<Option<char>> {
-    // The lead the next frame takes when its first paragraph continues from this one.
-    let mut carry = None;
+fn first_para_leads(texts: &[String], continues: &[bool], mut carry: Option<char>) -> Vec<Option<char>> {
+    // Carry the lead forward while the paragraph continues.
     texts
         .iter()
         .enumerate()
@@ -500,6 +681,45 @@ impl<'a> ThreadIndex<'a> {
     pub(crate) fn threaded(&self, id: NodeId) -> bool {
         self.first.get(&id).and_then(|i| self.live.get(*i)).is_some_and(|n| *n >= 2) && text_of(self.doc, id).is_some()
     }
+
+    /// The index in the document's threads of the first thread that lists `id`.
+    pub(crate) fn first_thread_index(&self, id: NodeId) -> Option<usize> {
+        self.first.get(&id).copied()
+    }
+
+    /// [`story_of`] for `id`, its thread found through the index.
+    pub(crate) fn story(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(thread) = self.first.get(&id).and_then(|i| self.doc.text_threads.get(*i)) else { return vec![] };
+        story_in(self.doc, thread, id)
+    }
+}
+
+/// For each frame of `ids`, the frame before it in its story ([`Document::story_of`]), as pairs of
+/// that frame and the frame of `ids`, built in one pass over the document's threads for a command
+/// that asks it of many frames. Only the stories of `ids` have their frames looked up.
+pub(crate) fn story_links(d: &Document, ids: &[NodeId]) -> std::collections::HashSet<(NodeId, NodeId)> {
+    #[cfg(test)]
+    THREAD_SCANS.with(|c| c.set(c.get() + 1));
+    let given: Ids = ids.iter().copied().collect();
+    // A frame's story is the first thread that lists it.
+    let mut first = std::collections::HashMap::new();
+    for (i, thread) in d.text_threads.iter().enumerate() {
+        // The threads after the stories of every frame of `ids` add none.
+        if first.len() == given.0.len() {
+            break;
+        }
+        for id in thread.iter().filter(|id| given.contains(id)) {
+            first.entry(*id).or_insert(i);
+        }
+    }
+    let stories: std::collections::BTreeSet<usize> = first.values().copied().collect();
+    let mut links = std::collections::HashSet::new();
+    for i in stories {
+        let Some(thread) = d.text_threads.get(i) else { continue };
+        let frames: Vec<NodeId> = thread.iter().copied().filter(|f| text_of(d, *f).is_some()).collect();
+        links.extend(frames.windows(2).filter(|w| first.get(&w[1]) == Some(&i)).map(|w| (w[0], w[1])));
+    }
+    links
 }
 
 /// `ids` followed by the other frames of the threads they are in, each once, in thread order.
@@ -612,19 +832,20 @@ fn cut_to_shown(n: &mut Node, ids: &Ids) {
         && let NodeKind::Text(t) = &mut n.kind
         && !matches!(t.kind, TextKind::Point)
     {
-        // Split as `take_overflow` splits it: the first part is what the frame shows.
-        let from: &TextObject = t;
-        let parts = vectorcraft_text::thread::distribute_continuing_levels(
-            vectorcraft_text::FontDb::global(),
-            &[from, from],
-            &from.runs,
-            &from.paragraph_styles(),
-            from.first_para_continues,
-            from.list_counts(),
-        );
-        if let (Some(head), Some(_)) = (parts.first(), parts.get(1).filter(|p| p.runs.iter().any(|r| !r.text.is_empty()))) {
-            t.runs = head.runs.clone();
-            t.set_paragraph_styles(head.paras.clone());
+        let end = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), t);
+        if end < vectorcraft_text::edit::runs_len(&t.runs) {
+            let mut head = vectorcraft_text::edit::copy_range(t, 0, end);
+            if head.runs.is_empty() {
+                head.runs.push(vectorcraft_doc::TextRun::new("", t.first_style()));
+            }
+            t.runs = head.runs;
+            // Shown art keeps readings over visible base glyphs, including a base that
+            // continues into overflow. Selection copies still require the whole base.
+            t.ruby.retain(|r| r.start < end && r.start < r.end);
+            for r in &mut t.ruby {
+                r.end = r.end.min(end);
+            }
+            t.set_paragraph_styles(head.paras);
             refresh_bounds(t);
         }
     }
@@ -651,25 +872,21 @@ fn kept_type(d: &Document, id: NodeId) -> Option<NodeId> {
 
 /// Put the text that frame `from` holds beyond what it shows after the text of frame `to`.
 fn take_overflow(d: &mut Document, to: NodeId, from: &TextObject) {
-    let db = vectorcraft_text::FontDb::global();
-    // `from`'s text split as if it flowed on into a second frame: the second part is what `from`
-    // has no room for. Its share is measured as it is laid out, continuing a paragraph or not and
-    // with its numbered list paragraphs counted on from the frames before it.
-    let parts = vectorcraft_text::thread::distribute_continuing_levels(
-        db,
-        &[from, from],
-        &from.runs,
-        &from.paragraph_styles(),
-        from.first_para_continues,
-        from.list_counts(),
-    );
-    let Some(rest) = parts.get(1).filter(|p| p.runs.iter().any(|r| !r.text.is_empty())) else { return };
+    // Recover only text beyond the rendered boundary. Reflow may move an entire ruby base,
+    // but its visible characters have already been converted along with this frame.
+    let end = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), from);
+    if end >= vectorcraft_text::edit::runs_len(&from.runs) {
+        return;
+    }
+    let rest = vectorcraft_text::edit::copy_range(from, end, usize::MAX);
     let mut tail = from.clone();
-    tail.runs = rest.runs.clone();
-    tail.set_paragraph_styles(rest.paras.clone());
+    tail.runs = rest.runs;
+    tail.ruby = rest.ruby;
+    tail.set_paragraph_styles(rest.paras);
     if let Some(NodeKind::Text(t)) = d.node_mut(to).map(|n| &mut n.kind) {
         let head = (**t).clone();
         t.runs = vectorcraft_text::thread::story(&[&head, &tail]);
+        t.ruby = vectorcraft_text::thread::story_ruby(&[&head, &tail]);
         t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&[&head, &tail], &[]));
         refresh_bounds(t);
     }
@@ -681,9 +898,9 @@ fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: b
     if !path.subpaths.first().is_some_and(|s| s.closed) {
         return None;
     }
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", style);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
     t.kind = TextKind::Area { frame: path.clone() };
-    t.xf = vectorcraft_geom::Affine::IDENTITY;
+    t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
     Some(Node::new(n.id, NodeKind::Text(Box::new(t))))
@@ -780,8 +997,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let [x, y, w, h] = finite_numbers(v)
                 .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
                 .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height] with a positive size"))?;
-            let frame = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, w, h));
-            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, vectorcraft_geom::Affine::translate((x, y)))))
+            let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)))))
         }
         (None, None, Some(v)) => {
             let [x, y] = finite_numbers(v).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
@@ -791,7 +1008,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 TextKind::Point => return Err(bad(C, "`from` must be area type or type on a path")),
             };
             let b = shape.bounds().map(|b| src.xf.transform_rect_bbox(b)).ok_or_else(|| bad(C, "`from` has an empty frame"))?;
-            let xf = vectorcraft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
+            let xf = craft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
             (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf)))
         }
         _ => return Err(bad(C, "give one of `to`, `rect` or `at`")),
@@ -843,11 +1060,22 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
 /// `src`.
-fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: vectorcraft_geom::Affine) -> TextObject {
+fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
+    t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    // Paint is stored in document coordinates even though the frame is in text space.
+    let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
+    t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());
+    if let Some(ap) = t.type_path_paint.as_deref_mut() {
+        for item in &mut ap.items {
+            if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
+                *xf = placement * *xf;
+            }
+        }
+    }
     t.kind = kind;
     t.xf = xf;
     refresh_bounds(&mut t);
@@ -984,6 +1212,112 @@ fn break_thread(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// The frames of the story `id` is a frame of, in thread order: its thread's area type and type on
+/// a path, each once, or `id` alone when it is in no thread.
+fn chain_of(d: &Document, id: NodeId) -> Vec<NodeId> {
+    let mut frames = story_of(d, id);
+    let mut seen = Ids::default();
+    frames.retain(|f| seen.insert(*f));
+    if frames.len() < 2 { vec![id] } else { frames }
+}
+
+fn chain_ids(chains: &[&[NodeId]]) -> Value {
+    json!(chains.iter().filter(|c| !c.is_empty()).map(|c| c.iter().map(|i| i.0).collect::<Vec<_>>()).collect::<Vec<_>>())
+}
+
+/// `text.thread.setNeighbor`: link a frame to the frame after or before it, or break that link.
+fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.thread.setNeighbor";
+    let id = checked_id(s, p.get("id").unwrap_or(&Value::Null), C)?;
+    let next = match p.get("side").and_then(Value::as_str) {
+        Some("next") => true,
+        Some("previous") => false,
+        _ => return Err(bad(C, "`side` must be \"next\" or \"previous\"")),
+    };
+    let neighbor = match p.get("neighbor") {
+        None => return Err(bad(C, "missing `neighbor` (an id, or null to break the link)")),
+        Some(Value::Null) => None,
+        Some(v) => Some(checked_id(s, v, C)?),
+    };
+    let d = &s.doc()?.doc;
+    if text_of(d, id).is_none() {
+        return Err(bad(C, "`id` must be area type or type on a path"));
+    }
+    let locked = |frames: &[NodeId]| {
+        let editable = d.editable();
+        frames.iter().any(|f| !editable(*f))
+    };
+    let chain = chain_of(d, id);
+    let Some(n) = neighbor else {
+        // Break the link on that side: the frames before it and the frames after it.
+        let i = chain.iter().position(|f| *f == id).unwrap_or(0);
+        let at = if next { i + 1 } else { i };
+        if at == 0 || at >= chain.len() {
+            return Ok(json!({"changed": false, "threads": chain_ids(&[&chain])}));
+        }
+        if locked(&chain) {
+            return Err(bad(C, "a frame of the story is hidden or locked"));
+        }
+        let (head, tail) = (chain[..at].to_vec(), chain[at..].to_vec());
+        let cut: Ids = chain.iter().copied().collect();
+        s.edit("Break Thread", |d, _| {
+            d.text_threads.retain(|t| !t.iter().any(|f| cut.contains(f)));
+            for part in [&head, &tail] {
+                if part.len() >= 2 {
+                    d.text_threads.push(part.clone());
+                }
+            }
+            // The first frame after the break starts its story, which flows again on this edit so
+            // that its numbered paragraphs count from 1.
+            if let Some(f) = tail.first() {
+                touch(d, *f);
+            }
+            if let Some(NodeKind::Text(t)) = tail.first().and_then(|f| d.node_mut(*f)).map(|n| &mut n.kind)
+                && t.first_para_continues
+            {
+                t.first_para_continues = false;
+                refresh_bounds(t);
+            }
+            Ok(())
+        })?;
+        return Ok(json!({"changed": true, "threads": chain_ids(&[&head, &tail])}));
+    };
+    if n == id {
+        return Err(bad(C, "a frame cannot be linked to itself"));
+    }
+    if text_of(d, n).is_none() {
+        return Err(bad(C, "`neighbor` must be area type or type on a path"));
+    }
+    // `first` is to flow into `second`.
+    let (first, second) = if next { (id, n) } else { (n, id) };
+    let (a, b) = if next { (chain, chain_of(d, n)) } else { (chain_of(d, n), chain) };
+    if a.contains(&second) {
+        if a.windows(2).any(|w| w == [first, second]) {
+            return Ok(json!({"changed": false, "threads": chain_ids(&[&a])}));
+        }
+        return Err(bad(C, "the two frames are already in one story: the link would make a loop or reorder it"));
+    }
+    if a.last() != Some(&first) {
+        return Err(bad(C, format!("frame {} already has a next frame: break that link first", first.0)));
+    }
+    if b.first() != Some(&second) {
+        return Err(bad(C, format!("frame {} already has a previous frame: break that link first", second.0)));
+    }
+    if locked(&a) || locked(&b) {
+        return Err(bad(C, "a frame of either story is hidden or locked"));
+    }
+    let joined: Vec<NodeId> = a.iter().chain(&b).copied().collect();
+    let affected: Ids = joined.iter().copied().collect();
+    s.edit("Thread Text", |d, _| {
+        d.text_threads.retain(|t| !t.iter().any(|f| affected.contains(f)));
+        d.text_threads.push(joined.clone());
+        // Force a re-flow of the joined story on this edit.
+        touch(d, first);
+        Ok(())
+    })?;
+    Ok(json!({"changed": true, "threads": chain_ids(&[&joined])}))
 }
 
 #[cfg(test)]

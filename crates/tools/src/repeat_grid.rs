@@ -4,10 +4,10 @@
 //! page describes. Drawing and hit testing share the document-space geometry of
 //! [`GridHandles::of`]; a drag previews the existing Repeat Options command and commits as one undo
 //! step.
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::pattern::tile_offset;
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, RepeatKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::bbox::Handle;
 use crate::{Action, Cursor, Mods, ToolContext};
@@ -23,7 +23,7 @@ pub const HANDLE_GAP: f64 = 22.0;
 pub const SLIDER_HALF: f32 = 7.0;
 
 /// How near (screen points) a press must come to a handle to take it.
-const REACH: f64 = 8.0;
+pub const REACH: f64 = 8.0;
 
 /// The smallest tile (source size plus spacing) a spacing slider leaves, in points.
 const MIN_TILE: f64 = 0.01;
@@ -90,13 +90,14 @@ impl GridHandles {
     /// bounding box the Selection tool shows; its geometric bounds without one) at `zoom`.
     pub fn of(doc: &Document, selection: &Selection, frame: Option<OrientedBox>, zoom: f64) -> Option<Self> {
         let [id] = selection.objects.as_slice() else { return None };
-        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !doc.is_editable(*id) || !zoom.is_finite() || zoom <= 0.0 {
+        if !selection.anchors.is_empty() || !selection.segments.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, .. } = spec.kind else { return None };
-        if !h_spacing.is_finite() || !v_spacing.is_finite() {
+        // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
+        if !h_spacing.is_finite() || !v_spacing.is_finite() || !doc.is_editable(*id) {
             return None;
         }
         let source = spec.source_bounds()?;
@@ -130,15 +131,33 @@ impl GridHandles {
             h_slider: (cols > 1).then(|| Point::new(source.x0 + (source.width() + step.x) / 2.0, source.center().y)),
             v_slider: (rows > 1).then(|| Point::new(source.center().x, source.y0 + (source.height() + step.y) / 2.0)),
         };
-        g.parts().iter().all(|(_, p)| finite(*p)).then_some(g)
+        g.parts_iter().all(|(_, p)| finite(p)).then_some(g)
     }
 
     /// Every control with where it is: the round handles, then the sliders there are.
     pub fn parts(&self) -> Vec<(GridPart, Point)> {
-        let mut v = vec![(GridPart::Rows, self.rows_at), (GridPart::Cols, self.cols_at), (GridPart::Corner, self.corner_at)];
-        v.extend(self.h_slider.map(|p| (GridPart::HSpacing, p)));
-        v.extend(self.v_slider.map(|p| (GridPart::VSpacing, p)));
-        v
+        self.parts_iter().collect()
+    }
+
+    /// All shown parts in their hit-testing order, without a temporary list.
+    pub fn parts_iter(&self) -> impl Iterator<Item = (GridPart, Point)> {
+        [(GridPart::Rows, self.rows_at), (GridPart::Cols, self.cols_at), (GridPart::Corner, self.corner_at)]
+            .into_iter()
+            .chain(self.h_slider.map(|p| (GridPart::HSpacing, p)))
+            .chain(self.v_slider.map(|p| (GridPart::VSpacing, p)))
+    }
+
+    fn part_at(&self, cx: &ToolContext, p: Point, reach: f64) -> Option<GridPart> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        let (part, _) = self.parts_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!crate::select::bbox_handle_at(cx, p)).then_some(part)
+    }
+
+    /// The cursor at `p` for these already measured controls, as the Selection tool would show it.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        self.part_at(cx, p, cx.tol(REACH)).map(|part| part_cursor(cx, part))
     }
 
     /// The control under `p` (the nearest within reach) and the grid's controls, unless a
@@ -147,11 +166,10 @@ impl GridHandles {
         if !cx.show_bbox || !finite(p) {
             return None;
         }
-        let g = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?;
+        let g = Self::of(cx.doc, cx.selection, crate::select::stored_selection_box(cx), cx.zoom)?;
         let reach = cx.tol(REACH);
-        let (part, _) =
-            g.parts().into_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!crate::select::bbox_handle_at(cx, p)).then_some((g, part))
+        let part = g.part_at(cx, p, reach)?;
+        Some((g, part))
     }
 
     /// The Repeat Options that dragging `part` by `d` (document points) from the press gives.
@@ -279,6 +297,30 @@ mod tests {
         })
     }
 
+    /// A grid that a blend draws turned keeps its handles round the grid where it is stored, the
+    /// frame its drags count rows and columns in, and a press on them takes them.
+    #[test]
+    fn a_grid_in_a_turned_blend_key_keeps_its_handles_where_it_is_stored() {
+        let mut doc = Document::new(500.0, 500.0);
+        let (id, source) = (doc.alloc_id(), doc.alloc_id());
+        let tile = vectorcraft_doc::Node::path(
+            source,
+            craft_geom::shapes::rectangle(Rect::new(50.0, 90.0, 70.0, 110.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        );
+        let mut spec = RepeatSpec::grid(vec![Arc::new(tile)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, .. } = &mut spec.kind else { panic!("a grid") };
+        *rows = 1;
+        crate::testutil::add_turned_blend_key(&mut doc, vectorcraft_doc::Node::new(id, NodeKind::Repeat(spec)));
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let c = cx(&doc, &selection, &paint);
+        let g = GridHandles::of(&doc, &selection, None, 1.0).unwrap();
+        assert_eq!(g.cols_at, Point::new(150.0 + HANDLE_GAP, 100.0), "right of the stored grid");
+        assert!(GridDrag::hit(&c, g.cols_at, Mods::default()).is_some(), "a press on the columns handle takes it");
+    }
+
     #[test]
     fn the_handles_sit_outside_the_grid_at_every_zoom() {
         let (doc, selection) = grid();
@@ -341,6 +383,9 @@ mod tests {
         let paint = paint();
         let c = cx(&doc, &selection, &paint);
         let g = GridHandles::of(&doc, &selection, crate::select::selection_box(&c), 1.0).unwrap();
+        for (_, p) in g.parts_iter() {
+            assert_eq!(g.cursor_at(&c, p), cursor(&c, p));
+        }
         // Two tile heights down: five rows, one undo step.
         let mut d = GridDrag::hit(&c, g.rows_at, Mods::default()).unwrap();
         assert!(d.drag(g.rows_at + Vec2::new(0.0, 30.0)).is_empty(), "less than half a tile changes nothing");
@@ -391,25 +436,5 @@ mod tests {
         assert_eq!(cursor(&c, g.h_slider.unwrap()), Some(Cursor::ResizeH));
         assert_eq!(cursor(&c, g.rows_at), Some(Cursor::ResizeV));
         assert_eq!(cursor(&c, g.corner_at), Some(Cursor::ResizeNwSe));
-    }
-
-    #[test]
-    fn a_tool_switch_cancels_a_grid_handle_drag() {
-        use crate::{PointerEvent, PointerKind, Tool};
-        let (doc, selection) = grid();
-        let paint = paint();
-        let c = cx(&doc, &selection, &paint);
-        let g = GridHandles::of(&doc, &selection, crate::select::selection_box(&c), c.zoom).unwrap();
-        let mut t = crate::select::SelectionTool::default();
-        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, g.rows_at.x, g.rows_at.y)).is_empty());
-        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, g.rows_at.x, g.rows_at.y + 150.0));
-        assert!(preview(&a).is_some(), "{a:?}");
-        assert_eq!(t.deactivate(&c), vec![Action::Cancel]);
-        assert!(!t.busy());
-        // A press that has not changed the grid leaves nothing to cancel.
-        t.pointer(&c, &PointerEvent::new(PointerKind::Down, g.rows_at.x, g.rows_at.y));
-        assert!(t.busy());
-        assert!(t.deactivate(&c).is_empty());
-        assert!(!t.busy());
     }
 }

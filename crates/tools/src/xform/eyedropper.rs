@@ -5,10 +5,13 @@
 //! onto the clicked object (`reverse`); Shift+Alt-click: add the clicked object's appearance to the
 //! selection's (`append`). Shift-click: sample only the colour under the cursor into the active
 //! fill/stroke (`paint.sampleColor`; in a CMYK document an RGB color is stored as CMYK): a
-//! gradient's color at that point, a pattern's tile art there (after the pattern's transform), a
+//! gradient's color at that point (in a CMYK document, its expanded stops' inks mixed as the canvas draws
+//! them), a pattern's tile art there (after the pattern's transform), a
 //! gradient mesh's interpolated patch color, or the art a blend or an envelope draws there (a
 //! blend's steps, an envelope's distorted contents). Clicking an image samples its pixels
-//! (averaged over the options' raster sample size; a CMYK image gives its ink amounts).
+//! (averaged over the options' raster sample size; a CMYK image gives its ink amounts). Clicking a
+//! placed document (a linked PDF page) samples the color its art shows there, the pixels of an
+//! image on the page included.
 //!
 //! With a gradient mesh selected, a click on one of its points gives that point the current solid
 //! fill color, and a click inside one of its patches gives it to the patch's four points
@@ -16,7 +19,9 @@
 //!
 //! The Gradient panel's eyedropper sets the `stop` option (the tool to return to): the next click
 //! samples the colour under the cursor into the selected gradient stop (`paint.sampleColor
-//! {stop}`) and switches back to that tool.
+//! {stop}`) and switches back to that tool. Armed for a stop of the gradient a tool paints with
+//! (the Live Paint Bucket's, the Shape Builder's fill), a click once its stop is no longer
+//! selected ends the pick without sampling and switches back to that tool.
 //!
 //! Gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso before switching
 //! to the Eyedropper stay picked (its `meshPoints` option), and go back to one of those tools
@@ -27,36 +32,54 @@
 //! Brush Options' Key Color eyedropper sets `brushKeyColor` and `stop`: the next click samples into
 //! the open dialog (`brushKeyColor` UI request) and switches back.
 //!
-//! Escape ends either pick without sampling and switches back to that tool. With neither pick
+//! Escape ends an armed pick without sampling and switches back to that tool. With no pick
 //! armed, Escape is left to the application.
+//!
+//! Image Trace's Ignore Color eyedropper passes its bound document point to the panel, which
+//! samples the original image pixels and ends the pick only when a color is accepted. A miss
+//! stays armed; this tool changes neither paint nor selection.
+//!
+//! The object a click at the pointer would act on, with the keys held, is the tool's hover object
+//! ([`Tool::hover_object`]), which Smart Guides › Object Highlighting outlines.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use craft_geom::hit::fill_contains;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{Affine, Point, Rect};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
+use vectorcraft_doc::placed_document as placed;
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
+use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
+use crate::meshedit::MeshPointSelection;
 use crate::params::color_json;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct EyedropperTool {
     /// Sampling for the selected gradient stop: the tool to switch back to afterwards.
     stop: Option<String>,
+    /// Sampling for the selected freeform point: the tool to switch back to afterwards.
+    point: Option<String>,
     /// The Type tool's highlighted range while sampling, including its selection overlay.
     text_selection: crate::text::TypeTool,
     /// Brush Options › Key Color (Hue Shift): sample into the dialog, then [`Self::stop`].
     brush_key_color: bool,
+    /// Image Trace > Ignore Color: the panel's opaque document/object/revision binding.
+    image_trace_ignore_color: Option<Value>,
     /// The gradient mesh points the tool switched from had picked, each a mesh and a point index.
-    mesh_points: Vec<(NodeId, usize)>,
+    mesh_points: MeshPointSelection,
+    /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
+    given_mesh_points: Vec<(NodeId, usize)>,
 }
 
 /// The point of each of `points` that a selected, editable gradient mesh in `cx` has.
-fn live_points<'a>(cx: &'a ToolContext, points: &'a [(NodeId, usize)]) -> impl Iterator<Item = (NodeId, Point)> + 'a {
+fn live_points<'a>(cx: &'a ToolContext, points: &'a MeshPointSelection) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let editable = cx.doc.editable();
     points.iter().filter(move |(id, _)| cx.selection.contains(*id) && editable(*id)).filter_map(|(id, index)| {
         let Some(NodeKind::Mesh(m)) = cx.doc.node(*id).map(|n| &n.kind) else { return None };
@@ -65,10 +88,11 @@ fn live_points<'a>(cx: &'a ToolContext, points: &'a [(NodeId, usize)]) -> impl I
 }
 
 /// The selected, editable gradient meshes in `cx` with one of `points` picked, in range, each once.
-fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
+fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = vec![];
+    // The point set is ordered by mesh ID, so its live points form contiguous runs.
     for (id, _) in live_points(cx, points) {
-        if !ids.contains(&id) {
+        if ids.last() != Some(&id) {
             ids.push(id);
         }
     }
@@ -76,21 +100,36 @@ fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
 }
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
-/// their aspect ratio).
-pub fn paint_color_at(paint: &Paint, bounds: Option<vectorcraft_geom::Rect>, p: Point) -> Option<Color> {
+/// their aspect ratio). With `inks`, the color settings of a CMYK document, a gradient gives the
+/// colour its ink planes draw there: its expanded stops separated into CMYK inks through `inks` and mixed
+/// linearly as inks ([`vectorcraft_color::Gradient::in_inks`]): a CMYK color, or a gray one between
+/// gray stops. Expansion and separation both use `inks`. Without, its stops are mixed as display colors.
+pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point, inks: Option<&Cms>) -> Option<Color> {
     match paint {
         Paint::Solid { color, .. } => Some(*color),
         Paint::Gradient(g) => {
             let geom = g.geom.or_else(|| bounds.map(|b| g.resolve(b)))?;
-            let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p));
-            Some(g.gradient.sample(t.clamp(0.0, 1.0) as f32).0)
+            let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p)).clamp(0.0, 1.0) as f32;
+            let Some(cms) = inks else { return Some(g.gradient.sample(t).0) };
+            let intent = cms.settings().intent;
+            // Expansion creates display colors, so it must use the same document profiles as
+            // separation, even when another document owns the active context.
+            let inked = cms::with_active(Arc::new(cms.clone()), || g.gradient.in_inks(|c| cms.to_cmyk(c, intent)));
+            Some(inked.as_ref().unwrap_or(&g.gradient).sample_keep_model(t).0)
         }
         _ => None,
     }
 }
 
-/// How many patterns and symbols deep a sample follows art inside art (tile art painted with a
-/// pattern, a symbol whose art holds an instance of another). Art nested deeper gives no color.
+/// The color settings `doc` draws its ink planes through when it is a CMYK document: its assigned
+/// profiles in place of the working spaces. `None` for an RGB document, which draws display colors.
+pub(super) fn doc_inks(doc: &Document) -> Option<Arc<Cms>> {
+    let profiles = &doc.color_profiles;
+    (doc.color_mode == ColorMode::Cmyk).then(|| cms::for_document(profiles.rgb.as_deref(), profiles.cmyk.as_deref()))
+}
+
+/// Scratch levels for art inside patterns, symbols and placed documents. A placement uses two
+/// levels; at its limit it samples its preview. Other art nested deeper gives no color.
 const MAX_NESTING: usize = 16;
 
 /// How many patterns deep the canvas draws tile art painted with a pattern. A pattern nested
@@ -115,13 +154,18 @@ const MAX_WORK: usize = 1_000_000;
 /// One color sample: the document, the hit options, the raster sample size and the work left.
 struct Sampler<'a> {
     doc: &'a Document,
+    placed: &'a dyn Fn(&Document, &PlacedDocument) -> Option<Arc<placed::ReadDocument>>,
     opts: HitOptions,
     raster_sample: u32,
     /// The objects in the art of the document's symbols, which a hit test may measure.
     symbol_nodes: usize,
     work: usize,
+    /// Only the sample's initial root hit test receives the one-unit charge.
+    initial_hit: bool,
     /// The work ran out: the sample gives no color.
     exhausted: bool,
+    /// Coverage of the last color returned by nested art sampling.
+    alpha: f32,
     /// How many patterns the art being sampled is inside.
     patterns: usize,
 }
@@ -151,6 +195,8 @@ fn sample_options(cx: &ToolContext) -> HitOptions {
 
 /// The visible object under `p`, using the Eyedropper's source selection rules.
 pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_doc::NodeId, HitKind)> {
+    #[cfg(test)]
+    SOURCE_TESTS.with(|n| n.set(n.get() + 1));
     let h = hit_test_visible(cx.doc, p, sample_options(cx))?;
     Some((paint_owner(cx.doc, h.leaf), h.kind))
 }
@@ -158,39 +204,219 @@ pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_d
 /// The visible color under `p`, including image pixels, pattern tiles, mesh colors, intermediate
 /// gradient colors, the steps a blend draws and an envelope's distorted contents.
 pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
-    let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
-    vectorcraft_doc::depth::with_deep_stack(|| {
-        let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-        let mut s = Sampler { doc, opts, raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
-        let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
-        let c = color_under(&mut s, doc, &mut levels, p, opts);
-        c.filter(|_| !s.exhausted)
-    })
+    sample_at(cx, p, true).map(|(c, _)| c)
 }
 
-/// The color the front-most object of `doc` hit at `p` with `opts` shows there. Where a stroke
+/// Opacity-mask luminance after compositing solid painted items and children. `None` means the
+/// bounded sampler could not establish coverage, so callers keep the conservative margin hit.
+pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::OpacityMask, p: Point) -> Option<f32> {
+    fn composite(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(f32, f32)> {
+        s.spend(1)?;
+        if !n.visible || n.opacity <= 0.0 {
+            return Some((0.0, 0.0));
+        }
+        if n.extras().mask.is_some() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return None;
+        }
+        // Knockout children erase earlier siblings before compositing. Source-over
+        // cannot establish their coverage, including inside nested mask containers.
+        if n.knocks_out(false) {
+            return None;
+        }
+        // Sampling effects, brush art or non-normal blends as plain paint could
+        // prove a false hole. Retain the broad-phase hit when their coverage is uncertain.
+        if !n.appearance.effects.is_empty() || n.blend != vectorcraft_color::BlendMode::Normal {
+            return None;
+        }
+        if n.children().is_some() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+            return None;
+        }
+        let mut out = (0.0, 0.0);
+        let over = |out: &mut (f32, f32), (l, a): (f32, f32)| {
+            *out = (l + out.0 * (1.0 - a), a + out.1 * (1.0 - a));
+        };
+        let contents = n.appearance.contents_at();
+        for i in 0..=n.appearance.items.len() {
+            if i == contents
+                && let Some(children) = n.children()
+            {
+                if n.clips() {
+                    return None;
+                }
+                for child in children {
+                    over(&mut out, composite(s, levels, child, p)?);
+                }
+            }
+            let Some(item) = n.appearance.items.get(i) else {
+                continue;
+            };
+            if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() {
+                continue;
+            }
+            if !item.effects().is_empty() || item.blend() != vectorcraft_color::BlendMode::Normal || !matches!(item.paint(), Paint::Solid { .. }) {
+                return None;
+            }
+            if matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some()) {
+                return None;
+            }
+            let mut part = n.clone();
+            part.appearance.items = vec![item.clone()];
+            if let Some(children) = part.children_mut() {
+                children.clear();
+            }
+            if let Some(c) = live_color_at(s, levels, &part, p) {
+                let l = c.to_rgb().into_iter().zip(vectorcraft_color::blend::MASK_LUM).map(|(c, w)| c * w).sum::<f32>();
+                let a = item.opacity();
+                over(&mut out, (l * a, a));
+            }
+            if s.exhausted {
+                return None;
+            }
+        }
+        Some((out.0 * n.opacity, out.1 * n.opacity))
+    }
+    let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
+    let run = || {
+        let mut s = Sampler {
+            doc,
+            placed: &|_, _| None,
+            opts,
+            raster_sample: 1,
+            symbol_nodes: doc.symbols.iter().map(|s| s.art.count()).sum(),
+            work: MAX_WORK,
+            initial_hit: false,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        let mut levels = (0..MAX_NESTING).map(|_| None).collect::<Vec<_>>();
+        let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
+        let value = l + if mask.clip { 0.0 } else { 1.0 - a };
+        Some(if mask.invert { 1.0 - value } else { value })
+    };
+    vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
+}
+
+/// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
+/// blend or envelope whose art is sampled, or an object below them that was passed over to.
+/// Each sample records newly reached placed documents. Resolve them and sample again within one
+/// shared work budget, using cached art on hover or reading linked files on a click.
+/// Failed lookups are retained within their source document and effective read mode.
+fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
+    sample_with_work(cx, p, read_files, MAX_WORK)
+}
+
+fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
+    let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
+    // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
+    let trim = trims_inner_lobes();
+    // Reads retain their source documents for the entire sample, keeping these identities stable.
+    type Lookup = (usize, bool, String, String);
+    let sample = |reads: &HashMap<Lookup, Option<Arc<placed::ReadDocument>>>, work, initial_hit| {
+        let run = || {
+            let unread = std::cell::RefCell::new(HashMap::new());
+            let placed = |file: &Document, pd: &PlacedDocument| {
+                let root = std::ptr::eq(file, doc);
+                let key = (std::ptr::from_ref(file) as usize, read_files && root, pd.key.clone(), pd.link.path.clone());
+                let read = reads.get(&key).cloned().flatten();
+                if !reads.contains_key(&key) && file.images.contains_key(&pd.key) {
+                    unread.borrow_mut().entry(key).or_insert_with(|| (pd.clone(), file.images.get(&pd.key).cloned(), root));
+                }
+                read
+            };
+            let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
+            let mut s =
+                Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, initial_hit, exhausted: false, alpha: 1.0, patterns: 0 };
+            let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+            let c = color_under(&mut s, doc, &mut levels, p, opts).map(|(c, id)| {
+                if s.alpha >= 1.0 {
+                    return (c, id);
+                }
+                let paper = if doc.color_mode == ColorMode::Cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
+                (mix_sample(doc_inks(doc).as_deref(), (paper, 1.0), (c, s.alpha)).0, id)
+            });
+            let left = s.work;
+            (c.filter(|_| !s.exhausted), unread.into_inner(), left)
+        };
+        vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
+    };
+    let mut reads = HashMap::new();
+    let mut initial_hit = true;
+    loop {
+        let (color, unread, left) = sample(&reads, work, initial_hit);
+        initial_hit = false;
+        work = left;
+        if unread.is_empty() {
+            return color;
+        }
+        // Resolve every newly reached placement on the calling thread, where file permissions
+        // are in force. Nested placements retain cached-only sampling, including on a click.
+        let mut pending: Vec<_> = unread.into_iter().collect();
+        // Root loads populate the cache before nested cached-only lookups in this batch.
+        pending.sort_by_key(|(_, (_, _, root))| !*root);
+        let mut resolved = false;
+        let mut loaded = HashSet::new();
+        for (key, (pd, blob, root)) in pending {
+            work = work.checked_sub(1)?;
+            let read = blob.and_then(|blob| {
+                let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
+                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
+            });
+            resolved |= read.is_some();
+            if read.is_some() && read_files && root {
+                loaded.insert(pd.key.clone());
+            }
+            reads.insert(key, read);
+        }
+        // A root reached in a later pass can satisfy an earlier nested miss. Retry only
+        // matching file keys, retaining the source document and cached-only read mode.
+        reads.retain(|(_, root_read, file_key, _), read| *root_read || read.is_some() || !loaded.contains(file_key));
+        if !resolved {
+            return color;
+        }
+    }
+}
+
+/// The color the front-most object of `doc` hit at `p` with `opts` shows there, and that object. Where a stroke
 /// gives no color at `p` (a gap between its pattern's tiles), the object's own fill there does;
 /// an object that gives none at all is passed over for the ones below it. A hit on a blend or an
 /// envelope, or on an object it holds, samples the art it draws ([`live_color_at`]), and where
 /// that art leaves `p` empty the whole blend or envelope is passed over. `levels` holds the
 /// scratch documents for art inside art, one for each level deeper.
-fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>], p: Point, opts: HitOptions) -> Option<Color> {
+fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>], p: Point, opts: HitOptions) -> Option<(Color, NodeId)> {
+    let mut opts = opts;
     let mut passed: HashSet<NodeId> = HashSet::new();
+    let mut front = Vec::new();
     let mut size = None;
     loop {
-        // The first hit test in the sampled document is the one a click makes anyway; each one
-        // after it, and every one in the art of a tile or instance, may visit every object again
-        // and measure the symbols' art.
-        let cost = if passed.is_empty() && std::ptr::eq(doc, s.doc) {
+        // Only the initial root test is the one a click makes anyway. Replays and tests
+        // inside art may visit every object again and measure the symbols' art.
+        let cost = if s.initial_hit && std::ptr::eq(doc, s.doc) {
+            s.initial_hit = false;
             1
         } else {
             *size.get_or_insert_with(|| s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>())
         };
         s.spend(cost)?;
-        let h = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id))?;
+        #[cfg(test)]
+        VISITED.with(|v| v.set(v.get() + s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>()));
+        let Some(h) = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id)) else {
+            return composite_sample(s, &front, None);
+        };
+        // Only the first source uses selection tolerance. Backdrops must paint the point,
+        // even when the source was chosen in Outline view or on an outline-only layer.
+        opts = HitOptions { tol: 0.0, outline: false, ignore_layer_preview: true, ..opts };
         if let Some(live) = drawn_live(doc, &h.ancestry) {
+            s.alpha = 1.0;
             if let Some(c) = live_color_at(s, levels, live, p) {
-                return Some(c);
+                if s.alpha >= 1.0 {
+                    return composite_sample(s, &front, Some((c, live.id)));
+                }
+                if s.alpha > 0.0 {
+                    front.push((c, s.alpha, live.id));
+                }
             }
             if !passed.insert(live.id) {
                 return None;
@@ -200,14 +426,32 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         let id = paint_owner(doc, h.leaf);
         let n = doc.node(id)?;
         let on_stroke = h.kind == HitKind::Stroke;
-        if let Some(c) = node_color_at(s, levels, n, on_stroke, p) {
-            return Some(c);
+        if let Some((c, alpha)) = path_paint_sample(s, levels, n, h.kind, p) {
+            if alpha >= 1.0 {
+                s.alpha = 1.0;
+                return composite_sample(s, &front, Some((c, id)));
+            }
+            if alpha > 0.0 {
+                front.push((c, alpha, id));
+            }
+            passed.insert(id);
+            continue;
         }
-        if on_stroke
-            && fill_covers(n, p)
-            && let Some(c) = node_color_at(s, levels, n, false, p)
-        {
-            return Some(c);
+        s.alpha = 1.0;
+        let mut color = node_color_at(s, levels, n, on_stroke, p);
+        if color.is_none() && on_stroke && fill_covers(n, p) {
+            s.alpha = 1.0;
+            color = node_color_at(s, levels, n, false, p);
+        }
+        if let Some(c) = color {
+            if s.alpha >= 1.0 {
+                return composite_sample(s, &front, Some((c, id)));
+            }
+            if s.alpha > 0.0 {
+                front.push((c, s.alpha, id));
+            }
+            passed.insert(id);
+            continue;
         }
         if !passed.insert(id) {
             return None;
@@ -215,8 +459,154 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
     }
 }
 
+/// Path paint opacity is composited for both native and placed art. Each layer retains
+/// its specialized solid, gradient or pattern sampling.
+fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, kind: HitKind, p: Point) -> Option<(Color, f32)> {
+    let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
+    let stroke = kind == HitKind::Stroke || fill_none;
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.extras().colorize.is_some() {
+        return None;
+    }
+    // Nested pattern art can leave partial coverage even when its paint is opaque.
+    if n.opacity >= 1.0 && n.appearance.items.iter().all(|it| !it.visible() || (it.opacity() >= 1.0 && !matches!(it.paint(), Paint::Pattern { .. })))
+    {
+        return None;
+    }
+    if kind != HitKind::Outline
+        && (vectorcraft_effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|item| item.visible() && vectorcraft_effects::has_geometry(item.effects())))
+    {
+        s.spend(n.count())?;
+        if let Some(mut art) = path_paint_art(n) {
+            s.spend(art.count())?;
+            // Apply object opacity once after composing its paints.
+            art.opacity = 1.0;
+            s.alpha = 1.0;
+            let color = art_color_at(s, levels, [art], p);
+            let alpha = color.map_or(0.0, |_| s.alpha * n.opacity.clamp(0.0, 1.0));
+            return Some((color.unwrap_or(Color::BLACK), alpha));
+        }
+    }
+    let inks = doc_inks(s.doc);
+    let mut sample = (Color::BLACK, 0.0);
+    let fill_hit = kind == HitKind::Outline || fill_covers(n, p);
+    let visible_strokes = n.appearance.items.iter().filter(|it| !it.is_fill() && it.visible()).count();
+    let stroke_geometry = if stroke && visible_strokes > 1 {
+        match &n.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => n.stroke_path().map(|bp| (bp, *rule)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let stroke_hit = stroke_geometry.as_ref().is_some_and(|(bp, rule)| {
+        n.appearance
+            .items
+            .iter()
+            .any(|it| matches!(it, vectorcraft_doc::AppearanceItem::Stroke(st) if st.visible && painted_stroke_hit(st, bp, *rule, p, 0.0)))
+    });
+    // Sample from the top so paints hidden by opaque coverage consume no work.
+    // Outline hits sample the fill even outside its geometry, within hit tolerance.
+    for (index, item) in n.appearance.items.iter().enumerate().rev() {
+        if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() || (!item.is_fill() && !stroke) || (item.is_fill() && !fill_hit) {
+            continue;
+        }
+        if stroke_hit
+            && let vectorcraft_doc::AppearanceItem::Stroke(st) = item
+            && let Some((bp, rule)) = &stroke_geometry
+            && !painted_stroke_hit(st, bp, *rule, p, 0.0)
+        {
+            continue;
+        }
+        s.alpha = 1.0;
+        if let Some(color) = proxy_color(s, levels, n, !item.is_fill(), Some(index), p) {
+            let alpha = item.opacity().clamp(0.0, 1.0) * s.alpha;
+            sample = mix_sample(inks.as_deref(), (color, alpha), sample);
+            if sample.1 >= 1.0 {
+                break;
+            }
+        }
+    }
+    let alpha = sample.1 * n.opacity.clamp(0.0, 1.0);
+    Some((sample.0, alpha))
+}
+
+/// Geometry for sampling, with one path per paint in appearance order. The hit-test
+/// preview groups plain paints together, which can move them below effected paints.
+fn path_paint_art(n: &Node) -> Option<Node> {
+    use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    let (path, rule) = match &n.kind {
+        NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
+        NodeKind::Compound { children, rule } => {
+            (craft_geom::PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule)
+        }
+        _ => return None,
+    };
+    let ctx = GeomContext::of(n);
+    let geometry = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let bounds = geometry.bounds().unwrap_or_default();
+    let mut pieces = Vec::new();
+    let mut appearance_base = (*n.appearance).clone();
+    appearance_base.items.clear();
+    appearance_base.effects.clear();
+    for item in n.appearance.items.iter().filter(|item| item.visible() && !item.paint().is_none()) {
+        let path = apply_geometry_with(item.effects(), &geometry, bounds, &ctx.item(item));
+        let mut appearance = appearance_base.clone();
+        appearance.items = vec![item.clone()];
+        appearance.items[0].effects_mut().clear();
+        let mut piece = Node::path(n.id, path, appearance);
+        if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
+            *r = rule;
+        }
+        pieces.push(Arc::new(piece));
+    }
+    Some(Node::group(n.id, pieces))
+}
+
+/// Source-over composition in document inks for CMYK, or display RGB otherwise.
+/// Ink amounts remain in their model across appearance and nested-art boundaries.
+fn mix_sample(inks: Option<&Cms>, below: (Color, f32), above: (Color, f32)) -> (Color, f32) {
+    let (ab, at) = (below.1.clamp(0.0, 1.0), above.1.clamp(0.0, 1.0));
+    // Preserve the original color model when no colors need to be mixed.
+    if ab <= 0.0 || at >= 1.0 {
+        return (above.0, at);
+    }
+    if at <= 0.0 {
+        return (below.0, ab);
+    }
+    let alpha = at + ab * (1.0 - at);
+    if alpha <= 0.0 {
+        return (Color::BLACK, 0.0);
+    }
+    if let Some(cms) = inks {
+        let b = cms.to_cmyk(&below.0, cms.settings().intent);
+        let t = cms.to_cmyk(&above.0, cms.settings().intent);
+        let [c, m, y, k] = std::array::from_fn(|i| (t[i] * at + b[i] * ab * (1.0 - at)) / alpha);
+        return (Color::cmyk(c, m, y, k), alpha);
+    }
+    let [br, bg, bb] = below.0.to_rgb();
+    let [tr, tg, tb] = above.0.to_rgb();
+    let rgba = vectorcraft_color::blend::composite(vectorcraft_color::BlendMode::Normal, [br, bg, bb, ab], [tr, tg, tb, at]);
+    let [r, g, b] = cms::active().srgb_to_rgb([rgba[0], rgba[1], rgba[2]]);
+    (Color::rgb(r, g, b), rgba[3])
+}
+
+/// Combine translucent foreground solids, retaining coverage across nested art boundaries.
+fn composite_sample(s: &mut Sampler, front: &[(Color, f32, NodeId)], below: Option<(Color, NodeId)>) -> Option<(Color, NodeId)> {
+    let Some((_, _, source)) = front.first() else { return below };
+    let inks = doc_inks(s.doc);
+    let mut sample = below.map_or((Color::BLACK, 0.0), |(c, _)| (c, s.alpha));
+    for (color, alpha, _) in front.iter().rev() {
+        sample = mix_sample(inks.as_deref(), sample, (*color, *alpha));
+    }
+    s.alpha = sample.1;
+    Some((sample.0, *source))
+}
+
 /// Whether the fill of path or compound path `n` covers `p`.
 fn fill_covers(n: &Node, p: Point) -> bool {
+    #[cfg(test)]
+    FILL_TESTS.with(|n| n.set(n.get() + 1));
     match &n.kind {
         NodeKind::Path { path, rule, .. } => fill_contains(&path.to_bezpath(), *rule, p),
         NodeKind::Compound { rule, .. } => n.stroke_path().is_some_and(|bp| fill_contains(&bp, *rule, p)),
@@ -233,12 +623,31 @@ fn drawn_live<'d>(doc: &'d Document, ancestry: &[NodeId]) -> Option<&'d Node> {
 /// The color the art blend or envelope `n` draws shows at `p`, sampled as [`art_color_at`] samples
 /// art: a blend's keys and steps, an envelope's distorted contents, symbol instances in them by
 /// their symbols' art. Evaluating it counts the objects it holds, and the art made counts its
-/// objects.
+/// objects. When less work is left than the steps of its blends make in all, the steps that copy
+/// a nested blend included ([`vectorcraft_doc::blend::blend_steps_made`]), it is not evaluated.
 fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<Color> {
+    let steps = vectorcraft_doc::blend::blend_steps_made(n);
+    if s.work < steps {
+        // Too little work is left for the steps the blends make.
+        s.spend(steps)?;
+    }
     s.spend(n.count())?;
+    #[cfg(test)]
+    EXPANSIONS.with(|e| e.set(e.get() + 1));
     let art = vectorcraft_effects::expand_live_deep(Some(s.doc), n);
     s.spend(art.count())?;
     art_color_at(s, levels, [art], p)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILL_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The blends and envelopes [`live_color_at`] has evaluated on this thread.
+    static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects the hit tests of [`color_under`] may have visited on this thread: every object
+    /// of the document hit, and the symbols' art.
+    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The color `n` shows at `p`: an image's pixels, a mesh's interpolated patch color, a symbol
@@ -255,8 +664,63 @@ fn node_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_
         }
         // The instance's fill only stains its art: where the art paints nothing, nothing shows.
         NodeKind::SymbolInstance { symbol, xf } => symbol_color_at(s, levels, n, symbol, *xf, p),
+        NodeKind::PlacedDocument(pd) => placed_color_at(s, levels, pd, p),
         _ => paint_sample(s, levels, n, on_stroke, p),
     }
+}
+
+/// The color the art of placed document `pd` (a linked PDF page, a placed `.ai` or VectorCraft
+/// file) shows at `p`. The sampler uses the file's own coordinates, images, symbols and patterns.
+/// A nested placed document uses cached art only when its full bytes are accessible from storage
+/// or the permission-checked file cache. With only a saved preview or at the art depth limit,
+/// it samples that pixel. The art counts as work and uses two scratch levels per placement.
+fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &PlacedDocument, p: Point) -> Option<Color> {
+    // At the placed-art depth limit the canvas uses the saved preview too.
+    if levels.is_empty() {
+        return placed_preview_color_at(s, pd, p);
+    }
+    let Some(read) = (s.placed)(s.doc, pd) else {
+        return placed_preview_color_at(s, pd, p);
+    };
+    let to_doc = pd.art_xf(read.frame)?;
+    if to_doc.determinant().abs() < 1e-12 {
+        return None;
+    }
+    s.spend(read.art.count())?;
+    let file = &*read.doc;
+    let symbol_nodes = file.symbols.iter().map(|x| x.art.count()).sum();
+    let mut inner = Sampler {
+        doc: file,
+        placed: s.placed,
+        opts: s.opts,
+        raster_sample: s.raster_sample,
+        symbol_nodes,
+        work: s.work,
+        initial_hit: false,
+        exhausted: false,
+        alpha: 1.0,
+        patterns: s.patterns,
+    };
+    // The scratch documents hold the sampled document's symbols: the file's art gets its own.
+    let mut deeper: Vec<Option<Document>> = (1..levels.len()).map(|_| None).collect();
+    let c = art_color_at(&mut inner, &mut deeper, [(*read.art).clone()], to_doc.inverse() * p);
+    s.alpha = inner.alpha;
+    s.work = inner.work;
+    s.exhausted |= inner.exhausted;
+    c
+}
+
+/// Sample only the placement's own saved preview, including at the art depth limit.
+fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
+    let blob = s.doc.images.get(&pd.key)?;
+    let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
+    let preview = pd.preview_image(bytes)?;
+    if preview.xf.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+    let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+    sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample)
 }
 
 /// The color the art of symbol `name` shows at `p` as instance `inst` draws it: stained by the
@@ -302,22 +766,21 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
     // Type takes its paint from its characters, and a colorized object from its colorize paint.
-    let items: Vec<usize> = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).map(|(i, _)| i).collect();
-    if items.is_empty() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
+    let mut items = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).peekable();
+    if items.peek().is_none() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
         return proxy_color(s, levels, n, stroke, None, p);
     }
     // The visible fills (or strokes) from the top: where one leaves a gap, the next shows. Of a
     // path's strokes, only the ones that reach `p` count, when any does (a click within the hit
     // tolerance of a stroke may reach none).
-    let mut visible: Vec<usize> = items.into_iter().filter(|&i| n.appearance.items.get(i).is_some_and(|it| it.visible())).collect();
+    let mut visible: Vec<usize> = items.filter_map(|(i, it)| it.visible().then_some(i)).collect();
     // With at most one visible stroke, reach testing cannot change which paint is sampled.
     // Avoid rebuilding a long path just to keep that same stroke in the list.
     if stroke
         && visible.len() > 1
         && let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }, Some(bp)) = (&n.kind, n.stroke_path())
     {
-        let reach =
-            |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if st.hits(&bp, *rule, p, 0.0));
+        let reach = |i: &usize| matches!(n.appearance.items.get(*i), Some(vectorcraft_doc::AppearanceItem::Stroke(st)) if painted_stroke_hit(st, &bp, *rule, p, 0.0));
         if visible.iter().any(&reach) {
             visible.retain(&reach);
         }
@@ -333,6 +796,8 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
 /// The color the paint behind `n`'s Fill (or Stroke) proxy for `item` ([`Node::proxy_paint`])
 /// shows at `p`. Only a gradient or a pattern has `n` measured for the paint's space and box.
 fn proxy_color(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, stroke: bool, item: Option<usize>, p: Point) -> Option<Color> {
+    // A failed nested sample must not leave its coverage on the next paint.
+    s.alpha = 1.0;
     match n.proxy_paint_only(stroke, item)? {
         Paint::None => None,
         Paint::Solid { color, .. } => Some(*color),
@@ -353,11 +818,18 @@ fn paint_color(s: &mut Sampler, levels: &mut [Option<Document>], paint: &Paint, 
         return pattern_color_at(s, levels, pattern, to_doc * *xf, p);
     }
     let p = if to_doc.determinant().abs() > 1e-12 { to_doc.inverse() * p } else { p };
-    paint_color_at(paint, Some(bounds), p)
+    // Two spot inks side by side in a gradient print over each other, separated by the settings
+    // the document's ink planes are drawn through.
+    let settings = doc_inks(s.doc);
+    let shown = match &settings {
+        Some(cms) => cms::with_active(cms.clone(), || vectorcraft_doc::inks::shown_paint(s.doc, paint)),
+        None => vectorcraft_doc::inks::shown_paint(s.doc, paint),
+    };
+    paint_color_at(&shown, Some(bounds), p, settings.as_deref())
 }
 
 /// The color pattern `name`, placed in the document by `xf`, shows at `p`: the color of the
-/// front-most tile art there. A point the tiles leave empty has no color. A pattern the document
+/// composited tile art there. A point the tiles leave empty has no color. A pattern the document
 /// lacks, or one more than [`PATTERN_DEPTH`] patterns deep, shows [`MISSING_PATTERN`].
 fn pattern_color_at(s: &mut Sampler, levels: &mut [Option<Document>], name: &str, xf: Affine, p: Point) -> Option<Color> {
     if xf.determinant().abs() < 1e-12 {
@@ -378,7 +850,7 @@ fn pattern_color_at(s: &mut Sampler, levels: &mut [Option<Document>], name: &str
     c
 }
 
-/// The color the front-most tile art of pattern `def`, placed in the document by `xf`, shows at `p`.
+/// The color and coverage of all tile art of pattern `def`, placed in the document by `xf`, at `p`.
 fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vectorcraft_doc::PatternDef, xf: Affine, p: Point) -> Option<Color> {
     let doc = s.doc;
     // Sampled in pattern space, one tile at a time from the front, among the tiles whose art reaches
@@ -412,6 +884,8 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     let offsets = def.offsets_covering(near);
     // Each tile position is checked against each piece of art: a hundred checks count as one unit.
     s.spend(offsets.len().saturating_mul(bounds.len().max(1)) / 100)?;
+    let inks = doc_inks(doc);
+    let mut sample = (Color::BLACK, 0.0);
     for (k, m) in offsets.into_iter().rev().map(|o| def.instance_xf(o)).filter(|m| reaches(*m)).enumerate() {
         // A tile past the limit may paint the point: the sample gives no color.
         if k == MAX_TILES {
@@ -424,11 +898,17 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
             vectorcraft_doc::pattern::place_art(&mut n, m, scaling);
             n
         });
+        s.alpha = 1.0;
         if let Some(c) = art_color_at(s, levels, art, q) {
-            return Some(c);
+            // Reverse paint order: each remaining tile is below the accumulated foreground.
+            sample = mix_sample(inks.as_deref(), (c, s.alpha), sample);
+            if sample.1 >= 1.0 {
+                break;
+            }
         }
     }
-    None
+    s.alpha = sample.1;
+    (sample.1 > 0.0).then_some(sample.0)
 }
 
 /// The color the front-most of `art` (in paint order, in the space of `p`) shows at `p`, sampled
@@ -457,15 +937,17 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
         scratch.insert(Some(layer), usize::MAX, n).ok()?;
     }
     let opts = HitOptions { scope: None, tol: 0.0, outline: false, ..s.opts };
-    color_under(s, scratch, deeper, p, opts)
+    color_under(s, scratch, deeper, p, opts).map(|(c, _)| c)
 }
 
 /// Gives `n` and everything in it new ids from `doc` (pattern instances all have id 0).
 fn renumber(doc: &mut Document, n: &mut Node) {
     n.id = doc.alloc_id();
-    for c in n.children_mut().into_iter().flatten() {
-        renumber(doc, std::sync::Arc::make_mut(c));
-    }
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            renumber(doc, std::sync::Arc::make_mut(c));
+        }
+    });
 }
 
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
@@ -473,17 +955,27 @@ fn renumber(doc: &mut Document, n: &mut Node) {
 /// as that pixel).
 fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
     let NodeKind::Image(im) = &n.kind else { return None };
-    if im.xf.determinant().abs() < 1e-12 {
-        return None;
-    }
-    let px = im.xf.inverse() * p;
+    // A distorted image's pixel under `p` is found through its projective map.
+    let px = if n.is_distorted_image() {
+        n.image_map()?.inverse()?.apply(p)?
+    } else {
+        if im.xf.determinant().abs() < 1e-12 {
+            return None;
+        }
+        im.xf.inverse() * p
+    };
     let blob = s.doc.images.get(&im.key)?;
-    let object = (im.width, im.height);
-    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, s.raster_sample) {
+    sample_image_blob(blob, px, (im.width, im.height), s.raster_sample)
+}
+
+/// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
+/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it.
+fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sample: u32) -> Option<Color> {
+    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, raster_sample) {
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, s.raster_sample)?;
+    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -508,62 +1000,82 @@ impl Tool for EyedropperTool {
         "eyedropper"
     }
 
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.text_selection.deactivate(cx)
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if ev.kind != PointerKind::Down {
             return vec![];
         }
-        let opts = sample_options(cx);
-        if self.brush_key_color {
-            let Some(c) = sample_color_at(cx, ev.pos) else { return vec![] };
-            let back = self.stop.clone().unwrap_or_else(|| "selection".to_string());
-            self.brush_key_color = false;
-            self.stop = None;
-            return vec![Action::Dialog("brushKeyColor".into(), json!({ "color": color_json(&c) })), Action::SwitchTool(back)];
+        let Some(click) = self.click(cx, ev.pos, ev.mods, true) else { return vec![] };
+        match click {
+            Click::ImageTrace(binding) => {
+                // The panel knows whether this hits an opaque source pixel. It clears the binding
+                // and restores the previous tool only after accepting a color, not on a miss.
+                vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "point": [ev.pos.x, ev.pos.y] }))]
+            }
+            Click::BrushKeyColor(c, _) => {
+                let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+                self.brush_key_color = false;
+                vec![Action::Dialog("brushKeyColor".into(), json!({ "color": color_json(&c) })), Action::SwitchTool(back)]
+            }
+            Click::Back(back) => {
+                self.stop = None;
+                self.point = None;
+                vec![Action::SwitchTool(back)]
+            }
+            Click::SamplePoint(color, _, index, back) => {
+                self.point = None;
+                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
+            }
+            Click::MeshPoints(id, points) => {
+                let mut params = json!({ "id": id.0, "points": points });
+                crate::params::add_point_paint(&mut params, cx.doc, &cx.paint.fill);
+                vec![Action::Exec("object.mesh.setPointColor".into(), params)]
+            }
+            Click::CopyFrom(src, how) => {
+                let params = match how {
+                    Some(how) => json!({ "source": src.0, how: true }),
+                    None => json!({ "source": src.0 }),
+                };
+                vec![Action::Exec("appearance.copyFrom".into(), params)]
+            }
+            Click::Sample { color, meshes, stop, .. } => {
+                let color = color_json(&color);
+                if !meshes.is_empty() {
+                    let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
+                    return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stroke": false, "ids": ids }))];
+                }
+                let Some((back, i)) = stop else { return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color }))] };
+                self.stop = None;
+                vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stop": i })), Action::SwitchTool(back)]
+            }
         }
-        let stop = self.stop.as_ref().zip(cx.gradient_stop);
-        // A plain click on a selected gradient mesh gives the fill color to the point there, else
-        // to the four points of the patch there.
-        if stop.is_none()
-            && !ev.mods.alt
-            && !ev.mods.shift
-            && let Paint::Solid { color, .. } = &cx.paint.fill
-            && let Some((id, points)) = selected_mesh_points(cx, ev.pos)
+    }
+
+    /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
+    /// finds it.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let source = std::cell::OnceCell::new();
+        // With no saved preview or cached art, name the page without reading its file.
+        // A saved preview must go through pixel sampling so transparent areas pass through.
+        if !self.picking()
+            && !mods.alt
+            && picked_meshes(cx, &self.mesh_points).is_empty()
+            && let Some((id, _)) = *source.get_or_init(|| sample_source(cx, p))
+            && let Some(NodeKind::PlacedDocument(pd)) = cx.doc.node(id).map(|n| &n.kind)
+            && !cx
+                .doc
+                .images
+                .get(&pd.key)
+                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_file(pd, &bytes)).is_some())
+            && !cx.doc.images.get(&pd.key).is_some_and(|blob| blob.is_proxy() || blob.proxy.is_some())
         {
-            let params = json!({ "id": id.0, "points": points, "color": color_json(color), "keepModel": true });
-            return vec![Action::Exec("object.mesh.setPointColor".into(), params)];
+            return Some(HoverTarget { id, arrow: None });
         }
-        // Reading a source is independent of its editability. Only Alt's reverse operation
-        // writes to the clicked object; Shift+Alt appends its appearance to the selection.
-        let source = if ev.mods.alt && !ev.mods.shift && stop.is_none() {
-            hit_test(cx.doc, ev.pos, opts).map(|h| (paint_owner(cx.doc, h.leaf), h.kind))
-        } else {
-            sample_source(cx, ev.pos)
-        };
-        let Some((src, _)) = source else { return vec![] };
-        let Some(n) = cx.doc.node(src) else { return vec![] };
-        if ev.mods.alt && stop.is_none() {
-            let how = if ev.mods.shift { "append" } else { "reverse" };
-            return vec![Action::Exec("appearance.copyFrom".into(), json!({ "source": src.0, how: true }))];
-        }
-        let image = matches!(n.kind, NodeKind::Image(_));
-        // Picked mesh points take only a color sampled from other art or an image: the sample goes
-        // to them as a fill, and to nothing else that is selected. A click on a mesh with picked
-        // points is handled as before.
-        let meshes = if stop.is_none() { picked_meshes(cx, &self.mesh_points) } else { vec![] };
-        let meshes = if meshes.contains(&src) { vec![] } else { meshes };
-        if !(ev.mods.shift || stop.is_some() || image || !meshes.is_empty()) {
-            return vec![Action::Exec("appearance.copyFrom".into(), json!({ "source": src.0 }))];
-        }
-        let Some(c) = sample_color_at(cx, ev.pos) else { return vec![] };
-        let color = color_json(&c);
-        if !meshes.is_empty() {
-            let ids: Vec<u64> = meshes.iter().map(|id| id.0).collect();
-            return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stroke": false, "ids": ids }))];
-        }
-        let Some((back, i)) = stop else { return vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color }))] };
-        let out = vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color, "stop": i })), Action::SwitchTool(back.clone())];
-        self.stop = None;
-        out
+        self.click_with_source(cx, p, mods, false, &source)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
     /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
@@ -572,22 +1084,55 @@ impl Tool for EyedropperTool {
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
         if let Some(o) = options.as_object_mut() {
             o.insert("stop".into(), json!(self.stop));
+            if let Some(back) = &self.point {
+                o.insert("freeformPoint".into(), json!(back));
+            }
             o.insert("brushKeyColor".into(), json!(self.brush_key_color));
+            if let Some(binding) = &self.image_trace_ignore_color {
+                o.insert("imageTraceIgnoreColor".into(), binding.clone());
+            }
             if !self.mesh_points.is_empty() {
-                let points: Vec<Value> = self.mesh_points.iter().map(|(id, index)| json!({"id": id.0, "index": index})).collect();
+                let given = self.given_mesh_points.iter().filter(|point| self.mesh_points.contains(point));
+                let points: Vec<Value> = given.map(|(id, index)| json!({"id": id.0, "index": index})).collect();
                 o.insert("meshPoints".into(), Value::Array(points));
             }
         }
         options
+    }
+    fn held_mesh_points(&self) -> Option<&MeshPointSelection> {
+        Some(&self.mesh_points)
+    }
+    fn keep_mesh_points(&mut self, picked: MeshPointSelection) {
+        let given: HashSet<_> = self.given_mesh_points.iter().copied().collect();
+        self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
+        self.mesh_points = picked;
+    }
+    fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
+        self.text_selection.replace_text_reselection(before)
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
-            "stop" => self.stop = value.as_str().map(str::to_string),
+            "stop" => {
+                self.stop = value.as_str().map(str::to_string);
+                if self.stop.is_some() {
+                    self.point = None;
+                }
+            }
+            "freeformPoint" => {
+                self.point = value.as_str().map(str::to_string);
+                if self.point.is_some() {
+                    self.stop = None;
+                }
+            }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
-            "meshPoints" => self.mesh_points = crate::meshedit::points_of(value),
+            "imageTraceIgnoreColor" => self.image_trace_ignore_color = (!value.is_null()).then(|| value.clone()),
+            "meshPoints" => {
+                self.given_mesh_points = crate::meshedit::points_of(value);
+                self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
+            }
             "textSelection" => self.text_selection.set_option(key, value),
             _ => {}
         }
@@ -596,7 +1141,7 @@ impl Tool for EyedropperTool {
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "stop" => c::string_or_null(key, value),
+            "stop" | "freeformPoint" => c::string_or_null(key, value),
             "brushKeyColor" => c::boolean(key, value),
             "textSelection" => self.text_selection.check_option(key, value),
             _ => Err(c::unknown(key)),
@@ -621,11 +1166,17 @@ impl Tool for EyedropperTool {
         Cursor::Eyedropper
     }
 
-    /// Escape ends a gradient stop's or Key Color's pick without sampling and switches back to the
-    /// tool that armed it.
+    /// Escape ends the armed pick without sampling; Image Trace receives its cancellation reply.
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key != ToolKey::Escape || !self.picking() {
             return vec![];
+        }
+        if let Some(back) = self.point.take() {
+            return vec![Action::SwitchTool(back)];
+        }
+        if let Some(binding) = self.image_trace_ignore_color.take() {
+            let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+            return vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "cancel": true })), Action::SwitchTool(back)];
         }
         let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
         self.brush_key_color = false;
@@ -635,6 +1186,10 @@ impl Tool for EyedropperTool {
     /// A dropped press (a long or canceled touch) leaves an armed pick waiting for its click.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
+    }
+
+    fn returns_to(&self) -> Option<&str> {
+        self.point.as_deref().or_else(|| self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
     }
 
     /// Escape is the tool's while a pick is armed, so it switches back and ends nothing else.
@@ -647,10 +1202,119 @@ impl Tool for EyedropperTool {
     }
 }
 
+/// What a click with the Eyedropper does, which [`EyedropperTool::pointer`] carries out.
+enum Click {
+    /// Image Trace's Ignore Color pick: the panel samples the image with this binding.
+    ImageTrace(Value),
+    /// Brush Options › Key Color: this color, sampled from this object.
+    BrushKeyColor(Color, NodeId),
+    /// The pick's target is no longer valid. Return to the previous tool without sampling.
+    Back(String),
+    /// This color, sampled from this object, goes to the armed freeform point.
+    SamplePoint(Color, NodeId, usize, String),
+    /// The fill color goes to these points of this selected gradient mesh.
+    MeshPoints(NodeId, Vec<usize>),
+    /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
+    CopyFrom(NodeId, Option<&'static str>),
+    /// This color, sampled from `source`, goes to the picked points of `meshes`, else to the
+    /// gradient stop of `stop` (the tool to switch back to and the stop), else to the active fill
+    /// or stroke.
+    Sample { color: Color, source: NodeId, meshes: Vec<NodeId>, stop: Option<(String, usize)> },
+}
+
+impl Click {
+    /// The object of the document the click reads from or writes to.
+    fn object(&self) -> Option<NodeId> {
+        match self {
+            Click::ImageTrace(_) | Click::Back(_) => None,
+            Click::BrushKeyColor(_, id)
+            | Click::SamplePoint(_, id, ..)
+            | Click::MeshPoints(id, ..)
+            | Click::CopyFrom(id, _)
+            | Click::Sample { source: id, .. } => Some(*id),
+        }
+    }
+}
+
 impl EyedropperTool {
-    /// Is a one-shot pick armed (a gradient stop's or Brush Options' Key Color)?
+    /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
-        self.stop.is_some() || self.brush_key_color
+        self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+    }
+
+    /// What a click at `p` with `mods` does, or None when it does nothing.
+    fn click(&self, cx: &ToolContext, p: Point, mods: Mods, read_files: bool) -> Option<Click> {
+        self.click_with_source(cx, p, mods, read_files, &std::cell::OnceCell::new())
+    }
+
+    fn click_with_source(
+        &self,
+        cx: &ToolContext,
+        p: Point,
+        mods: Mods,
+        read_files: bool,
+        source: &std::cell::OnceCell<Option<(NodeId, HitKind)>>,
+    ) -> Option<Click> {
+        if let Some(back) = &self.point {
+            let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
+            let (color, source) = sample_at(cx, p, read_files)?;
+            return Some(Click::SamplePoint(color, source, index, back.clone()));
+        }
+        if let Some(binding) = &self.image_trace_ignore_color {
+            return Some(Click::ImageTrace(binding.clone()));
+        }
+        if self.brush_key_color {
+            let (c, source) = sample_at(cx, p, read_files)?;
+            return Some(Click::BrushKeyColor(c, source));
+        }
+        // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
+        // default paint's: the Live Paint Bucket's, or the Shape Builder's fill) ends without
+        // sampling once that stop is no longer selected (a Cmd-click selected another object) or no
+        // longer there (another paint was chosen): the click switches back.
+        let tool_paint = if cx.fill_active { &cx.paint.fill } else { &cx.paint.stroke };
+        let tool_stop = cx.gradient_stop.filter(|i| matches!(tool_paint, Paint::Gradient(g) if *i < g.gradient.stops.len()));
+        if cx.tool_paints
+            && tool_stop.is_none()
+            && let Some(back) = &self.stop
+        {
+            return Some(Click::Back(back.clone()));
+        }
+        let stop = self.stop.clone().zip(cx.gradient_stop);
+        // A plain click on a selected gradient mesh gives the fill color to the point there, else
+        // to the four points of the patch there.
+        if stop.is_none()
+            && !mods.alt
+            && !mods.shift
+            && matches!(cx.paint.fill, Paint::Solid { .. })
+            && let Some((id, points)) = selected_mesh_points(cx, p)
+        {
+            return Some(Click::MeshPoints(id, points));
+        }
+        // Reading a source is independent of its editability. Only Alt's reverse operation
+        // writes to the clicked object; Shift+Alt appends its appearance to the selection.
+        let source = if mods.alt && !mods.shift && stop.is_none() {
+            hit_test(cx.doc, p, sample_options(cx)).map(|h| (paint_owner(cx.doc, h.leaf), h.kind))
+        } else {
+            *source.get_or_init(|| sample_source(cx, p))
+        };
+        let (src, _) = source?;
+        let n = cx.doc.node(src)?;
+        if mods.alt && stop.is_none() {
+            return Some(Click::CopyFrom(src, Some(if mods.shift { "append" } else { "reverse" })));
+        }
+        // An image or a placed document (a linked PDF page) has no attributes to copy: a click
+        // samples the color it shows.
+        let image = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_));
+        // Picked mesh points take only a color sampled from other art or an image: the sample goes
+        // to them as a fill, and to nothing else that is selected. A click on a mesh with picked
+        // points is handled as before.
+        let meshes = if stop.is_none() { picked_meshes(cx, &self.mesh_points) } else { vec![] };
+        let meshes = if meshes.contains(&src) { vec![] } else { meshes };
+        if !(mods.shift || stop.is_some() || image || !meshes.is_empty()) {
+            return Some(Click::CopyFrom(src, None));
+        }
+        let (color, source) = sample_at(cx, p, read_files)?;
+        Some(Click::Sample { color, source, meshes, stop })
     }
 }
 
@@ -682,6 +1346,7 @@ mod tests {
         let s = Selection::default();
         let p = paint();
         let cx = cx(&d, &s, &p);
+        assert_eq!(sample_at(&cx, Point::new(150.0, 150.0), false), Some((Color::WHITE, id)));
         let mut t = EyedropperTool::default();
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
         assert_eq!(a, vec![Action::Exec("appearance.copyFrom".into(), json!({"source": id.0}))]);
@@ -763,11 +1428,38 @@ mod tests {
         let a = t.pointer(&cx(&locked, &s, &p), &PointerEvent::new(PointerKind::Down, 325.0, 125.0));
         assert_eq!(a, copy, "a locked mesh");
         assert!(t.overlays(&cx(&locked, &s, &p)).is_empty());
+        // The points keep the order they were given in, without those that were unpicked since.
+        t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
+        t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
+        assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 1}]));
+        t.keep_mesh_points(Arc::new([(mesh, 0), (mesh, 1), (mesh, 2), (mesh, 3)].into()));
+        assert_eq!(
+            t.options()["meshPoints"],
+            json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 2}])
+        );
         t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 4}]));
         assert_eq!(click(&mut t, &s, Mods::default()), copy, "a point the mesh does not have");
         t.set_option("meshPoints", &json!([]));
         assert!(t.options().get("meshPoints").is_none());
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
+        t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
+        assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
+    }
+
+    #[test]
+    fn picked_meshes_follow_point_set_order_with_one_id_per_mesh() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let [a, b, c] = std::array::from_fn(|_| d.alloc_id());
+        for id in [a, b, c] {
+            let grid = GradientMesh::from_surface(1, 1, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
+            d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Mesh(grid))).unwrap();
+        }
+        let mut s = Selection::default();
+        s.set([c, b, a]);
+        let points = Arc::new([(c, 0), (a, 1), (a, 3), (b, 4), (c, 2)].into());
+        assert_eq!(picked_meshes(&cx(&d, &s, &paint()), &points), [a, c]);
     }
 
     /// On a clip group's mask edge, where the art it clips lies over it, the eyedropper copies the
@@ -815,6 +1507,31 @@ mod tests {
             ]
         );
         assert_eq!(t.options(), json!({"stop": null, "brushKeyColor": false}), "one sample only");
+        // Armed for a tool that paints with the chosen colors (the Live Paint Bucket, or the Shape
+        // Builder's fill) with its stop no longer selected, a click ends the pick.
+        cx.tool_paints = true;
+        for back in ["livePaintBucket", "shapeBuilder"] {
+            cx.gradient_stop = None;
+            t.set_option("stop", &json!(back));
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 150.0));
+            assert_eq!(a, vec![Action::SwitchTool(back.into())]);
+            assert_eq!(t.returns_to(), None);
+            // So does a click once the default paint has no such stop (here, a solid fill).
+            cx.gradient_stop = Some(1);
+            assert!(!matches!(cx.paint.fill, Paint::Gradient(_)));
+            t.set_option("stop", &json!(back));
+            assert_eq!(t.returns_to(), Some(back));
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 150.0));
+            assert_eq!(a, vec![Action::SwitchTool(back.into())]);
+        }
+        // Neither a Key Color pick nor an Image Trace ignored-color pick is a gradient stop's.
+        t.set_option("brushKeyColor", &json!(true));
+        t.set_option("stop", &json!("livePaintBucket"));
+        assert_eq!(t.returns_to(), None);
+        let mut t = EyedropperTool::default();
+        t.set_option("imageTraceIgnoreColor", &json!({"dialog": "imageTrace"}));
+        t.set_option("stop", &json!("livePaintBucket"));
+        assert_eq!(t.returns_to(), None);
     }
 
     /// #8024: Escape ends a gradient stop's pick and a Key Color pick without sampling and
@@ -869,6 +1586,96 @@ mod tests {
         assert_eq!(t.options(), json!({ "stop": null, "brushKeyColor": false }));
     }
 
+    #[test]
+    fn image_trace_sampling_keeps_forwarding_its_binding_until_the_panel_accepts_a_color() {
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let binding = json!({"doc": 7, "target": id.0, "revision": 11});
+        for mods in [Mods::default(), Mods { alt: true, ..Default::default() }, Mods { alt: true, shift: true, ..Default::default() }] {
+            let mut t = EyedropperTool::default();
+            t.set_option("stop", &json!("gradient"));
+            t.set_option("imageTraceIgnoreColor", &binding);
+            assert_eq!(t.options()["imageTraceIgnoreColor"], binding);
+            assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Move, -25.5, 400.25)).is_empty());
+            assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, -25.5, 400.25)).is_empty());
+            assert_eq!(
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, -25.5, 400.25).with_mods(mods)),
+                vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({"binding": binding, "point": [-25.5, 400.25]}))]
+            );
+            assert_eq!(t.options()["imageTraceIgnoreColor"], binding, "a point is only a request until the panel accepts its source color");
+            assert_eq!(t.options()["stop"], "gradient");
+            assert!(t.claims_key(&cx, ToolKey::Escape));
+            assert!(t.ends_on_escape(&cx));
+            let next = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 20.0));
+            assert_eq!(next, vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({"binding": binding, "point": [10.0, 20.0]}))]);
+            t.set_option("imageTraceIgnoreColor", &Value::Null);
+            t.set_option("stop", &Value::Null);
+            assert_eq!(t.options(), json!({"stop": null, "brushKeyColor": false}));
+            assert!(t.key(&cx, ToolKey::Escape, Mods::default()).is_empty());
+        }
+    }
+
+    #[test]
+    fn image_trace_escape_cancels_its_binding_and_restores_the_tool_once() {
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let binding = json!({"doc": 7, "target": id.0, "revision": 11});
+        let mut t = EyedropperTool::default();
+        assert!(!t.claims_key(&cx, ToolKey::Escape));
+        assert!(!t.ends_on_escape(&cx));
+        assert!(t.key(&cx, ToolKey::Escape, Mods::default()).is_empty());
+        t.set_option("stop", &json!("selection"));
+        t.set_option("imageTraceIgnoreColor", &binding);
+        assert!(t.claims_key(&cx, ToolKey::Escape));
+        assert!(t.ends_on_escape(&cx));
+        assert!(!t.claims_key(&cx, ToolKey::Enter));
+        assert!(t.key(&cx, ToolKey::Enter, Mods::default()).is_empty());
+        assert_eq!(t.options()["imageTraceIgnoreColor"], binding);
+        assert!(t.drop_press(&cx).is_empty(), "a dropped press leaves this pick waiting too");
+        assert_eq!(t.options()["imageTraceIgnoreColor"], binding);
+        assert_eq!(
+            t.key(&cx, ToolKey::Escape, Mods::default()),
+            vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({"binding": binding, "cancel": true})), Action::SwitchTool("selection".into())]
+        );
+        assert_eq!(t.options(), json!({"stop": null, "brushKeyColor": false}));
+        assert!(!t.claims_key(&cx, ToolKey::Escape));
+        assert!(!t.ends_on_escape(&cx));
+        assert!(t.key(&cx, ToolKey::Escape, Mods::default()).is_empty());
+        // A binding without a saved tool still claims its one Escape and returns to Selection.
+        t.set_option("imageTraceIgnoreColor", &binding);
+        assert!(t.claims_key(&cx, ToolKey::Escape) && t.ends_on_escape(&cx));
+        assert_eq!(
+            t.key(&cx, ToolKey::Escape, Mods::default()),
+            vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({"binding": binding, "cancel": true})), Action::SwitchTool("selection".into())]
+        );
+        assert!(!t.claims_key(&cx, ToolKey::Escape) && !t.ends_on_escape(&cx));
+    }
+
+    #[test]
+    fn clearing_image_trace_sampling_preserves_existing_brush_and_stop_options() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let mut t = EyedropperTool::default();
+        t.set_option("brushKeyColor", &json!(true));
+        t.set_option("stop", &json!("selection"));
+        let original = t.options();
+        t.set_option("imageTraceIgnoreColor", &json!({"doc": 7, "target": 8, "revision": 11}));
+        t.set_option("imageTraceIgnoreColor", &Value::Null);
+        assert_eq!(t.options(), original);
+        // Clearing Trace leaves the ordinary Brush pick armed, including its upstream Escape.
+        assert!(t.claims_key(&cx, ToolKey::Escape));
+        assert!(t.ends_on_escape(&cx));
+        assert!(t.key(&cx, ToolKey::Enter, Mods::default()).is_empty());
+        assert_eq!(t.options(), original);
+        assert_eq!(
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)),
+            vec![Action::Dialog("brushKeyColor".into(), json!({"color": color_json(&Color::WHITE)})), Action::SwitchTool("selection".into())]
+        );
+    }
+
     /// The hex of the colour a `paint.sampleColor` action samples.
     fn sampled_hex(a: &[Action]) -> String {
         let [Action::Exec(c, p)] = a else { panic!("one action: {a:?}") };
@@ -899,6 +1706,15 @@ mod tests {
         let shift = Mods { shift: true, ..Default::default() };
         let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(shift));
         assert_eq!(a, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&cmyk)}))]);
+        d.color_mode = ColorMode::Rgb;
+        for color in [cmyk, Color::gray(0.4), Color::lab(55.0, 20.0, -30.0)] {
+            let tile = filled_rect(Rect::new(0.0, 0.0, 20.0, 20.0), Paint::solid(color));
+            d.patterns.clear();
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Solid tile", vec![tile]));
+            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Solid tile"));
+            let got = sample_color_at(&cx(&d, &s, &p), Point::new(125.0, 155.0)).unwrap();
+            assert_eq!(got, color, "an opaque pattern tile keeps its original color in an RGB document");
+        }
     }
 
     #[test]
@@ -922,7 +1738,7 @@ mod tests {
             key: "px".into(),
             width: 3,
             height: 1,
-            xf: vectorcraft_geom::Affine::scale(10.0),
+            xf: craft_geom::Affine::scale(10.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -942,6 +1758,983 @@ mod tests {
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click)), "#00ff00");
         d.node_mut(l).unwrap().visible = false;
         assert!(EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click).is_empty());
+        // Distorted with its left and right swapped, the blue pixel is drawn at the left.
+        d.node_mut(l).unwrap().visible = true;
+        let q = [(30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (40.0, 10.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        d.node_mut(id).unwrap().set_image_corners(q).unwrap();
+        let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+    }
+
+    #[test]
+    fn clicking_an_image_samples_its_profile_converted_color() {
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let raw = [200u8, 60, 40];
+        let profile = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let srgb = raw.map(|v| f32::from(v) / 255.0);
+        let converted = IccProfile::from_bytes(None, &profile).unwrap().to_srgb(&srgb, Intent::RelativeColorimetric).unwrap();
+        let converted = converted.map(|v| v.clamp(0.0, 1.0));
+        assert!(converted.iter().zip(srgb).any(|(&a, b)| (a - b).abs() > 8.0 / 255.0));
+
+        for (icc, expected) in [(Some(profile), converted), (None, srgb)] {
+            let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
+            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
+            let actual = cms::active().rgb_to_srgb([r, g, b]);
+            assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
+        }
+    }
+
+    /// A linked PDF page (a placed document) gives the color its art shows under the pointer, to a
+    /// plain click as to a Shift-click: a filled path's color, and the pixel of an image on the
+    /// page at the image's own resolution.
+    #[test]
+    fn clicking_a_linked_page_samples_the_color_it_shows() {
+        use craft_geom::shapes::rectangle;
+        use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PlacedDocument};
+        // The page: 40 × 20 pt, an orange square at its left, then an image of two pixels, red and
+        // blue, 10 pt each.
+        let mut page = Document::new(40.0, 20.0);
+        page.layers.clear();
+        let img = craft_image_codecs::Image::from_raw(
+            2,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        page.images.insert("px".into(), ImageBlob::png(png));
+        let orange = Color::rgb8(255, 128, 0);
+        let square = Node::path(NodeId(1), rectangle(Rect::new(0.0, 0.0, 15.0, 15.0)), Appearance::basic(Paint::solid(orange), Paint::None, 0.0));
+        let im = ImageObject {
+            key: "px".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((20.0, 0.0)) * Affine::scale_non_uniform(10.0, 20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::group(NodeId(0), vec![Arc::new(square), Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(im))))]);
+        // Placed at twice its size, from (100, 100) to (180, 140).
+        let placed = PlacedDocument {
+            link: LinkInfo { page: Some(1), ..LinkInfo::new("/art/reference.pdf") },
+            key: "eyedropper-linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 80.0,
+            height: 40.0,
+            xf: Affine::translate((100.0, 100.0)),
+            placement: Default::default(),
+        };
+        let bytes = Arc::new(b"eyedropper-linked-page".to_vec());
+        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), (page, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut d = Document::new(500.0, 500.0);
+        // The document holds the very bytes the page was read from, as placing it leaves them.
+        d.images.insert(placed.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let first = placed.clone();
+        d.insert(Some(l), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let shift = Mods { shift: true, ..Default::default() };
+        for mods in [Mods::default(), shift] {
+            let at = |x: f64| PointerEvent::new(PointerKind::Down, x, 120.0).with_mods(mods);
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(120.0))), orange.to_hex(), "the square, {mods:?}");
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(150.0))), "#ff0000", "the red pixel, {mods:?}");
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(170.0))), "#0000ff", "the blue pixel, {mods:?}");
+        }
+        assert_eq!(EyedropperTool::default().hover_object(&cx, Point::new(150.0, 120.0), Mods::default()).map(|h| h.id), Some(id));
+        let blank = Point::new(120.0, 137.0);
+        let tool = EyedropperTool::default();
+        assert_eq!(sample_source(&cx, blank).map(|(id, _)| id), Some(id));
+        assert!(tool.click(&cx, blank, Mods::default(), true).is_none());
+        assert!(tool.hover_object(&cx, blank, Mods::default()).is_none());
+
+        // A page whose file can't be read shows its saved preview, and gives the preview's pixel.
+        let preview = craft_image_codecs::Image::from_raw(
+            2,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![0, 255, 0, 255, 255, 255, 0, 255],
+        )
+        .unwrap();
+        let png =
+            Arc::new(craft_image_codecs::encode(&preview, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
+        // Placed from (300, 100) to (380, 140), its file never read.
+        let unread = PlacedDocument { key: "eyedropper-unread-page".into(), xf: Affine::translate((300.0, 100.0)), ..first };
+        let mut d = d.clone();
+        let unread_key = unread.key.clone();
+        d.images
+            .insert(unread_key.clone(), ImageBlob { mime: "image/png".into(), bytes: png.clone(), proxy: Some(png), file_font: Default::default() });
+        let second = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(second, NodeKind::PlacedDocument(Box::new(unread)))).unwrap();
+        let cx = crate::testutil::cx(&d, &s, &p);
+        let at = |x: f64| PointerEvent::new(PointerKind::Down, x, 120.0);
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#00ff00", "the preview's left pixel");
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(360.0))), "#ffff00", "the preview's right pixel");
+
+        let blob = d.images.get_mut(&unread_key).unwrap();
+        blob.mime = "application/pdf".into();
+        blob.bytes = Arc::new(b"invalid PDF bytes".to_vec());
+        assert!(!blob.is_proxy());
+        let cx = crate::testutil::cx(&d, &s, &p);
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#00ff00", "the saved preview of an unreadable file");
+
+        linked_page_test_loader();
+        d.images.get_mut(&unread_key).unwrap().bytes = Arc::new(b"eyedropper-loadable-page".to_vec());
+        let cx = crate::testutil::cx(&d, &s, &p);
+        let NodeKind::PlacedDocument(unread) = &d.node(second).unwrap().kind else { panic!("the second page is a placed document") };
+        assert!(placed::read_cached(unread).is_none());
+        let tool = EyedropperTool { brush_key_color: true, ..Default::default() };
+        assert_eq!(tool.hover_object(&cx, Point::new(320.0, 120.0), shift).map(|h| h.id), Some(second));
+        assert!(placed::read_cached(unread).is_none());
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#ff00ff");
+        assert!(placed::read_cached(unread).is_some());
+    }
+
+    thread_local! {
+        static LINKED_PAGE_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static DENY_LINKED_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LINKED_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn linked_page_test_reader() {
+        placed::set_file_reader(|pd| {
+            LINKED_FILE_READS.with(|n| n.set(n.get() + 1));
+            if pd.key == "eyedropper-reopened-page" {
+                return (!DENY_LINKED_READS.with(std::cell::Cell::get)).then(|| b"eyedropper-loadable-page".to_vec());
+            }
+            Some(pd.key.as_bytes().to_vec())
+        });
+        placed::set_read_check(|path| !path.contains("denied") && !DENY_LINKED_READS.with(std::cell::Cell::get));
+    }
+
+    fn linked_page_test_loader() {
+        use craft_geom::shapes::rectangle;
+        use vectorcraft_doc::Appearance;
+        placed::set_loader(|pd, bytes| {
+            if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
+                LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
+            }
+            if pd.key.starts_with("batch-order-child-") && bytes == pd.key.as_bytes() {
+                let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+                let art = Node::path(
+                    NodeId(1),
+                    rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)),
+                    Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0),
+                );
+                return Some((Document::new(20.0, 20.0), art, frame));
+            }
+            if !matches!(pd.key.as_str(), "eyedropper-unread-page" | "eyedropper-loader-color" | "eyedropper-reopened-page")
+                || bytes != b"eyedropper-loadable-page"
+            {
+                return None;
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let art = Node::path(NodeId(1), rectangle(frame), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0));
+            Some((Document::new(frame.width(), frame.height()), art, frame))
+        });
+    }
+
+    fn test_page(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            key: key.into(),
+            link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.pdf")),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            bounding: false,
+            page_box: Default::default(),
+            placement: Default::default(),
+        }
+    }
+
+    fn test_preview() -> ImageBlob {
+        preview_pixel([255, 0, 0, 255])
+    }
+
+    fn preview_pixel(rgba: [u8; 4]) -> ImageBlob {
+        let image =
+            craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba.to_vec())
+                .unwrap();
+        let bytes =
+            Arc::new(craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
+        ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() }
+    }
+
+    fn test_page_art(pd: &PlacedDocument, color: Option<Color>) -> ImageBlob {
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let art = color.map_or_else(
+            || Node::group(NodeId(0), vec![]),
+            |c| Node::path(NodeId(1), craft_geom::shapes::rectangle(frame), vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)),
+        );
+        let mut blob = test_preview();
+        blob.mime = "application/pdf".into();
+        blob.bytes = Arc::new(pd.key.as_bytes().to_vec());
+        placed::prime(pd, blob.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
+        blob
+    }
+
+    #[test]
+    fn missing_blob_keeps_the_completed_sample() {
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("missing-blob");
+        page.xf = Affine::translate((140.0, 140.0));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let cost = d.layers.iter().map(|l| l.count()).sum::<usize>();
+        assert_eq!(sample_with_work(&cx(&d, &selection, &paint), at, false, cost + 1), Some((Color::WHITE, below)));
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, 0).is_none());
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::BLACK)));
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, cost + 1).is_none());
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::BLACK));
+    }
+
+    #[test]
+    fn nested_miss_retries_after_a_later_root_batch() {
+        linked_page_test_loader();
+        linked_page_test_reader();
+        let child = test_page("batch-order-child-later");
+        let parent = test_page("later-parent");
+        let middle = test_page("later-middle");
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone()))), parent.natural()));
+        let mut d = Document::new(100.0, 100.0);
+        let mut root = child.clone();
+        root.xf = Affine::translate((-10.0, 0.0));
+        d.images.insert(child.key.clone(), test_preview());
+        d.images.insert(middle.key.clone(), test_page_art(&middle, None));
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+        );
+        for pd in [root, middle, parent] {
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+        }
+        let (selection, paint) = (Selection::default(), paint());
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), Point::new(5.0, 10.0), true).map(|x| x.0), Some(Color::rgb8(255, 0, 255)));
+        assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), true).is_none());
+        assert!(sample_with_work(&cx(&d, &selection, &paint), Point::new(5.0, 10.0), true, 1).is_none());
+    }
+
+    #[test]
+    fn solid_fill_samples_include_opacity() {
+        let (selection, paint) = (Selection::default(), paint());
+        for placed_art in [false, true] {
+            for white_inside in [false, true] {
+                for (stroke, opacity) in [false, true].into_iter().flat_map(|stroke| [0.0, 0.5, 1.0].map(|opacity| (stroke, opacity))) {
+                    let pd = test_page(&format!("opacity-{placed_art}-{white_inside}-{stroke}-{opacity}"));
+                    let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+                    let mut art = (*filled_rect(frame, Paint::solid(Color::rgb8(255, 0, 0)))).clone();
+                    let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut art.appearance.items[0] else { panic!() };
+                    fill.opacity = opacity;
+                    if stroke {
+                        art.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 4.0).into();
+                        let vectorcraft_doc::AppearanceItem::Stroke(st) = &mut art.appearance.items[1] else { panic!() };
+                        st.opacity = opacity;
+                    }
+                    let mut d = Document::new(100.0, 100.0);
+                    if white_inside {
+                        art = Node::group(NodeId(0), vec![filled_rect(frame, Paint::solid(Color::WHITE)), Arc::new(art)]);
+                    } else {
+                        let mut white = (*filled_rect(frame, Paint::solid(Color::WHITE))).clone();
+                        white.id = d.alloc_id();
+                        d.insert(Some(d.layers[0].id), 0, white).unwrap();
+                    }
+                    if placed_art {
+                        let bytes = Arc::new(pd.key.as_bytes().to_vec());
+                        placed::prime(&pd, bytes.clone(), (Document::new(20.0, 20.0), art, pd.natural()));
+                        d.images
+                            .insert(pd.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+                        art = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(pd)));
+                    }
+                    renumber(&mut d, &mut art);
+                    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+                    let color = sample_at(&cx(&d, &selection, &paint), Point::new(1.0, 10.0), true).unwrap().0.to_rgb();
+                    assert!((color[1] - (1.0 - opacity)).abs() < 0.01, "{placed_art}/{white_inside}/{opacity}: {color:?}");
+                    assert!(sample_with_work(&cx(&d, &selection, &paint), Point::new(5.0, 10.0), true, 0).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_outline_samples_keep_the_stroke_fallback() {
+        let (selection, paint) = (Selection::default(), paint());
+        for object_opacity in [0.5, 1.0] {
+            for stroke_opacity in [0.5, 1.0] {
+                let mut d = Document::new(100.0, 100.0);
+                let mut art = Node::path(
+                    d.alloc_id(),
+                    craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+                    vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 4.0),
+                );
+                art.opacity = object_opacity;
+                let vectorcraft_doc::AppearanceItem::Stroke(st) = &mut art.appearance.items[1] else { panic!() };
+                st.opacity = stroke_opacity;
+                let id = art.id;
+                d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+                let mut context = cx(&d, &selection, &paint);
+                context.outline = true;
+                let at = Point::new(0.0, 10.0);
+                assert_eq!(sample_source(&context, at), Some((id, HitKind::Outline)));
+                let got = sample_at(&context, at, false).unwrap().0.to_rgb();
+                let uncovered = 1.0 - object_opacity * stroke_opacity;
+                assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - uncovered).abs() < 0.01 && (got[2] - uncovered).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn outline_samples_keep_the_fill_within_hit_tolerance() {
+        let (selection, paint) = (Selection::default(), paint());
+        for compound in [false, true] {
+            for object_opacity in [0.5, 1.0] {
+                for fill_opacity in [0.5, 1.0] {
+                    let mut d = Document::new(100.0, 100.0);
+                    let mut art = (*filled_rect(Rect::new(10.0, 10.0, 30.0, 30.0), Paint::solid(Color::rgb8(255, 0, 0)))).clone();
+                    if compound {
+                        art = Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(art)], rule: craft_geom::FillRule::NonZero });
+                        art.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 1.0).into();
+                    }
+                    art.opacity = object_opacity;
+                    let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut art.appearance.items[0] else { panic!() };
+                    fill.opacity = fill_opacity;
+                    renumber(&mut d, &mut art);
+                    let id = art.id;
+                    let at = Point::new(9.5, 20.0);
+                    assert!(!fill_covers(&art, at));
+                    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+                    let mut context = cx(&d, &selection, &paint);
+                    context.outline = true;
+                    assert_eq!(sample_source(&context, at), Some((id, HitKind::Outline)));
+                    let color = sample_at(&context, at, false).unwrap().0;
+                    let got = color.to_rgb();
+                    let uncovered = 1.0 - object_opacity * fill_opacity;
+                    assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - uncovered).abs() < 0.01 && (got[2] - uncovered).abs() < 0.01);
+                    let actions = EyedropperTool::default()
+                        .pointer(&context, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { shift: true, ..Default::default() }));
+                    assert_eq!(actions, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&color)}))]);
+                    // Normal view also accepts outline hits near an unstroked edge.
+                    context.outline = false;
+                    assert_eq!(sample_at(&context, at, false).map(|s| s.0), Some(color));
+                    // Outside hit tolerance, neither view may sample the fill.
+                    for outline in [false, true] {
+                        context.outline = outline;
+                        assert!(sample_at(&context, Point::new(0.0, 20.0), false).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_backdrops_require_painted_coverage() {
+        let (selection, paint) = (Selection::default(), paint());
+        for placed_art in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut blue = (*filled_rect(Rect::new(10.5, 0.0, 20.0, 20.0), Paint::solid(Color::rgb8(0, 0, 255)))).clone();
+            if placed_art {
+                let pd = test_page("backdrop-near-edge");
+                let bytes = Arc::new(pd.key.as_bytes().to_vec());
+                placed::prime(&pd, bytes.clone(), (Document::new(20.0, 20.0), blue, pd.natural()));
+                d.images.insert(pd.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+                blue = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(pd)));
+            }
+            renumber(&mut d, &mut blue);
+            d.insert(Some(d.layers[0].id), usize::MAX, blue).unwrap();
+            let mut red = (*filled_rect(Rect::new(10.0, 0.0, 30.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0)))).clone();
+            red.opacity = 0.5;
+            renumber(&mut d, &mut red);
+            d.insert(Some(d.layers[0].id), usize::MAX, red).unwrap();
+            // Both points miss blue. The second also checks first-source outline tolerance.
+            for at in [Point::new(10.25, 10.0), Point::new(9.5, 10.0)] {
+                for outline in [false, true] {
+                    let mut context = cx(&d, &selection, &paint);
+                    context.outline = outline;
+                    let got = sample_at(&context, at, true).unwrap().0.to_rgb();
+                    assert!(
+                        (got[0] - 1.0).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01 && (got[2] - 0.5).abs() < 0.01,
+                        "placed={placed_art}, outline={outline}, at={at:?}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_objects_skip_hidden_paints() {
+        let (selection, paint) = (Selection::default(), paint());
+        for stroke in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Hidden", vec![filled_rect(frame, Paint::solid(Color::BLACK))]));
+            let hidden = Paint::Pattern { pattern: "Hidden".into(), xf: Affine::IDENTITY };
+            let mut art = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(frame),
+                vectorcraft_doc::Appearance::basic(if stroke { Paint::None } else { hidden.clone() }, if stroke { hidden } else { Paint::None }, 4.0),
+            );
+            let index = usize::from(stroke);
+            let mut top = art.appearance.items[index].clone();
+            match &mut top {
+                vectorcraft_doc::AppearanceItem::Fill(f) => f.paint = Paint::solid(Color::rgb8(255, 0, 0)),
+                vectorcraft_doc::AppearanceItem::Stroke(st) => st.paint = Paint::solid(Color::rgb8(255, 0, 0)),
+            }
+            art.appearance.items.push(top);
+            art.opacity = 0.5;
+            let id = art.id;
+            d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+            let at = Point::new(1.0, 10.0);
+            let work = 1 + d.layers.iter().map(|l| l.count()).sum::<usize>();
+            let got = sample_with_work(&cx(&d, &selection, &paint), at, false, work).unwrap().0.to_rgb();
+            assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01 && (got[2] - 0.5).abs() < 0.01);
+            // A translucent top paint exposes the pattern, which must still count as work.
+            let art = d.node_mut(id).unwrap();
+            match art.appearance.items.last_mut().unwrap() {
+                vectorcraft_doc::AppearanceItem::Fill(f) => f.opacity = 0.5,
+                vectorcraft_doc::AppearanceItem::Stroke(st) => st.opacity = 0.5,
+            }
+            assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, work).is_none());
+        }
+    }
+
+    #[test]
+    fn translucent_fill_stacks_test_coverage_once() {
+        use vectorcraft_doc::{AppearanceItem, FillLayer};
+        let (mut d, id) = doc_with_rect();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0)));
+        fill.opacity = 0.01;
+        let mut previous_alpha = 0.0;
+        for count in [1, 64] {
+            d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(fill.clone()); count];
+            let context = cx(&d, &selection, &paint);
+            let mut sampler = Sampler {
+                doc: &d,
+                placed: &|_, pd| placed::read_cached(pd),
+                opts: sample_options(&context),
+                raster_sample: context.raster_sample,
+                symbol_nodes: 0,
+                work: MAX_WORK,
+                initial_hit: true,
+                exhausted: false,
+                alpha: 1.0,
+                patterns: 0,
+            };
+            let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+            FILL_TESTS.with(|n| n.set(0));
+            let (color, alpha) = path_paint_sample(&mut sampler, &mut levels, d.node(id).unwrap(), HitKind::Fill, Point::new(125.0, 155.0)).unwrap();
+            assert_eq!(FILL_TESTS.with(std::cell::Cell::get), 1, "{count} fills");
+            assert_eq!(color.to_hex(), "#ff0000");
+            assert!(alpha > previous_alpha && alpha < 1.0, "{count} fills: {alpha}");
+            previous_alpha = alpha;
+        }
+    }
+
+    #[test]
+    fn translucent_effect_fills_sample_the_drawn_geometry() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let (selection, paint) = (Selection::default(), paint());
+        for on_fill in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = (*filled_rect(Rect::new(0.0, 0.0, 20.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0)))).clone();
+            let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut art.appearance.items[0] else { panic!() };
+            fill.opacity = 0.5;
+            let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 40}), visible: true };
+            if on_fill {
+                fill.effects.push(effect);
+            } else {
+                art.appearance.effects.push(effect);
+            }
+            renumber(&mut d, &mut art);
+            d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+            let got = sample_at(&cx(&d, &selection, &paint), Point::new(50.0, 10.0), false).unwrap().0.to_rgb();
+            assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01, "{on_fill}: {got:?}");
+            assert!(sample_at(&cx(&d, &selection, &paint), Point::new(10.0, 10.0), false).is_none());
+            let mut outline = cx(&d, &selection, &paint);
+            outline.outline = true;
+            let got = sample_at(&outline, Point::new(1.0, 10.0), false).unwrap().0.to_rgb();
+            assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01, "outline {on_fill}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn translucent_fill_over_effected_fill_keeps_paint_order() {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let (selection, paint) = (Selection::default(), paint());
+        let mut d = Document::new(100.0, 100.0);
+        let mut art = (*filled_rect(Rect::new(0.0, 0.0, 20.0, 20.0), Paint::solid(Color::rgb8(0, 0, 255)))).clone();
+        art.appearance.items[0].effects_mut().push(Effect { id: "distort.transform".into(), params: json!({"moveH": 2}), visible: true });
+        let mut red = FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0)));
+        red.opacity = 0.5;
+        art.appearance.items.push(AppearanceItem::Fill(red));
+        renumber(&mut d, &mut art);
+        d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+        let got = sample_at(&cx(&d, &selection, &paint), Point::new(10.0, 10.0), false).unwrap().0.to_rgb();
+        assert!((got[0] - 0.5).abs() < 0.01 && got[1] < 0.01 && (got[2] - 0.5).abs() < 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn translucent_cmyk_samples_composite_inks() {
+        let (selection, paint) = (Selection::default(), paint());
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let top = Color::cmyk(0.8, 0.1, 0.2, 0.3);
+        let bottom = Color::cmyk(0.1, 0.7, 0.3, 0.1);
+        for placed_art in [false, true] {
+            for inside in [false, true] {
+                for stroke in [false, true] {
+                    let mut d = Document::new(100.0, 100.0);
+                    d.color_mode = ColorMode::Cmyk;
+                    d.color_profiles.cmyk = Some(cms::GENERIC_CMYK.into());
+                    let mut art = (*filled_rect(frame, Paint::solid(top))).clone();
+                    if stroke {
+                        art.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(top), 4.0).into();
+                    }
+                    for item in &mut art.appearance.items {
+                        match item {
+                            vectorcraft_doc::AppearanceItem::Fill(f) => f.opacity = 0.5,
+                            vectorcraft_doc::AppearanceItem::Stroke(s) => s.opacity = 0.5,
+                        }
+                    }
+                    let background = filled_rect(frame, Paint::solid(bottom));
+                    if inside {
+                        art = Node::group(NodeId(0), vec![background, Arc::new(art)]);
+                    } else {
+                        let mut background = (*background).clone();
+                        renumber(&mut d, &mut background);
+                        d.insert(Some(d.layers[0].id), usize::MAX, background).unwrap();
+                    }
+                    if placed_art {
+                        let pd = test_page(&format!("ink-opacity-{inside}-{stroke}"));
+                        let bytes = Arc::new(pd.key.as_bytes().to_vec());
+                        let mut file = Document::new(20.0, 20.0);
+                        file.color_mode = ColorMode::Cmyk;
+                        file.color_profiles = d.color_profiles.clone();
+                        placed::prime(&pd, bytes.clone(), (file, art, pd.natural()));
+                        d.images
+                            .insert(pd.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+                        art = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(pd)));
+                    }
+                    renumber(&mut d, &mut art);
+                    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+                    let got = sample_at(&cx(&d, &selection, &paint), Point::new(1.0, 10.0), true).unwrap().0;
+                    let want = std::array::from_fn(|i| (top.to_cmyk()[i] + bottom.to_cmyk()[i]) * 0.5);
+                    assert!(got.model() == cms::Model::Cmyk && same_inks(got.to_cmyk(), want), "{placed_art}/{inside}/{stroke}: {got:?} vs {want:?}");
+                }
+            }
+        }
+        // Uncovered paper dilutes ink amounts without an RGB round trip.
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        let mut art = (*filled_rect(frame, Paint::solid(top))).clone();
+        art.opacity = 0.5;
+        renumber(&mut d, &mut art);
+        d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+        let got = sample_at(&cx(&d, &selection, &paint), Point::new(10.0, 10.0), false).unwrap().0;
+        assert!(same_inks(got.to_cmyk(), top.to_cmyk().map(|v| v * 0.5)), "{got:?}");
+    }
+
+    #[test]
+    fn ordinary_hover_resolves_its_source_once() {
+        let (d, id) = doc_with_rect();
+        let (selection, paint) = (Selection::default(), paint());
+        SOURCE_TESTS.with(|n| n.set(0));
+        assert_eq!(
+            EyedropperTool::default().hover_object(&cx(&d, &selection, &paint), Point::new(150.0, 150.0), Mods::default()).map(|h| h.id),
+            Some(id)
+        );
+        assert_eq!(SOURCE_TESTS.with(std::cell::Cell::get), 1);
+        assert!(EyedropperTool::default().hover_object(&cx(&d, &selection, &paint), Point::new(450.0, 450.0), Mods::default()).is_none());
+    }
+
+    #[test]
+    fn linked_page_batch_loads_roots_before_nested_lookups() {
+        linked_page_test_loader();
+        let (selection, paint) = (Selection::default(), paint());
+        // Independent cache keys exercise both hash iteration orders without cache carryover.
+        for i in 0..32 {
+            let child = test_page(&format!("batch-order-child-{i}"));
+            let parent = test_page(&format!("batch-order-parent-{i}"));
+            let mut file = Document::new(20.0, 20.0);
+            let child_bytes = Arc::new(child.key.as_bytes().to_vec());
+            let mut nested_blob = preview_pixel([0, 0, 0, 0]);
+            nested_blob.mime = "application/pdf".into();
+            nested_blob.bytes = child_bytes.clone();
+            file.images.insert(child.key.clone(), nested_blob);
+            let bytes = Arc::new(parent.key.as_bytes().to_vec());
+            placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone()))), parent.natural()));
+            let mut d = Document::new(100.0, 100.0);
+            let mut root = child.clone();
+            root.xf = Affine::translate((-10.0, 0.0));
+            let mut blob = test_preview();
+            blob.mime = "application/pdf".into();
+            blob.bytes = child_bytes;
+            d.images.insert(child.key.clone(), blob);
+            d.images.insert(
+                parent.key.clone(),
+                ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+            );
+            for pd in [root, parent] {
+                let id = d.alloc_id();
+                d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+            }
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), Point::new(5.0, 10.0), true).map(|x| x.0), Some(Color::rgb8(255, 0, 255)), "batch {i}");
+            assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), true).is_none());
+        }
+    }
+
+    #[test]
+    fn linked_page_failed_lookups_keep_the_completed_sample() {
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("failed-replay-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        d.images.insert(page.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let cost = d.layers.iter().map(|l| l.count()).sum::<usize>();
+        assert_eq!(sample_with_work(&cx(&d, &selection, &paint), at, false, cost + 2), Some((Color::WHITE, below)));
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, 1).is_none());
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false), Some((Color::rgb8(0, 0, 255), id)), "successful lookups still replay");
+    }
+
+    #[test]
+    fn linked_page_depth_limit_samples_its_saved_preview() {
+        let (selection, paint) = (Selection::default(), paint());
+        for (case, depth) in [8, 9, 9, 9, 9].into_iter().enumerate() {
+            let mut child = test_page(&format!("depth-leaf-{case}"));
+            let mut blob = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+            match case {
+                2 => blob.proxy = Some(preview_pixel([0, 0, 0, 0]).bytes),
+                3 => blob.proxy = Some(Arc::new(b"invalid preview".to_vec())),
+                4 => blob.proxy = None,
+                _ => {}
+            }
+            for i in 1..depth {
+                let parent = test_page(&format!("depth-parent-{case}-{i}"));
+                let mut file = Document::new(20.0, 20.0);
+                file.images.insert(child.key.clone(), blob);
+                let bytes = Arc::new(parent.key.as_bytes().to_vec());
+                placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child))), parent.natural()));
+                blob = ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() };
+                child = parent;
+            }
+            let mut d = Document::new(100.0, 100.0);
+            d.images.insert(child.key.clone(), blob);
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(child)))).unwrap();
+            let expected = match case {
+                0 => Some((Color::rgb8(0, 0, 255), id)),
+                1 => Some((Color::rgb8(255, 0, 0), id)),
+                _ => None,
+            };
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), Point::new(10.0, 10.0), false), expected, "case {case}");
+            assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
+        }
+    }
+
+    #[test]
+    fn linked_page_hover_rejects_stale_full_art_without_a_preview() {
+        linked_page_test_reader();
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("stale-hover-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        let mut blob = test_page_art(&page, Some(Color::rgb8(0, 0, 255)));
+        blob.bytes = Arc::new(b"different revision".to_vec());
+        blob.proxy = None;
+        d.images.insert(page.key.clone(), blob.clone());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let tool = EyedropperTool::default();
+        let before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(id));
+        blob.proxy = Some(preview_pixel([0, 0, 0, 0]).bytes);
+        d.images.insert(page.key.clone(), blob);
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(below));
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(id));
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn linked_page_root_lookup_survives_a_nested_proxy_miss() {
+        let child = test_page("scope-collision-child");
+        let root_blob = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let parent = test_page("scope-collision-parent");
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone()))), parent.natural()));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(child.key.clone(), root_blob);
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+        );
+        for pd in [child.clone(), parent] {
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+        }
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        for read_files in [false, true] {
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), at, read_files).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        }
+        d.images.remove(&child.key);
+        assert!(sample_at(&cx(&d, &selection, &paint), at, true).is_none(), "failed lookups stay scoped and terminate");
+    }
+
+    #[test]
+    fn linked_page_replayed_root_hit_tests_spend_the_full_work() {
+        let mut d = Document::new(100.0, 100.0);
+        let page = test_page("replay-budget-page");
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        for _ in 0..30 {
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::group(id, vec![])).unwrap();
+        }
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, 10).is_none(), "a replay cannot afford the root traversal");
+        assert_eq!(sample_with_work(&cx(&d, &selection, &paint), at, false, 200).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        let (plain, _) = doc_with_rect();
+        assert!(
+            sample_with_work(&cx(&plain, &selection, &paint), Point::new(150.0, 150.0), false, 1).is_some(),
+            "the initial root test still costs one"
+        );
+        assert!(sample_with_work(&cx(&plain, &selection, &paint), at, false, 0).is_none());
+    }
+
+    #[test]
+    fn linked_page_cached_art_must_match_the_available_bytes() {
+        let page = test_page("byte-identity-page");
+        let mut blob = test_page_art(&page, Some(Color::rgb8(0, 255, 0)));
+        let original = blob.bytes.clone();
+        let mut d = Document::new(100.0, 100.0);
+        // The cache now belongs to another revision of the same legacy link.
+        let frame = page.natural();
+        let art = Node::path(
+            NodeId(1),
+            craft_geom::shapes::rectangle(frame),
+            vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0),
+        );
+        placed::prime(&page, Arc::new(b"different revision".to_vec()), (Document::new(20.0, 20.0), art.clone(), frame));
+        d.images.insert(page.key.clone(), blob.clone());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(
+            sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0),
+            Some(Color::rgb8(255, 0, 0)),
+            "stale full art falls back to this document's preview"
+        );
+        blob.proxy = None;
+        d.images.insert(page.key.clone(), blob);
+        assert!(sample_at(&cx(&d, &selection, &paint), at, false).is_none(), "a stale cache without a preview gives no color");
+        placed::prime(&page, original, (Document::new(20.0, 20.0), art, frame));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)), "matching bytes use cached art");
+    }
+
+    #[test]
+    fn linked_page_hover_skips_transparent_saved_preview_pixels() {
+        linked_page_test_reader();
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("transparent-hover-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        d.images.insert(page.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let reads = LINKED_FILE_READS.with(std::cell::Cell::get);
+        let tool = EyedropperTool::default();
+        for mods in [Mods::default(), Mods { shift: true, ..Default::default() }] {
+            assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, mods).map(|x| x.id), Some(below));
+        }
+        d.remove(below).unwrap();
+        assert!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).is_none());
+        d.images.insert(page.key.clone(), test_preview());
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|x| x.id), Some(id));
+        let invalid = Arc::new(b"invalid preview".to_vec());
+        d.images.insert(
+            page.key.clone(),
+            ImageBlob { mime: "image/png".into(), bytes: invalid.clone(), proxy: Some(invalid), file_font: Default::default() },
+        );
+        assert!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).is_none(), "an unreadable preview supplies no pixel");
+        d.images.remove(&page.key);
+        assert_eq!(
+            tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|x| x.id),
+            Some(id),
+            "a page without any preview keeps its box target"
+        );
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), reads, "hover never reads the linked file");
+    }
+
+    #[test]
+    fn linked_page_sampling_resolves_newly_exposed_pages() {
+        linked_page_test_loader();
+        let failures_before = LINKED_PAGE_FAILURES.with(std::cell::Cell::get);
+        let mut d = Document::new(100.0, 100.0);
+        let lower = test_page("exposed-lower");
+        let upper = test_page("exposed-upper");
+        d.images.insert(lower.key.clone(), test_page_art(&lower, Some(Color::rgb8(0, 0, 255))));
+        d.images.insert(upper.key.clone(), test_page_art(&upper, None));
+        let layer = d.layers[0].id;
+        for pd in [lower.clone(), upper] {
+            let id = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+        }
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at), Some(Color::rgb8(0, 0, 255)));
+        for work in [0, 1, 4] {
+            assert!(sample_with_work(&cx(&d, &selection, &paint), at, true, work).is_none(), "exhausted work gives no sample");
+        }
+        d.images.get_mut(&lower.key).unwrap().bytes = Arc::new(b"invalid".to_vec());
+        assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at), Some(Color::rgb8(255, 0, 0)));
+        assert_eq!(LINKED_PAGE_FAILURES.with(std::cell::Cell::get) - failures_before, 1, "a failed lookup is not retried");
+        assert!(sample_color_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0)).is_none());
+    }
+
+    #[test]
+    fn linked_page_loader_supports_both_fixtures() {
+        linked_page_test_loader();
+        let failures_before = LINKED_PAGE_FAILURES.with(std::cell::Cell::get);
+        let failed = test_page("eyedropper-loader-failure");
+        assert!(placed::read(&failed, &Arc::new(b"invalid".to_vec())).is_none());
+        assert_eq!(LINKED_PAGE_FAILURES.with(std::cell::Cell::get) - failures_before, 1);
+        let pd = test_page("eyedropper-loader-color");
+        let bytes = Arc::new(b"eyedropper-loadable-page".to_vec());
+        assert!(placed::read(&pd, &bytes).is_some(), "the same loader also reads the color fixture");
+    }
+
+    #[test]
+    fn linked_page_nested_proxy_uses_accessible_cached_art() {
+        linked_page_test_reader();
+        let child = test_page("nested-cached-child");
+        let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        let bytes = placed::full_bytes(&child, &proxy).unwrap();
+        // Bind the parsed fixture to the exact bytes returned by the file cache, as a read does.
+        let read = placed::read_cached(&child).unwrap();
+        placed::prime(&child, bytes, ((*read.doc).clone(), (*read.art).clone(), read.frame));
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone())));
+        let parent = test_page("nested-cached-parent");
+        let mut d = Document::new(100.0, 100.0);
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file.clone(), nested.clone(), Rect::new(0.0, 0.0, 20.0, 20.0)));
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+        );
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(parent.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        let mut denied = child;
+        denied.link.path = "/art/denied.pdf".into();
+        // Cache the file under a denied path in a fresh key, then retain only its preview.
+        denied.key = "nested-denied-child".into();
+        let _ = test_page_art(&denied, Some(Color::rgb8(0, 0, 255)));
+        let proxy = test_preview();
+        assert!(placed::full_bytes(&denied, &proxy).is_some());
+        assert!(placed::full_bytes_cached(&denied, &proxy).is_none());
+        file.images.insert(denied.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(denied)));
+        placed::prime(&parent, bytes, (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
+        assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
+    }
+
+    #[test]
+    fn linked_page_click_loads_readable_proxy_on_the_caller() {
+        linked_page_test_reader();
+        linked_page_test_loader();
+        let pd = test_page("eyedropper-reopened-page");
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(pd.key.clone(), test_preview());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(pd.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let at = Point::new(10.0, 10.0);
+        let before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        assert_eq!(sample_at(&cx, at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), before, "hover never reads a file");
+        DENY_LINKED_READS.with(|deny| deny.set(true));
+        let denied = sample_at(&cx, at, true);
+        DENY_LINKED_READS.with(|deny| deny.set(false));
+        assert_eq!(denied.map(|x| x.0), Some(Color::rgb8(255, 0, 0)), "failed reads retain the preview");
+        assert!(placed::read_cached(&pd).is_none());
+        assert_eq!(sample_at(&cx, at, true).map(|x| x.0), Some(Color::rgb8(255, 0, 255)));
+        assert!(LINKED_FILE_READS.with(std::cell::Cell::get) > before, "file reads run on the calling thread");
+    }
+
+    #[test]
+    fn linked_page_nested_cache_keeps_the_callers_read_scope() {
+        linked_page_test_reader();
+        let child = test_page("nested-scope-child");
+        let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        let bytes = placed::full_bytes(&child, &proxy).unwrap();
+        // Bind the parsed fixture to the exact bytes returned by the file cache, as a read does.
+        let read = placed::read_cached(&child).unwrap();
+        placed::prime(&child, bytes, ((*read.doc).clone(), (*read.art).clone(), read.frame));
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child)));
+        let parent = test_page("nested-scope-parent");
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+        );
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(parent)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let at = Point::new(10.0, 10.0);
+        let reads_before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        for read_files in [false, true] {
+            assert_eq!(sample_at(&cx, at, read_files).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+            DENY_LINKED_READS.with(|deny| deny.set(true));
+            let denied = sample_at(&cx, at, read_files);
+            DENY_LINKED_READS.with(|deny| deny.set(false));
+            assert_eq!(denied.map(|x| x.0), Some(Color::rgb8(255, 0, 0)), "denied cached art uses its preview");
+        }
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), reads_before, "nested links never read files");
+        for work in [0, 1, 4] {
+            assert!(sample_with_work(&cx, at, true, work).is_none(), "nested resolution shares the work limit");
+        }
+        assert!(sample_at(&cx, Point::new(80.0, 80.0), true).is_none());
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.
@@ -959,7 +2752,7 @@ mod tests {
             key: "ink".into(),
             width: 2,
             height: 1,
-            xf: vectorcraft_geom::Affine::scale(10.0),
+            xf: craft_geom::Affine::scale(10.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -982,16 +2775,16 @@ mod tests {
     }
 
     /// An unstroked rectangle filled with `fill`, with id 0 (as pattern and symbol art is).
-    fn filled_rect(r: vectorcraft_geom::Rect, fill: Paint) -> std::sync::Arc<Node> {
+    fn filled_rect(r: craft_geom::Rect, fill: Paint) -> std::sync::Arc<Node> {
         let mut a = vectorcraft_doc::Appearance::default();
         a.set_fill(fill);
-        std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(0), vectorcraft_geom::shapes::rectangle(r), a))
+        std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(0), craft_geom::shapes::rectangle(r), a))
     }
 
     /// [`doc_with_rect`] plus the pattern "Halves": a 20 × 10 tile, red on its left half and blue
     /// on its right half.
     fn doc_with_halves() -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId) {
-        use vectorcraft_geom::Rect;
+        use craft_geom::Rect;
         let (mut d, id) = doc_with_rect();
         let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
         let mut def = vectorcraft_doc::PatternDef::new(
@@ -1007,7 +2800,7 @@ mod tests {
     /// pattern's own transform puts it, however small the tiles are.
     #[test]
     fn shift_click_samples_the_pattern_tile_under_the_cursor() {
-        use vectorcraft_geom::Affine;
+        use craft_geom::Affine;
         let (mut d, id) = doc_with_halves();
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Halves".into(), xf: Affine::translate((5.0, 0.0)) });
         let (s, p) = (Selection::default(), paint());
@@ -1022,9 +2815,9 @@ mod tests {
         // Art 300 pt wide on a 1 pt tile: about 90,000 tiles reach every point.
         let mut wide = vectorcraft_doc::PatternDef::new(
             "Wide",
-            vec![filled_rect(vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))],
+            vec![filled_rect(craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))],
         );
-        wide.tile = vectorcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
+        wide.tile = craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
         let mut wide_doc = d.clone();
         wide_doc.patterns.push(wide);
         wide_doc.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Wide"));
@@ -1044,7 +2837,7 @@ mod tests {
     /// pattern moves with each tile. A symbol instance is sampled from its symbol's art.
     #[test]
     fn shift_click_samples_patterns_and_symbols_inside_art() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_halves();
         // A 30 pt tile filled with "Halves": every other tile starts halfway through a "Halves" tile.
         let mut outer = vectorcraft_doc::PatternDef::new(
@@ -1077,7 +2870,7 @@ mod tests {
     /// pattern in its art left where the document puts it when the instance moves.
     #[test]
     fn symbol_samples_follow_the_instances_stain_and_placement() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_halves();
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Red".into(), art: filled_rect(Rect::new(0.0, 0.0, 20.0, 10.0), red) });
@@ -1111,9 +2904,9 @@ mod tests {
     /// the stain; and a pattern tile is sampled wherever its symbol art reaches.
     #[test]
     fn symbol_art_decides_where_an_instance_paints() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::NodeId;
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         let pair =
@@ -1145,9 +2938,9 @@ mod tests {
     /// 10 pt red corner square stays 10 pt, so 15 pt in from the corner shows the green art behind it.
     #[test]
     fn a_scaled_nine_slice_instance_is_sampled_as_it_is_drawn() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, SymbolNineSlice};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         let green = filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
         let red = filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
@@ -1170,9 +2963,9 @@ mod tests {
     /// as if each were drawn in nine.
     #[test]
     fn a_large_nine_slice_instance_with_its_art_in_one_cell_is_sampled() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, SymbolNineSlice};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         let mut art = vec![filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))];
         art.extend((0..40_000).map(|_| filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
@@ -1191,8 +2984,8 @@ mod tests {
     /// the gray the canvas draws them with.
     #[test]
     fn deep_and_missing_patterns_sample_as_the_canvas_draws_them() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::Rect;
         let (mut d, id) = doc_with_rect();
         // "P0" to "P2": a 10 pt tile filled with the next; "P3" a green tile.
         for i in 0..4 {
@@ -1215,9 +3008,9 @@ mod tests {
     /// below it.
     #[test]
     fn art_nested_past_the_limit_gives_no_color() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         // "Deep0" to "Deep19": one instance of the next; "Deep20" a green square over the white
         // rectangle.
@@ -1240,8 +3033,8 @@ mod tests {
     /// the color of what lies below it.
     #[test]
     fn too_many_tiles_over_the_point_give_no_color() {
+        use craft_geom::{PathData, Rect, SubPath};
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::{PathData, Rect, SubPath};
         let (mut d, _) = doc_with_rect();
         // An L 0.1 pt thick along the top and left of (0, 0)–(200, 200) on 1 pt tiles: thousands of
         // tiles reach (150.5, 150.5), and none of them paints it.
@@ -1265,9 +3058,9 @@ mod tests {
     /// art's bounds without its symbols.
     #[test]
     fn symbol_art_far_outside_its_tile_samples_as_the_canvas_draws_it() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::NodeId;
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         // A 20 pt tile holding an instance of a 10 pt green square that sits 100 pt right of it.
         // The canvas lists only the tile over a point, whose square lies 100 pt away, so it draws
@@ -1290,17 +3083,17 @@ mod tests {
     /// trying every tile or instance at every level or running out of stack.
     #[test]
     fn nested_patterns_and_symbols_sample_within_the_work_limit() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         // "Gap": an L 0.1 pt thick along the top and left of (0, 0)–(20, 20) on 1 pt tiles, which
         // reaches every point from hundreds of tiles and paints none at x.5, y.5.
         let l: Vec<Point> = [(0.0, 0.0), (20.0, 0.0), (20.0, 0.1), (0.1, 0.1), (0.1, 20.0), (0.0, 20.0)].map(|(x, y)| Point::new(x, y)).into();
         let mut el = (*filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(Color::BLACK))).clone();
         if let NodeKind::Path { path, .. } = &mut el.kind {
-            *path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&l, true));
+            *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&l, true));
         }
         let mut gap = vectorcraft_doc::PatternDef::new("Gap", vec![Arc::new(el)]);
         gap.tile = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -1338,21 +3131,44 @@ mod tests {
             d.insert(Some(l), usize::MAX, Node::new(inst, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
         }
         let (s, p) = (Selection::default(), paint());
-        let start = std::time::Instant::now();
+        let cx = cx(&d, &s, &p);
+        let opts = sample_options(&cx);
+        let symbol_nodes = d.symbols.iter().map(|s| s.art.count()).sum();
         for at in [Point::new(150.5, 150.5), Point::new(350.5, 350.5), Point::new(350.5, 50.5)] {
-            assert_eq!(sample_color_at(&cx(&d, &s, &p), at), None, "{at:?}");
+            assert_eq!(sample_color_at(&cx, at), None, "{at:?}");
+            // Sampled on this thread, so the count is this sample's. Each hit test counts the
+            // objects it may visit against the limit first, except the first one in the document,
+            // which a click makes anyway.
+            VISITED.with(|v| v.set(0));
+            let mut s = Sampler {
+                doc: &d,
+                placed: &|_, pd| placed::read_cached(pd),
+                opts,
+                raster_sample: cx.raster_sample,
+                symbol_nodes,
+                work: MAX_WORK,
+                initial_hit: true,
+                exhausted: false,
+                alpha: 1.0,
+                patterns: 0,
+            };
+            let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+            let c = color_under(&mut s, &d, &mut levels, at, opts);
+            assert!(c.is_none() || s.exhausted, "{at:?}");
+            let allowed = MAX_WORK + symbol_nodes + d.layers.iter().map(|l| l.count()).sum::<usize>();
+            let visited = VISITED.with(|v| v.get());
+            assert!(visited <= allowed, "{at:?}: hit tests may have visited {visited} objects, {allowed} allowed");
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     }
 
     /// Each hit test in a tile's art may measure the art of every symbol, so it counts the symbols'
     /// objects, also when it is the first one in that art and hits nothing.
     #[test]
     fn hit_tests_in_tile_art_count_the_symbols_they_may_measure() {
+        use craft_geom::{Affine, PathData, Rect, SubPath};
         use std::sync::Arc;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, PathData, Rect, SubPath};
         let (mut d, id) = doc_with_rect();
         // Tile art: an L 0.1 pt thick along the top and left of (0, 0)–(200, 200), which no 1 pt
         // tile places over (150.5, 150.5) though the art of a thousand tiles reaches it, and below
@@ -1376,7 +3192,18 @@ mod tests {
         let cx = cx(&d, &sel, &p);
         let opts = sample_options(&cx);
         let symbol_nodes = d.symbols.iter().map(|s| s.art.count()).sum();
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes,
+            work: MAX_WORK,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
         let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
         color_under(&mut s, &d, &mut levels, Point::new(150.5, 150.5), opts);
         // The symbols' objects count for each of at least a hundred tiles, not once for the pattern.
@@ -1386,9 +3213,9 @@ mod tests {
     /// A gap in an object's top pattern fill shows the object's own fill below it.
     #[test]
     fn a_gap_in_a_top_fill_samples_the_fill_below() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{AppearanceItem, FillLayer};
-        use vectorcraft_geom::Rect;
         // The rectangle (100, 100)–(200, 200) filled with red 10 pt squares 20 pt apart over blue.
         let (mut d, id) = doc_with_rect();
         let mut gappy =
@@ -1409,6 +3236,56 @@ mod tests {
         assert_eq!(at(125.0), Some("#0000ff".to_string()));
     }
 
+    #[test]
+    fn translucent_pattern_art_samples_over_the_lower_fill() {
+        use vectorcraft_doc::pattern::pattern_paint;
+        use vectorcraft_doc::{AppearanceItem, FillLayer};
+        let (mut d, id) = doc_with_rect();
+        let mut tile = (*filled_rect(Rect::new(0.0, 0.0, 20.0, 20.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)))).clone();
+        tile.opacity = 0.5;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Translucent", vec![Arc::new(tile)]));
+        let ap = &mut d.node_mut(id).unwrap().appearance;
+        ap.set_fill(pattern_paint("Translucent"));
+        ap.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)))));
+        let (selection, paint) = (Selection::default(), paint());
+        let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(125.0, 155.0)).unwrap().to_rgb();
+        assert!((got[0] - 0.5).abs() < 0.01 && got[1] < 0.01 && (got[2] - 0.5).abs() < 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn overlapping_translucent_pattern_tiles_composite_over_paper() {
+        use vectorcraft_doc::pattern::pattern_paint;
+        let (mut d, id) = doc_with_rect();
+        let mut tile = (*filled_rect(Rect::new(0.0, 0.0, 30.0, 20.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)))).clone();
+        tile.opacity = 0.5;
+        let mut def = vectorcraft_doc::PatternDef::new("Overlap", vec![Arc::new(tile)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(def);
+        d.node_mut(id).unwrap().appearance.set_fill(pattern_paint("Overlap"));
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let at = Point::new(125.0, 155.0);
+        let mut sampler = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts: sample_options(&cx),
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: MAX_WORK,
+            initial_hit: false,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+        let color = pattern_color_at(&mut sampler, &mut levels, "Overlap", Affine::IDENTITY, at).unwrap();
+        assert!((sampler.alpha - 0.75).abs() < 0.001, "coverage: {}", sampler.alpha);
+        assert_eq!(color.to_hex(), "#ff0000");
+        // Two half-covered red tiles leave one quarter of the white paper visible.
+        let got = sample_color_at(&cx, at).unwrap().to_rgb();
+        assert!((got[0] - 1.0).abs() < 0.01 && (got[1] - 0.25).abs() < 0.01 && (got[2] - 0.25).abs() < 0.01, "{got:?}");
+    }
+
     /// Of an object's strokes, the topmost one that reaches the point is sampled.
     #[test]
     fn the_topmost_stroke_that_reaches_the_point_is_sampled() {
@@ -1423,6 +3300,35 @@ mod tests {
         let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 150.0)).map(|c| c.to_hex());
         // x 100 is on both strokes; x 94 is on the blue one only.
         assert_eq!((at(100.0), at(94.0)), (Some("#ff0000".to_string()), Some("#0000ff".to_string())));
+    }
+
+    /// A lower stroke's projecting caps show through a removed lobe under opaque and translucent strokes.
+    #[test]
+    fn a_trimmed_stroke_lobe_reveals_the_stroke_below() {
+        use craft_geom::{BezPath, PathData};
+        use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, StrokeLayer};
+        use vectorcraft_effects::stroke::{curve_may_have_inner_lobe, trimmed_stroke_hit, trimmed_stroke_hit_segment};
+
+        vectorcraft_doc::hit::set_trimmed_stroke_hit(trimmed_stroke_hit, trimmed_stroke_hit_segment, trims_inner_lobes, curve_may_have_inner_lobe);
+        let center = Point::new(200.0, 150.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut lower = StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 150.0);
+        lower.cap = LineCap::Square;
+        let upper = StrokeLayer::new(Paint::solid(Color::rgb8(255, 0, 0)), 150.0);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(lower), AppearanceItem::Stroke(upper)], ..Default::default() };
+        let mut d = Document::new(400.0, 300.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&path), appearance)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let sample = |d: &Document| sample_color_at(&cx(d, &s, &p), center + (14.0, -14.0)).map(|c| c.to_hex());
+        assert_eq!(with_trim_inner_lobes(false, || sample(&d)).as_deref(), Some("#ff0000"));
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+        assert_eq!(with_trim_inner_lobes(true, || sample(&d)).as_deref(), Some("#0000ff"));
     }
 
     /// The color of `n`'s fill (or stroke) at `p` from its measured proxy paints: the reference
@@ -1458,10 +3364,10 @@ mod tests {
     /// colorize paint.
     #[test]
     fn samples_give_the_measured_proxy_paints_colors() {
+        use craft_geom::Rect;
+        use craft_geom::shapes::rectangle;
         use std::sync::Arc;
         use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, StrokeLayer, TextObject};
-        use vectorcraft_geom::Rect;
-        use vectorcraft_geom::shapes::rectangle;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let square = |id| Node::path(id, rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
@@ -1511,11 +3417,14 @@ mod tests {
                             for p in points {
                                 let mut s = Sampler {
                                     doc: &d,
+                                    placed: &|_, pd| placed::read_cached(pd),
                                     opts: sample_options(&cx),
                                     raster_sample: 1,
                                     symbol_nodes: 0,
                                     work: MAX_WORK,
+                                    initial_hit: true,
                                     exhausted: false,
+                                    alpha: 1.0,
                                     patterns: 0,
                                 };
                                 let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
@@ -1536,8 +3445,8 @@ mod tests {
     /// art of another pattern.
     #[test]
     fn a_gap_in_a_pattern_samples_what_lies_below() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::Rect;
         // The white rectangle (100, 100)–(200, 200), under one filled with red 10 pt squares 20 pt apart.
         let (mut d, _) = doc_with_rect();
         let mut gappy =
@@ -1569,7 +3478,7 @@ mod tests {
         // of the stroke over the fill.
         let shape = &mut d.node_mut(top).unwrap().appearance;
         shape.set_fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
-        shape.set_stroke(Paint::Pattern { pattern: "Gappy".into(), xf: vectorcraft_geom::Affine::translate((-5.0, 0.0)) });
+        shape.set_stroke(Paint::Pattern { pattern: "Gappy".into(), xf: craft_geom::Affine::translate((-5.0, 0.0)) });
         shape.stroke_mut().unwrap().width = 20.0;
         assert_eq!((at(&d, 103.0), at(&d, 107.0)), ("#ff0000".to_string(), "#0000ff".to_string()));
     }
@@ -1641,7 +3550,7 @@ mod tests {
         let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
         d.insert(Some(l), 0, Node::new(id, NodeKind::Mesh(mesh))).unwrap();
         let top = d.alloc_id();
-        let mut cover = (*filled_rect(vectorcraft_geom::Rect::new(140.0, 140.0, 160.0, 160.0), Paint::solid(Color::BLACK))).clone();
+        let mut cover = (*filled_rect(craft_geom::Rect::new(140.0, 140.0, 160.0, 160.0), Paint::solid(Color::BLACK))).clone();
         cover.id = top;
         d.insert(Some(l), usize::MAX, cover).unwrap();
         let mut p = paint();
@@ -1668,9 +3577,20 @@ mod tests {
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
         let opts = sample_options(&cx);
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: 1_000, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 1_000,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
         let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
-        assert_eq!(color_under(&mut s, &d, &mut levels, Point::new(150.0, 150.0), opts).map(|c| c.to_hex()), None);
+        assert_eq!(color_under(&mut s, &d, &mut levels, Point::new(150.0, 150.0), opts).map(|(c, _)| c.to_hex()), None);
         assert!(s.exhausted);
     }
 
@@ -1678,9 +3598,9 @@ mod tests {
     fn gradient_sampled_along_vector() {
         let g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
         let paint = Paint::Gradient(Box::new(g));
-        let r = vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 10.0);
-        assert_eq!(paint_color_at(&paint, Some(r), Point::new(0.0, 5.0)).unwrap().to_hex(), "#ffffff");
-        assert_eq!(paint_color_at(&paint, Some(r), Point::new(100.0, 5.0)).unwrap().to_hex(), "#000000");
+        let r = craft_geom::Rect::new(0.0, 0.0, 100.0, 10.0);
+        assert_eq!(paint_color_at(&paint, Some(r), Point::new(0.0, 5.0), None).unwrap().to_hex(), "#ffffff");
+        assert_eq!(paint_color_at(&paint, Some(r), Point::new(100.0, 5.0), None).unwrap().to_hex(), "#000000");
     }
 
     #[test]
@@ -1692,7 +3612,7 @@ mod tests {
         let id = d.alloc_id();
         // Type turned 90°: its baseline runs down from (100, 100).
         let mut t = TextObject::point(Point::ZERO, "Gradient", CharStyle { size: 20.0, ..Default::default() });
-        t.xf = vectorcraft_geom::Affine::translate((100.0, 100.0)) * vectorcraft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2);
+        t.xf = craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2);
         let mut g = GradientPaint::new(Gradient::default());
         g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
         t.runs[0].style.fill = Paint::Gradient(Box::new(g));
@@ -1713,20 +3633,208 @@ mod tests {
         // Radius 100 along x, 50 across: 50 pt above the centre is already the outer (black) edge.
         g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 0.5, focal: None });
         let paint = Paint::Gradient(Box::new(g));
-        assert_eq!(paint_color_at(&paint, None, Point::new(0.0, -50.0)).unwrap().to_hex(), "#000000");
-        assert_eq!(paint_color_at(&paint, None, Point::new(50.0, 0.0)).unwrap().to_hex(), "#808080");
+        assert_eq!(paint_color_at(&paint, None, Point::new(0.0, -50.0), None).unwrap().to_hex(), "#000000");
+        assert_eq!(paint_color_at(&paint, None, Point::new(50.0, 0.0), None).unwrap().to_hex(), "#808080");
+    }
+
+    /// `doc_with_rect`'s rectangle (100, 100)–(200, 200) filled with a linear gradient from `a`
+    /// at x 100 to `b` at x 200, in a document of color mode `mode`.
+    fn doc_with_gradient_rect(mode: vectorcraft_doc::ColorMode, a: Color, b: Color) -> vectorcraft_doc::Document {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let (mut d, id) = doc_with_rect();
+        d.color_mode = mode;
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]));
+        g.geom = Some(GradientGeom { start: Point::new(100.0, 150.0), end: Point::new(200.0, 150.0), aspect: 1.0, focal: None });
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
+        d
+    }
+
+    /// Whether inks `a` and `b` are the same, to within rounding.
+    fn same_inks(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    /// In a CMYK document the canvas draws a gradient's stops separated into inks and mixes them
+    /// linearly as inks: a Shift-click samples that CMYK color, halfway between the stops' own
+    /// inks. An RGB document keeps the display mix.
+    #[test]
+    fn cmyk_documents_sample_gradients_as_their_inks_mix() {
+        use vectorcraft_doc::ColorMode;
+        let (cyan, red) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let (s, p) = (Selection::default(), paint());
+        let mid = Point::new(150.0, 150.0);
+        let d = doc_with_gradient_rect(ColorMode::Cmyk, cyan, red);
+        let inks = doc_inks(&d).unwrap_or_else(|| panic!("a CMYK document draws ink planes"));
+        let red_inks = inks.to_cmyk(&red, inks.settings().intent);
+        let sampled = sample_color_at(&cx(&d, &s, &p), mid).unwrap_or_else(|| panic!("a color"));
+        assert_eq!(sampled.model(), cms::Model::Cmyk, "{sampled:?}");
+        let half: [f32; 4] = std::array::from_fn(|i| (cyan.to_cmyk()[i] + red_inks[i]) / 2.0);
+        assert!(same_inks(sampled.to_cmyk(), half), "{sampled:?} vs {half:?}");
+        // The display mix of the same stops is another color.
+        let rgb = doc_with_gradient_rect(ColorMode::Rgb, cyan, red);
+        assert!(doc_inks(&rgb).is_none());
+        let shown = sample_color_at(&cx(&rgb, &s, &p), mid).unwrap_or_else(|| panic!("a color"));
+        assert_eq!(shown.model(), cms::Model::Rgb, "{shown:?}");
+        let off = inks.to_cmyk(&shown, inks.settings().intent).iter().zip(half).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        assert!(off > 0.02, "the display mix separates to other inks: {shown:?}");
+        // Stops that are all CMYK keep their model: a quarter of the way, three quarters of one
+        // stop's inks and a quarter of the other's.
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.2);
+        let d = doc_with_gradient_rect(ColorMode::Cmyk, cyan, magenta);
+        let quarter = sample_color_at(&cx(&d, &s, &p), Point::new(125.0, 150.0)).unwrap_or_else(|| panic!("a color"));
+        assert!(same_inks(quarter.to_cmyk(), [0.75, 0.25, 0.0, 0.05]), "{quarter:?}");
+        // A Shift-click on the canvas sends that CMYK color.
+        let shift = Mods { shift: true, ..Default::default() };
+        let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 125.0, 150.0).with_mods(shift));
+        assert_eq!(a, vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&quarter) }))]);
+    }
+
+    /// A gradient in a pattern's tile art mixes as inks in a CMYK document, and as display colors
+    /// in an RGB one.
+    #[test]
+    fn pattern_tile_gradients_follow_the_document_color_mode() {
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::ColorMode;
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.2))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(100.0, 50.0), aspect: 1.0, focal: None });
+        let (s, p) = (Selection::default(), paint());
+        let at = |mode| {
+            let (mut d, id) = doc_with_rect();
+            d.color_mode = mode;
+            let mut def =
+                vectorcraft_doc::PatternDef::new("Fade", vec![filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::Gradient(Box::new(g.clone())))]);
+            def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+            d.patterns.push(def);
+            d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Fade".into(), xf: Affine::translate((100.0, 100.0)) });
+            // A quarter of the way along the tile's gradient.
+            sample_color_at(&cx(&d, &s, &p), Point::new(125.0, 150.0)).unwrap_or_else(|| panic!("a color"))
+        };
+        let inked = at(ColorMode::Cmyk);
+        assert!(inked.model() == cms::Model::Cmyk && same_inks(inked.to_cmyk(), [0.75, 0.25, 0.0, 0.05]), "{inked:?}");
+        assert_eq!(at(ColorMode::Rgb).model(), cms::Model::Rgb);
+    }
+
+    /// Between two spot inks a gradient gives the color of the inks printed over each other, as
+    /// the canvas draws it: display colors in an RGB document, inks in a CMYK one.
+    #[test]
+    fn a_gradient_between_two_spot_inks_samples_their_overprint() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Swatch};
+        use vectorcraft_doc::ColorMode;
+        let (s, p) = (Selection::default(), paint());
+        let sampled = |mode, colors: [Color; 2]| {
+            let (mut d, id) = doc_with_rect();
+            d.color_mode = mode;
+            let stops = ["Warm", "Cool"].into_iter().zip(colors).zip([0.0, 1.0]).map(|((name, color), at)| {
+                d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+                GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+            });
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.collect()));
+            g.geom = Some(GradientGeom { start: Point::new(100.0, 150.0), end: Point::new(200.0, 150.0), aspect: 1.0, focal: None });
+            d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
+            sample_color_at(&cx(&d, &s, &p), Point::new(150.0, 150.0)).unwrap_or_else(|| panic!("a color"))
+        };
+        let [r, g, b] = sampled(ColorMode::Rgb, [Color::rgb(1.0, 0.3, 0.0), Color::BLACK]).to_rgb();
+        assert!((r - 0.5).abs() < 0.005 && (g - 0.325).abs() < 0.005 && (b - 0.25).abs() < 0.005, "red {r}, green {g}, blue {b}");
+        let Color::Cmyk { m, y, .. } = sampled(ColorMode::Cmyk, [Color::cmyk(0.0, 0.6, 1.0, 0.0), Color::cmyk(0.0, 1.0, 0.4, 0.0)]) else {
+            panic!("a CMYK document gives inks")
+        };
+        assert!((m - 0.65).abs() < 0.005 && (y - 0.6).abs() < 0.005, "magenta {m}, yellow {y}");
+    }
+
+    /// A radial gradient in a CMYK document mixes as inks along its radius too.
+    #[test]
+    fn cmyk_radial_gradients_sample_as_inks() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+        g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+        let paint = Paint::Gradient(Box::new(g));
+        let inks = cms::for_document(None, None);
+        let blue = inks.to_cmyk(&Color::rgb(0.0, 0.0, 1.0), inks.settings().intent);
+        // 50 pt from the centre, straight down: halfway along the radius.
+        let c = paint_color_at(&paint, None, Point::new(0.0, 50.0), Some(&inks)).unwrap_or_else(|| panic!("a color"));
+        let half: [f32; 4] = std::array::from_fn(|i| ([1.0, 0.0, 0.0, 0.0][i] + blue[i]) / 2.0);
+        assert!(c.model() == cms::Model::Cmyk && same_inks(c.to_cmyk(), half), "{c:?} vs {half:?}");
+    }
+
+    /// Generated midpoint colors separate before the sampler mixes adjacent ink stops, just as
+    /// the canvas expands the gradient before painting its ink planes.
+    #[test]
+    fn moved_midpoint_samples_match_expanded_ink_stops() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let inks = cms::Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap();
+        for (a, b) in [
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.2)),
+            (Color::gray(0.1), Color::gray(0.9)),
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)),
+        ] {
+            let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+            gradient.stops[0].midpoint = 0.25;
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.expanded_stops());
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            for t in [0.125, 0.25, 0.625] {
+                let pair = stops.windows(2).find(|w| t >= w[0].0 && t <= w[1].0).unwrap();
+                let fraction = (t - pair[0].0) / (pair[1].0 - pair[0].0);
+                let left = inks.to_cmyk(&pair[0].1, inks.settings().intent);
+                let right = inks.to_cmyk(&pair[1].1, inks.settings().intent);
+                let want = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * fraction);
+                let got = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), Some(&inks)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want), "{a:?} to {b:?} at {t}: {got:?} vs {want:?}");
+                let Paint::Gradient(g) = &paint else { panic!("a gradient paint") };
+                let rgb = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), None).unwrap();
+                assert_eq!(rgb, g.gradient.sample(t).0, "RGB documents retain their display mix");
+            }
+            let Paint::Gradient(mut g) = paint else { panic!("a gradient paint") };
+            g.geom = None;
+            assert!(paint_color_at(&Paint::Gradient(g), None, Point::ZERO, Some(&inks)).is_none(), "no geometry or bounds gives no sample");
+        }
+    }
+
+    /// A supplied document profile controls generated colors even when another document is active.
+    #[test]
+    fn supplied_ink_context_controls_midpoints_and_restores_active_settings() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let supplied = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+        let other = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        for midpoint in [0.25, 0.5] {
+            let mut gradient = Gradient::new(
+                GradientKind::Linear,
+                vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.2))],
+            );
+            gradient.stops[0].midpoint = midpoint;
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            let at = Point::new(25.0, 0.0);
+            let want = cms::with_active(supplied.clone(), || paint_color_at(&paint, None, at, Some(&supplied)).unwrap());
+            cms::with_active(other.clone(), || {
+                let got = paint_color_at(&paint, None, at, Some(&supplied)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want.to_cmyk()), "midpoint {midpoint}: {got:?} vs {want:?}");
+                assert!(Arc::ptr_eq(&cms::active(), &other), "sampling restores the active context");
+                let Paint::Gradient(g) = &paint else { panic!("gradient") };
+                assert_eq!(paint_color_at(&paint, None, at, None).unwrap(), g.gradient.sample(0.25).0);
+                let mut missing = g.clone();
+                missing.geom = None;
+                assert!(paint_color_at(&Paint::Gradient(missing), None, at, Some(&supplied)).is_none());
+                assert!(Arc::ptr_eq(&cms::active(), &other), "failed sampling preserves the active context");
+            });
+        }
     }
 
     /// An unstroked rectangle of `d` filled with `color`.
-    fn solid_rect(d: &mut vectorcraft_doc::Document, r: vectorcraft_geom::Rect, color: Color) -> Node {
+    fn solid_rect(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect, color: Color) -> Node {
         let a = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
-        Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), a)
+        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), a)
     }
 
     /// [`doc_with_rect`] plus a green rectangle (290, 290)–(430, 350) and, over it, `live` made by
     /// `make` from the document.
     fn doc_with_live_over_green(make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> vectorcraft_doc::Document {
-        use vectorcraft_geom::Rect;
+        use craft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(290.0, 290.0, 430.0, 350.0), Color::rgb(0.0, 1.0, 0.0));
@@ -1736,12 +3844,40 @@ mod tests {
         d
     }
 
+    #[test]
+    fn renumbering_sampled_art_keeps_blend_matches() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut children: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+            .into_iter()
+            .map(|points| {
+                let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()))
+            })
+            .collect();
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&children, &plain), ..plain.clone() };
+        for child in &mut children {
+            Arc::make_mut(child).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        let middle = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].path_data().unwrap().clone();
+        let expected = middle(&children, &spec);
+        assert_ne!(middle(&children, &plain), expected);
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        renumber(&mut doc, &mut blend);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        assert_eq!(middle(children, spec), expected);
+    }
+
     /// Shift-click on a blend samples the step drawn under the cursor, and a gap between its steps
     /// samples what lies below.
     #[test]
     fn shift_click_samples_the_blend_step_under_the_cursor() {
+        use craft_geom::Rect;
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         // Red (300, 300)–(320, 320) and blue (400, 300)–(420, 320) with 1 step, half red and half
         // blue, at x 350 to 370.
         let d = doc_with_live_over_green(|d| {
@@ -1763,13 +3899,208 @@ mod tests {
         assert_eq!(sampled_hex(&below), "#00ff00");
     }
 
+    /// The object the hover names for a Shift-click is the one whose color the click samples: the
+    /// blend where a step is drawn, and the rectangle below it in a gap between the steps. Away
+    /// from all art it names none.
+    #[test]
+    fn shift_hover_names_the_object_the_sample_comes_from() {
+        use craft_geom::Rect;
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        let d = doc_with_live_over_green(|d| {
+            let red = solid_rect(d, Rect::new(300.0, 300.0, 320.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
+            let blue = solid_rect(d, Rect::new(400.0, 300.0, 420.0, 320.0), Color::rgb(0.0, 0.0, 1.0));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(d.alloc_id(), NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) })
+        });
+        let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        let [.., green, blend] = ids[..] else { panic!("two objects over the rectangle expected") };
+        let (s, p) = (Selection::default(), paint());
+        let shift = Mods { shift: true, ..Default::default() };
+        let t = EyedropperTool::default();
+        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift).map(|t| t.id);
+        assert_eq!(names(360.0, 310.0), Some(blend), "a blend step");
+        assert_eq!(names(335.0, 310.0), Some(green), "a gap between the steps");
+        assert_eq!(names(480.0, 480.0), None, "no art");
+    }
+
+    /// A blend's steps count as work before it is evaluated: the steps of every blend it holds
+    /// are counted, and with less work left than that the sample gives no color and the blend is
+    /// not evaluated.
+    #[test]
+    fn blend_steps_count_before_the_blend_is_evaluated() {
+        use craft_geom::Rect;
+        use vectorcraft_doc::Document;
+        use vectorcraft_doc::blend::blend_steps_made;
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        let blend = |d: &mut Document, steps: u32| {
+            let red = solid_rect(d, Rect::new(300.0, 300.0, 320.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
+            let blue = solid_rect(d, Rect::new(400.0, 300.0, 420.0, 320.0), Color::rgb(0.0, 0.0, 1.0));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() };
+            Node::new(d.alloc_id(), NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) })
+        };
+        let mut scratch = Document::new(500.0, 500.0);
+        let (big, small) = (blend(&mut scratch, 1000), blend(&mut scratch, 3));
+        let rect = solid_rect(&mut scratch, Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(blend_steps_made(&big), 1000);
+        assert_eq!(blend_steps_made(&rect), 0);
+        let group =
+            Node::new(scratch.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(big), std::sync::Arc::new(small)], clip: false });
+        assert_eq!(blend_steps_made(&group), 1003, "every blend in the group");
+
+        let d = doc_with_live_over_green(|d| blend(d, 1000));
+        let (sel, p) = (Selection::default(), paint());
+        let cx = cx(&d, &sel, &p);
+        let opts = sample_options(&cx);
+        let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+        let at = Point::new(360.0, 310.0);
+        let evaluated = || EXPANSIONS.with(std::cell::Cell::get);
+        let before = evaluated();
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 900,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        assert_eq!(color_under(&mut s, &d, &mut levels, at, opts).map(|(c, _)| c.to_hex()), None);
+        assert!(s.exhausted, "less work left than the blend's 1,000 steps");
+        assert_eq!(evaluated(), before, "the blend is not evaluated");
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: MAX_WORK,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        assert!(color_under(&mut s, &d, &mut levels, at, opts).is_some(), "a step is drawn at the point");
+        assert!(evaluated() > before, "with enough work the blend is evaluated");
+    }
+
+    /// Each step of a blend whose keys are blends is a copy of one of them, so the steps it makes
+    /// in all count before it is evaluated: an outer blend of 20 steps between two blends of 100
+    /// steps makes more than 2,000, though its blends have 220 steps between their own keys.
+    #[test]
+    fn steps_that_copy_a_nested_blend_count_before_it_is_evaluated() {
+        use craft_geom::Rect;
+        use vectorcraft_doc::Document;
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        let blend = |d: &mut Document, keys: Vec<Node>, steps: u32| {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() };
+            Node::new(d.alloc_id(), NodeKind::Blend { children: keys.into_iter().map(std::sync::Arc::new).collect(), spec: Box::new(spec) })
+        };
+        let inner = |d: &mut Document, y: f64| {
+            let red = solid_rect(d, Rect::new(300.0, y, 320.0, y + 10.0), Color::rgb(1.0, 0.0, 0.0));
+            let blue = solid_rect(d, Rect::new(400.0, y, 420.0, y + 10.0), Color::rgb(0.0, 0.0, 1.0));
+            blend(d, vec![red, blue], 100)
+        };
+        let d = doc_with_live_over_green(|d| {
+            let (a, b) = (inner(d, 300.0), inner(d, 330.0));
+            blend(d, vec![a, b], 20)
+        });
+        let outer = d.layers[0].children().unwrap().last().unwrap();
+        assert!(vectorcraft_doc::blend::blend_steps_made(outer) > 2_000, "the copies' steps count");
+        let (sel, p) = (Selection::default(), paint());
+        let cx = cx(&d, &sel, &p);
+        let opts = sample_options(&cx);
+        let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+        let at = Point::new(310.0, 305.0);
+        let evaluated = || EXPANSIONS.with(std::cell::Cell::get);
+        let before = evaluated();
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 1_000,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        assert_eq!(color_under(&mut s, &d, &mut levels, at, opts).map(|(c, _)| c.to_hex()), None);
+        assert!(s.exhausted, "less work left than the steps the outer blend makes");
+        assert_eq!(evaluated(), before, "the outer blend is not evaluated");
+        let mut s = Sampler {
+            doc: &d,
+            placed: &|_, pd| placed::read_cached(pd),
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: MAX_WORK,
+            initial_hit: true,
+            exhausted: false,
+            alpha: 1.0,
+            patterns: 0,
+        };
+        assert!(color_under(&mut s, &d, &mut levels, at, opts).is_some(), "a key is drawn at the point");
+        assert!(evaluated() > before, "with enough work the outer blend is evaluated");
+    }
+
+    /// For a Shift-click on an envelope, the hover names the envelope where its distorted contents
+    /// are drawn, and the rectangle below where they leave the point empty.
+    #[test]
+    fn shift_hover_names_the_envelope_where_its_art_is_drawn() {
+        use craft_geom::{Affine, Rect};
+        let d = doc_with_live_over_green(|d| {
+            let red = solid_rect(d, Rect::new(300.0, 300.0, 420.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
+            let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let content = vec![std::sync::Arc::new(red)];
+            let options = Default::default();
+            Node::new(
+                d.alloc_id(),
+                NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame: Box::new(Affine::IDENTITY) },
+            )
+        });
+        let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        let [.., green, envelope] = ids[..] else { panic!("two objects over the rectangle expected") };
+        let (s, p) = (Selection::default(), paint());
+        let shift = Mods { shift: true, ..Default::default() };
+        let t = EyedropperTool::default();
+        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift).map(|t| t.id);
+        assert_eq!(names(360.0, 310.0), Some(envelope), "the distorted contents");
+        assert_eq!(names(360.0, 332.0), Some(green), "a point the contents leave empty");
+    }
+
+    /// A plain click on a selected gradient mesh recolors its points, and the hover names that
+    /// mesh; Image Trace's Ignore Color pick, which the panel samples, names nothing.
+    #[test]
+    fn hover_names_the_selected_mesh_a_click_recolors() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let mesh = d.alloc_id();
+        let grid = GradientMesh::from_surface(1, 1, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
+        d.insert(Some(l), 0, Node::new(mesh, NodeKind::Mesh(grid))).unwrap();
+        let p = paint();
+        let mut s = Selection::default();
+        s.set([mesh]);
+        let mut t = EyedropperTool::default();
+        let at = Point::new(150.0, 150.0);
+        let a = t.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(matches!(a.first(), Some(Action::Exec(id, _)) if id == "object.mesh.setPointColor"), "{a:?}");
+        assert_eq!(t.hover_object(&cx(&d, &s, &p), at, Mods::default()).map(|t| t.id), Some(mesh));
+        t.set_option("imageTraceIgnoreColor", &json!({"binding": 1}));
+        assert_eq!(t.hover_object(&cx(&d, &s, &p), at, Mods::default()), None);
+    }
+
     /// A blend of two instances of one symbol draws its steps as instances too: Shift-click on a
     /// step samples the symbol's art there, and where that art leaves the point empty, what lies
     /// below.
     #[test]
     fn shift_click_samples_symbol_art_in_a_blends_steps() {
+        use craft_geom::{Affine, Rect};
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::{Affine, Rect};
         // A red 20 pt square at the symbol's origin, placed at x 300 and 400, with 1 step at x 350.
         let d = doc_with_live_over_green(|d| {
             let art = solid_rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(1.0, 0.0, 0.0));
@@ -1789,49 +4120,61 @@ mod tests {
         assert_eq!(sample(360.0, 325.0), Some("#00ff00".into()));
     }
 
-    /// Align to Path turns a blend's keys and steps to its spine, past the keys' bounds: a click
-    /// there hits the blend and samples what it draws.
+    /// Align to Path turns a blend's keys and steps with its spine, past the keys' bounds: a click
+    /// there hits the turned key inside the blend and samples what the blend draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
+        use craft_geom::{PathData, Rect, SubPath};
         use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(20.0, 20.0, 280.0, 280.0), Color::rgb(0.0, 1.0, 0.0));
         d.insert(Some(l), usize::MAX, green).unwrap();
-        // 100 × 10 keys centred on (100, 100) and (200, 200): Align to Path turns them 45°, and the
-        // red one reaches (70, 66), above the keys' bounds (y 95 to 205).
+        // 100 × 10 keys centered on (100, 100) and (200, 200), on a spine that runs right and then
+        // down to the blue key: Align to Path turns the blue key a quarter turn, upright, and it
+        // reaches (200, 240), below the keys' and the spine's bounds (y 95 to 205).
         let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
         let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
-        let id = d.alloc_id();
+        let bent = |points: &[Point]| Some(PathData::single(SubPath::polyline(points, false)));
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            orientation: BlendOrientation::AlignToPath,
+            spine: bent(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)]),
+            key_anchors: vec![0, 2],
+            ..Default::default()
+        };
+        let (id, blue_id) = (d.alloc_id(), blue.id);
         let blend = Node::new(id, NodeKind::Blend { children: vec![std::sync::Arc::new(red), std::sync::Arc::new(blue)], spec: Box::new(spec) });
         d.insert(Some(l), usize::MAX, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
-        let at = Point::new(70.0, 66.0);
+        let at = Point::new(200.0, 240.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(at)));
-        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(id));
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#ff0000".into()));
+        // The turned key is hit where it is drawn, inside the blend.
+        assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| (h.leaf, h.top_object(None))), Some((blue_id, id)));
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
         // Where the turned key leaves the point empty, the click passes the blend by.
-        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(60.0, 90.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
-        // A hidden red key does not hit there.
+        assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), Point::new(240.0, 200.0)).map(|c| c.to_hex()), Some("#00ff00".into()));
+        // A hidden blue key does not hit there.
         if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            std::sync::Arc::make_mut(&mut children[0]).visible = false;
+            std::sync::Arc::make_mut(&mut children[1]).visible = false;
         }
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
-        // A red key clipped to its right half, centred on (125, 100): the line to the blue key's
-        // centre turns it about 53°, and its hidden left half reaches (89, 52).
-        let mut clip = solid_rect(&mut d, Rect::new(100.0, 95.0, 150.0, 105.0), Color::BLACK);
+        // A blue key clipped to its right half, centered on (225, 200), which a spine arriving from
+        // the right turns a half turn: its hidden left half reaches (270, 200), right of the keys'
+        // and the spine's bounds (x 50 to 250).
+        let mut clip = solid_rect(&mut d, Rect::new(200.0, 195.0, 250.0, 205.0), Color::BLACK);
         clip.appearance = Default::default();
         if let NodeKind::Path { clipping, .. } = &mut clip.kind {
             *clipping = true;
         }
-        let red = solid_rect(&mut d, Rect::new(50.0, 95.0, 150.0, 105.0), Color::rgb(1.0, 0.0, 0.0));
-        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(red)], clip: true });
-        if let Some(NodeKind::Blend { children, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-            children[0] = std::sync::Arc::new(key);
+        let blue = solid_rect(&mut d, Rect::new(150.0, 195.0, 250.0, 205.0), Color::rgb(0.0, 0.0, 1.0));
+        let key = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(blue)], clip: true });
+        if let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) {
+            children[1] = std::sync::Arc::new(key);
+            spec.spine = bent(&[Point::new(100.0, 100.0), Point::new(250.0, 100.0), Point::new(250.0, 200.0), Point::new(225.0, 200.0)]);
+            spec.key_anchors = vec![0, 3];
         }
-        let hidden = Point::new(89.0, 52.0);
+        let hidden = Point::new(270.0, 200.0);
         assert!(d.node(id).unwrap().geometric_bounds().is_some_and(|b| !b.contains(hidden)));
         assert_eq!(hit_test(&d, hidden, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), Some(d.layers[0].children().unwrap()[1].id));
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), hidden).map(|c| c.to_hex()), Some("#00ff00".into()));
@@ -1841,11 +4184,11 @@ mod tests {
     /// there hits the envelope and samples the stroke.
     #[test]
     fn shift_click_samples_an_envelopes_stroke_past_its_bounds() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let mut id = None;
         let d = doc_with_live_over_green(|d| {
             let a = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 10.0);
-            let red = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 420.0, 320.0)), a);
+            let red = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 420.0, 320.0)), a);
             let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
             let content = vec![std::sync::Arc::new(red)];
             let n = Node::new(
@@ -1874,7 +4217,7 @@ mod tests {
     /// in its bounds that they leave empty samples what lies below.
     #[test]
     fn shift_click_samples_the_envelopes_distorted_contents() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let d = doc_with_live_over_green(|d| {
             let red = solid_rect(d, Rect::new(300.0, 300.0, 420.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
             let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };

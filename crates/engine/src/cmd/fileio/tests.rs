@@ -101,7 +101,7 @@ fn opens_every_readable_format() {
         let mime = &doc.images[&im.key].mime;
         assert_eq!(mime, if name.ends_with("tif") || name.ends_with("bmp") { "image/png" } else { format_for_name(name).unwrap().mime });
     }
-    assert!(s.execute("document.open", &json!({"name": "x.txt", "dataBase64": "aGVsbG8="})).is_err());
+    assert!(s.execute("document.open", &json!({"name": "x.xyz", "dataBase64": "aGVsbG8="})).is_err());
 }
 
 #[test]
@@ -199,6 +199,25 @@ fn a_16_bit_cmyk_tiff_with_alpha_places_at_16_bits() {
         assert_eq!(planar, chunky, "extra samples {extra}: planar reads as chunky");
         let alphas: Vec<u8> = chunky.1.iter().skip(3).step_by(4).copied().collect();
         assert_eq!(alphas, [255, 1, 2, 0, 1, 255], "extra samples {extra}: the alpha, rounded from 16 bits");
+    }
+}
+
+#[test]
+fn mesh_create_keeps_the_transparency_of_a_placed_cmyk_tiff() {
+    let bytes = hand_tiff(5, 8, &[2], false, &[vec![204; 6], vec![0; 6], vec![0; 6], vec![0; 6], vec![64; 6]]);
+    let mut s = session(200.0, 200.0, 1);
+    let placed = s.execute("file.place", &json!({"name": "inks.tiff", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let state = s.doc().unwrap();
+    let NodeKind::Image(image) = &state.doc.node(id).unwrap().kind else { panic!("Place did not create an image") };
+    assert_eq!(state.doc.images[&image.key].mime, "image/png", "Place stores this TIFF as RGB");
+
+    s.execute("object.mesh.create", &json!({"ids": [id.0], "rows": 1, "cols": 1})).unwrap();
+    let NodeKind::Mesh(mesh) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("Create Gradient Mesh did not create a mesh") };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        assert!(matches!(point.color, vectorcraft_color::Color::Rgb { .. }));
+        assert!((point.opacity - 64.0 / 255.0).abs() < f32::EPSILON, "the mesh keeps the imported opacity");
     }
 }
 
@@ -453,16 +472,17 @@ fn open_exts_cover_every_readable_format() {
             assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
         }
     }
-    for e in OPEN_EXTS {
-        assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
     }
+    assert!(readable_format("txt").is_none(), "text documents open through their own reader, not a graphic format");
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
-        "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
-         fonts, shortcut sets, scripts, plug-ins"
+        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
+         presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -480,11 +500,18 @@ fn open_exts_cover_every_readable_format() {
 }
 
 #[test]
+fn file_open_lists_javascript_and_module_files_in_the_scripts_filter() {
+    let (_, extensions) = open_filters().find(|(label, _)| *label == "Scripts").expect("File › Open offers a Scripts filter");
+    assert!(extensions.contains(&"js"), "the Scripts filter shows JavaScript files");
+    assert!(extensions.contains(&"mjs"), "the Scripts filter shows JavaScript module files");
+}
+
+#[test]
 fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
@@ -532,7 +559,10 @@ fn export_extensions_name_every_writable_format() {
             "wmf",
             "plt",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pct",
+            "dwg"
         ]
     );
     for e in exts {
@@ -568,13 +598,16 @@ fn formats_query_lists_readers_writers_and_options() {
             "wmf",
             "hpgl",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pict",
+            "dwg"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
@@ -592,6 +625,9 @@ fn listed_formats(command: &str) -> Vec<String> {
 /// command writes (.ai among them).
 #[test]
 fn export_params_list_every_format_the_command_writes() {
+    // DWG export converts in a worker process, or in this one once allowed. Allowing it here gives
+    // the same result whether or not another test in this process allowed it first.
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 80.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
@@ -603,7 +639,13 @@ fn export_params_list_every_format_the_command_writes() {
             .map(|f| f.id.to_string())
             .collect();
         written.sort();
-        assert_eq!(listed_formats(command), written, "{command}; refused: {refused:?}");
+        let mut listed = listed_formats(command);
+        // Builds without a DWG decoder (web, FreeBSD on aarch64) refuse DWG.
+        if !vectorcraft_cad::dwg::DECODES {
+            assert!(refused.iter().any(|r| r.starts_with("dwg: ")), "{command} wrote DWG: {written:?}");
+            listed.retain(|f| f != "dwg");
+        }
+        assert_eq!(listed, written, "{command}; refused: {refused:?}");
     }
 }
 
@@ -655,7 +697,7 @@ fn export_without_path_returns_bytes_and_never_retargets() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert_eq!(&b64(&r)[..2], [0xFF, 0xD8]);
     assert!(r.get("path").is_none());
-    assert!(s.execute("document.export", &json!({"path": dir.join("x.dwg").to_string_lossy()})).is_err(), "DWG can't be written");
+    assert!(s.execute("document.export", &json!({"path": dir.join("x.pmd").to_string_lossy()})).is_err(), "PageMaker can't be written");
     // A never-saved document hands its native bytes back.
     let mut s = session(10.0, 10.0, 1);
     let r = s.execute("document.save", &json!({})).unwrap();
@@ -740,6 +782,390 @@ fn template_sublayers_are_left_out_too() {
     assert!(s.execute("document.exportSelection", &json!({"format": "png"})).is_err(), "nothing but template art is selected");
 }
 
+/// What the sublayer of [`dressed_layer`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum Sublayer {
+    /// An ordinary layer that holds a blue square.
+    Art,
+    /// A template layer that holds the blue square.
+    Template,
+    /// A template layer that holds nothing.
+    EmptyTemplate,
+}
+
+/// A 100×80 pt page with one layer dressed by `look`, a fill or an effect of its own. It holds a
+/// green square and a sublayer. → the document, the layer and the blue square.
+fn dressed_layer(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind};
+
+    let mut doc = Document::new(100.0, 80.0);
+    let square = |doc: &mut Document, r: Rect, c: Color| {
+        Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    let green = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+    let blue = square(&mut doc, Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    let ids = (art.id, blue.id);
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = sublayer != Sublayer::Art;
+        if sublayer != Sublayer::EmptyTemplate {
+            children.push(std::sync::Arc::new(blue));
+        }
+    }
+    *art.children_mut().unwrap() = vec![std::sync::Arc::new(green), std::sync::Arc::new(notes)];
+    if look == "fill" {
+        art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    } else {
+        // Scales about the center of all the art it reads.
+        art.appearance.effects.push(Effect { id: look.into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+    }
+    doc.layers = vec![std::sync::Arc::new(art)];
+    (doc, ids.0, ids.1)
+}
+
+/// The looks of [`dressed_layer`]: a fill, which paints the shapes of its sublayers, and a geometry
+/// effect, which measures them.
+const LOOKS: [&str; 2] = ["fill", "distort.transform"];
+
+/// A layer's own fill and geometry effect draw the same file whether or not a template sublayer
+/// holds art, in every format that only draws the art and on the page of an EPS and SVG.
+#[test]
+fn a_layers_appearance_leaves_out_its_template_sublayers() {
+    // The bytes that draw the page. In an EPS those are the preview and the PostScript without its
+    // comments, which hold the dates and the document.
+    let file = |doc: &vectorcraft_doc::Document, format: &str| -> Vec<u8> {
+        let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
+        if format != "eps" {
+            return bytes;
+        }
+        let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
+        let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
+        drawn.extend_from_slice(preview.expect("a preview"));
+        drawn
+    };
+    let mut wrong = vec![];
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
+        for format in ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"] {
+            let without = file(&empty, format);
+            if file(&template, format) != without {
+                wrong.push((look, format, "draws the template"));
+            }
+            if file(&art, format) == without {
+                wrong.push((look, format, "leaves out an ordinary sublayer"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Save for Web, the pictures drawn as a PNG export draws them, the embedded preview, the bounds of
+/// the art and the crop of a selection leave template sublayers out of a layer's own appearance too.
+#[test]
+fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
+    use crate::cmd::{rasterfx::with_png_export_warnings, webexport};
+
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s));
+        let web = |doc: &vectorcraft_doc::Document| webexport::render(doc, &webexport::WebSettings::default(), false).unwrap().rgba;
+        assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
+        let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
+        assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
+        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, 0, |d| d.node(template.2).is_some()).0;
+        assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
+        let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
+        assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
+        let crop = |doc: &vectorcraft_doc::Document| super::export::export_crop(doc, &[template.1]);
+        assert_eq!(crop(&template.0), crop(&empty.0), "{look}: crop of a selection");
+        assert_ne!(crop(&art.0), crop(&empty.0), "{look}: an ordinary sublayer counts");
+        let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
+        assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
+        assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
+    }
+}
+
+/// A session whose document is `doc`.
+fn session_of(doc: &vectorcraft_doc::Document) -> Session {
+    let mut s = session(100.0, 80.0, 1);
+    s.edit("Art", |d, _| {
+        *d = doc.clone();
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// Fit to Artwork Bounds measures a layer's appearance without its template sublayers.
+#[test]
+fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() {
+    for look in LOOKS.into_iter().chain(["pathfinder.add"]) {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+            let mut s = session_of(&dressed_layer(look, sublayer).0);
+            s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+            s.doc().unwrap().doc.artboards[0].rect
+        });
+        assert_eq!(template, empty, "{look}: a template sublayer is left out");
+        assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// A legacy version 7 `.ai` file writes the art of template layers, so its page of the art's bounds
+/// holds what the effects of the layers around them make of them.
+#[test]
+fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
+    let doc = dressed_layer("distort.transform", Sublayer::Template).0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
+    assert_eq!(page.artboards[0].rect, held);
+    assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
+}
+
+/// Full Document in Export for Screens writes the same legacy `.ai` art as Export does for the art's
+/// bounds, template sublayers included.
+#[test]
+fn legacy_full_document_screens_export_holds_the_template_sublayers_it_draws() {
+    let mut s = session_of(&dressed_layer("distort.transform", Sublayer::Template).0);
+    let direct = b64(&s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "useArtboards": false})).unwrap());
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
+    let screens = b64(&screens["files"][0]);
+    let operators = |bytes: &[u8]| bytes.split(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    assert_eq!(operators(&screens), operators(&direct));
+    let imported = vectorcraft_eps::import(&screens).unwrap().document;
+    let mut has_visible_path = false;
+    imported.walk(|n| has_visible_path |= matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && imported.is_visible(n.id));
+    assert!(has_visible_path);
+}
+
+/// Full Document exports a document whose only art is in a template sublayer that a layer effect
+/// reads as a legacy `.ai` file, which draws it, and refuses it with a format that draws nothing.
+#[test]
+fn legacy_full_document_screens_export_with_only_template_art() {
+    let (mut doc, layer, _) = dressed_layer("distort.transform", Sublayer::Template);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+    let mut s = session_of(&doc);
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
+    assert!(!b64(&screens["files"][0]).is_empty());
+    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "pdf"}]});
+    let screens = s.execute("document.exportForScreens", &mixed).unwrap();
+    assert_eq!(screens["files"].as_array().unwrap().len(), 2);
+    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "png"}]});
+    assert!(s.execute("document.exportForScreens", &mixed).is_err());
+}
+
+/// A document whose one object is an instance of a symbol with the art of [`dressed_layer`]. → the
+/// document, the instance and the blue square.
+fn dressed_instance(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+    use vectorcraft_doc::{LayerColor, Node, Symbol};
+
+    let (mut doc, _, blue) = dressed_layer(look, sublayer);
+    let art = doc.layers.pop().unwrap();
+    doc.symbols.push(Symbol { name: "S".into(), art, dynamic: false });
+    let layer = Node::layer(doc.alloc_id(), "Instances", LayerColor::Preset(0));
+    let layer_id = layer.id;
+    doc.layers.push(std::sync::Arc::new(layer));
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+    let id = instance.id;
+    doc.insert(Some(layer_id), 0, instance).unwrap();
+    (doc, id, blue)
+}
+
+/// Whether the art of the first symbol of `doc` holds the object `id`.
+fn symbol_holds(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> bool {
+    let mut holds = false;
+    doc.symbols[0].art.walk(&mut |n| holds |= n.id == id);
+    holds
+}
+
+/// An exported selection, in Export Selection and in Export for Screens, draws a symbol without its
+/// template sublayers, and the document that the file carries for editing keeps their art. A legacy
+/// version 7 `.ai` file, which carries no such document, leaves the art out.
+#[test]
+fn an_exported_selection_keeps_template_sublayers_for_editing_only() {
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_instance(look, s));
+        let blue = template.2;
+        let export = |(doc, instance, _): &(vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId), p: &Value| {
+            let mut s = session_of(doc);
+            s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+            let one = b64(&s.execute("document.exportSelection", p).unwrap());
+            let screens = s.execute("document.exportForScreens", &json!({"selection": "one", "formats": [p]})).unwrap();
+            [one, b64(&screens["files"][0])]
+        };
+        let native = |bytes: &[u8], format: &str| match format {
+            "svg" => vectorcraft_format::base64_decode(&vectorcraft_svg::editing(std::str::from_utf8(bytes).unwrap()).unwrap().data).unwrap(),
+            "eps" => vectorcraft_eps::native(bytes).unwrap(),
+            _ => bytes.to_vec(),
+        };
+        for p in [json!({"format": "vectorcraft"}), json!({"format": "svg", "svg": {"preserveEditing": true}}), json!({"format": "eps"})] {
+            for bytes in export(&template, &p) {
+                let carried = vectorcraft_format::load(&native(&bytes, p["format"].as_str().unwrap())).unwrap();
+                assert!(symbol_holds(&carried, blue), "{look}: {p} carries the template");
+            }
+        }
+        let png = json!({"format": "png"});
+        assert_eq!(export(&template, &png), export(&empty, &png), "{look}: the picture");
+        // The operators of the file, without the comments, which hold the dates.
+        let legacy = |part| {
+            export(part, &json!({"format": "ai", "aiVersion": "7"}))
+                .map(|bytes| bytes.split(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).map(<[u8]>::to_vec).collect::<Vec<_>>())
+        };
+        assert_eq!(legacy(&template), legacy(&empty), "{look}: version 7");
+        assert_ne!(legacy(&art), legacy(&empty), "{look}: version 7 with an ordinary sublayer");
+    }
+}
+
+/// Full Document in Export for Screens keeps template sublayers for editing and measures the
+/// artboard without them.
+#[test]
+fn an_exported_full_document_keeps_template_sublayers_for_editing_only() {
+    let (doc, _, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let mut s = session_of(&doc);
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "vectorcraft"}]})).unwrap();
+    let carried = vectorcraft_format::load(&b64(&screens["files"][0])).unwrap();
+    assert!(carried.node(blue).is_some());
+    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
+    let page = carried.artboards[0].rect;
+    assert!(page.width() < held.width() && page.height() < held.height());
+}
+
+/// The crop of an exported symbol instance leaves template sublayers out of its symbol art's
+/// appearance, and the exported definition keeps them.
+#[test]
+fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
+    for look in LOOKS {
+        let crop = |sublayer| {
+            let (doc, id, blue) = dressed_instance(look, sublayer);
+            let (exported, _) = super::isolated(&doc, &[id], "Part").unwrap();
+            assert_eq!(symbol_holds(&exported, blue), sublayer != Sublayer::EmptyTemplate, "{look}: the exported symbol art");
+            super::export::export_crop(&doc, &[id]).unwrap()
+        };
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(crop);
+        assert_eq!(template, empty, "{look}: template art leaves the crop unchanged");
+        assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
+/// bounds measure it.
+#[test]
+fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
+    for look in LOOKS {
+        let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
+        let page =
+            |doc: &vectorcraft_doc::Document| super::pdf::art_page("document.export", doc, &json!({"useArtboards": false})).unwrap().unwrap().0;
+        let (drawn, without) = (page(&template), page(&empty));
+        assert_eq!(drawn.artboards[0].rect, without.artboards[0].rect, "{look}");
+        assert_eq!(super::encode::encode(&drawn, "png", &json!({})).unwrap(), super::encode::encode(&without, "png", &json!({})).unwrap(), "{look}");
+        let notes = drawn.layers[0].children().unwrap()[1].clone();
+        assert!(notes.is_template() && notes.children().unwrap().is_empty(), "{look}: the page holds no template art");
+    }
+}
+
+/// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
+/// without its template sublayers.
+#[test]
+fn pdf_pages_leave_out_template_sublayers() {
+    for look in LOOKS {
+        for dressed in [dressed_layer, dressed_instance] {
+            let page = |sublayer| {
+                let pdf = super::encode::encode(&dressed(look, sublayer).0, "pdf", &json!({"preserveEditing": false})).unwrap();
+                let read = load::load_with("page.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
+                // The PNG file also holds the PDF's creation date, so only its pixels are compared.
+                image::load_from_memory(&super::encode::encode(&read.doc, "png", &json!({})).unwrap()).unwrap().to_rgba8()
+            };
+            let empty = page(Sublayer::EmptyTemplate);
+            assert_eq!(page(Sublayer::Template), empty, "{look}");
+            assert_ne!(page(Sublayer::Art), empty, "{look}: an ordinary sublayer is drawn");
+        }
+    }
+}
+
+/// The thumbnail that a PDF page carries draws a layer's own appearance, on the page and in symbol
+/// art, without its template sublayers.
+#[test]
+fn pdf_page_thumbnails_leave_out_template_sublayers() {
+    for look in LOOKS {
+        for dressed in [dressed_layer, dressed_instance] {
+            let picture = |sublayer| {
+                let doc = dressed(look, sublayer).0;
+                let opts = super::pdf::options("document.export", &doc, &json!({})).unwrap();
+                super::pdf::thumbnails(&doc, &opts).unwrap().remove(0).rgb
+            };
+            let empty = picture(Sublayer::EmptyTemplate);
+            assert_eq!(picture(Sublayer::Template), empty, "{look}");
+            assert_ne!(picture(Sublayer::Art), empty, "{look}: an ordinary sublayer is drawn");
+        }
+    }
+}
+
+/// The document an EPS carries for editing keeps the art of its template sublayers.
+#[test]
+fn an_eps_carries_its_template_sublayers_for_editing() {
+    let (doc, _, blue) = dressed_layer("fill", Sublayer::Template);
+    let bytes = super::encode::encode(&doc, "eps", &json!({})).unwrap();
+    let carried = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
+    let square = carried.node(blue).and_then(|n| n.geometric_bounds());
+    assert_eq!(square, Some(craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0)));
+}
+
+/// The editing copy of a `.ai` file and an EPS draws a layer's own appearance as the page does,
+/// without its template sublayers, which it keeps. The layers of a `.ai` file match its page and are
+/// used when they are compared with it.
+#[test]
+fn an_editing_copy_with_template_sublayers_matches_the_page() {
+    use vectorcraft_doc::{Document, Node};
+
+    // The boxes of the paths that print, to a tenth of a point, and those of the paths in the layer
+    // `Notes`, which is a template layer.
+    fn read(n: &Node, in_notes: bool, boxes: &mut [Vec<[i64; 4]>; 2]) {
+        let notes = n.name.as_deref() == Some("Notes");
+        assert!(!notes || n.is_template(), "Notes stays a template layer");
+        let in_notes = in_notes || notes;
+        if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
+            boxes[usize::from(in_notes)].push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            read(c, in_notes, boxes);
+        }
+    }
+    let open = |doc: &Document, format: &str| {
+        let params = if format == "eps" { json!({"editableEps": true, "cmykPostScript": false}) } else { json!({}) };
+        let bytes = super::encode::encode(doc, format, &params).unwrap();
+        let (doc, notes) = if format == "eps" {
+            let r = vectorcraft_eps::import_trusting(&bytes, true, true).unwrap();
+            (r.document, r.warnings)
+        } else {
+            // With the page's box chosen, the layers are compared with the page.
+            let opts = LoadOptions { native: false, explicit_crop_box: true, ..Default::default() };
+            let r = load::load_with("a.ai", &bytes, &opts).unwrap();
+            (r.doc, r.warnings)
+        };
+        let mut boxes = [vec![], vec![]];
+        doc.layers.iter().for_each(|l| read(l, false, &mut boxes));
+        let [printed, held] = boxes;
+        (printed, held, notes)
+    };
+    for look in LOOKS {
+        // The green square, which the page scales about its own center, and the template's blue one,
+        // which the canvas scales about the center of both, (45, 35).
+        let (green, blue) = if look == "fill" { ([100, 100, 300, 300], [600, 400, 800, 600]) } else { ([150, 150, 250, 250], [525, 375, 625, 475]) };
+        for format in ["ai", "eps"] {
+            let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| open(&dressed_layer(look, s).0, format));
+            // The layers are used. An EPS can come in on another page origin, so the blue square is
+            // measured from the green one.
+            let (x, y) = template.0.first().map_or((0, 0), |b| (b[0] - green[0], b[1] - green[1]));
+            let held: Vec<_> = template.1.iter().map(|b| [b[0] - x, b[1] - y, b[2] - x, b[3] - y]).collect();
+            assert_eq!(held, [blue], "{look}, {format}: the template's art, {:?}", template.2);
+            assert_eq!(template.0, empty.0, "{look}, {format}: the art that prints");
+            // A note says how much the layers differ from the page.
+            assert_eq!(template.2, empty.2, "{look}, {format}: the template adds no difference");
+        }
+    }
+}
+
 #[test]
 fn export_for_screens_vector_rows_drop_scale_suffixes_and_names_ignore_case() {
     let mut s = session(100.0, 80.0, 3);
@@ -785,6 +1211,36 @@ fn new_files_never_replace_a_file() {
     assert!(e.starts_with(&format!("{path}: ")), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn native_save_defaults_ignore_remembered_pdf_and_compression() {
+    let dir = tmp_dir("native-save-defaults");
+    let mut s = session(200.0, 100.0, 1);
+    s.prefs.use_compression = true;
+    let original = dir.join("Original.vectorcraft");
+    s.execute("document.save", &json!({"path": original, "pdfCompatible": false})).unwrap();
+    let save_copy = |s: &mut Session, name: &str, mut params: Value| {
+        let path = dir.join(name);
+        params["path"] = json!(path);
+        s.execute("file.saveCopy", &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let bytes = std::fs::read(path).unwrap();
+        (vectorcraft_format::pdf_content(&bytes).is_some(), bytes.starts_with(&[0x1f, 0x8b]))
+    };
+    assert_eq!(save_copy(&mut s, "Remembered.vectorcraft", json!({})), (false, true));
+    assert_eq!(save_copy(&mut s, "Defaults.vectorcraft", json!({"useRememberedOptions": false})), (true, false));
+    assert_eq!(
+        save_copy(&mut s, "Explicit.vectorcraft", json!({"useRememberedOptions": false, "pdfCompatible": false, "compress": true})),
+        (false, true)
+    );
+    let defaults = dir.join("DocumentSave.vectorcraft");
+    s.execute("document.save", &json!({"path": defaults, "useRememberedOptions": false})).unwrap();
+    assert!(std::fs::metadata(&defaults).unwrap().len() < 1024 * 1024);
+    let bytes = std::fs::read(defaults).unwrap();
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1012,6 +1468,35 @@ fn a_canceled_save_leaves_the_file_as_it_was() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `take_saved_files` lists a document's own file once saved, also when a copy is saved to another
+/// file after it or over the document's own file through `..`, and not a copy saved elsewhere.
+#[test]
+fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
+    use sha2::{Digest as _, Sha256};
+    let d = tmp_dir("saved-files");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let at = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+    let (own, copy, alias) = (at(d.join("a.vectorcraft")), at(d.join("copy.vectorcraft")), at(d.join("sub").join("..").join("a.vectorcraft")));
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let first = s.take_saved_files();
+    let digest: [u8; 32] = Sha256::digest(std::fs::read(&own).unwrap()).into();
+    let mut paths = |commands: Value| {
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        s.take_saved_files().into_iter().map(|f| f.path).collect::<Vec<_>>()
+    };
+    let save = json!({"command": "document.save", "params": {}});
+    let save_copy = |path: &str| json!({"command": "file.saveCopy", "params": {"path": path}});
+    let then_copied = paths(json!([save, save_copy(&copy)]));
+    let copied = paths(json!([save_copy(&copy)]));
+    let over_own = paths(json!([save_copy(&alias)]));
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(first.iter().map(|f| (f.path.as_str(), f.digest)).collect::<Vec<_>>(), [(own.as_str(), digest)]);
+    assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
+    assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");
+    assert_eq!(over_own, [own.as_str()], "a copy over the document's own file is listed under the document's path");
+}
+
 /// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
 /// in place writes the others too and succeeds: the set is never left half written.
 #[test]
@@ -1035,6 +1520,31 @@ fn a_save_canceled_after_its_first_file_writes_them_all() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(written.len(), 3, "{written:?}");
     assert!(written.iter().all(|p| std::path::Path::new(p).is_file()), "{written:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save that writes several files, through a writer that does not check the file access in
+/// force, writes none of them when that access refuses one: the save refuses it itself.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_of_several_files_refused_by_the_file_access_writes_none_through_any_writer() {
+    let d = tmp_dir("refused-files");
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = d.join("logo.eps").to_string_lossy().to_string();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "options": {"useArtboards": true}})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let mut written = vec![];
+    let r = crate::file_access::confine(Some(&crate::file_access::AutomationRoots::none()), || {
+        job.write(|p, b| {
+            std::fs::write(p, b).map_err(|e| EngineError::Other(e.to_string()))?;
+            written.push(p.to_string());
+            Ok(())
+        })
+    });
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("write authority is absent")), "{r:?}");
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1077,6 +1587,44 @@ fn a_failed_save_does_not_stamp_the_documents_dates() {
     // Undoing the edit is back at what the file holds.
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!s.doc().unwrap().is_dirty());
+}
+
+/// A failed dialog preview opened during a background write shares the saved snapshot after the write finishes.
+#[test]
+fn a_background_save_keeps_a_document_with_an_unchanged_preview_clean() {
+    let dir = vectorcraft_testkit::TempDir::new("background-save-unchanged-preview");
+    let path = dir.join("drawing.vectorcraft");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let params = json!({"path": path.to_string_lossy(), "modified": 2_000_000_100, "pdfCompatible": false});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let (started, writing) = std::sync::mpsc::channel();
+    let (resume, wait_for_resume) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        job.write_streamed(&mut |p, fill| {
+            started.send(()).unwrap();
+            wait_for_resume.recv().unwrap();
+            super::write_file_with(p, fill)
+        })
+        .unwrap();
+        job
+    });
+
+    writing.recv().unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+    resume.send(()).unwrap();
+    worker.join().unwrap().complete(&mut s, uid);
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let st = s.doc().unwrap();
+    assert!(!st.is_dirty());
+    assert_eq!(written.metadata.modified, Some(2_000_000_100));
+    assert_eq!(st.doc.metadata, written.metadata);
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &st.interaction.as_ref().unwrap().doc));
 }
 
 /// #4284: a photo whose EXIF orientation says the camera was turned places upright: its pixels

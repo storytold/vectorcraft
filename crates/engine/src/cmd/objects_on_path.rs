@@ -25,13 +25,13 @@
 //! the objects squared to the path; Pivot and Rotate; path edits realign the objects; Detach and
 //! the objects that move up the path after it; Expand).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
 use super::edit::{roots_of, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The Objects on Path groups of `ids`: the ones among them, and the innermost one around each
 /// object in one.
-fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
@@ -467,6 +467,30 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
     placed
 }
 
+/// The Objects on Path groups in object `id` and inside it, outer ones first; empty when it holds
+/// none.
+pub(crate) fn groups_in(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    fn walk(n: &Node, out: &mut Vec<NodeId>) {
+        if is_objects_on_path(n) {
+            out.push(n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    let mut out = vec![];
+    if let Some(n) = doc.node(id) {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// Put the objects of `groups` (outer ones first, from [`groups_in`]) back on their paths, inner
+/// groups first, as [`refresh`] does. Returns the groups that placing changed.
+pub(crate) fn place_groups(doc: &mut Document, groups: &[NodeId]) -> Vec<NodeId> {
+    groups.iter().rev().copied().filter(|id| place_in(doc, *id)).collect()
+}
+
 /// Members of the group `id` that the edit replaced with new art at the same index keep their
 /// place on the path ([`ObjectsOnPath::follow_replacements`]).
 fn follow_replacements(before: &Document, doc: &mut Document, id: NodeId) {
@@ -499,15 +523,7 @@ fn place_in(doc: &mut Document, id: NodeId) -> bool {
 /// The Objects on Path groups among `after` and inside them that are not the same nodes as before
 /// (`before`: the same list before the edit), outer ones first.
 fn changed_groups(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if is_objects_on_path(a) {
             out.push(a.id);
         }

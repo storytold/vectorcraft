@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{GraphicStyle, Node, NodeId, PatternDef};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use crate::*;
 
@@ -47,6 +47,7 @@ fn builtin_libraries_are_listed_with_original_styles_using_catalogued_effects() 
     assert!(libs.iter().any(|l| l["id"] == "textures" && l["name"] == "Textures" && l["count"] == 8), "{libs:?}");
     assert!(libs.iter().any(|l| l["id"] == "neon-glow" && l["name"] == "Neon & Glow" && l["count"] == 6), "{libs:?}");
     assert!(libs.iter().any(|l| l["id"] == "paper-cutouts" && l["name"] == "Paper Cutouts" && l["count"] == 6), "{libs:?}");
+    assert!(libs.iter().any(|l| l["id"] == "rarity-tiers" && l["name"] == "Rarity Tiers"), "{libs:?}");
     for l in libs {
         let id = l["id"].as_str().unwrap();
         let g = run(&mut s, "graphicStyle.library", json!({"library": id}));
@@ -183,10 +184,9 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
         assert_eq!((node.extras().graphic_style, &node.appearance.effects), (Some(style.id), &style.appearance.effects), "{name}");
     }
 
-    // With nothing selected, `apply` only adds; empty `names` adds the whole library in order.
+    // Empty `names` adds the whole library in order.
     run(&mut s, "file.new", json!({"width": 100, "height": 100}));
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Fine Pen", "apply": true}));
-    assert!(r.get("applied").is_none() && doc(&s).graphic_style("Fine Pen").is_some());
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Fine Pen"}));
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "names": []}));
     assert_eq!((names(&r["added"]), names(&r["existing"])), (want[..6].iter().map(|w| w.0).collect::<Vec<_>>(), vec!["Fine Pen"]));
 }
@@ -238,37 +238,137 @@ fn add_with_apply_styles_the_selection_in_the_same_undo_step() {
     run(&mut s, "edit.undo", json!({}));
     assert!(doc(&s).graphic_style("Spotlight").is_none());
     assert_eq!(doc(&s).node(id).unwrap().extras().graphic_style, None);
-    // Without a selection it only adds; `ids` targets objects; an existing style is applied as is.
+    // `ids` targets objects without a selection; an existing style is applied as is.
     run(&mut s, "select.none", json!({}));
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "blends-transparency", "name": "Ghosted", "apply": true}));
-    assert!(r.get("applied").is_none() && doc(&s).graphic_style("Ghosted").is_some());
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "blends-transparency", "name": "Ghosted"}));
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "blends-transparency", "name": "Ghosted", "apply": true, "ids": [id.0]}));
     assert_eq!((names(&r["existing"]), r["applied"].as_str()), (vec!["Ghosted"], Some("Ghosted")));
     assert_eq!(doc(&s).node(id).unwrap().opacity, 0.4);
 }
 
 #[test]
-fn add_with_null_ids_and_no_selection_only_adds_style() {
-    let mut omitted = session();
-    let mut null_ids = session();
-    let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true});
-    let expected = run(&mut omitted, "graphicStyle.addFromLibrary", params.clone());
-    let mut with_null = params;
-    with_null["ids"] = Value::Null;
-    let actual = run(&mut null_ids, "graphicStyle.addFromLibrary", with_null);
-    assert_eq!(actual, expected);
-    assert_eq!(names(&actual["added"]), ["Halo"]);
-    assert!(actual.get("applied").is_none());
-    assert!(doc(&null_ids).graphic_style("Halo").is_some());
-    assert_eq!(undo_len(&null_ids), undo_len(&omitted));
+fn add_with_apply_and_nothing_selected_styles_the_next_object() {
+    let mut s = session();
+    let new_art = |s: &mut Session| run(s, "appearance.newArt", json!({}));
+    let before = undo_len(&s);
+    let params = json!({"library": "shadows-glows", "names": ["Halo", "Ember"], "apply": true});
+    let r = run(&mut s, "graphicStyle.addFromLibrary", params.clone());
+    assert_eq!((names(&r["added"]), r["newArt"].clone(), r.get("applied")), (vec!["Halo", "Ember"], json!(true), None));
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
+    assert_eq!(new_art(&mut s)["graphicStyle"], "Halo", "the first one");
+    rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+    let (g, linked) = s.selection_graphic_style().expect("the new rectangle is linked");
+    assert_eq!((g.name.as_str(), linked), ("Halo", true));
+
+    // A style the document already has is set again without an undo step.
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Ember"}));
+    let before = undo_len(&s);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", params);
+    assert_eq!((names(&r["existing"]), r["newArt"].clone()), (vec!["Halo", "Ember"], json!(true)));
+    assert_eq!((undo_len(&s), new_art(&mut s)["graphicStyle"].clone()), (before, json!("Halo")));
+
+    // Without `apply`, new art keeps its look.
+    let q = new_art(&mut s);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Haze"}));
+    assert_eq!((names(&r["added"]), r.get("newArt")), (vec!["Haze"], None));
+    assert_eq!(new_art(&mut s), q);
+}
+
+/// `add` stacks the added style on the look new art has, which keeps its opacity: the next object shows both, unlinked.
+#[test]
+fn add_on_top_with_nothing_selected_stacks_the_style_on_new_art() {
+    let mut s = session();
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "blends-transparency", "name": "Ghosted", "apply": true}));
+    let before = undo_len(&s);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Ember", "apply": true, "add": true}));
+    assert_eq!((names(&r["added"]), r["newArt"].clone(), undo_len(&s)), (vec!["Ember"], json!(true), before + 1));
+    let id = rect(&mut s, 10.0, 80.0, 100.0, 50.0);
+    let (n, look) = (doc(&s).node(id).unwrap(), |name| &doc(&s).graphic_style(name).unwrap().appearance);
+    let fills: Vec<Paint> = n.appearance.items.iter().filter(|it| it.is_fill()).map(|it| it.paint().clone()).collect();
+    assert_eq!(fills, [look("Ghosted").fill_paint(), look("Ember").fill_paint()]);
+    assert_eq!((n.appearance.stroke_paint(), n.opacity), (look("Ghosted").stroke_paint(), 0.4));
+    assert_eq!(n.appearance.effects, look("Ember").effects);
+    assert_eq!(n.extras().graphic_style, None);
+}
+
+/// A targeted layer with nothing selected takes the style; new art does not.
+#[test]
+fn add_with_apply_styles_a_targeted_layer() {
+    let mut s = session();
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "layer.target", json!({"id": layer}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!((r["applied"].as_str(), r.get("newArt")), (Some("Halo"), None));
+    let d = doc(&s);
+    assert_eq!(d.node(NodeId(layer)).unwrap().extras().graphic_style, Some(d.graphic_style("Halo").unwrap().id));
+}
+
+/// The style set for new art is the one added, under the number it got, not the document's style of its name.
+#[test]
+fn new_art_takes_a_library_style_added_under_a_number() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Halo", "id": id.0}));
+    run(&mut s, "select.none", json!({}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!((names(&r["added"]), r["newArt"].clone()), (vec!["Halo 2"], json!(true)));
+    rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+    let (g, linked) = s.selection_graphic_style().unwrap();
+    assert_eq!((g.name.as_str(), linked), ("Halo 2", true));
 }
 
 #[test]
-fn add_with_null_ids_applies_to_selection() {
+fn applying_an_empty_library_is_refused() {
+    let mut s = session();
+    let data = vectorcraft_doc::style_libs::write(&vectorcraft_doc::StyleLibrary { name: "Bare".into(), ..Default::default() });
+    let loaded = run(&mut s, "graphicStyle.loadLibrary", json!({"data": data, "name": "Bare.vcstyles"}));
+    assert_eq!(loaded["count"], 0);
+    let params = |apply: bool| json!({"library": loaded["library"], "apply": apply});
+    let (before, new_art) = (undo_len(&s), run(&mut s, "appearance.newArt", json!({})));
+    assert!(s.execute("graphicStyle.addFromLibrary", &params(true)).is_err());
+    assert_eq!((undo_len(&s), run(&mut s, "appearance.newArt", json!({}))), (before, new_art));
+    assert_eq!(names(&run(&mut s, "graphicStyle.addFromLibrary", params(false))["added"]), Vec::<&str>::new());
+}
+
+/// Undoing the add takes the style out of the document; the next object drawn has its look, unlinked.
+#[test]
+fn new_art_is_not_linked_to_a_library_style_whose_add_was_undone() {
+    let mut s = session();
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    let look = doc(&s).graphic_style("Halo").unwrap().appearance.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(doc(&s).graphic_style("Halo").is_none());
+    let id = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+    let n = doc(&s).node(id).unwrap();
+    assert_eq!(n.extras().graphic_style, None);
+    assert_eq!((n.appearance.fill_paint(), &n.appearance.effects), (look.fill_paint(), &look.effects));
+}
+
+#[test]
+fn add_with_null_or_empty_ids_is_refused_and_adds_nothing() {
+    let mut s = session();
+    let before = undo_len(&s);
+    let new_art = run(&mut s, "appearance.newArt", json!({}));
+    for ids in [Value::Null, json!([])] {
+        let params = json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": ids});
+        assert!(s.execute("graphicStyle.addFromLibrary", &params).is_err(), "{ids}");
+        assert!(doc(&s).graphic_style("Halo").is_none(), "{ids}");
+        assert_eq!(undo_len(&s), before, "{ids}");
+        assert_eq!(run(&mut s, "appearance.newArt", json!({})), new_art, "{ids}");
+    }
+    let added = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!(names(&added["added"]), ["Halo"]);
+    assert!(added.get("applied").is_none());
+}
+
+#[test]
+fn add_with_ids_left_out_applies_to_selection() {
     let mut s = session();
     let id = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
     let before = undo_len(&s);
-    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true, "ids": null}));
+    let result = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
     assert_eq!(result["applied"], "Halo");
     assert_eq!(undo_len(&s), before + 1);
     let (style, linked) = s.selection_graphic_style().unwrap();
@@ -307,6 +407,10 @@ fn textures_styles_apply_their_texture_effects_and_keep_their_params_through_sav
             ["sketch.waterPaper"],
         ]
     );
+
+    let rarity = run(&mut s, "graphicStyle.library", json!({"library": "rarity-tiers"}));
+    let rarity_names: Vec<&str> = rarity["styles"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(rarity_names, ["Common Fill", "Rare Glow", "Epic Edge", "Legendary Aura", "Mythic Pulse", "Unique Shine"]);
     assert_eq!(applied[1][0].1["texture"], "canvas");
     assert_eq!(applied[3][0].1["crackSpacing"], 12.0);
     for (fx, g) in applied.iter().zip(&lib.styles) {
@@ -382,6 +486,76 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     assert_eq!(d.patterns.len(), 2);
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"names": ["Nope"]})).is_err());
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"user": true})).is_err(), "no user folder in a headless session");
+}
+
+#[test]
+fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let tile = doc(&source).pattern("Dots").unwrap().art[0].clone();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let existing = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+    assert_eq!(existing, tile.id, "the source tile's ID must already belong to a canvas object");
+    add_pattern(&mut target, "Dots", 8.0);
+    let existing_tile = doc(&target).pattern("Dots").unwrap().art[0].id;
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let library = loaded["library"].clone();
+    let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [existing.0]}));
+    assert_eq!(first["applied"], "Dotted");
+    let imported = &doc(&target).pattern("Dots 2").unwrap().art[0];
+    assert_ne!(imported.id, existing, "the imported tile must receive a different ID from the canvas object");
+    assert_ne!(imported.id, existing_tile);
+    assert_eq!(imported.kind, tile.kind);
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+
+    let undo_after_add = undo_len(&target);
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(repeat["existing"], json!(["Dotted"]));
+    assert_eq!(repeat["added"], json!([]));
+    assert_eq!(undo_len(&target), undo_after_add);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+    assert!(doc(&target).pattern("Dots 2").is_none());
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+    assert!(doc(&target).node(existing).is_some());
+}
+
+#[test]
+fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let source_tile = doc(&source).pattern("Dots").unwrap().art[0].id;
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let shape = rect(&mut target, 0.0, 0.0, 40.0, 40.0);
+    add_pattern(&mut target, "Equivalent", 4.0);
+    add_pattern(&mut target, "Dots", 4.0);
+    let alternate = doc(&target).pattern("Equivalent").unwrap().art[0].id;
+    let named = doc(&target).pattern("Dots").unwrap().art[0].id;
+    assert_ne!(source_tile, alternate);
+    assert_ne!(source_tile, named);
+    assert_ne!(alternate, named);
+    run(&mut target, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut target, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let undo_before = undo_len(&target);
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+
+    assert_eq!(added["existing"], json!(["Dotted"]), "the existing style names the second equivalent tile");
+    assert_eq!(added["added"], json!([]));
+    assert_eq!(doc(&target).graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots"));
+    assert_eq!(undo_len(&target), undo_before);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
 }
 
 #[test]

@@ -1,0 +1,3 @@
+# 3D material library
+
+The Materials page includes document entries and built-in scalar materials. The panel scrolls vertically to reach the library controls in a short or narrow dock. Import texture-set ZIPs and folders, single images, supported MaterialX surfaces and glTF or GLB materials. Apply copies a surface to the selected 3D effects, preserving the editability of their source artwork and texture resources in the drawing. Rendered mode samples the maps through the existing PBR renderer. Save entries to a desktop user library or export a MaterialX and texture package, JSON glTF or GLB. The commands report unsupported conversions and keep the original maps in the package. The online material source is covered by #2561.
