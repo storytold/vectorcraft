@@ -120,7 +120,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let files = enc.named(doc, path);
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
     }
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
+    let lossy = lossy.as_ref().map(|source| (source, "document.export"));
+    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -774,13 +775,16 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 }
 
 /// The layers of [`isolated`] and their crop. A template layer that holds one of `ids` shows it, so
-/// the crop empties template sublayers once the objects are in their layers.
+/// the crop empties template sublayers once the objects are in their layers. An instance whose art an
+/// appearance reads is measured by the copy of its symbol that the file draws
+/// ([`Document::with_read_symbols_apart`]).
 fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let mut drawn = layers.clone();
+    let apart = doc.with_read_symbols_apart();
+    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
     Document::empty_template_sublayers(&mut drawn);
-    let filtered = doc.without_template_sublayers();
+    let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)

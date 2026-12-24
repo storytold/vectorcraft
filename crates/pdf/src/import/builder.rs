@@ -16,6 +16,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
+use crate::import_text::in_reading_order;
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -967,12 +968,22 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
-        if let Some((t, opacity, facts)) = line.finish() {
+        if let Some((mut t, opacity, mut facts)) = line.finish() {
+            let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
+            } else if checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink) {
+                // The characters may be the text's in another order: the one the glyphs are read in.
+                match as_drawn.and_then(|s| in_reading_order(&t, *s)).filter(|read| reshaped::draws_as(read, &facts.ink)) {
+                    Some(read) => {
+                        t = read;
+                        None
+                    }
+                    None => Some(RESHAPED_TEXT_NOTE),
+                }
             } else {
-                (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)).then_some(RESHAPED_TEXT_NOTE)
+                None
             };
             if let Some(note) = note {
                 outlined = true;

@@ -626,9 +626,9 @@ mod tests {
         let mut d = doc_with_line(Some("3 pt. Round"), 1.0);
         let a = render(&mut r, &d);
         let mut lib = vectorcraft_brush::library(&d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
+        let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+        c.size = 20.0;
         vectorcraft_brush::store(&mut d, &lib);
         let b = render(&mut r, &d);
         assert!(!dark(a.pixel(100, 58)) && dark(b.pixel(100, 58)));

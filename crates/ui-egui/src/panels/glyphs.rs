@@ -1436,7 +1436,7 @@ fn selection_shared<T: PartialEq>(app: &VectorcraftApp, f: impl Fn(&CharStyle) -
             }
             acc.value()
         }
-        _ => super::character::shared(app, f),
+        _ => super::character::shared_in_type(app, f),
     }
 }
 
