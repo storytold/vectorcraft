@@ -1005,13 +1005,13 @@ fn hyphenated_lines_keep_their_hyphens_as_point_type() {
 }
 
 #[test]
-fn written_hyphens_take_no_aki_and_leave_glyph_choices() {
+fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
     let original = "Internationalization of typography requires extraordinary consideration";
     for (command, params) in [("type.convertToPointType", json!({})), ("addon.cleanup.breakText", json!({"by": "lines"}))] {
         let mut s = session();
         let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
         s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
-        s.execute("text.setFormat", &json!({"ids": [id.0], "akiLeft": 100, "akiRight": 100})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "akiLeft": 100, "akiRight": 100, "tsume": 50})).unwrap();
         // A glyph choice on the first character after a break inside a word.
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
         let b = lay.lines.iter().skip(1).map(|l| l.start).find(|&b| !original[..b].ends_with(' ')).expect("a word is hyphenated");
@@ -1029,7 +1029,8 @@ fn written_hyphens_take_no_aki_and_leave_glyph_choices() {
         let runs: Vec<_> = ids(&r).iter().flat_map(|p| obj(&s, *p).runs).collect();
         let hyphens: Vec<_> = runs.iter().filter(|r| r.text.contains('-')).collect();
         assert!(!hyphens.is_empty(), "{command}");
-        assert!(hyphens.iter().all(|r| r.style.aki_left == 0.0 && r.style.aki_right == 0.0), "{command}: {runs:?}");
+        assert!(hyphens.iter().all(|r| r.style.aki_left == 0.0 && r.style.aki_right == 0.0 && r.style.tsume == 0.0), "{command}: {runs:?}");
+        assert!(runs.iter().any(|r| r.style.tsume == 50.0), "{command}: {runs:?}");
         assert!(runs.iter().any(|r| r.style.glyph_alternate.is_some()), "{command}: {runs:?}");
     }
 }

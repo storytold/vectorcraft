@@ -1021,7 +1021,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                 // A word hyphenated there keeps its hyphen, before the break, as text.
                 if lay.hyphenated_at(b) {
                     vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
-                    vectorcraft_text::edit::clear_hyphen_aki(&mut t.runs, b);
+                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, b);
                     t.ruby_after_replace(b, b, 1);
                 }
             }

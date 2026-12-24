@@ -332,7 +332,7 @@ impl Source {
         // A piece ending inside a hyphenated word takes the hyphen drawn there.
         if hyphens && self.lay.hyphenated_at(b) {
             edit::replace_range(&mut p.runs, b - a, b - a, "-");
-            edit::clear_hyphen_aki(&mut p.runs, b - a);
+            edit::clear_hyphen_spacing(&mut p.runs, b - a);
             p.ruby_after_replace(b - a, b - a, 1);
         }
         // Lines the layout wrapped end in a forced line break, in place of the spaces they ended in.
@@ -348,7 +348,7 @@ impl Source {
         for &(s, e, line_break) in wraps.iter().rev() {
             edit::replace_range(&mut p.runs, s, e, line_break);
             if line_break.starts_with('-') {
-                edit::clear_hyphen_aki(&mut p.runs, s);
+                edit::clear_hyphen_spacing(&mut p.runs, s);
             }
             p.ruby_after_replace(s, e, line_break.len());
         }
