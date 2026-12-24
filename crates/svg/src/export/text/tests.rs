@@ -507,6 +507,35 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
     assert!(!source.contains(crate::source::PATH_KEY), "{source}");
 }
 
+/// A line wraps inside a joined word where Arabic letters stand on both sides of its end, marks and
+/// invisible format characters between them included, and not at a space, a line break, a zero width
+/// non-joiner or in Hebrew.
+#[test]
+fn a_wrap_between_arabic_letters_is_inside_a_joined_word() {
+    let t = TextObject::point(Point::ZERO, "\u{628}\u{628}", CharStyle::default());
+    let line = vectorcraft_text::layout(FontDb::global(), &t).lines.remove(0);
+    let inside = |before: &str, after: &str| {
+        let line = vectorcraft_text::LineInfo { start: 0, end: before.len(), ..line.clone() };
+        wraps_inside_joined_word(&format!("{before}{after}"), &line)
+    };
+    for before in ["\u{628}", "\u{628}\u{64E}", "\u{628}\u{200B}", "\u{628}\u{200D}", "\u{628}\u{200F}"] {
+        assert!(inside(before, "\u{628}"), "{before:?}");
+    }
+    assert!(inside("\u{628}", "\u{200D}\u{628}"));
+    for (before, after) in [
+        ("\u{628} ", "\u{628}"),
+        ("\u{628}", "\n\u{628}"),
+        ("\u{628}\u{200C}", "\u{628}"),
+        ("\u{628}", "\u{200C}\u{628}"),
+        ("\u{628}-", "\u{628}"),
+        ("\u{628}", "abc"),
+        ("\u{628}", ""),
+        ("\u{5D0}", "\u{5D0}"),
+    ] {
+        assert!(!inside(before, after), "{before:?} {after:?}");
+    }
+}
+
 /// An embedded subset draws right-to-left characters that are set as their own glyphs at their own
 /// widths, and not kerned, moved or replaced ones.
 #[test]

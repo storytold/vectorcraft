@@ -22148,7 +22148,8 @@ with a warning, when it is on a path, justified, holds a tab, an inline graphic,
 character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
 has Character Rotation, Tsume, Insert Aki or kerning before the first character of a line, has different Horizontal and
 Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
-advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, or has lines that no single base
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps between two
+letters of a word in Arabic or another right-to-left script other than Hebrew, or has lines that no single base
 direction puts in order. With `embedFonts`, this type is outlined too
 when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the

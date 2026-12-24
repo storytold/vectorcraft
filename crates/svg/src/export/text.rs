@@ -1445,7 +1445,8 @@ fn bidi_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<(boo
 
 /// Line `line` of the layout `lay` of `t`, whose text is `plain` and whose runs start at the bytes
 /// `starts`. `None` when its glyphs don't share a baseline, or one stands for no character of the
-/// text (a hyphen the layout adds) or takes room for a character SVG text can't hold.
+/// text (a hyphen the layout adds) or takes room for a character SVG text can't hold, or when the
+/// line wraps between two letters that may join ([`wraps_inside_joined_word`]).
 fn bidi_source(
     t: &TextObject,
     lay: &vectorcraft_text::TextLayout,
@@ -1453,6 +1454,9 @@ fn bidi_source(
     starts: &[usize],
     line: &vectorcraft_text::LineInfo,
 ) -> Option<BidiSource> {
+    if wraps_inside_joined_word(plain, line) {
+        return None;
+    }
     let text = written_text(plain, line)?;
     let end = line.start + text.len();
     let mut chars: Vec<(usize, usize, String)> = Vec::with_capacity(text.len());
@@ -1635,6 +1639,21 @@ fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) 
         let alone = written.iter().all(|g| !g.rtl) && written.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run));
         alone || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
     })
+}
+
+/// Whether line `line` of a layout of `plain` wraps between two letters of a right-to-left script
+/// whose letters may join: any but Hebrew. The layout keeps their joined forms on both lines, and a
+/// reader, which has nothing beside them there, draws their final and initial forms.
+fn wraps_inside_joined_word(plain: &str, line: &vectorcraft_text::LineInfo) -> bool {
+    use unicode_bidi::{BidiClass, bidi_class};
+    let (Some(before), Some(after)) = (plain.get(line.start..line.end), plain.get(line.end..)) else { return false };
+    let joins = |c: char| {
+        c.is_alphabetic() && matches!(bidi_class(c), BidiClass::R | BidiClass::AL) && !matches!(c, '\u{590}'..='\u{5FF}' | '\u{FB1D}'..='\u{FB4F}')
+    };
+    // Joining goes on across marks and invisible format characters, and stops at a zero width non-joiner.
+    let skipped =
+        |c: &char| *c != '\u{200C}' && (matches!(bidi_class(*c), BidiClass::NSM | BidiClass::BN) || matches!(c, '\u{200E}' | '\u{200F}' | '\u{61C}'));
+    before.chars().rev().find(|c| !skipped(c)).is_some_and(joins) && after.chars().find(|c| !skipped(c)).is_some_and(joins)
 }
 
 /// The text of line `line` of a layout of `plain` that is written: without the spaces where the

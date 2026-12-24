@@ -828,6 +828,22 @@ fn bidirectional_type_readers_draw_differently_is_outlined() {
     outlined("composer", bidi_doc(hebrew, |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine));
 }
 
+/// A word wider than its area frame wraps between two letters. Arabic letters keep the joined forms
+/// there that a reader, which draws each line on its own, doesn't give them, so the type keeps its look
+/// as outlines, also when the letter before the wrap has a mark. Hebrew letters don't join and stay live.
+#[test]
+fn an_arabic_word_wrapped_between_its_letters_is_outlined() {
+    for (letter, live) in [("\u{628}", false), ("\u{628}\u{64E}", false), ("\u{5D0}", true)] {
+        let d = area_doc(vec![run(&letter.repeat(24), style(12.0))], 60.0, Justify::Auto);
+        let text = only_text(&d);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(lay.lines.len() > 1, "{letter}: the word doesn't wrap: {:?}", lay.lines);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{letter}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{letter}: {:?}", out.warnings);
+    }
+}
+
 /// An embedded subset holds no mirrored forms and no kerning: a bracket drawn right to left, and a
 /// left-to-right pair the font kerns (A followed by V), keep their look as outlines when fonts are
 /// embedded, and are live text when they are not. A full stop is its own mirror image and stays live.
