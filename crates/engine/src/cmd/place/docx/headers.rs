@@ -257,23 +257,22 @@ impl<'a> Reader<'a> {
         self.notes.over = true;
         // What is kept of a story is counted in `len`.
         let start = self.len;
-        let mut boxes: Vec<(&'a str, Vec<&'a El>)> = vec![];
+        let mut boxes: Vec<(&'a Part, Vec<&'a El>)> = vec![];
         for part in &headers.parts {
             if self.full {
                 break;
             }
-            self.pictures.enter(&part.name, cmd);
-            self.pictures.define(&part.doc);
+            self.pictures.enter(&part.name, &part.doc, cmd);
             self.lists.start_again();
             self.block(&part.doc, 0);
             self.end_story();
             if !self.boxes.is_empty() {
-                boxes.push((&part.name, std::mem::take(&mut self.boxes)));
+                boxes.push((part, std::mem::take(&mut self.boxes)));
             }
         }
-        for (name, found) in boxes {
-            // The pictures in a text box are its part's.
-            self.pictures.enter(name, cmd);
+        for (part, found) in boxes {
+            // The pictures and shape types in a text box are its part's.
+            self.pictures.enter(&part.name, &part.doc, cmd);
             self.lists.start_again();
             self.boxes = found;
             self.text_boxes();

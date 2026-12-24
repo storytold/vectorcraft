@@ -289,7 +289,8 @@ pub(super) struct Drawings<'a> {
     no_gzip: bool,
     /// What is read of the form of a drawing being read.
     reads: Reads,
-    /// Whether the shapes of each VML shape type that says so are filled, by the type's id.
+    /// Whether the shapes of each VML shape type of the part being read that says so are filled, by the
+    /// type's id.
     filled: HashMap<String, bool>,
     left_out: LeftOutCounts,
     notes: Vec<String>,
@@ -302,11 +303,12 @@ impl<'a> Drawings<'a> {
         Ok(Self { package: Some(zip), folder: rels_part(main).0.to_string(), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
     }
 
-    /// Reads the drawings of the part `source` from here on. When its relationships can't be read, its
-    /// pictures are left out.
-    pub(super) fn enter(&mut self, source: &str, cmd: &str) {
+    /// Reads the drawings of the part `source`, parsed as `doc`, from here on. When its relationships
+    /// can't be read, its pictures are left out.
+    pub(super) fn enter(&mut self, source: &str, doc: &El, cmd: &str) {
         self.folder = rels_part(source).0.to_string();
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
+        self.define(doc);
     }
 
     /// The relationships of the part `source`, whose pictures are shown in other parts. When they
@@ -415,12 +417,14 @@ impl<'a> Drawings<'a> {
         picture
     }
 
-    /// Reads which of the VML shape types in `doc`, a part or a piece of one, are filled: a shape can
-    /// name one that is in a drawing that isn't read.
+    /// Reads which of the VML shape types in `doc`, all the text of the part being read, are filled,
+    /// in place of those of the part before: a shape can name one that is in a drawing that isn't read,
+    /// or further on in its part. Of two types with one id, the first that says so is read.
     pub(super) fn define(&mut self, doc: &El) {
+        self.filled.clear();
         for n in doc.descendants().filter(|n| n.name == "v:shapetype") {
             if let (Some(id), Some(filled)) = (n.attr("id"), n.attr("filled")) {
-                self.filled.insert(id.to_string(), !off(Some(filled)));
+                self.filled.entry(id.to_string()).or_insert(!off(Some(filled)));
             }
         }
     }
@@ -1244,7 +1248,7 @@ mod tests {
         let kept: usize = drawings.targets.values().map(|target| target.part.as_ref().map_or(0, String::len)).sum();
         assert_eq!((drawings.targets.len(), kept), (100, 100 * "a.png".len()));
         assert_eq!(drawings.target("99"), Some(format!("{folder}a.png")));
-        drawings.enter("word/none.xml", "test");
+        drawings.enter("word/none.xml", &parse("<none/>", "word/none.xml", "test").unwrap(), "test");
         assert_eq!(drawings.target("99"), None);
     }
 
