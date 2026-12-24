@@ -66,11 +66,17 @@ fn rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
     Some(crate::decode::decode_within(bytes, max).ok()??.0.into_rgba8())
 }
 
-/// [`rgba_within`] converted to sRGB from the gray or RGB ICC profile the file embeds
-/// ([`crate::source_icc::in_srgb`]): the colors the renderer draws.
-fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
+/// The pixels of encoded image `bytes` at the depth the file holds, converted to sRGB from the gray
+/// or RGB ICC profile the file embeds ([`crate::source_icc::in_srgb`]): the colors the renderer
+/// draws. `None` as in [`rgba_within`].
+fn srgb_within(bytes: &[u8], max: u64) -> Option<image::DynamicImage> {
     let (img, icc) = crate::decode::decode_within(bytes, max).ok()??;
-    Some(crate::source_icc::in_srgb(img, icc.as_deref()).into_rgba8())
+    Some(crate::source_icc::in_srgb(img, icc.as_deref()))
+}
+
+/// [`srgb_within`] as RGBA of 8 bits a sample.
+fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
+    Some(srgb_within(bytes, max)?.into_rgba8())
 }
 
 /// An image file's stored size in pixels, read from its header by craft-image-codecs without
@@ -216,7 +222,13 @@ impl ImageBlob {
         // The new image carries no profile, so the colors are read as they are drawn. `f` gets
         // each one in the working RGB space, where `Color::Rgb` values live. `None`: `f` gave the
         // color back as it got it, and the pixel keeps its bytes.
-        let mut img = srgb_rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let img = srgb_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        // An image that is only converted is opaque at the depth its file holds, where a 16-bit
+        // alpha just below the largest counts. A new 8-bit RGB copy would lose such an alpha too,
+        // so it doesn't keep a recolored image from its inks.
+        let file_opaque = only_cmyk && crate::resample::opaque(&img);
+        let mut img = img.into_rgba8();
+        let opaque = if only_cmyk { file_opaque } else { img.pixels().all(|p| p.0[3] == 255) };
         let mut memo = HashMap::new();
         let active = cms::active();
         let mut map = |px: &image::Rgba<u8>| {
@@ -228,7 +240,7 @@ impl ImageBlob {
             })
         };
         // A CMYK image has no alpha channel, so an image with transparent pixels stays RGB.
-        if img.pixels().all(|p| p.0[3] == 255) {
+        if opaque {
             let (width, height) = img.dimensions();
             // A pixel `f` gave back is still RGB, which keeps the image RGB.
             let colors = img.pixels().map(|px| map(px).unwrap_or(Color::rgb8(px.0[0], px.0[1], px.0[2])));
@@ -994,6 +1006,23 @@ mod tests {
         assert!(to_cmyk(&inked).is_ok_and(|new| new.is_none()), "the inks stay");
         assert_eq!(to_cmyk(&blob(&[[0, 255, 0, 255], [0, 0, 0, 0]], 2, 1)).err(), Some(NotCmyk), "a clear pixel");
         assert_eq!(to_cmyk(&ImageBlob::png(vec![1, 2, 3])).err(), Some(NotCmyk), "undecodable");
+    }
+
+    /// A 16-bit image with an alpha just below the largest, which rounds to 255 at 8 bits, is not
+    /// opaque: a conversion to CMYK leaves it as it is. A recolor, whose RGB copy would have 8 bits
+    /// and lose that alpha as well, stores its inks.
+    #[test]
+    fn a_faint_16_bit_transparency_stops_a_conversion_to_cmyk() {
+        let deep = |alpha: u16| {
+            let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([0, u16::MAX, 0, alpha]));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba16(img).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            ImageBlob::png(png)
+        };
+        let to_cmyk = |c: Color| c.in_model(cms::Model::Cmyk);
+        assert!(deep(u16::MAX).convert_to_cmyk(false, to_cmyk).unwrap().unwrap().is_cmyk());
+        assert_eq!(deep(65_500).convert_to_cmyk(false, to_cmyk).err(), Some(NotCmyk));
+        assert!(deep(65_500).map_colors(false, cyan_of).unwrap().is_cmyk());
     }
 
     /// A CMYK image gives the map its inks; CMYK results keep it CMYK with its profile, RGB ones

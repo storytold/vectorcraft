@@ -292,9 +292,12 @@ impl InkImages<'_> {
     /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and [`NotCmyk`] when it
     /// stays as it is because it can't be stored without black.
     fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, NotCmyk> {
-        match blob.map_colors(use_embedded_profile, self.pixel) {
+        // A CMYK file whose inks can't be read is taken by the colors it shows, to drop its black.
+        let new =
+            if blob.is_cmyk() { blob.map_colors(use_embedded_profile, self.pixel) } else { blob.convert_to_cmyk(use_embedded_profile, self.pixel)? };
+        match new {
             Some(new) if new.is_cmyk() => Ok(Some(new)),
-            // Transparent pixels made it an RGB copy.
+            // The transparent pixels of a CMYK image made it an RGB copy.
             Some(_) => Err(NotCmyk),
             None if blob.has_black() == Some(false) => Ok(None),
             None => Self::without_faint_black(blob).map(Some).ok_or(NotCmyk),

@@ -1086,6 +1086,27 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
     }
 }
 
+/// Convert to CMY and Convert to CMYK leave a 16-bit image as it is, and count it, when its alpha is
+/// just below the largest and rounds to 255 at 8 bits. An opaque one becomes a CMYK image.
+#[test]
+fn a_faint_16_bit_transparency_keeps_an_image_as_it_is() {
+    let deep = |alpha: u16| {
+        let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([0, u16::MAX, 0, alpha]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba16(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::png(png)
+    };
+    for command in ["edit.colors.toCMY", "edit.colors.toCMYK"] {
+        for (alpha, changed) in [(65_500, 0), (u16::MAX, 1)] {
+            let mut s = session();
+            place_blob(&mut s, deep(alpha));
+            let r = s.execute(command, &json!({})).unwrap();
+            assert_eq!(r["changed"], changed, "{command}, alpha {alpha}: {r}");
+            assert_eq!(r.get("warning").is_some(), changed == 0, "{command}, alpha {alpha}: {r}");
+        }
+    }
+}
+
 /// The warning counts every image that stayed, also two that share their pixels.
 #[test]
 fn convert_to_cmy_counts_each_image_it_leaves() {
