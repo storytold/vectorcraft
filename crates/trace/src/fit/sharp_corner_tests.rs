@@ -102,6 +102,7 @@ fn round_ends_and_rounded_corners_get_no_corner() {
             let (qx, qy) = (x - 150.0 + radius, y - width / 2.0 + radius);
             qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
         });
+        assert!(loops.iter().any(|l| !l.is_empty()), "width {width}, radius {radius}: the trace has no anchors");
         let turn = sharpest(&loops);
         assert!(turn < 20.0, "width {width}, radius {radius}: the outline turns {turn:.0} degrees at an anchor");
     }
