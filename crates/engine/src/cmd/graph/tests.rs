@@ -11989,7 +11989,7 @@ fn a_series_keeps_the_caps_joins_miter_limit_and_dashes_set_on_a_mark() {
 }
 
 /// The graph's file keeps the series' caps, joins, miter limit and dashes, and a file without them opens with the default
-/// ones. A miter limit under 1 in a file is drawn as 1.
+/// ones. A miter limit under 1 in a file is drawn as 1, and one that is not a finite number as the default of 10.
 #[test]
 fn a_native_file_keeps_a_series_stroke_style() {
     let (s, id) = dashed_columns();
@@ -12003,6 +12003,10 @@ fn a_native_file_keeps_a_series_stroke_style() {
     let mut drawn = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
     SeriesStrokeStyle { miter_limit: 0.0, ..dashed_look() }.apply(&mut drawn);
     assert_eq!((drawn.miter_limit, drawn.cap), (1.0, LineCap::Round));
+    for miter_limit in [f64::NAN, f64::INFINITY] {
+        SeriesStrokeStyle { miter_limit, ..dashed_look() }.apply(&mut drawn);
+        assert_eq!(drawn.miter_limit, 10.0, "a miter limit of {miter_limit}");
+    }
 }
 
 /// A series keeps at most 64 dash and gap lengths. Longer dashes in a file, or ones with an offset or a length that is not a

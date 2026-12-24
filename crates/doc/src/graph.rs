@@ -425,7 +425,7 @@ impl SeriesStrokeStyle {
         (style != SeriesStrokeStyle::default()).then_some(style)
     }
 
-    /// Give `stroke` this style. A miter limit read from a file is held to 1 or more, and one that is not a number is the
+    /// Give `stroke` this style. A miter limit read from a file is held to 1 or more, and one that is not finite is the
     /// default. Dashes a series doesn't keep ([`keeps_dash`]) are left out.
     pub fn apply(&self, stroke: &mut StrokeLayer) {
         (stroke.cap, stroke.join) = (self.cap, self.join);
@@ -433,10 +433,12 @@ impl SeriesStrokeStyle {
         stroke.dash = series_dash(self.dash.as_ref());
     }
 
-    /// Whether `stroke` has nothing a series keeps no value for: it is centered on its path, without arrowheads, a width
-    /// profile, a brush or a gradient along or across it, and draws no dashes a series doesn't keep ([`keeps_dash`]).
+    /// Whether a series can draw the line of `stroke` again: it is centered on its path and does not overprint, has no
+    /// arrowheads, width profile, brush or gradient along or across it, and draws no dashes a series doesn't keep
+    /// ([`keeps_dash`]). The stroke's opacity, blend mode and effects are not looked at.
     pub fn holds(stroke: &StrokeLayer) -> bool {
         stroke.align == StrokeAlign::Center
+            && !stroke.overprint
             && stroke.start_arrow.is_none()
             && stroke.end_arrow.is_none()
             && stroke.profile.is_none()

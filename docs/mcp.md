@@ -2342,9 +2342,10 @@ stored. So is a gradient a graph stored without these flags. Every command here 
 stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
 The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
 series takes them when the graph is drawn again, except the outlines Draw Filled Lines draws around its bands. The graph
-does not store dashes of more than 64 lengths, or a stroke's alignment, arrowheads, width profile or brush. A stroke
+does not store dashes of more than 64 lengths, a stroke's alignment, arrowheads, width profile or brush, or the
+overprint of a fill or stroke. A stroke
 stored as none stays none until `graph.setType` changes the series from a type without lines to a line, scatter or radar
-graph: the series then has the 1 pt line a new graph of that type draws, and its stored paint has `noOutline`. A change
+graph: the series then has the line a new graph of that type draws, and its stored paint has `noOutline`. A change
 back to a type without lines gives it the stroke of none again, unless a stroke was set on it in between. A line stored
 with a stroke of none stays without one through a type without lines (`noLine`). On a graph label, given the label or
 something that holds it,

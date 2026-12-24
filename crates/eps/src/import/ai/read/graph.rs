@@ -460,8 +460,8 @@ fn tags_groups(n: &Node, tags: &HashMap<NodeId, u32>) -> bool {
 
 /// The paint of the shown fill (`fill`) or stroke of `p`, with a stroke's weight, caps, joins, miter
 /// limit and dashes; `None` when it has none. `Err` when it has more than one, or that fill or stroke
-/// has an opacity, a blend mode, effects, or stroke settings of its own that a series' paint doesn't
-/// hold ([`SeriesStrokeStyle::holds`]).
+/// overprints, or has an opacity, a blend mode, effects, or stroke settings of its own that a series'
+/// paint doesn't hold ([`SeriesStrokeStyle::holds`]).
 fn shown(p: &Node, fill: bool) -> Result<Option<Line>, ()> {
     let mut items = p.appearance.items.iter().filter(|it| it.is_fill() == fill && it.visible());
     let Some(item) = items.next() else { return Ok(None) };
@@ -474,6 +474,7 @@ fn shown(p: &Node, fill: bool) -> Result<Option<Line>, ()> {
     let (width, style) = match item {
         AppearanceItem::Stroke(s) if !SeriesStrokeStyle::holds(s) => return Err(()),
         AppearanceItem::Stroke(s) => (s.width, SeriesStrokeStyle::of(s)),
+        AppearanceItem::Fill(f) if f.overprint => return Err(()),
         AppearanceItem::Fill(_) => (0.0, None),
     };
     Ok(Some((item.paint().clone(), width, style)))
@@ -770,8 +771,48 @@ mod tests {
         Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), marks.collect()))])
     }
 
+    /// Marks that share a setting a series keeps no value for have no series paint: the graph would draw them again
+    /// without it. An overprinting fill is one, as the stroke settings are.
+    #[test]
+    fn marks_with_a_setting_a_series_does_not_keep_have_no_series_paint() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::{Arrowhead, StrokeAlign, StrokeGradientMode, WidthProfile};
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let kept = |art: &Node| series_paints(art, &tags, false, false).is_some();
+        let stroke = |change: &dyn Fn(&mut StrokeLayer)| {
+            let mut st = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+            change(&mut st);
+            kept(&stroked_marks(&[Some(st.clone()), Some(st)]))
+        };
+        let gradient = |st: &mut StrokeLayer, mode: StrokeGradientMode| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+            st.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            st.gradient_mode = mode;
+        };
+        assert!(stroke(&|_| {}), "a plain stroke");
+        assert!(stroke(&|st| gradient(st, StrokeGradientMode::Within)), "a gradient within the stroke");
+        assert!(!stroke(&|st| gradient(st, StrokeGradientMode::Along)), "a gradient along the stroke");
+        assert!(!stroke(&|st| gradient(st, StrokeGradientMode::Across)), "a gradient across the stroke");
+        assert!(!stroke(&|st| st.align = StrokeAlign::Inside), "a stroke inside its path");
+        assert!(!stroke(&|st| st.start_arrow = Some(Arrowhead::Triangle)), "a start arrowhead");
+        assert!(!stroke(&|st| st.end_arrow = Some(Arrowhead::Triangle)), "an end arrowhead");
+        assert!(!stroke(&|st| st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)] })), "a width profile");
+        assert!(!stroke(&|st| st.brush = Some("Charcoal".into())), "a brush");
+        assert!(!stroke(&|st| st.overprint = true), "an overprinting stroke");
+
+        let filled = |overprint: bool| {
+            let mut ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            for item in ap.items.iter_mut().filter(|it| it.is_fill()) {
+                *item.overprint_mut() = overprint;
+            }
+            kept(&art(ap, |_| {}))
+        };
+        assert!(filled(false), "a plain fill");
+        assert!(!filled(true), "an overprinting fill");
+    }
+
     /// A series keeps the caps, joins, miter limit and dashes its marks share. Marks that differ in one of them have no
-    /// one stroke, and a series doesn't keep a stroke inside its path.
+    /// one stroke.
     #[test]
     fn a_series_keeps_the_caps_joins_miter_limit_and_dashes_its_marks_share() {
         let tags = HashMap::from([(NodeId(2), 0)]);
@@ -794,8 +835,6 @@ mod tests {
         ] {
             assert!(kept(&[&look, &other]).is_none(), "marks with other {what}");
         }
-        let inside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..plain.clone() };
-        assert!(kept(&[&inside, &inside]).is_none(), "a stroke inside its path");
         for (count, held) in [(64, true), (65, false)] {
             let dashed = StrokeLayer { dash: Some(Dash { pattern: vec![1.0; count], offset: 0.0, align_corners: false }), ..plain.clone() };
             assert_eq!(kept(&[&dashed, &dashed]).is_some(), held, "dashes of {count} lengths");
