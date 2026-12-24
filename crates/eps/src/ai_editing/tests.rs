@@ -8809,6 +8809,259 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
     }
 }
 
+/// A 200 × 100 document with the pattern `Words`, `art` in a tile of 80 × 60 points, that paints one
+/// rectangle.
+fn typed_pattern(art: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = art(&mut doc).into_iter().map(Arc::new).collect();
+    let def = vectorcraft_doc::PatternDef::new("Words", art);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 80.0, 60.0), ..def });
+    let n = words_rectangle(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0));
+    put(&mut doc, n);
+    doc
+}
+
+/// The rectangle `r` filled with the pattern `Words`.
+fn words_rectangle(doc: &mut Document, r: Rect) -> Node {
+    let paint = Paint::Pattern { pattern: "Words".into(), xf: Affine::IDENTITY };
+    Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0))
+}
+
+/// The words of each text object in the tile of the pattern `Words`, those of the opacity masks there
+/// included, with its box.
+fn type_in_tile(doc: &Document) -> Vec<(String, Rect)> {
+    let mut out = vec![];
+    for art in &doc.pattern("Words").expect("the pattern").art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((t.plain_text(), n.geometric_bounds().unwrap()));
+            }
+        });
+    }
+    out
+}
+
+/// Point, vertical, area and path type in a pattern's tile, alone, in a group and in an opacity mask of
+/// the tile's art, comes back as type in its place, and the object the pattern paints draws as it did.
+#[test]
+fn every_kind_of_type_in_a_patterns_tile_comes_back_in_its_place() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let point = TextObject::point((12.0, 40.0).into(), "Tile", style(18.0, Color::BLACK));
+    let mut down = TextObject::point((40.0, 14.0).into(), "Dn", style(14.0, Color::BLACK));
+    down.vertical = true;
+    let mut area = TextObject::point((0.0, 0.0).into(), "Two short lines", style(12.0, Color::BLACK));
+    (area.kind, area.xf) = (TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
+    let mut on_path = TextObject::point((0.0, 0.0).into(), "Along", style(12.0, Color::BLACK));
+    let line = shapes::line((14.0, 40.0).into(), (66.0, 30.0).into());
+    (on_path.kind, on_path.xf) = (TextKind::OnPath { path: line, start: 0.1, end: None }, Affine::IDENTITY);
+    for (kind, t) in [("point", point), ("vertical", down), ("area", area), ("path", on_path)] {
+        for place in ["alone", "in a group", "in a mask"] {
+            let what = format!("{kind} type {place}");
+            let doc = typed_pattern(|doc| {
+                let n = text_node(doc, t.clone());
+                match place {
+                    "alone" => vec![n],
+                    "in a group" => {
+                        let dot = square(doc, Rect::new(60.0, 40.0, 68.0, 48.0), Color::rgb(1.0, 0.0, 0.0));
+                        vec![group(doc, vec![dot, n], false)]
+                    }
+                    _ => vec![masked_square(doc, n)],
+                }
+            });
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+            assert_eq!(program(&doc).matches("/AI11Text :").count(), 1, "{what}");
+            let back = read_back(&doc);
+            assert_eq!(back.pattern("Words").unwrap().tile, doc.pattern("Words").unwrap().tile, "{what}");
+            let want = type_in_tile(&doc);
+            assert_eq!(want.len(), 1, "{what}");
+            same_type(&type_in_tile(&back), &want, &what);
+            same_picture(&back, &doc, &what);
+        }
+    }
+}
+
+/// Type in a tile that several objects, a symbol's art and an opacity mask are painted with is written
+/// once, with one story, and none of the objects painted with it is taken for type.
+#[test]
+fn a_tile_with_type_that_several_objects_share_is_written_once() {
+    let mut doc = typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Shared")]);
+    let art = words_rectangle(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0));
+    doc.symbols.push(Symbol { dynamic: false, name: "Patterned".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Patterned", Affine::translate((20.0, 20.0)));
+    put(&mut doc, one);
+    let cover = words_rectangle(&mut doc, Rect::new(0.0, 0.0, 80.0, 60.0));
+    let masked = masked_square(&mut doc, cover);
+    put(&mut doc, masked);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 1);
+    assert_eq!(text_document(&text).matches("Shared").count(), 1);
+    let back = read_back(&doc);
+    assert_eq!(back.patterns.len(), 1);
+    same_type(&type_in_tile(&back), &type_in_tile(&doc), "the shared tile");
+    let mut texts = 0;
+    for l in &back.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    }
+    assert_eq!(texts, 0, "the layers hold no type of their own");
+}
+
+/// A pattern with type that no art is painted with and no swatch holds isn't written, nor is its story.
+#[test]
+fn a_pattern_with_type_that_nothing_uses_is_left_out() {
+    let mut doc = typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Unused")]);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.remove(id).unwrap();
+    let text = program(&doc);
+    assert!(!text.contains("%AI3_BeginPattern: (Words)"));
+    assert!(!text_document(&text).contains("Unused"));
+}
+
+/// Threaded type, type in a painted frame and type painted with a pattern in a pattern's tile, and type
+/// in the tiles of a large canvas, are written as their outlines with a warning.
+#[test]
+fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
+    let area = |r| {
+        let mut t = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Flows on", style(12.0, Color::BLACK));
+        (t.kind, t.xf) = (vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) }, Affine::IDENTITY);
+        t
+    };
+    let threaded = {
+        let mut thread = vec![];
+        let mut doc = typed_pattern(|doc| {
+            let first = area(Rect::new(12.0, 12.0, 60.0, 28.0));
+            let mut second = area(Rect::new(12.0, 30.0, 60.0, 48.0));
+            second.runs = vec![vectorcraft_doc::TextRun::new("", style(12.0, Color::BLACK))];
+            let art = vec![text_node(doc, first), text_node(doc, second)];
+            thread = art.iter().map(|n| n.id).collect();
+            art
+        });
+        doc.text_threads.push(thread);
+        doc
+    };
+    let framed = typed_pattern(|doc| {
+        let mut t = area(Rect::new(12.0, 12.0, 66.0, 48.0));
+        t.type_path_paint = Some(Box::new(Appearance::basic(solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0)));
+        vec![text_node(doc, t)]
+    });
+    let patterned = typed_pattern(|doc| {
+        let dot = square(doc, Rect::new(1.0, 1.0, 3.0, 3.0), Color::rgb(1.0, 0.0, 0.0));
+        let dots = vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 4.0, 4.0), ..dots });
+        let mut t = vectorcraft_doc::TextObject::point((12.0, 40.0).into(), "Dotted", style(18.0, Color::BLACK));
+        for run in &mut t.runs {
+            run.style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        }
+        vec![text_node(doc, t)]
+    });
+    let large = on_large_canvas(typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]));
+    for (what, doc) in [("a thread", threaded), ("a painted frame", framed), ("pattern paint", patterned), ("a large canvas", large)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 0, "{what}");
+        assert!(read_back(&doc).pattern("Words").is_some_and(|p| !p.art.is_empty()), "{what}");
+    }
+}
+
+/// A tile that doesn't fit within the object limit takes the story of its type out of the text document
+/// with it. A mask or an envelope whose art is the first painted with the pattern, by itself or in a
+/// symbol written as its art, leaves the pattern's story when it is left out, and takes its own type's.
+#[test]
+fn a_tile_written_or_left_out_at_the_object_limit_keeps_its_story_with_it() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let cases = [
+        ("on a layer", false, false),
+        ("in a mask", true, false),
+        ("in a mask with type", true, true),
+        ("in an instance in a mask with type", true, true),
+        ("in an envelope with type", true, true),
+    ];
+    for (what, holder, label) in cases {
+        let mut doc = typed_pattern(|doc| {
+            let mut art = vec![black_type(doc, (12.0, 30.0), "Tiled")];
+            for i in 0..6 {
+                let x = f64::from(i) * 10.0;
+                art.push(square(doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+            }
+            art
+        });
+        if holder {
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.remove(id).unwrap();
+            let mut art = vec![];
+            if label {
+                art.push(black_type(&mut doc, (12.0, 40.0), "Masked"));
+            }
+            let painted = words_rectangle(&mut doc, Rect::new(0.0, 0.0, 80.0, 60.0));
+            if what == "in an instance in a mask with type" {
+                doc.symbols.push(Symbol { dynamic: false, name: "Patterned".into(), art: Arc::new(painted) });
+                let mut isolated = instance(&mut doc, "Patterned", Affine::IDENTITY);
+                isolated.isolate = true;
+                art.push(isolated);
+            } else {
+                art.push(painted);
+            }
+            for i in 0..6 {
+                let x = f64::from(i) * 10.0;
+                art.push(square(&mut doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+            }
+            let n = if what == "in an envelope with type" {
+                let content = art.into_iter().map(Arc::new).collect();
+                let kind = Box::new(EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] });
+                let (options, frame) = (EnvelopeOptions::NEW, Box::default());
+                Node::new(doc.alloc_id(), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+            } else {
+                let art = group(&mut doc, art, false);
+                masked_square(&mut doc, art)
+            };
+            put(&mut doc, n);
+        }
+        let written = |out: &AiEditingOutput| {
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            (text.contains("%AI3_BeginPattern: (Words)"), text.contains("/Mask :") || text.contains("(AIDeformStyle)"), text)
+        };
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let (tile, held, _) = written(&all);
+        assert_eq!((tile, held), (true, holder), "{what}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let (mut without_tile, mut without_holder) = (0, 0);
+        for max in 1..read {
+            let (tile, held, text) = written(&export_within(&doc, &opts(), max).unwrap());
+            let decoded = text_document(&text);
+            assert_eq!(decoded.matches("Tiled").count(), usize::from(tile), "{what}, room for {max}: {decoded}");
+            assert_eq!(decoded.matches("Masked").count(), usize::from(held && label), "{what}, room for {max}: {decoded}");
+            assert_eq!(text.matches("/AI11Text :").count(), usize::from(tile) + usize::from(held && label), "{what}, room for {max}");
+            without_tile += usize::from(!tile);
+            without_holder += usize::from(tile && !held);
+        }
+        assert!(without_tile > 0, "{what}");
+        assert!(!holder || without_holder > 0, "{what}");
+    }
+}
+
+/// Type in a pattern that an envelope distorts with its contents is written as its outlines, with a
+/// warning, and the envelope opens live. Where the envelope leaves pattern fills as they are, the type
+/// stays type.
+#[test]
+fn type_in_a_pattern_that_an_envelope_distorts_is_written_as_its_outlines() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for distorted in [false, true] {
+        let mut doc = typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Bent")]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.remove(id).unwrap();
+        let content = vec![Arc::new(words_rectangle(&mut doc, Rect::new(40.0, 20.0, 160.0, 80.0)))];
+        let kind = Box::new(EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] });
+        let options = EnvelopeOptions { distort_pattern_fills: distorted, ..EnvelopeOptions::NEW };
+        let envelope = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame: Box::default() };
+        let envelope = Node::new(doc.alloc_id(), envelope);
+        put(&mut doc, envelope);
+        let (back, warnings, notes) = envelope_back(&doc);
+        assert!(matches!(back.kind, NodeKind::Envelope { .. }), "{distorted}: {notes:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), distorted, "{warnings:?}");
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), usize::from(!distorted));
+    }
+}
+
 /// Type with an opacity mask of its own is written as its outlines, which keep the mask.
 #[test]
 fn type_with_an_opacity_mask_is_written_as_its_outlines() {

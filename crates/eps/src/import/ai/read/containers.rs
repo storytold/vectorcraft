@@ -1425,8 +1425,8 @@ impl Reader<'_> {
 }
 
 impl Reader<'_> {
-    /// The slot of each text object with a painted frame, those in the art of opacity masks included,
-    /// becomes an empty text object in that frame, painted as its type path
+    /// The slot of each text object with a painted frame, those in the art of opacity masks and of
+    /// patterns' tiles included, becomes an empty text object in that frame, painted as its type path
     /// ([`TextObject::type_path_paint`]): the import gives the paint to the type that fills the slot.
     /// The frame shows with the transparency the text object ends up with; one that its own art sets
     /// differently goes on its fill and stroke. For type that took the place of its groups, that is the
@@ -1442,7 +1442,7 @@ impl Reader<'_> {
             let (Some(frame), Some(slot)) = (slots.frames.remove(&id), self.doc.node_mut_at(&at)) else { continue };
             slots.paint(slot, frame);
         }
-        // What is left is in the art of opacity masks, or left out. The drawn art kept aside for live
+        // What is left is in the art of opacity masks or of patterns' tiles, or left out. The drawn art kept aside for live
         // envelopes has the masks of what took its place.
         if !slots.frames.is_empty() {
             for layer in &mut self.doc.layers {
@@ -1453,6 +1453,12 @@ impl Reader<'_> {
             for (_, n) in &mut self.envelopes_drawn {
                 if let Some(painted) = slots.masks_in(n, false) {
                     *n = painted;
+                }
+            }
+            // The slots of patterns' tiles, and of the masks there.
+            for art in self.doc.patterns.iter_mut().flat_map(|p| &mut p.art) {
+                if let Some(painted) = slots.masks_in(art, true) {
+                    *art = Arc::new(painted);
                 }
             }
         }

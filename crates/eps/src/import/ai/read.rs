@@ -196,6 +196,7 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
+pub(crate) use directives::cut_to_tile;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
@@ -226,7 +227,8 @@ pub struct Structure {
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
     /// ([`super::frames::object_frame`]), by their slot's id: in art space (y up), and in the symbol's
-    /// space (y down) for a text object of a symbol's art. `None` for one that can't be read.
+    /// space (y down) for a text object of a symbol's art or in the pattern's (y up) for one of a
+    /// pattern's. `None` for one that can't be read.
     pub slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
@@ -701,6 +703,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// Whether a pattern was left out because its tile holds type, which only the import of a file's
+    /// layers makes ([`Self::defs_only`]).
+    typed_tile_left_out: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
@@ -1041,6 +1046,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
+            typed_tile_left_out: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),

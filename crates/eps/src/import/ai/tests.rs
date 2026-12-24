@@ -1205,9 +1205,31 @@ fn a_pattern_it_cant_read_is_an_error_only_where_it_fills() {
         .unwrap();
         assert_unread(&r, "pattern fills");
     }
-    // Type in a pattern isn't read either.
-    let typed = "%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n%_0 /StoryIndex ,\n%_;\nE\n%AI3_EndPattern\n";
-    assert!(read_ok(&format!("{typed}{}", layer(""))).doc.patterns.is_empty());
+    // Nor is type in a pattern of a file without a template box, which places it.
+    assert!(read_ok(&format!("{}{}", typed_pattern("%_0 /StoryIndex ,\n"), layer(""))).doc.patterns.is_empty());
+}
+
+/// The definition of the pattern Words, whose art is a text object with the settings `settings`.
+fn typed_pattern(settings: &str) -> String {
+    format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n{settings}%_;\nE\n%AI3_EndPattern\n")
+}
+
+/// Type in a pattern's tile is kept as an empty text slot named after its story. A tile with type of no
+/// story, or in a later frame of a threaded one, isn't read.
+#[test]
+fn type_in_a_pattern_is_kept_as_a_slot_for_its_story() {
+    let read = |settings: &str| {
+        let body = format!("{}{}", typed_pattern(settings), layer(""));
+        read(stream_with_header("%AI3_TemplateBox: 100 50 100 50\n", &body).as_bytes()).unwrap()
+    };
+    let r = read("%_3 /StoryIndex ,\n");
+    let words = r.doc.pattern("Words").expect("the pattern");
+    let [slot] = words.art.as_slice() else { panic!("{:?}", words.art) };
+    assert_eq!(slot_of(slot.name.as_deref()), Some(Some(3)));
+    assert!(slot.children().is_some_and(|c| c.is_empty()), "{slot:?}");
+    for settings in ["", "%_3 /StoryIndex ,\n%_1 /FrameIndex ,\n"] {
+        assert!(read(settings).doc.patterns.is_empty(), "{settings:?}");
+    }
 }
 
 /// A pattern whose definition paints with a pattern it doesn't have isn't kept, on `%_` lines or
@@ -1308,6 +1330,38 @@ fn a_definitions_hidden_art_past_its_tile_is_cut_at_the_edge() {
         let members = if grouped { cut[0].children().unwrap().as_slice() } else { cut };
         assert_eq!(members.len(), 2);
         assert!(members[0].visible && !members[1].visible);
+    }
+}
+
+/// Art in one group clipped to its tile stays as it is, unless the clipping path has a stroke or the
+/// group an effect, which draw past the tile: then the tile clips the group.
+#[test]
+fn art_clipped_to_its_tile_is_cut_again_only_where_it_paints_past_the_tile() {
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = |width| vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    for (stroked, shadowed, cut) in [(false, false, false), (true, false, true), (false, true, true)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let kind = NodeKind::Path {
+            path: craft_geom::shapes::rectangle(tile),
+            rule: craft_geom::FillRule::NonZero,
+            live: None,
+            clipping: true,
+            guide: false,
+        };
+        let mut clip = Node::new(doc.alloc_id(), kind);
+        if stroked {
+            clip.appearance = black(10.0).into();
+        }
+        let line = Node::path(doc.alloc_id(), craft_geom::shapes::line(Point::new(-9.0, 5.0), Point::new(40.0, 5.0)), black(1.0));
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(line)], clip: true });
+        if shadowed {
+            let params = serde_json::json!({ "x": 7.0, "y": 7.0, "blur": 5.0 });
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        let group = Arc::new(group);
+        let (art, _) = cut_to_tile(&mut doc, vec![group.clone()], tile);
+        let [one] = art.as_slice() else { panic!("{art:?}") };
+        assert_eq!(!Arc::ptr_eq(one, &group), cut, "stroked {stroked}, shadowed {shadowed}");
     }
 }
 

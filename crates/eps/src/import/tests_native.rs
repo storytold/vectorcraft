@@ -2508,6 +2508,205 @@ fn type_in_opacity_masks_past_the_limit_is_turned_down_before_its_story_is_decod
     }
 }
 
+/// The definition of the pattern Words: `art` in a tile of 100 × 100 at the origin.
+pub(super) fn typed_tile(art: &str) -> String {
+    let art: String = art.lines().map(|l| format!("%_{l}\n")).collect();
+    format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100\n{art}E\n%AI3_EndPattern\n")
+}
+
+/// A square of 4 points at (`x`, `y`) filled with the pattern Words.
+pub(super) fn words_square(x: u32, y: u32) -> String {
+    format!("(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}\n", square_path(x, y))
+}
+
+/// The type in the tiles of `d`'s patterns, that of the opacity masks there included, in order.
+fn tile_texts(d: &Document) -> Vec<vectorcraft_doc::TextObject> {
+    let mut out = vec![];
+    for art in d.patterns.iter().flat_map(|p| &p.art) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((**t).clone());
+            }
+        });
+    }
+    out
+}
+
+/// Type in a pattern's tile, and in an opacity mask there, comes in as type in the pattern's space (y
+/// down, the tile above the origin): point type where its story puts it, area type in its frame. Its
+/// story is decoded once for all the text objects that name it, on the layers and in the tile.
+#[test]
+fn type_in_a_patterns_tile_comes_in_in_the_tile() {
+    let frames = [point_frame(30.0, 40.0), area_frame(10.0, 20.0, 60.0, 40.0)];
+    let stories = [story("Point\\r", &[0], "/0 0", "/1 8.0"), story("Area type\\r", &[1], "/0 0", "/1 8.0")];
+    let doc = document_of(&frames, &stories);
+    let tile = typed_tile(&(text_object(0) + &text_object(1) + &masked_by(&text_object(0))));
+    let spare = words_square(20, 20) + &words_square(40, 20) + &text_object(0);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare);
+    let art = native_with_text(&format!("{tile}{layers}"), &doc);
+    crate::import::ate::STORIES_DECODED.set(0);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(crate::import::ate::STORIES_DECODED.get(), 2);
+    let texts = tile_texts(&r.document);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{:?}", r.warnings);
+    for t in [&texts[0], &texts[2]] {
+        let [.., x, y] = t.xf.as_coeffs();
+        assert!((x - 30.0).abs() < 1e-6 && (y + 40.0).abs() < 1e-6, "{:?}", t.xf);
+    }
+    let vectorcraft_doc::TextKind::Area { frame } = &texts[1].kind else { panic!("area type: {:?}", texts[1].kind) };
+    let b = texts[1].xf.transform_rect_bbox(frame.bounds().unwrap());
+    assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 + 40.0).abs() < 1e-6 && (b.x1 - 60.0).abs() < 1e-6 && (b.y1 + 20.0).abs() < 1e-6, "{b:?}");
+    // The type is within the tile, so nothing cuts it.
+    let words = r.document.pattern("Words").unwrap();
+    assert_eq!(words.tile, craft_geom::Rect::new(0.0, -100.0, 100.0, 0.0));
+    assert_eq!(words.art.len(), 3, "{:?}", words.art);
+    // Without a page, the type is made the same way.
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point", "Area type", "Point"], "{notes:?}");
+}
+
+/// Type that reaches past its pattern's tile is cut to the tile, as the definition's box cuts its
+/// other art.
+#[test]
+fn type_past_its_patterns_tile_is_cut_to_the_tile() {
+    let doc = document_of(&[point_frame(95.0, 40.0)], &[story("Wide words\\r", &[0], "/0 0", "/1 8.0")]);
+    let art = native_with_text(&format!("{}{}", typed_tile(&text_object(0)), layer("Art", true, &words_square(20, 20))), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let words = d.pattern("Words").unwrap();
+    let [cut] = words.art.as_slice() else { panic!("{:?} {notes:?}", words.art) };
+    assert!(cut.clips(), "{cut:?}");
+    let members = cut.children().unwrap();
+    assert_eq!(members.len(), 2, "{members:?}");
+    assert_eq!(members[0].geometric_bounds(), Some(words.tile));
+    assert!(matches!(&members[1].kind, NodeKind::Text(t) if t.plain_text() == "Wide words"), "{members:?}");
+}
+
+/// The painted frame of area type in a pattern's tile is drawn with its type: as the type's own path,
+/// and where the type gets a taller frame to show in, as a path of the file's size behind it.
+#[test]
+fn the_painted_frame_of_type_in_a_patterns_tile_is_drawn_with_it() {
+    for (at, own) in [([30.0, 50.0, 80.0, 70.0], true), ([30.0, 50.0, 80.0, 53.0], false)] {
+        let tile = typed_tile(&framed_object(0, 0, at, RED_FILL, "f"));
+        let art = native_with_text(&format!("{tile}{}", layer("Art", true, &words_square(20, 20))), &area_document("Framed", at));
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Framed"], "{at:?}: {notes:?}");
+        let mut painted = vec![];
+        for art in &d.pattern("Words").unwrap().art {
+            art.walk(&mut |n| match n.kind {
+                NodeKind::Path { .. } => painted.push((false, n.clone())),
+                _ => painted.extend(n.type_path_shape().map(|p| (true, p))),
+            });
+        }
+        let [(is_own, frame)] = painted.as_slice() else { panic!("{at:?}: {painted:?}") };
+        assert_eq!(*is_own, own, "{at:?}");
+        let (b, [x0, y0, x1, y1]) = (frame.geometric_bounds().unwrap(), at);
+        assert!([b.x0 - x0, b.y0 + y1, b.x1 - x1, b.y1 + y0].iter().all(|d| d.abs() < 1e-6), "{at:?}: {b:?}");
+        assert_eq!(frame.appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), "{at:?}");
+    }
+}
+
+/// Type of a pattern's tile that the text document doesn't make (of a story it doesn't have) is left
+/// out with a note that counts it, the rest of the tile kept. A tile with a later frame of a threaded
+/// story isn't read.
+#[test]
+fn type_in_a_patterns_tile_that_is_not_made_is_noted() {
+    let frames = [area_frame(10.0, 20.0, 60.0, 40.0), area_frame(10.0, 50.0, 60.0, 80.0)];
+    let doc = document_of(&frames, &[story("In two frames\\r", &[0, 1], "/0 0", "/1 8.0")]);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &words_square(20, 20));
+    let read = |tile: &str| {
+        let art = native_with_text(&format!("{}{layers}", typed_tile(tile)), &doc);
+        import(&eps(&page_square(10, 10), &art)).unwrap()
+    };
+    let r = read(&(text_object(7) + &text_object(7) + "1 g\n" + &square_path(20, 20)));
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.starts_with("2 text objects")), "{:?}", r.warnings);
+    assert!(tile_texts(&r.document).is_empty());
+    let mut paths = 0;
+    for art in &r.document.pattern("Words").unwrap().art {
+        art.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    }
+    assert_eq!(paths, 1);
+
+    assert!(read(&(frame_object(0, 0) + &frame_object(0, 1))).document.pattern("Words").is_none());
+}
+
+/// A text object that a pattern's definition has twice, plainly and on `%_` lines, comes in once.
+#[test]
+fn type_a_patterns_tile_has_twice_comes_in_once() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let hidden: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let tile = format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 100 100\n{}{hidden}E\n%AI3_EndPattern\n", text_object(0));
+    let art = native_with_text(&format!("{tile}{}", layer("Art", true, &words_square(20, 20))), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{notes:?}");
+}
+
+/// With type asked for as outlines, a pattern whose tile holds type leaves the layers unread where it
+/// paints an object that shows, as only the page draws its type. Where it paints none, or a hidden one,
+/// it doesn't.
+#[test]
+fn type_in_a_patterns_tile_asked_for_as_outlines_is_the_pages_where_it_paints() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let shown = |art: &str| layer("Art", true, art);
+    for (what, layers, unread) in [
+        ("painted", shown(&words_square(10, 10)), true),
+        ("not painted", shown(&square(10, 10)), false),
+        ("painted on a hidden layer", shown(&square(10, 10)) + &layer("Spare", false, &words_square(20, 20)), false),
+    ] {
+        let art = native_with_text(&format!("{}{layers}", typed_tile(&text_object(0))), &doc);
+        let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();
+        assert_eq!(w.iter().any(|w| w.contains("come in as outlines")), unread, "{what}: {w:?}");
+        assert_eq!(read, !unread, "{what}: {w:?}");
+        assert_eq!(tile_texts(&d).len(), usize::from(!unread), "{what}: {w:?}");
+    }
+}
+
+/// The type of all the file's patterns counts towards the text limit it shares with the opacity masks,
+/// by its story's size and its frame's path, before any story is decoded.
+#[test]
+fn type_in_patterns_tiles_past_the_limit_is_turned_down_before_its_story_is_decoded() {
+    let doc = document_of(&[many_segment_frame(1 << 14)], &[story("Hi\\r", &[0], "/0 0", "/1 8.0")]);
+    let half = text_object(0).repeat(513);
+    for (what, tile, masked) in [("one tile", text_object(0).repeat(1025), String::new()), ("a tile and a mask", half.clone(), masked_by(&half))] {
+        let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(words_square(20, 20) + &masked));
+        let file = eps(&page_square(10, 10), &native_with_text(&format!("{}{layers}", typed_tile(&tile)), &doc));
+        crate::import::ate::STORIES_DECODED.set(0);
+        let r = import(&file).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("too much text")), "{what}: {:?}", r.warnings);
+        assert_eq!(crate::import::ate::STORIES_DECODED.get(), 0, "{what}");
+    }
+}
+
+/// A paragraph style that only type in a pattern's tile links is defined at that type's scale, so the
+/// linked paragraph has no overrides.
+#[test]
+fn paragraph_styles_follow_the_scale_of_a_tiles_type() {
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &words_square(20, 20));
+    let art = native_with_text(&format!("{}{layers}", typed_tile(&text_object(0))), &heading_document(&[(2.0, "Styled\r")]));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = tile_texts(&r.document);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!((texts[0].para.left_indent, heading.attrs == texts[0].para.style_attrs()), (16.0, true));
+}
+
+/// The palette of a file whose layers aren't read brings no pattern whose tile holds type, as only the
+/// layers' import makes that type, with a note; its other patterns come in.
+#[test]
+fn the_palette_of_a_file_without_layers_leaves_out_patterns_that_hold_type() {
+    let swatch = "(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Words)\nPc\n";
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n{swatch}PB\n%AI5_EndPalette\n");
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    for (tile, kept) in [(square(20, 20), true), (square(20, 20) + "\n" + &text_object(0), false)] {
+        let art = native_with_text(&format!("{}{palette}", typed_tile(&tile)), &doc);
+        let (d, warnings, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+        assert!(!read && d.swatch("White").is_some(), "{warnings:?}");
+        assert_eq!(d.pattern("Words").is_some(), kept, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.starts_with("pattern swatches with type in their tiles")), !kept, "{warnings:?}");
+    }
+}
+
 /// A frame of area type whose path has `segments` segments.
 fn many_segment_frame(segments: usize) -> String {
     format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {}] >> /2 << /0 1 >> >> >>", "0 0 0 0 9 9 9 9 ".repeat(segments))

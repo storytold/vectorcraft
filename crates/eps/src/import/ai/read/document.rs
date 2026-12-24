@@ -329,7 +329,13 @@ pub struct PaletteSwatches {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
+    /// The note for the patterns left out because their tiles hold type.
+    pub note: Option<&'static str>,
 }
+
+/// The note for [`PaletteSwatches::note`].
+pub(crate) const TYPED_TILES_LEFT_OUT: &str =
+    "pattern swatches with type in their tiles are left out, as only a file whose layers are read gives them their type";
 
 /// The editing data's patterns `defined`, for a document that has the patterns `have` (those of a
 /// file's PDF part or page): each keeps its name, except one whose name a pattern of `have` already
@@ -442,7 +448,8 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
         .chain(pattern_names_read(&added, &renamed))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(PaletteSwatches { swatches, groups, patterns: added, images })
+    let note = r.typed_tile_left_out.then_some(TYPED_TILES_LEFT_OUT);
+    Some(PaletteSwatches { swatches, groups, patterns: added, images, note })
 }
 
 /// The brushes of a `.ai` file's editing data, as [`brushes`] reads them.
