@@ -11792,19 +11792,29 @@ Mix's dialog also has Mixing Rate). A stored precision out of range opens at the
 unless Precision is set.
 
 A Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
-its own takes part as the shapes that effect leaves, before the group's geometry effects. A member's own geometry effects
+its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
+Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
+A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
+part with their own shapes, unclipped. A member's own geometry effects
 reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
 and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
-fill only, or when copies carry their own stroke weight, pattern or shadow, the member takes part as its path and the
-result keeps the effects of each fill and stroke. A member that its effects leave nothing of takes part as a shape
+fill only, when they draw different shapes, such as Outline Stroke on strokes of two weights, or when copies carry their
+own stroke weight, pattern or shadow, the member takes part as its path and the result keeps the effects of each fill
+and stroke. The results of Outline, Hard Mix and Soft Mix do not keep them: they have a new stroke or fill. The strips
+that a nested Trap effect draws take no part: a group with no other visible Pathfinder effect takes part as its members.
+In front of the others, a member that its effects leave nothing of makes Crop empty. Such a member takes part as a shape
 without area, so Intersect with it is empty. A compound shape takes a member group's Pathfinder result too, and
 leaves out the effects on its members' fills and strokes, which it does not draw.
 A compound shape with a visible Pathfinder effect of its own takes part as the shapes that effect leaves of its area,
 each painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
-part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
-take part filled, a hole in the area included, as on the canvas. A hidden Pathfinder
-effect, or a Trap effect, does not change how the group, layer or compound shape takes part: a compound shape with only
-those takes part as its area, whose holes stay open.
+part without area, and one with Outline as the outlines of its area. When the compound shape has a visible fill that has
+a paint, those outlines take part filled, a hole in the area included, as on the canvas. A hidden fill, or one without a
+paint, does not fill them, and with `removeUnpainted` on, Outline and Divide then leave nothing of the area, so the
+compound shape takes part without area. When the members of the compound shape are past the limits of a live Pathfinder,
+they take part with their own shapes and paint instead, with Crop too. When only the effect on the area is past them,
+the area takes part as it is, with the compound shape's fills and strokes. A hidden Pathfinder effect, or a Trap effect,
+does not change how the group, layer or compound shape takes part: a compound shape with only those takes part as its
+area, whose holes stay open.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}

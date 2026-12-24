@@ -2281,12 +2281,11 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// art inside the clip, and its strokes as art paint over it, outside the clip. Each part is the
 /// type's art with only those fills or strokes, their own geometry effects applied. With frame
 /// artwork or character strokes, `n` becomes a group (keeping its id, name, visibility and
-/// transparency) that holds a clip group
-/// of the clipping path, the character fills and the other members, with `n`'s id, then the strokes.
-/// Frame artwork paints before that clip group; a
-/// clipping layer keeps its ruler guides last. [`knockout_inside`] sets the Knockout Group of both,
-/// and [`painted_clip_inner`] finds that clip group. The other members stay as they are. Hidden
-/// type paints nothing.
+/// transparency, but not a clip group's own Pathfinder effects, which do not run) that holds a clip
+/// group of the clipping path, the character fills and the other members, with `n`'s id, then the
+/// strokes. Frame artwork paints before that clip group; a clipping layer keeps its ruler guides
+/// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
+/// clip group. The other members stay as they are. Hidden type paints nothing.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let Some(first) = n.children().and_then(|ch| ch.first()).filter(|_| n.clips()) else { return };
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
@@ -2304,6 +2303,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
             *children = background.into_iter().chain(guides).collect();
         }
         n.set_clips(false);
+        drop_clip_group_pathfinder(n);
         return;
     };
     let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
@@ -2324,6 +2324,16 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
+    }
+    drop_clip_group_pathfinder(n);
+}
+
+/// Remove the Pathfinder effects of `n`, a clip group that [`paint_type_clip`] made a plain group:
+/// they do not run on a clip group ([`crate::has_pathfinder`]), so they must not run over its parts.
+/// Those of a clipping layer stay, since they run on the layer.
+fn drop_clip_group_pathfinder(n: &mut Node) {
+    if matches!(n.kind, NodeKind::Group { .. }) && n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id)) {
+        n.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     }
 }
 
