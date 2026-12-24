@@ -803,7 +803,7 @@ impl PixelFx {
             // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines on either side, as far as their middle.
-            PixelFx::DeInterlace { .. } => Some(2.0 * video::MAX_LINE),
+            PixelFx::DeInterlace { .. } => Some(2.0 * line.min(video::MAX_LINE)),
             PixelFx::NtscColors => Some(0.0),
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,

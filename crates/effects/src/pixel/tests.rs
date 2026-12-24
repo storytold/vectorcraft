@@ -1386,6 +1386,10 @@ fn deinterlace_remakes_one_field_from_the_other() {
     assert_eq!(run(json!({}), &coarse), [120, 160, 120, 160, 120, 160]);
     // A damaged space changes nothing.
     assert_eq!(run(json!({}), &PixelSpace { line: f64::NAN, ..space(w, h) }), [40, 80, 120, 160, 200, 240]);
+    // A pixel depends on the lines beside its own, as tall as the document's raster resolution says.
+    for line in [72.0 / 300.0, 1.0, 72.0] {
+        assert_eq!(fx("video.deinterlace", json!({})).reach(line), Some(2.0 * line));
+    }
 }
 
 /// Video › NTSC Colors: saturated yellow and cyan lose saturation (their composite signal is too
