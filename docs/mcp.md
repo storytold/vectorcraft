@@ -8221,7 +8221,10 @@ square to their line; `copy` leaves them and selects the moved copies), and `gui
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
-arrow keys) nudges them. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
+arrow keys) nudges them. A nudge moves them along the page's axes, also beside art or anchors that General › Constrain
+Angle moves along turned axes, or by `gridDelta` when it is given. Transform Again repeats the guides' step after a
+nudge of art or path anchors with them. A nudge of guides alone, or with a curved segment among the selected segments, does
+not change what Transform Again repeats. Object › Lock › Selection (`object.lock`) and Object › Hide › Selection (`object.hide`) lock
 or hide the selected guides on their own, with the selected art, in one undo step, except in isolation mode.
 `object.unlockAll` and `object.showAll` with the default scope, outside isolation mode, also unlock or show the
 guides locked or hidden on their own and select them as guides.

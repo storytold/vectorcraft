@@ -369,6 +369,32 @@ fn a_nudge_along_a_guide_beside_a_held_segment_records_no_undo_step() {
     }
 }
 
+/// An arrow key on guides alone, or on guides beside a selected curved segment, which holds its
+/// anchors, leaves what Transform Again repeats as it was: the move of the rectangle before it.
+#[test]
+fn a_nudge_of_guides_alone_or_beside_a_held_segment_keeps_the_transform_again_before_it() {
+    for held in [false, true] {
+        let (mut s, art, path) = turned_axes(90);
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        if held {
+            s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]]})).unwrap();
+        }
+        add_guides(&mut s, &[0]);
+        let from = first_anchor(&s, path);
+
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(guide_positions(&s), [60.0, 50.0], "held {held}: the nudge");
+        assert_eq!(first_anchor(&s, path), from, "held {held}: the nudge leaves the path");
+
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_eq!(guide_positions(&s), [65.0, 50.0], "held {held}: the repeat moves the guide by 5 pt");
+        let by = if held { 5.0 } else { 0.0 };
+        assert_eq!(first_anchor(&s, path), from + Vec2::new(by, 0.0), "held {held}: the path after the repeat");
+    }
+}
+
 /// General › Corner Radius is the Rounded Rectangle tool's radius, a change while the tool is
 /// active reaches it, and the radius ↑ sets while drawing one becomes the preference.
 #[test]
