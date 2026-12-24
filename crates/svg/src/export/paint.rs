@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
@@ -496,29 +494,10 @@ impl Writer<'_> {
 
     /// The placement used to outline a stroke before mapping it back to writer space.
     pub(super) fn stroke_plan_xf(&self) -> Affine {
-        let xf = self.stroke_instance_xf;
         match self.stroke_space {
-            StrokeSpace::Placed => xf,
-            // As on the canvas, the placed and scaled stroke decides which lobes are left out,
-            // under a uniform scale too.
-            StrokeSpace::Inline if stroke::trims_inner_lobes() => xf,
-            StrokeSpace::Inline | StrokeSpace::Text => Affine::IDENTITY,
+            StrokeSpace::Placed => self.stroke_instance_xf,
+            StrokeSpace::Text => Affine::IDENTITY,
         }
-    }
-
-    /// Scale inline strokes as node placement does. Arrowhead percentages stay relative to weight.
-    pub(super) fn placed_stroke<'s>(&self, st: &'s StrokeLayer, xf: Affine) -> Cow<'s, StrokeLayer> {
-        let mut placed = Cow::Borrowed(st);
-        if self.stroke_space == StrokeSpace::Inline
-            && let Some(scale) = vectorcraft_doc::Scaling::factor(xf)
-        {
-            let st = placed.to_mut();
-            st.width *= scale;
-            if let Some(dash) = &mut st.dash {
-                dash.scale(scale);
-            }
-        }
-        placed
     }
 
     /// How stroke `st` is written (`bp`: the shape in document space, built on first use from
@@ -548,10 +527,9 @@ impl Writer<'_> {
     fn outline_plan(&mut self, st: &StrokeLayer, original: &StrokeLayer, bp: &BezPath, rule: FillRule) -> StrokePlan {
         // Place the centerline before testing for lobes. Map outlines back for paint and clips.
         let xf = self.stroke_plan_xf();
-        let inline = self.stroke_space == StrokeSpace::Inline;
         if stroke::trims_inner_lobes() && !preserves_stroke_width(xf) {
             if vectorcraft_doc::node::flattens(xf) || !xf.inverse().is_finite() {
-                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), &self.placed_stroke(original, xf))) {
+                if stroke::loses_inner_lobe(bp, st) || (xf.is_finite() && stroke::loses_inner_lobe(&(xf * bp), original)) {
                     self.warn("Stroke trimming was skipped under a nearly flat transform.");
                 }
                 let written = stroke::with_trim_inner_lobes(false, || stroke::for_writer(bp, rule, st));
@@ -559,20 +537,8 @@ impl Writer<'_> {
             }
             let placed = xf * bp;
             // The placed centerline determines which side each original profile width goes on.
-            let placed_st = self.placed_stroke(original, xf);
-            if stroke::loses_inner_lobe(&placed, &placed_st) || stroke::loses_inner_lobe(bp, st) {
-                let mut stroke = stroke::for_writer(&placed, rule, &placed_st);
-                if inline && let WrittenShape::Stroke { width } = stroke.shape {
-                    // A lobe can disappear after placement. Keep the placed outline.
-                    let outline = match stroke::written_region(&PathData::from_bezpath(&placed), rule, &placed_st) {
-                        Some(region) => {
-                            stroke.side = None;
-                            region.to_bezpath()
-                        }
-                        None => stroke::line_outline(&placed, &placed_st, width, stroke::OUTLINE_TOL),
-                    };
-                    stroke.shape = WrittenShape::Fill(vec![outline]);
-                }
+            if stroke::loses_inner_lobe(&placed, original) || stroke::loses_inner_lobe(bp, st) {
+                let mut stroke = stroke::for_writer(&placed, rule, original);
                 if let WrittenShape::Fill(outlines) = &mut stroke.shape {
                     let local = xf.inverse();
                     for outline in outlines {
@@ -894,6 +860,8 @@ impl Writer<'_> {
     /// like them.
     pub(super) fn filtered(&mut self, n: &Node) {
         let mut inner = n.clone();
+        // The Transform effects left keep the reference points they have with the raster effects.
+        vectorcraft_effects::pin_transforms(&mut inner);
         inner.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
         // An SVG filter's user-space coordinates are the document's from the effect's origin: the
         // object is written in them, in a group that moves it where the rest of the art goes. A
@@ -952,7 +920,7 @@ impl Writer<'_> {
     /// SVG filter was written.
     pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
-        let fx = vectorcraft_effects::raster_effects(effects);
+        let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
         if self.tiny() {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");

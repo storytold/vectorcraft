@@ -6360,6 +6360,38 @@ fn review13_clipping_frame_outer_stroke_hit() {
     }
 }
 
+/// How type that places its graphics by `xf` places the art of a symbol without a recorded size.
+fn inline_at(xf: craft_geom::Affine) -> InlinePlacement {
+    Document::new(1.0, 1.0).inline_placement("", xf)
+}
+
+/// The art of a symbol made from a 2 pt square is ten times smaller at its natural size than in
+/// symbol space. In type that shows it four times as large, its 6 pt stroke is 24 pt wide and takes
+/// clicks 12 pt past the square.
+#[test]
+fn the_stroke_of_a_small_inline_graphic_takes_clicks_past_its_shape() {
+    let mut d = Document::new(300.0, 300.0);
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    // The corners of a mitered stroke may reach several times its width.
+    for i in &mut stroke.items {
+        if let crate::AppearanceItem::Stroke(s) = i {
+            s.join = crate::appearance::LineJoin::Round;
+        }
+    }
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), stroke);
+    d.unknown.insert(crate::SYMBOL_SIZES.into(), serde_json::json!({ "Dot": [2.0, 2.0] }));
+    let placement = d.inline_placement("Dot", craft_geom::Affine::scale(4.0));
+    let mut placed = square.clone();
+    placement.place(&mut placed);
+    assert_eq!(placed.geometric_bounds(), Some(Rect::new(-4.0, -4.0, 4.0, 4.0)));
+    assert_eq!(placed.appearance.stroke_width(), 24.0);
+    let (symbols, opt) = (d.symbol_boxes(), HitOptions::default());
+    let on_stroke = Point::new(15.0, 0.0);
+    assert!(hit_any(&placed, on_stroke, opt, &symbols).is_some());
+    assert!(placed_may_reach(&square, placement, on_stroke, opt, &symbols));
+    assert!(!placed_may_reach(&square, placement, Point::new(40.0, 0.0), opt, &symbols));
+}
+
 /// An inline graphic turned with its type is not passed over for a click on a copy of a Grid Repeat:
 /// the copies stay in rows along the document's axes, outside the turned box of the graphic. Art
 /// without a Repeat, and art only scaled evenly, is passed over away from its box.
@@ -6384,9 +6416,9 @@ fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
         let mut placed = art.clone();
         placed.transform(turn, true);
         assert!(hit_any(&placed, second, opt, &symbols).is_some(), "the second copy is drawn there");
-        assert!(placed_may_reach(art, turn, second, opt, &symbols), "the click is on the second copy");
+        assert!(placed_may_reach(art, inline_at(turn), second, opt, &symbols), "the click is on the second copy");
         for even in [Affine::translate((5.0, 5.0)), Affine::scale(2.0)] {
-            assert!(!placed_may_reach(art, even, Point::new(250.0, 250.0), opt, &symbols), "away from the copies");
+            assert!(!placed_may_reach(art, inline_at(even), Point::new(250.0, 250.0), opt, &symbols), "away from the copies");
         }
     }
     // Turning an instance back lays its copies out along the axes of the art again. A quarter turn
@@ -6399,8 +6431,8 @@ fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
     let unturned = Point::new(59.0, 1.0);
     assert!(hit_any(&back, unturned, opt, &symbols).is_some(), "the corner of the second copy is drawn there");
     assert!(symbols.lays_out_repeats_again(&turned, quarter.inverse()), "the instance turned back");
-    assert!(placed_may_reach(&turned, quarter.inverse(), unturned, opt, &symbols), "the click is on the copy turned back");
-    assert!(!placed_may_reach(&square, turn, second, opt, &symbols), "art without a Repeat");
+    assert!(placed_may_reach(&turned, inline_at(quarter.inverse()), unturned, opt, &symbols), "the click is on the copy turned back");
+    assert!(!placed_may_reach(&square, inline_at(turn), second, opt, &symbols), "art without a Repeat");
 }
 
 /// With Select Blends and Envelopes by Artwork on, a copy of a Grid Repeat in an inline graphic of
@@ -6413,7 +6445,10 @@ fn a_repeat_copy_in_nested_inline_graphics_is_hit_outside_the_type_box() {
     // Each inline graphic where the type is, without the shaping that the engine registers.
     set_text_outline(|symbols, n, _, place| {
         let NodeKind::Text(t) = &n.kind else { return None };
-        let graphics = t.runs.iter().filter_map(|r| place(symbols.symbol_art(&r.inline.as_ref()?.symbol)?, t.xf));
+        let graphics = t.runs.iter().filter_map(|r| {
+            let symbol = &r.inline.as_ref()?.symbol;
+            place(symbols.symbol_art(symbol)?, symbols.document().inline_placement(symbol, t.xf))
+        });
         Some(Node::group(n.id, graphics.collect()))
     });
     let mut d = Document::new(300.0, 300.0);
@@ -6464,7 +6499,7 @@ fn a_repeat_copy_in_nested_inline_graphics_is_hit_outside_the_type_box() {
         let n = placed(art, xf);
         let reach = click_reach(&n, &symbols, opt).unwrap();
         assert!(!reach.inflate(opt.tol, opt.tol).contains(second), "{name}: the copy is outside the box");
-        assert!(placed_may_reach(art, xf, second, opt, &symbols), "{name}: placed as an inline graphic");
+        assert!(placed_may_reach(art, inline_at(xf), second, opt, &symbols), "{name}: placed as an inline graphic");
         let parent = Node::group(NodeId(9000), vec![Arc::new(n.clone())]);
         assert!(!may_hit(&parent, 0, &n, second, opt, &symbols, true), "{name}: hit by its box elsewhere");
         let _art_only = LiveArtOnly::set(opt);
@@ -6481,7 +6516,7 @@ fn a_repeat_copy_in_nested_inline_graphics_is_hit_outside_the_type_box() {
         ("type only scaled evenly", &nested, Affine::scale(2.0)),
     ] {
         assert!(!symbols.shows_turned_repeats_inline(art, xf), "{name}");
-        assert!(!placed_may_reach(art, xf, Point::new(250.0, 250.0), opt, &symbols), "{name}: outside its box");
+        assert!(!placed_may_reach(art, inline_at(xf), Point::new(250.0, 250.0), opt, &symbols), "{name}: outside its box");
         assert!(!inlines_pass_reach(&placed(art, xf), opt, &symbols), "{name}: passed over by its box");
     }
 }

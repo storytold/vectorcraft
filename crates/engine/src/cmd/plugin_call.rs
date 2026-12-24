@@ -70,6 +70,9 @@ const DENIED_PREFIXES: &[&str] = &[
     "artboard.copy",
     "artboard.cut",
     "text.rescanFonts",
+    // The files that came with a document.
+    "text.useDocumentFonts",
+    "text.documentFonts",
     "text.fontList",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.
@@ -913,6 +916,7 @@ mod tests {
     #[test]
     fn every_command_is_reviewed() {
         for list in [reviewed::ALLOWED, reviewed::DENIED] {
+            // test-lint: allow all-unguarded with an empty list, its commands are in neither list and fail the check below
             assert!(list.windows(2).all(|w| w[0] < w[1]), "a reviewed list is out of order or names a command twice");
         }
         let (allowed, refused) = (|id: &str| reviewed::ALLOWED.binary_search(&id).is_ok(), |id: &str| reviewed::DENIED.binary_search(&id).is_ok());
@@ -1211,6 +1215,7 @@ mod tests {
             assert_eq!(denied(spec), None, "{id} is refused to every plug-in");
             assert!(!spec.journal, "{id} is journaled");
         }
+        // test-lint: allow all-unguarded `EVENT_READS` is a constant list of ten commands
         assert!(EVENT_READS.windows(2).all(|w| w[0] < w[1]), "in order, once each");
     }
 
