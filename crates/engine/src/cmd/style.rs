@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             ["Window", "Graphic Styles"],
             None,
-            "{} → {names: [the styles no object is linked to]} (the panel selects them)",
+            "{} → {names: [the styles no object is linked to]} (the panel selects them); objects in opacity masks, symbols, graph designs, pattern tiles and brush art count",
             has_doc,
             style_unused
         ),
@@ -629,9 +629,47 @@ fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn style_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let links = links(d);
-    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !links.contains_key(&g.id)).map(|g| g.name.as_str()).collect();
+    let used = used_styles(d);
+    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !used.contains(&g.id)).map(|g| g.name.as_str()).collect();
     Ok(json!({ "names": names }))
+}
+
+/// The ids of the styles objects are linked to: an object in the layers while it still has the
+/// style's look, and any object that names the style in an opacity mask, a symbol, a graph design, a
+/// pattern tile (those that pattern editing's Cancel puts back included) or the art of a brush.
+fn used_styles(d: &Document) -> HashSet<u32> {
+    fn named(n: &Node, out: &mut HashSet<u32>) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| out.extend(m.extras().graphic_style));
+    }
+    let mut used: HashSet<u32> = links(d).into_keys().collect();
+    for l in &d.layers {
+        l.walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                named(&mask.art, &mut used);
+            }
+        });
+    }
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    let trees = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(patterns.flat_map(|p| &p.art));
+    trees.for_each(|n| named(n, &mut used));
+    vectorcraft_brush::library(d).iter().flat_map(|b| b.art()).for_each(|n| named(n, &mut used));
+    used
+}
+
+/// Delete the styles no object is linked to ([`style_unused`]) except the Default Graphic Style,
+/// which the panel never deletes → how many went. An object whose look was edited away from a
+/// deleted style forgets it.
+pub(super) fn delete_unused_styles(d: &mut Document) -> usize {
+    let used = used_styles(d);
+    let unused = |g: &GraphicStyle| g.name != DEFAULT_GRAPHIC_STYLE && !used.contains(&g.id);
+    let gone: Vec<u32> = d.graphic_styles.iter().filter(|g| unused(g)).map(|g| g.id).collect();
+    if !gone.is_empty() {
+        d.graphic_styles.retain(|g| !unused(g));
+        let ids: HashSet<u32> = gone.iter().copied().filter(|id| *id != 0).collect();
+        let edited = objects_where(d, |n| n.extras().graphic_style.is_some_and(|id| ids.contains(&id)));
+        set_link(d, &edited, None);
+    }
+    gone.len()
 }
 
 fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
