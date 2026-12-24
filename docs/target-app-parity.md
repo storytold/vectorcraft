@@ -877,7 +877,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - headless regressions, full integration CI and visual review pass;
 
-- localized legacy family-name fallback with loaded/catalog regressions (#2208);
+- localized legacy family-name fallback with loaded/catalog regressions (#2208), and Type › Font labels in the interface language for fonts named in several languages;
 
 - Fractional Widths per type object regression-tested;
 

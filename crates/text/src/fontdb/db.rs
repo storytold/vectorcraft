@@ -321,28 +321,27 @@ impl FontDb {
         composites_first(self.composite_names_in_use(), v.into_iter())
     }
 
-    /// How a font menu labels `family`: the English name when `english` is on (Preferences › Type ›
-    /// Show Font Names in English, the default), else the font's native-language name when it has
-    /// one. The document and commands still use the English family ([`Self::canonical`]). A
-    /// composite font has its own name, also when an installed family shares it.
-    pub fn family_display_name(&self, family: &str, english: bool) -> String {
+    /// How a font menu labels `family`: the English name when `native` is `None` (Preferences ›
+    /// Type › Show Font Names in English, the default), else the font's native-language name when it
+    /// has one. Of names in several languages it takes the one in the interface language `native`
+    /// (a code such as `ja` or `zh-hant`), else the first the font lists. The document and commands
+    /// still use the English family ([`Self::canonical`]). A composite font has its own name, also
+    /// when an installed family shares it.
+    pub fn family_display_name(&self, family: &str, native: Option<&str>) -> String {
         if let Some(composite) = self.composite_font(family) {
             return composite.name.clone();
         }
         let (family, _) = self.canonical(family, "");
-        if english {
-            return family;
-        }
-        if let Some(native) = self.read_faces().iter().find(|f| f.family.eq_ignore_ascii_case(&family)).and_then(|f| f.native_family.clone()) {
-            return native;
-        }
-        // An installed family's, from its names in other languages, as a loaded face's is chosen
-        // (every face of a family has the same names: one is enough).
-        let native = self.catalog().resolve(&family, "").and_then(|(f, _)| {
-            let names: Vec<(Option<String>, String)> = f.localized_families.into_iter().map(|n| (n.language, n.name)).collect();
-            pick_native_label(&f.family, &names)
-        });
-        native.unwrap_or(family)
+        let Some(language) = native else { return family };
+        // An installed family's names first, which the catalog reads in more encodings than a loaded
+        // face has them, so that the label stays the same once a face is loaded (every face of a
+        // family has the same names: one is enough). `resolve` can also find another family, by a
+        // legacy or full name.
+        let installed = self.catalog().resolve(&family, "").filter(|(f, _)| f.family.eq_ignore_ascii_case(&family));
+        let mut names = installed.map(|(f, _)| f.localized_families).unwrap_or_default();
+        let loaded = self.read_faces().iter().find(|f| f.family.eq_ignore_ascii_case(&family)).map(|f| f.family_names.clone());
+        names.extend(loaded.iter().flat_map(|names| names.iter().cloned()));
+        pick_native_label(&family, language, &names).unwrap_or(family)
     }
 
     /// Style names available for `family`: upright styles by weight, then italics. A composite font

@@ -16184,7 +16184,9 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   inside the frame selects nothing. Off, anywhere in the type's bounds selects it. Marquee selection is unchanged, and
   the Type tools (a click among the characters edits them) and the Eyedropper (`eyedropper`) are not affected.
 - `fontNamesInEnglish` (on by default): Preferences › Type › Show Font Names in English. Off, the Character panel and
-  Type → Font menus label a family by its native-language name when the font has one. `text.fontList` and
+  Type → Font menus label a family by its name in the interface language when the font has one; in Chinese, Type → Font
+  takes the Simplified or Traditional name as the interface is. Without one, and in an English interface, Type → Font
+  shows the font's first name in another language, and the Character panel shows the English name. `text.fontList` and
   `text.setStyle {font}` always use the English (canonical) family name; a document may still name a font by any of
   its aliases (`ヒラギノ角ゴシック` resolves to Hiragino Sans).
 - `fontSamplesOnWhite` (off by default): Preferences › Type › Show Samples on White. On, every font menu (the
