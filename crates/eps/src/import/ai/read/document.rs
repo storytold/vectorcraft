@@ -3,6 +3,7 @@ use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
+use super::profile::IntoProfile;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -74,7 +75,7 @@ fn pages_of(to_doc: Option<Affine>, artboards: &[AiArtboard], first: Option<Rect
 
 /// The number of entry `key` in `o` when it is written as one finite number of the type `ty`
 /// (`/Int`, `/Real`, `/Bool`; a whole number unless `/Real`), else `None`.
-fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
+pub(super) fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
     match o.get(key)? {
         [V::Num(v), V::Name(t)] if t == ty && v.is_finite() && (ty == "Real" || v.fract() == 0.0) => Some(*v),
         _ => None,
@@ -1129,10 +1130,11 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), its Objects on Path records and its
-    /// Asset Export collection. The artboards of a version 14 file, which has no `ArtboardArray`, are
-    /// its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, its color profile and variable library (the first ones read), its Objects on
+    /// Path records and its Asset Export collection. The artboards of a version 14 file, which has no
+    /// `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
+        self.profile.document(o, &self.lex);
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
@@ -1754,11 +1756,26 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        let mut untagged = self.profile.tag(&mut doc);
+        // Without the entry that says they are in the profile, the samples of the images in data
+        // VectorCraft wrote may be sRGB numbers: those images stay untagged.
+        let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
+        if let Some(mut into) = IntoProfile::new(&mut doc, &images, &self.foreign_groups) {
+            doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
+            brushes.iter_mut().for_each(|(lib, _)| into.brushes(lib, &self.brush_art));
+            self.warped_type.iter_mut().for_each(|w| into.node(&mut w.look));
+            self.dashed_type.iter_mut().for_each(|d| into.node(Arc::make_mut(&mut d.styled)));
+            self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)).for_each(|n| into.node(n));
+            self.envelopes_drawn.iter_mut().for_each(|(_, n)| into.node(n));
+            untagged = untagged.or(into.note.map(str::to_string));
+            into.finish(&mut doc);
+        }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
             warnings.extend(notes);
         }
+        warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
             warnings.push(format!(
@@ -1940,14 +1957,24 @@ pub(super) fn find_entry<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o 
 }
 
 /// The dictionary that [`find_entry`] finds the entry `key` in: `o` or one it holds.
-fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+pub(super) fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.obj(key).is_some(), depth)
+}
+
+/// The first dictionary with an entry `key`, whatever its value is: `o` or one it holds.
+pub(super) fn find_keyed<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.get(key).is_some(), depth)
+}
+
+/// The first dictionary that `is` picks: `o` or one it holds.
+fn find_with<'o>(o: &'o Obj, is: &dyn Fn(&Obj) -> bool, depth: usize) -> Option<&'o Obj> {
     if depth > 8 {
         return None;
     }
-    if o.obj(key).is_some() {
+    if is(o) {
         return Some(o);
     }
-    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_holder(c, key, depth + 1))
+    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_with(c, is, depth + 1))
 }
 
 // ---- the variable library -----------------------------------------------------------------

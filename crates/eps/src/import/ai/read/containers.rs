@@ -666,6 +666,10 @@ impl<'a> Reader<'a> {
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
+            if !self.foreign_groups.is_empty() {
+                let foreign = self.foreign_groups.clone();
+                self.keep_foreign_groups([(&*mask.art, &art)], &foreign);
+            }
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
@@ -894,7 +898,10 @@ impl<'a> Reader<'a> {
 
     /// Give `n` and its descendants ids of this document, and unlink their swatches.
     pub(super) fn reid(&mut self, n: &mut Node) {
-        n.id = self.doc.alloc_id();
+        let was = std::mem::replace(&mut n.id, self.doc.alloc_id());
+        if let Some(colors) = self.foreign_groups.get(&was).cloned() {
+            self.foreign_groups.insert(n.id, colors);
+        }
         for it in &mut n.appearance.items {
             let p = match it {
                 AppearanceItem::Fill(f) => &mut f.paint,

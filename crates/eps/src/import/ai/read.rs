@@ -28,6 +28,8 @@
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
 //!   `AI Auto Rasterize`; the author from the header's `%%For`; swatches for the custom colors of
 //!   `%%CMYKCustomColor` and `%%RGBCustomColor` that the document has none of.
+//! - Color profile: the ICC profile the `/Document` dictionary holds for the document's color mode,
+//!   read by [`profile`].
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
@@ -163,6 +165,7 @@ mod legacy_object;
 mod masks;
 mod on_path;
 mod ops;
+mod profile;
 mod raster;
 mod types;
 
@@ -355,7 +358,9 @@ impl<'a> Reader<'a> {
     /// around it waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
     fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
-        Box::new(Self::with_names(data, encoding))
+        let mut r = Box::new(Self::with_names(data, encoding));
+        r.finishes = true;
+        r
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
@@ -581,6 +586,12 @@ struct Reader<'a> {
     on_path: on_path::OnPath,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
+    /// The ICC profile of the `/Document` dictionary.
+    profile: profile::ProfileRead<'a>,
+    /// The keys of the images whose samples are RGB, which have no profile of their own.
+    rgb_rasters: HashSet<String>,
+    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids.
+    foreign_groups: HashMap<NodeId, profile::ForeignColors>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -701,6 +712,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// Whether what this reader reads goes through [`Self::finish`], which settles the colors of
+    /// non-native art ([`profile::IntoProfile`]).
+    finishes: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
@@ -986,6 +1000,9 @@ impl<'a> Reader<'a> {
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
             assets: assets::Assets::default(),
+            profile: profile::ProfileRead::default(),
+            rgb_rasters: HashSet::new(),
+            foreign_groups: HashMap::new(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -1044,6 +1061,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
+            finishes: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),

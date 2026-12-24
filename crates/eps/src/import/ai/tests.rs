@@ -8604,6 +8604,247 @@ fn art_that_loses_its_mixed_inks_is_noted() {
     assert!(!r.mixed_inks, "a placed EPS with included bytes: {:?}", r.warnings);
 }
 
+/// `data` ([`stream`]) in RGB with the ICC profile `icc` in its document data. `own`: VectorCraft
+/// wrote it, and does it say that its images are in the profile?
+fn with_icc(data: &[u8], icc: &[u8], own: Option<bool>) -> Vec<u8> {
+    let mut encoded = String::new();
+    crate::ps::push_ascii85_comments(&mut encoded, icc);
+    let images = if own == Some(true) { format!("%_1 /Int ({}) ,\n", crate::ai_editing::IMAGES_IN_PROFILE) } else { String::new() };
+    let record = format!(
+        "%%EndSetup\n%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Binary : /ASCII85Decode ,\n{encoded}\
+         %_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,\n{images}%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n",
+        icc.len()
+    );
+    let creator = if own.is_some() { crate::ai_editing::CREATOR_TEXT } else { "test" };
+    let data = splice(data, b"%%Creator: test\n", format!("%%Creator: {creator}\n").as_bytes());
+    let data = splice(&data, b"%%EndComments\n", b"%AI9_ColorModel: 1\n%%EndComments\n");
+    splice(&data, b"%%EndSetup\n", record.as_bytes())
+}
+
+/// The keys of the images the art of `doc` shows: its layers', its patterns' and its symbols'.
+fn shown_images(doc: &Document) -> Vec<String> {
+    let mut keys = vec![];
+    let roots = doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| &p.art)).chain(doc.symbols.iter().map(|s| &s.art));
+    for root in roots {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+    }
+    keys
+}
+
+/// The samples of an RGB image are numbers in the document's profile, so the image carries that
+/// profile, with the same pixels: on a layer, reduced, in a pattern's tile and in a symbol's art.
+/// An image in data VectorCraft wrote does when the data says so, as its older data can have sRGB
+/// samples. An image beside sRGB, and one that isn't RGB, stay as they are.
+#[test]
+fn rgb_images_carry_the_profile_the_document_is_tagged_with() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    let m = "[ 10 0 0 10 50 90 ]";
+    let rgb = image(m, (2, 1), ("DeviceRGB", 3, 0), &[200, 60, 40, 20, 90, 250], 6);
+    let gray = image(m, (2, 1), ("DeviceGray", 1, 0), &[90, 200], 2);
+    let large = image(m, (4, 2), ("DeviceRGB", 3, 0), &[200, 60, 40].repeat(8), 24);
+    let raster = |m: &str| {
+        format!(
+            "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{m} 2 1 0 Xh\n{m} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+             %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+        )
+    };
+    let symbol = symbols(&symbol("Pic", &raster("[ 5 0 0 5 -8096 8244.5 ]"), 5));
+    let symbol = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{symbol}{}", layer(""))).into_bytes();
+    let pattern = "%AI3_BeginPattern: (Grain)\n(Grain) 0 0 20 20\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n\
+                   %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_[ 10 0 0 10 0 20 ] 2 2 0 Xh\n\
+                   %_[ 10 0 0 10 0 20 ] 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+                   %_%%BeginData: 15\nXI\nABCDEFGHIJKL%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n";
+    let pattern = stream(&format!("{pattern}{}", layer(""))).into_bytes();
+    for (what, data, own, name, carries) in [
+        ("on a layer", &rgb, None, DISPLAY_P3, true),
+        ("reduced", &large, None, DISPLAY_P3, true),
+        ("in a pattern", &pattern, None, DISPLAY_P3, true),
+        ("in a symbol", &symbol, None, DISPLAY_P3, true),
+        ("VectorCraft's, said to be in the profile", &rgb, Some(true), DISPLAY_P3, true),
+        ("VectorCraft's, not said to be in it", &rgb, Some(false), DISPLAY_P3, false),
+        ("beside sRGB", &rgb, None, SRGB, false),
+        ("gray", &gray, None, DISPLAY_P3, false),
+    ] {
+        let icc = cms::icc_bytes(name).unwrap();
+        let (plain, tagged) =
+            super::with_image_limits(4, 1 << 31, 512 << 20, || (read(data).unwrap().doc, read(&with_icc(data, &icc, own)).unwrap().doc));
+        assert_eq!((plain.color_profiles.rgb.as_deref(), tagged.color_profiles.rgb.as_deref()), (None, Some(name)), "{what}");
+        let keys = shown_images(&tagged);
+        assert_eq!(keys.len(), 1, "{what}");
+        assert!(tagged.images.keys().eq(&keys), "{what}: the image without the profile goes");
+        let decoded = |doc: &Document, key: &String| craft_image_codecs::decode(&doc.images[key].bytes).unwrap();
+        let (before, after) = (decoded(&plain, &shown_images(&plain)[0]), decoded(&tagged, &keys[0]));
+        assert_eq!((before.width(), before.layout(), before.data()), (after.width(), after.layout(), after.data()), "{what}");
+        assert!(after.icc.as_deref() == carries.then_some(&*icc), "{what}: {:?} bytes", after.icc.map(|icc| icc.len()));
+    }
+}
+
+/// A profile with bytes past the size its header gives tags the document as it is and its RGB images
+/// without those bytes, as an image's profile must have that size. The two are one profile, so the
+/// images' numbers are in the document's.
+#[test]
+fn rgb_images_take_a_padded_profile_at_its_own_size() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    use vectorcraft_doc::source_icc::SampleProfile;
+
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let padded = [&icc[..], &[0; 3]].concat();
+    let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 0), &[200, 60, 40, 20, 90, 250], 6);
+    let doc = read(&with_icc(&rgb, &padded, None)).unwrap().doc;
+    let name = doc.color_profiles.rgb.as_deref().unwrap();
+    assert!(cms::icc_bytes(name).unwrap()[..] == padded, "the document's");
+    let tagged = craft_image_codecs::decode(&doc.images[&shown_images(&doc)[0]].bytes).unwrap().icc.unwrap();
+    assert!(tagged[..] == icc, "the image's: {} bytes", tagged.len());
+    assert!(cms::with_active(cms::for_document(Some(name), None), || SampleProfile::resolve(Some(&tagged), true).uses_working_rgb()));
+}
+
+/// A 1-bit CMYK image and an RGB one can come in as the same pixels. In a file with an RGB profile
+/// those of the RGB one are in the profile and those of the CMYK one are sRGB, in either order.
+#[test]
+fn a_cmyk_image_read_as_rgb_stays_apart_from_an_rgb_one_of_the_same_pixels() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+
+    // The CMYK image at the left, the RGB one 50 pt to its right.
+    let raster = |space: &str, x: u32, bits_kind: &str, hex: &str| {
+        raster7(&format!("/{space} XN\n"), &format!("[ 1 0 0 1 {x} 100 ]"), (2, 1), "XI", &format!("%{hex}\n")).replace(" 8 3 ", bits_kind)
+    };
+    let images = |doc: &Document| -> Vec<(bool, craft_image_codecs::Image)> {
+        let image = |n: &Arc<Node>| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            (im.xf.as_coeffs()[4] > 25.0, craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap())
+        };
+        art(doc).iter().map(image).collect()
+    };
+    // Cyan, then black (1000 0001).
+    let cmyk = raster("DeviceCMYK", 0, " 1 4 ", "81");
+    let alone = images(&read_ok(&layer(&cmyk)).doc);
+    let pixels = alone[0].1.to_rgba8();
+    let hex: String = pixels.chunks(4).map(|p| format!("{:02x}{:02x}{:02x}", p[0], p[1], p[2])).collect();
+    let rgb = raster("DeviceRGB", 50, " 8 3 ", &hex);
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap();
+    for (what, both) in [("CMYK first", format!("{cmyk}{rgb}")), ("RGB first", format!("{rgb}{cmyk}"))] {
+        let shown = images(&read(&with_icc(stream(&layer(&both)).as_bytes(), &icc, None)).unwrap().doc);
+        assert_eq!(shown.iter().filter(|(is_rgb, _)| *is_rgb).count(), 1, "{what}");
+        assert_eq!(shown.len(), 2, "{what}");
+        for (is_rgb, image) in shown {
+            assert_eq!(image.to_rgba8(), pixels, "{what}: RGB {is_rgb}");
+            assert!(image.icc.as_deref() == is_rgb.then_some(&*icc), "{what}: RGB {is_rgb}");
+        }
+    }
+}
+
+/// A placed PDF's colors in a calibrated RGB space come in as numbers in the profile the document
+/// is tagged with: those in that same profile keep their numbers, outside sRGB too, and those in
+/// another one, here another file of the same space, go through sRGB. The colors of its inks, at any
+/// tint, keep those of their alternate space, and DeviceRGB ones theirs.
+#[test]
+fn a_placed_pdfs_calibrated_colors_are_converted_to_the_documents_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with, rgb_profile_object};
+
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap();
+    let f = first_extra(1);
+    let leafy = "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.2 0.7 0.1] /N 1 >>";
+    let spaces = format!("/ColorSpace << /CS0 [/ICCBased {f} 0 R] /CS1 [/Separation /Leafy [/ICCBased {f} 0 R] {leafy}] >>");
+    let placed = |icc: &[u8], [r, g, b]: [f32; 3]| {
+        let content = format!("/CS0 cs {r} {g} {b} scn 1 1 8 2 re f /CS1 cs 1 scn 1 4 8 2 re f 0.5 scn 1 7 8 2 re f 0.4 0.5 0.6 rg 4 7 2 2 re f");
+        let page = PdfPage { resources: spaces.clone(), ..PdfPage::new(10.0, 10.0, &content) };
+        let pdf = pdf_with(&[page], &[&rgb_profile_object(icc)], None);
+        format!(
+            "/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 9 8  /Bounds ,\n/Data ,\n{};\n",
+            ascii85_comment_lines(&pdf)
+        )
+    };
+    let (green, red) = ([0.1, 0.9, 0.2], [0.8, 0.3, 0.3]);
+    let pattern =
+        format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 40 40\n%_0 A\n%_0 Xw\n%_0 Ae\n{}E\n%AI3_EndPattern\n{}", placed(&icc, green), layer(""));
+    // The only object behind the frame of a Pattern brush's tile, which the frame is wider than.
+    let frame = rect_path(0.0, 0.0, 40.0, 40.0);
+    let tile = format!("%AI8_BeginBrushPattern\n(Post art)\n0 A\n0 Xw\nu\n0 XR\n{frame}n\n{}U\n%AI8_EndBrushPattern\n", placed(&icc, green));
+    let rail = plugin_object(PATTERN_BRUSH, "Rail", "1 / Post art/ / / / / 0 1 /  1 0 1 0 1 0 0 0");
+    // Another creation date.
+    let mut other = icc.to_vec();
+    other[30] ^= 1;
+    let near = |c: Color, [r, g, b]: [f32; 3]| {
+        let [cr, cg, cb] = c.to_rgb();
+        [(cr, r), (cg, g), (cb, b)].iter().all(|(a, b)| (a - b).abs() < 0.015)
+    };
+    for (what, body, color) in [
+        ("on a layer", layer(&placed(&icc, green)), green),
+        ("in a pattern", pattern, green),
+        ("in a Pattern brush", format!("{tile}{rail}{}", layer("")), green),
+        ("in another profile", layer(&placed(&other, red)), red),
+    ] {
+        let data = stream(&body).into_bytes();
+        let colors = |data: &[u8]| -> Vec<Color> {
+            let r = read(data).unwrap();
+            let brushes = vectorcraft_brush::library(&r.doc);
+            let tiles = brushes.iter().map(|b| match &b.kind {
+                vectorcraft_brush::BrushKind::Pattern(p) => &p.side,
+                other => panic!("{what}: {other:?}"),
+            });
+            let roots = r.doc.layers.iter().chain(r.doc.pattern("Tile").into_iter().flat_map(|p| &p.art)).map(|n| &**n);
+            let mut colors = vec![];
+            for root in roots.chain(tiles) {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| colors.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+            }
+            assert_eq!(colors.len(), 4, "{what}: {colors:?} {:?}", r.warnings);
+            colors
+        };
+        let (plain, tagged) = (colors(&data), colors(&with_icc(&data, &icc, None)));
+        assert!(!near(plain[0], color), "{what}: sRGB numbers without a profile: {plain:?}");
+        assert!(near(tagged[0], color), "{what}: {tagged:?}");
+        assert!(near(plain[1], [0.2, 0.7, 0.1]), "{what}: {plain:?}");
+        assert_eq!(plain[1..], tagged[1..], "{what}: the ink's colors and DeviceRGB");
+    }
+}
+
+/// Two colors of a placed PDF that come in as the same sRGB numbers, one in DeviceRGB and one in the
+/// document's profile, are equal in a document without a profile, and each has its own numbers in a
+/// document with it. A brush library, which has no profile, has them equal too.
+#[test]
+fn a_placed_pdfs_colors_that_come_in_the_same_are_told_apart_in_the_profile_only() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with, rgb_profile_object};
+
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap();
+    let resources = format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1));
+    let page = |content: &str| {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(10.0, 10.0, content) };
+        pdf_with(&[page], &[&rgb_profile_object(&icc)], None)
+    };
+    let fills = |roots: &mut dyn Iterator<Item = &vectorcraft_doc::Node>| {
+        let mut colors = vec![];
+        for root in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| colors.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        }
+        colors
+    };
+    let calibrated = "/CS0 cs 0.5 0.6 0.4 scn 1 1 8 2 re f";
+    let alone = vectorcraft_pdf::import_with_report(&page(calibrated), &Default::default()).unwrap().document;
+    let same = fills(&mut alone.layers.iter().map(|l| &**l))[0];
+    let [r, g, b] = same.to_rgb();
+    let placed = format!(
+        "/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 9 8  /Bounds ,\n/Data ,\n{};\n",
+        ascii85_comment_lines(&page(&format!("{r} {g} {b} rg 1 4 8 2 re f {calibrated}")))
+    );
+    let data = stream(&layer(&placed)).into_bytes();
+    let read_colors = |data: &[u8]| fills(&mut read(data).unwrap().doc.layers.iter().map(|l| &**l));
+    assert_eq!(read_colors(&data), [same; 2]);
+    let tagged = read_colors(&with_icc(&data, &icc, None));
+    assert_eq!(tagged, [same, Color::rgb(0.5, 0.6, 0.4)]);
+
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{placed}%AI8_EndBrushPattern\n");
+    let library = stream(&format!("{section}{}{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON), layer("")));
+    let brushes = read::brushes(library.as_bytes(), &[], &mut obj::Names::new(Default::default())).unwrap().brushes;
+    assert_eq!(fills(&mut brushes.iter().flat_map(|b| b.art())), [same; 2]);
+}
+
 /// The usual placement, `/RTransform` `1 0 0 -1 …`, doesn't mirror (with the origin's flip its
 /// determinant is positive), so the art shows upright, as the file's own PDF part draws it: the
 /// PDF's top (red) at the top. Bounds

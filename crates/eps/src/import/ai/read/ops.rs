@@ -70,9 +70,12 @@ impl<'a> Reader<'a> {
                 // The end may be split across two lines: skip past its first copy, as it is written.
                 let rest = self.lex.rest();
                 let end = crate::import::lex::ascii85_end(rest).and_then(|e| rest.get(e)).unwrap_or(&b"~>"[..]);
+                let from = self.lex.offset();
                 let data = self.lex.skip_past(end);
                 if o.ty == "ForeignObject" {
                     self.foreign_data = Some(data.to_vec());
+                } else if o.ty == "Binary" {
+                    o.data.get_or_insert(from..self.lex.offset());
                 }
             }
         }

@@ -57,6 +57,7 @@ fn assigned_icc_is_embedded_without_changing_art() {
         let (text, bytes, _) = with_profile(&doc);
         assert_eq!(bytes.as_deref(), Some(&*cms::icc_bytes(name).unwrap()), "{name}");
         assert!(text.contains(&format!("%_{which} /Int (kAIParametersWhichProfileKey) ,\n")), "{name}");
+        assert_eq!(text.contains("VectorCraftImagesInProfile"), mode == ColorMode::Rgb, "{name}");
         let without = program(&doc);
         assert!(!without.contains("AI12 Document Profile") && !without.contains("ProfileKey)"), "{name}");
         assert_eq!(text.split("%%EndSetup").nth(1), without.split("%%EndSetup").nth(1), "{name}");
@@ -111,7 +112,7 @@ fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
 
 /// An image's RGB samples are written as they are: in another space than the assigned profile's
 /// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
-/// samples and data without a profile aren't.
+/// samples and data without a profile aren't. The data says when all of them are in its space.
 #[test]
 fn rgb_images_beside_another_rgb_profile_are_warned_about() {
     use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
@@ -140,11 +141,31 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
         doc.insert(Some(layer), usize::MAX, im).unwrap();
         doc.color_profiles.rgb = Some(profile.into());
         cms::with_active(cms::for_document(Some(profile), None), || {
-            let (_, bytes, warnings) = with_profile(&doc);
+            let (text, bytes, warnings) = with_profile(&doc);
             assert!(bytes.is_some());
             assert_eq!(warned(&warnings), want, "{profile}: {warnings:?}");
+            assert_eq!(text.contains("%_1 /Int (VectorCraftImagesInProfile) ,\n"), !want, "{profile}: said when they all are in it");
             assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
         });
+    }
+}
+
+/// Whether the images are said to be in the document's profile goes by that profile, whichever ones
+/// are active: an sRGB image is in it for a document of sRGB, and not for one of another space.
+#[test]
+fn images_are_checked_against_the_documents_own_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    for (own, said) in [(SRGB, true), (DISPLAY_P3, false)] {
+        doc.color_profiles.rgb = Some(own.into());
+        for active in [SRGB, DISPLAY_P3] {
+            let (program, ..) = cms::with_active(cms::for_document(Some(active), None), || with_profile(&doc));
+            assert_eq!(program.contains("VectorCraftImagesInProfile"), said, "{own}, with {active} active");
+        }
     }
 }
 
