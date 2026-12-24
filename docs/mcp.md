@@ -17417,18 +17417,24 @@ text boxes in headers and footers follows them by the same rules as that of the 
 anchored in a header or footer that is not placed is left out with it, and one in a group, which has no anchor of its
 own, is always placed. The headers and footers of a section whose text is hidden or deleted are placed like those of
 any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, pictures and embedded objects, symbols that name
-their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
-such text, and text boxes, notes, headers and footers that can't be read; the text boxes of headers and footers that
-can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
+places as its result. A symbol, the mark of a note included, places as its character in the font it names, without
+all caps and small caps. In a font the file marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to
+U+F0FF. The type keeps that font and character when the font isn't installed or doesn't have the character
+(`text.missingFonts` lists fonts that aren't available).
+Text that names a symbol but that the file doesn't mark as one places as it is, with a warning. Hidden and deleted
+text, field instructions, pictures and embedded objects, symbols whose font or character can't be read and comments
+are left out, and so are a text box anchored in text that is left out, a note referred to in such text, and text
+boxes, notes, headers and footers that can't be read; the text boxes of headers and footers that can't be read
+are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
 order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size or is missing though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
 that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text that
 no text box takes count as pictures.
-`warnings` names the kinds of content left out or changed (pictures and objects, symbols, fields, tracked changes,
-tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+`warnings` names the kinds of content left out or changed (pictures and objects, symbols that can't be read, text that names
+a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, headers and
+footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, and a field with no result is left out with its own
 warning. A document last saved with fast save places as it was last saved, with the formatting its piece
 table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents

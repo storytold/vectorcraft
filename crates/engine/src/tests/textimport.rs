@@ -668,6 +668,8 @@ struct Word97 {
     /// A style count `Stshif.cstd` to write instead of the styles'.
     cstd: Option<u16>,
     fonts: Vec<&'static str>,
+    /// The fonts of `fonts` with the symbol character set.
+    symbol_fonts: Vec<usize>,
     /// FibBase's flags and `nFib` (0: 0x00C1).
     flags: u16,
     nfib: u16,
@@ -909,10 +911,12 @@ impl Word97 {
             stsh.extend(std);
         }
         let mut ffn = words(&[self.fonts.len() as u16, 0]);
-        for name in &self.fonts {
+        for (i, name) in self.fonts.iter().enumerate() {
             let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
             ffn.push((39 + 2 * units.len()) as u8);
-            ffn.extend([0u8; 39]);
+            // The family, the weight and the character set, then the rest.
+            ffn.extend([0, 0, 0, if self.symbol_fonts.contains(&i) { 2 } else { 0 }]);
+            ffn.extend([0u8; 35]);
             ffn.extend(words(&units));
         }
         let mut table = vec![];
@@ -1663,11 +1667,12 @@ fn a_doc_note_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing
 }
 
 #[test]
-fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_about() {
+fn a_doc_note_marked_with_a_symbol_or_a_field_places_with_its_mark() {
     // The first footnote's mark is a symbol, at 1 and at 16 in the note; the second's reference is
     // the start of the field at 3, whose result is "*".
-    let symbol = prls(&[(0x6A09, &[1, 0, 0x2A, 0xF0]), (0x0855, &[1])]);
+    let symbol = symbol_prls(1, 0xF02A);
     let doc = Word97 {
+        fonts: vec!["Times New Roman", "Wingdings"],
         pieces: vec![("a(b\u{13} SYMBOL \u{14}*\u{15}\r( p\r* q\r\r", true)],
         ccp_text: Some(16),
         stories: [9, 0, 0, 0, 0, 0],
@@ -1676,12 +1681,133 @@ fn a_doc_note_marked_with_a_symbol_or_a_field_places_and_symbols_are_warned_abou
         chpx: vec![(1, 2, symbol.clone()), (16, 17, symbol)],
         ..Word97::default()
     };
-    let warnings = json!([
-        "the Word document's symbols that name their own font were left out",
-        "the Word document's fields were placed as the text of their results",
-        "the Word document's footnotes were placed after its text",
-    ]);
-    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*\n p\n* q".into(), warnings)));
+    let warnings =
+        json!(["the Word document's fields were placed as the text of their results", "the Word document's footnotes were placed after its text"]);
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("a\u{F02A}b*\n\u{F02A} p\n* q".into(), warnings)));
+}
+
+/// The character properties of a symbol: character `code` of font `font` of the font table
+/// (`sprmCSymbol`), marked as a special character (`sprmCFSpec`).
+fn symbol_prls(font: u16, code: u16) -> Vec<u8> {
+    let operand = [font.to_le_bytes(), code.to_le_bytes()].concat();
+    prls(&[(0x6A09, &operand), (0x0855, &[1])])
+}
+
+#[test]
+fn doc_symbols_place_as_their_characters_in_the_fonts_they_name() {
+    // Two symbols of a symbol font, by the codes 0xF0A7 and 0x85, one in bold by the code 0xA7, a
+    // symbol of another font at 5, and a parenthesis at 6. The "a" is in all caps, and so is the
+    // symbol at 5, which is in small caps too: U+03B1, whose capital is another character.
+    let doc = Word97 {
+        pieces: vec![("a(((b((\r", true)],
+        chpx: vec![
+            (0, 1, prls(&[(0x083B, &[1])])),
+            (1, 2, symbol_prls(1, 0xF0A7)),
+            (2, 3, symbol_prls(1, 0x85)),
+            (3, 4, [symbol_prls(1, 0xA7), prls(&[(0x0835, &[1])])].concat()),
+            (5, 6, [symbol_prls(2, 0x03B1), prls(&[(0x083B, &[1]), (0x083A, &[1])])].concat()),
+        ],
+        fonts: vec!["Times New Roman", "Wingdings", "Arial"],
+        symbol_fonts: vec![1],
+        ..Word97::default()
+    };
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let runs: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_style.as_str())).collect();
+    assert_eq!(
+        runs,
+        [
+            ("a", "Times New Roman", "Regular"),
+            ("\u{F0A7}\u{F085}", "Wingdings", "Regular"),
+            ("\u{F0A7}", "Wingdings", "Bold"),
+            ("b", "Times New Roman", "Regular"),
+            ("α", "Arial", "Regular"),
+            ("(", "Times New Roman", "Regular"),
+        ]
+    );
+    let caps: Vec<_> = t.runs.iter().filter(|r| r.style.all_caps || r.style.small_caps.is_some()).map(|r| r.text.as_str()).collect();
+    assert_eq!(caps, ["a"]);
+    assert_eq!(r["warnings"], json!([]));
+}
+
+#[test]
+fn doc_symbols_are_read_wherever_character_properties_are() {
+    let mut s = session();
+    let symbol = || symbol_prls(1, 0xF0A7);
+    let doc = || Word97 { pieces: vec![("(", true), ("\r", true)], fonts: vec!["Times New Roman", "Wingdings"], ..Word97::default() };
+    // Character style 10 is a symbol.
+    let mut styles = vec![Some((1, 0x0FFF, vec![], vec![]))];
+    styles.resize_with(10, || None);
+    styles.push(Some((2, 0x0FFF, vec![], symbol())));
+    // A piece's sprmCMajority, which gives bold text its paragraph's weight.
+    let majority = prls(&[(0xCA47, &[3, 0x35, 0x08, 1])]);
+    for (case, doc) in [
+        ("a run", Word97 { chpx: vec![(0, 1, symbol())], ..doc() }),
+        ("a run made plain", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x2A33, &[0])])].concat())], ..doc() }),
+        ("a run given a style", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x4A30, &[10, 0])])].concat())], ..doc() }),
+        ("a character style", Word97 { chpx: vec![(0, 1, prls(&[(0x4A30, &[10, 0])]))], styles, ..doc() }),
+        ("a paragraph style", Word97 { styles: vec![Some((1, 0x0FFF, vec![], symbol()))], ..doc() }),
+        ("a piece", Word97 { prms: vec![prm1(0)], prcs: vec![symbol()], ..doc() }),
+        ("a piece with sprmCMajority", Word97 { prms: vec![prm1(0)], prcs: vec![[symbol(), majority].concat()], ..doc() }),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc), Ok(("\u{F0A7}".into(), json!([]))), "{case}");
+    }
+}
+
+#[test]
+fn doc_symbols_place_in_tables_text_boxes_and_headers() {
+    let mut s = session();
+    // Every character has the properties of a symbol, and only the U+0028s stand for one.
+    let doc = |doc| Word97 { chpx_fn: Some(|_| symbol_prls(1, 0xF02A)), fonts: vec!["Times New Roman", "Wingdings"], ..doc };
+    let table = doc(with_headers("(\u{7}(\r", &[["", "(\r", "", "", "", ""]]));
+    let warnings = json!(["the Word document's tables were placed as paragraphs with their cells separated by tabs", HEADERS_PLACED]);
+    assert_eq!(place_doc(&mut s, &table), Ok(("\u{F02A}\t\u{F02A}\n\u{F02A}".into(), warnings)));
+    // The main text has the anchor of shape 5 at 1, and the text box is characters 3 and 4.
+    let boxed = doc(Word97 {
+        pieces: vec![("(\u{8}\r(\r\r", true)],
+        ccp_text: Some(3),
+        stories: [0, 0, 0, 0, 3, 0],
+        box_cps: vec![0, 2, 3],
+        boxes: vec![(0, 5), (1, 0)],
+        anchors: vec![(1, 5)],
+        ..Word97::default()
+    });
+    let warnings = json!(["the Word document's text boxes were placed after its text"]);
+    assert_eq!(place_doc(&mut s, &boxed), Ok(("\u{F02A}\n\u{F02A}".into(), warnings)));
+}
+
+#[test]
+fn doc_symbols_that_cant_be_read_are_left_out_with_a_warning() {
+    let mut s = session();
+    let doc = |text, properties| Word97 {
+        pieces: vec![(text, true)],
+        chpx: vec![(1, 2, properties)],
+        fonts: vec!["Times New Roman", "Wingdings", ""],
+        symbol_fonts: vec![1],
+        ..Word97::default()
+    };
+    let warnings = json!(["the Word document's symbols whose font or character can't be read were left out"]);
+    for (case, properties) in [
+        ("a font past the table", symbol_prls(3, 0xF0A7)),
+        ("the last number of a font", symbol_prls(u16::MAX, 0xF0A7)),
+        ("a font without a name", symbol_prls(2, 0xF0A7)),
+        ("a control character", symbol_prls(1, 0x0A)),
+        ("a control character past 0x7F", symbol_prls(0, 0x85)),
+        ("half of a surrogate pair", symbol_prls(1, 0xD800)),
+        ("no font and character", prls(&[(0x0855, &[1])])),
+    ] {
+        assert_eq!(place_doc(&mut s, &doc("a(b\r", properties)), Ok(("ab".into(), warnings.clone())), "{case}");
+    }
+    // Other text with a symbol's font and character is placed as it is.
+    let warnings = json!(["the Word document's text that names a symbol but isn't marked as one was placed as it is"]);
+    let unmarked = prls(&[(0x6A09, &[1, 0, 0xA7, 0xF0])]);
+    assert_eq!(place_doc(&mut s, &doc("a(b\r", unmarked)), Ok(("a(b".into(), warnings.clone())), "a parenthesis that is not special");
+    assert_eq!(place_doc(&mut s, &doc("a*b\r", symbol_prls(1, 0xF0A7))), Ok(("a*b".into(), warnings)), "a special character of another kind");
+    // Hidden, it is left out like other hidden text.
+    let hidden = [symbol_prls(3, 0xF0A7), prls(&[(0x083C, &[1])])].concat();
+    assert_eq!(place_doc(&mut s, &doc("a(b\r", hidden)), Ok(("ab".into(), json!([]))));
 }
 
 #[test]
