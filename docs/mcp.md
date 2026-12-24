@@ -11209,7 +11209,11 @@ the remaining rows and the kept object retains its original rows. If outlining s
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
 An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
 is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
-itself hides the art, as in a corner of the box around a circle.
+itself hides the art, as in a corner of the box around a circle. There are two exceptions. A member of a blend, envelope
+or repeat, or of a group with an effect that does more than change colors or move the art, counts where that whole
+object or group paints inside the box. Art that a clipping path hides inside a compound shape, or inside a group with a
+Pathfinder effect, counts where that shape or group paints. Both exceptions also apply to the opacity masks that count
+toward the object limit below.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are

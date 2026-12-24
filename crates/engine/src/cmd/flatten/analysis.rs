@@ -243,6 +243,8 @@ impl ImageAlpha {
 #[cfg(test)]
 thread_local! {
     pub(super) static SCRATCH_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects that [`Scratch::failed_bakes_in`] has read.
+    static FAILED_BAKE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Scratch {
@@ -567,43 +569,38 @@ impl Scratch {
     /// Where `n` shows art that could not be baked, inside its clip groups. Art at 0% opacity shows
     /// only in a knockout group (`parent_knockout`), where it removes the art below it.
     fn failed_bake_bounds(&self, n: &Node, parent_knockout: bool) -> Vec<Rect> {
-        if !n.visible || (n.opacity <= 0.0 && !parent_knockout) {
-            return vec![];
-        }
-        if self.failed_bakes.contains(&n.id) {
-            return vectorcraft_render::painted_bounds(&self.doc, n).into_iter().collect();
-        }
-        let mut bounds = self.failed_mask_bounds(n);
-        let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
-        let shown = |(i, c): (usize, &Arc<Node>)| {
-            // A clipping path without paint gives only its region.
-            if clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none() {
-                return vec![];
-            }
-            outline_bounds_in(&self.doc, n, c.id, self.failed_bake_bounds(c, knockout), false)
-        };
-        bounds.extend(n.children().into_iter().flatten().enumerate().flat_map(shown));
-        // A Pathfinder effect also takes the art that a clip in its group hides
-        // ([`OutlineOutput::misses_bounds`]).
-        if bounds.is_empty() && effects::has_pathfinder(n) && self.holds_failed_bake(n, parent_knockout) {
-            bounds.extend(vectorcraft_render::painted_bounds(&self.doc, n));
-        }
-        bounds
+        self.failed_bakes_in(n, parent_knockout).0
     }
 
-    /// Whether `n` holds art that [`Self::failed_bake_bounds`] counts, whatever its clip groups hide.
-    fn holds_failed_bake(&self, n: &Node, parent_knockout: bool) -> bool {
+    /// [`Self::failed_bake_bounds`], and whether `n` holds such art, whatever its clip groups hide.
+    /// Both come from one pass: a second one would double the work at every level of nested masks.
+    fn failed_bakes_in(&self, n: &Node, parent_knockout: bool) -> (Vec<Rect>, bool) {
+        #[cfg(test)]
+        FAILED_BAKE_VISITS.with(|count| count.set(count.get() + 1));
         if !n.visible || (n.opacity <= 0.0 && !parent_knockout) {
-            return false;
+            return (vec![], false);
         }
-        if self.failed_bakes.contains(&n.id) || !self.failed_mask_bounds(n).is_empty() {
-            return true;
+        if self.failed_bakes.contains(&n.id) {
+            return (vectorcraft_render::painted_bounds(&self.doc, n).into_iter().collect(), true);
         }
+        let mut bounds = self.failed_mask_bounds(n);
+        let mut holds = !bounds.is_empty();
         let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
-        n.children().into_iter().flatten().enumerate().any(|(i, c)| {
-            let region_only = clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none();
-            !region_only && self.holds_failed_bake(c, knockout)
-        })
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            // A clipping path without paint gives only its region.
+            if clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none() {
+                continue;
+            }
+            let (inner, inner_holds) = self.failed_bakes_in(c, knockout);
+            holds |= inner_holds;
+            bounds.extend(outline_bounds_in(&self.doc, n, c.id, inner, false));
+        }
+        // A Pathfinder effect also takes the art that a clip in its group hides
+        // ([`OutlineOutput::misses_bounds`]).
+        if bounds.is_empty() && holds && effects::has_pathfinder(n) {
+            bounds.extend(vectorcraft_render::painted_bounds(&self.doc, n));
+        }
+        (bounds, holds)
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
@@ -3659,6 +3656,30 @@ mod tests {
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
             assert_eq!(!sc.failed_mask_bounds(&masked).is_empty(), shows, "Pathfinder {pathfinder}, visible {visible}");
         }
+    }
+
+    /// Looking for a failed stroke reads each object once, also where every level of nested masks has
+    /// a Pathfinder group in which nothing failed shows.
+    #[test]
+    fn nested_masks_with_pathfinder_groups_are_read_once() {
+        const LEVELS: usize = 10;
+        let mut sc = Scratch::new(Document::new(40.0, 40.0), Default::default());
+        let failed = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        sc.failed_bakes = BTreeSet::from([failed.id]);
+        let region = black_square(&mut sc.doc, Rect::new(20.0, 20.0, 30.0, 30.0));
+        let mut art = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(failed)], clip: true });
+        for _ in 0..LEVELS {
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            art = Node::group(sc.doc.alloc_id(), vec![Arc::new(masked)]);
+            art.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        }
+
+        FAILED_BAKE_VISITS.with(|count| count.set(0));
+        assert!(sc.failed_bake_bounds(&art, false).is_empty(), "the clip group hides the stroke");
+
+        // The innermost clip group with its two members, then a group and its member at each level.
+        assert_eq!(FAILED_BAKE_VISITS.with(|count| count.get()), 3 + 2 * LEVELS);
     }
 
     /// A failed stroke in an opacity mask is reported where it shows through the object, not
