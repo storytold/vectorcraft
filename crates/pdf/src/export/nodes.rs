@@ -706,8 +706,9 @@ impl Exporter<'_> {
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
         let container = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
-        // Whether this container's children knock each other out (a knockout group is written as a group).
-        let knockout = n.knocks_out(self.knockout);
+        // Whether this container's children knock each other out (a knockout group is written as a
+        // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
+        let knockout = n.knocks_out(self.knockout) || (matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(self.knockout));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
@@ -902,6 +903,9 @@ impl Exporter<'_> {
 
     /// Draw live object or distorted image `n` as its evaluated (expanded) form, an image as
     /// `masked` has it. A gradient mesh is a smooth patch shading where it can be written as one.
+    /// The steps of a blend object that knocks out are the elements of a knockout group, as on the
+    /// canvas, unless they look the same drawn over each other: opaque steps do, and so do those
+    /// whose translucency is in their fills and strokes ([`Self::knockout_adds_nothing`]).
     #[inline(never)]
     fn live_art(&mut self, s: &mut Surface, n: &Node, page: Rect, masked: Option<Box<MaskedImage>>) {
         match &n.kind {
@@ -915,8 +919,10 @@ impl Exporter<'_> {
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
             let (g, piece) = self.evaluated(n, masked);
             let outer = piece.map(|p| self.piece_image.replace(*p));
-            for c in g.children().into_iter().flatten() {
-                self.node(s, c, page, false);
+            if let Some(children) = g.children() {
+                // Only a blend object gets here with this set, and the caller sets it back.
+                self.knockout &= g.knockout == vectorcraft_doc::Knockout::On && !self.knockout_adds_nothing(children);
+                self.children(s, children, page);
             }
             if let Some(outer) = outer {
                 self.piece_image = outer;
@@ -925,18 +931,19 @@ impl Exporter<'_> {
     }
 
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
-    /// when `masked` has one.
+    /// when `masked` has one. A blend object that knocks out has a knockout group.
     #[inline(never)]
     fn evaluated(&self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
         let (image, expanded) = masked.map_or((None, None), |i| (i.image, i.expanded));
+        let expand = if self.knockout { vectorcraft_effects::expand_knockout_blend_mounted } else { vectorcraft_effects::expand_live_deep_mounted };
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
                 if let Some(source) = &n.extras().mounted_live_source {
-                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO);
+                    let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
-                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                    expand(self.doc, n, self.mounted_origin)
                 }
             })
         });
@@ -949,6 +956,38 @@ impl Exporter<'_> {
             _ => None,
         };
         (Box::new(g), piece)
+    }
+
+    /// Whether a knockout group of `children` looks the same with its elements drawn over each
+    /// other: each one above another is as opaque as its knockout shape ([`paints_as_shape`]) and
+    /// does not blend with or overprint what is below it. A neutral element would knock out its own
+    /// members in the group, so it needs the group.
+    #[inline(never)]
+    fn knockout_adds_nothing(&self, children: &[std::sync::Arc<Node>]) -> bool {
+        let elements = Node::knockout_elements(children);
+        let neutral = |c: &Node| c.is_container() && !matches!(c.kind, NodeKind::Compound { .. }) && c.knockout == vectorcraft_doc::Knockout::Neutral;
+        elements.iter().all(|c| !neutral(c)) && elements.iter().skip(1).all(|c| paints_as_shape(c) && self.draws_over(c, false))
+    }
+
+    /// Whether `n` is paths, and groups of them, in solid colors and gradients that neither blend
+    /// with nor overprint what is below them, the art of their brushes included. In brush art
+    /// (`in_brush`), a brushed stroke counts as one that may.
+    fn draws_over(&self, n: &Node, in_brush: bool) -> bool {
+        let item = |i: &AppearanceItem| {
+            let paint = matches!(i.paint(), Paint::None | Paint::Solid { .. } | Paint::Gradient(_));
+            let brush = match i {
+                AppearanceItem::Stroke(st) if st.brush.is_some() => {
+                    !in_brush && self.brushes.stroke(self.doc, st).is_none_or(|b| b.art().into_iter().all(|art| self.draws_over(art, true)))
+                }
+                _ => true,
+            };
+            !i.visible() || (paint && brush && i.blend() == BlendMode::Normal && !i.overprint() && i.effects().is_empty())
+        };
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+            && n.blend == BlendMode::Normal
+            && n.appearance.effects.is_empty()
+            && n.appearance.items.iter().all(item)
+            && n.children().into_iter().flatten().all(|c| !c.visible || self.draws_over(c, in_brush))
     }
 
     /// Write mounted art at its local scale, rebased before converting geometry to f32.

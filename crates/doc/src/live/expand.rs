@@ -72,6 +72,11 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
+    /// around the object knock each other out. Each live object then becomes one element of the group
+    /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
+    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
 }
@@ -951,14 +956,19 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+        }
+        if let Some(enclosing) = hooks.in_knockout {
+            let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
+            g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
         }
         g
     } else {
         n.clone()
     };
+    let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
     if let Some(ch) = out.children_mut() {

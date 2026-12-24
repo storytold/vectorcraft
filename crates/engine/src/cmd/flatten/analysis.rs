@@ -667,7 +667,14 @@ impl Scratch {
         };
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
-            // The pieces of one object never knock each other out. Coverage retains a
+            // The steps of a blend object knock each other out as its knockout setting and the
+            // group around it say. The blend stays one element of that group, as on the canvas, so
+            // its group is never neutral.
+            Some(m) if matches!(n.kind, NodeKind::Blend { .. }) => {
+                let knocks_out = m.knockout.resolve(self.parent_knockout) && vectorcraft_doc::blend::knockout_shows(&m);
+                Node { knockout: if knocks_out { Knockout::On } else { Knockout::Off }, ..m }
+            }
+            // The pieces of any other object never knock each other out. Coverage retains a
             // placement's existing compositing boundary instead of creating a new one.
             Some(m) if m.is_container() && !placed_preparation => Node { knockout: Knockout::Off, ..m },
             Some(m) => m,
