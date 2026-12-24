@@ -275,7 +275,12 @@ fn language_tags_are_read_as_type_stores_them() {
         ("es-419", Some("es-419")),
         ("sl-rozaj-1994", Some("sl-rozaj-1994")),
         ("de-a-ab-cd-u-co-phonebk-x-y", Some("de-a-ab-cd-u-co-phonebk-x-y")),
+        // Of the tags that start with `i-`, only the registered ones.
         ("i-klingon", Some("i-klingon")),
+        ("I-Default", Some("I-Default")),
+        ("i-foo", None),
+        ("i-klingon-x", None),
+        ("i", None),
         ("de-DE-Latn", None),
         ("de-a", None),
         ("de-a-b", None),
@@ -1737,6 +1742,13 @@ fn flowed_text_keeps_its_languages() {
         [run("\nGrün ", Some("de")), run("bleu ", Some("fr")), run("rot\n", Some("de")), run("geel\n", Some("nl")), run("x", None)]
     );
     assert_eq!(flow("<flowPara>een <flowSpan>twee</flowSpan></flowPara><flowPara>drie</flowPara>"), [run("een twee\ndrie", Some("nl"))]);
+    // A space between two spans has the language of the first white space there, and white space at
+    // either end of a paragraph goes.
+    let space = r#"<flowSpan xml:lang="fr"> </flowSpan>"#;
+    assert_eq!(flow(&format!("<flowPara>a{space}b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a{space} b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a {space}b</flowPara>")), [run("a b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>{space}a{space}</flowPara><flowPara>{space}b</flowPara>")), [run("a\nb", Some("nl"))]);
 }
 
 /// Flowed text that can't be read is left out with a warning each, and never stops the import: no

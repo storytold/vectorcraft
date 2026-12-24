@@ -263,14 +263,35 @@ fn own_language<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     n.attribute((roxmltree::NS_XML_URI, "lang")).or_else(plain)
 }
 
+/// The irregular language tags: old registrations that the grammar lists one by one, as they don't
+/// have the form of the others (RFC 5646 §2.1, https://www.rfc-editor.org/rfc/rfc5646#section-2.1).
+const IRREGULAR_TAGS: [&str; 17] = [
+    "en-GB-oed",
+    "i-ami",
+    "i-bnn",
+    "i-default",
+    "i-enochian",
+    "i-hak",
+    "i-klingon",
+    "i-lux",
+    "i-mingo",
+    "i-navajo",
+    "i-pwn",
+    "i-tao",
+    "i-tay",
+    "i-tsu",
+    "sgn-BE-FR",
+    "sgn-BE-NL",
+    "sgn-CH-DE",
+];
+
 /// Whether `tag` has the form of a language tag (RFC 5646 §2.1,
 /// https://www.rfc-editor.org/rfc/rfc5646#section-2.1): a language, then optional extended
-/// languages, script, region, variants, extensions and private use, or private use alone; or an old
-/// irregular tag. A language of four to eight letters is none: the grammar sets them aside and no
-/// language has one (§2.2.1), so a name such as `German` is not taken for a tag.
+/// languages, script, region, variants, extensions and private use, or private use alone; or one of
+/// [`IRREGULAR_TAGS`]. A language of four to eight letters is none: the grammar sets them aside and
+/// no language has one (§2.2.1), so a name such as `German` is not taken for a tag.
 fn is_language_tag(tag: &str) -> bool {
-    // The irregular tags of the grammar that don't start with `i-`.
-    if ["en-GB-oed", "sgn-BE-FR", "sgn-BE-NL", "sgn-CH-DE"].iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+    if IRREGULAR_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
         return true;
     }
     let alpha = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
@@ -279,7 +300,7 @@ fn is_language_tag(tag: &str) -> bool {
     let private = |s: &str| s.eq_ignore_ascii_case("x");
     let mut subtags = tag.split('-').peekable();
     let Some(language) = subtags.next() else { return false };
-    if private(language) || language.eq_ignore_ascii_case("i") {
+    if private(language) {
         return subtags.peek().is_some() && subtags.all(|s| payload(s, 1));
     }
     if !(2..=3).contains(&language.len()) || !alpha(language) {
@@ -1661,29 +1682,29 @@ impl Ctx {
             {
                 r.text.push('\n');
             }
-            // White space collapses to one space between words, across the paragraph's spans.
-            let (mut started, mut space) = (false, false);
+            // White space collapses to one space between words, across the paragraph's spans. The
+            // space has the language of its first character, as in [`Self::collect`].
+            let mut started = false;
+            let mut space: Option<Option<String>> = None;
             for c in p.descendants().filter(XNode::is_text) {
                 let language = self.language(c.parent_element().unwrap_or(*p));
                 for ch in c.text().unwrap_or("").chars() {
                     if ch.is_whitespace() {
-                        space = started;
+                        if started && space.is_none() {
+                            space = Some(language.clone());
+                        }
                         continue;
                     }
-                    let Some(last) = runs.last_mut() else { continue };
-                    if std::mem::take(&mut blank) {
-                        last.style.language.clone_from(&language);
+                    if std::mem::take(&mut blank)
+                        && let Some(first) = runs.last_mut()
+                    {
+                        first.style.language.clone_from(&language);
                     }
-                    if std::mem::take(&mut space) {
-                        last.text.push(' ');
+                    if let Some(of_space) = space.take() {
+                        push_in_language(&mut runs, ' ', of_space.as_deref());
                     }
                     started = true;
-                    if last.style.language == language {
-                        last.text.push(ch);
-                    } else {
-                        let style = CharStyle { language: language.clone(), ..last.style.clone() };
-                        runs.push(TextRun::new(ch.to_string(), style));
-                    }
+                    push_in_language(&mut runs, ch, language.as_deref());
                 }
             }
         }
@@ -2558,6 +2579,17 @@ impl FirstStrong {
     fn of(&self, n: roxmltree::NodeId) -> Option<bool> {
         let span = self.spans.get(&n)?;
         self.next.get(span.start).copied().flatten().filter(|&(at, _)| at < span.end).map(|(_, rtl)| rtl)
+    }
+}
+
+/// Add `ch` to the last of `runs`, or in a new run of the same style where its language differs.
+fn push_in_language(runs: &mut Vec<TextRun>, ch: char, language: Option<&str>) {
+    let Some(last) = runs.last_mut() else { return };
+    if last.style.language.as_deref() == language {
+        last.text.push(ch);
+    } else {
+        let style = CharStyle { language: language.map(str::to_string), ..last.style.clone() };
+        runs.push(TextRun::new(ch.to_string(), style));
     }
 }
 
