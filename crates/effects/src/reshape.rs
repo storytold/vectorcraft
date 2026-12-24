@@ -2391,9 +2391,10 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
 /// Appearance: [`reshape`]d when it has
 /// geometry effects, else type with fills or strokes of its own outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
-/// effects of its active fill or stroke ([`has_item_geometry`]), in the same form. `None` when it
-/// has none of these or when inline artwork or its geometry effects are incomplete
-/// ([`INLINES_DROPPED`]): the object then stays as it is.
+/// effects of its active fill or stroke ([`has_item_geometry`]), in the same form, without the
+/// visible Pathfinder effects of `n`, which draw nothing. `None` when it has none of these or when inline
+/// artwork or its geometry effects are incomplete ([`INLINES_DROPPED`]): the object then stays as
+/// it is.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| expanded_art(doc, n, symbol_art))
 }
@@ -2429,6 +2430,9 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
         }
         as_art(doc, n, symbol_art)?
     };
+    // A Pathfinder effect does nothing on an object that isn't a group or layer, but would combine
+    // the pieces of the group that takes its place.
+    art.appearance.effects.retain(|e| !(e.visible && crate::is_pathfinder(&e.id)));
     // The art becomes objects of the document, which does not save the mark.
     unmark_inlines(&mut art);
     Some(art)
