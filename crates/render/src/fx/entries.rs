@@ -36,8 +36,8 @@ pub(super) struct Content<'a> {
 /// is made the first time the effects after the split draw the content and drawn from here the
 /// other times, so the content before the split is drawn once.
 pub(crate) struct Kept {
-    /// Where the effects after the split take the content from: the visible area grown by how
-    /// far they paint.
+    /// Where the effects after the split take the content from
+    /// ([`super::raster::carried_window`]).
     pub(super) window: Rect,
     /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.

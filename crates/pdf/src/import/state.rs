@@ -180,6 +180,8 @@ pub(super) struct Builder<'p> {
     pub(super) fonts: FontNames,
     pub(super) font_names: HashMap<u128, FontInfo>,
     pub(super) families: Option<Families>,
+    /// Families from loaded and installed fonts, used to interpret embedded font names.
+    pub(super) installed_families: Option<Families>,
     pub(super) missing_fonts: Vec<String>,
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).

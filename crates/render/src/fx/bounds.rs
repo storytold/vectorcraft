@@ -1260,7 +1260,7 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     let b = n.visual_bounds_with(symbols)?;
     let b = match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1360,7 +1360,7 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }?;
     Some(match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
