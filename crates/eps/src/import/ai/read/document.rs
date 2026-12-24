@@ -1519,11 +1519,7 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let patterned = st.simple_pattern_fill
-                || st.pattern_stroke
-                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
-            let scribbled =
-                patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
+            let (patterned, scribbled) = (st.patterned(), st.scribbled_pattern());
             if patterned && (scribbled || !st.plain) {
                 let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
                 notes.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));

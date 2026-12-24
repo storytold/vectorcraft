@@ -2,10 +2,11 @@
 //! object itself on `%_` lines and `1 (style) XW`; the styles they name and the Graphic Styles
 //! panel's styles in `%AI9_BeginArtStyles`, and the panel's order in `%AI9_BeginArtStyleList` (see
 //! [`crate::ai_editing`] for the form). Each style is read back before it is written
-//! ([`crate::import::read_parsed_style`]: the `.ai` reader's style parser and its reading of a graphic
-//! style, with the object's own gradient): one that reads back differently is not written, and the
-//! object is written as its drawn look alone. Style texts are kept parsed for the save, up to a
-//! limit ([`Parsed`]).
+//! (an object's with [`crate::import::read_parsed_style`], the `.ai` reader's style parser and its
+//! reading of a style with the object's own gradient; the panel's with
+//! [`crate::import::read_panel_style`], its reading of a graphic style with the file's gradients and
+//! patterns): one that reads back differently is not written, and an object is then written as its
+//! drawn look alone. Style texts are kept parsed for the save, up to a limit ([`Parsed`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -15,17 +16,18 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
+use super::paints::{midpoints_read, unplaced_gradient, written_tile};
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
 pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, no graphic styles and no art styles of objects are written: objects with live effects are written with their geometry effects applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
-pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes and images with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
@@ -316,10 +318,19 @@ fn plain_member(n: &Node) -> bool {
 pub(in crate::ai_editing) struct Styles {
     /// Every style, in the order written: its name and text.
     known: Vec<(String, String)>,
-    /// The panel's styles written, by the graphic style's id: each one's place in [`Self::known`].
+    /// The panel's styles written that an object may name, by the graphic style's id: each one's
+    /// place in [`Self::known`].
     panel: HashMap<u32, usize>,
-    /// The panel's styles written, in its order.
-    listed: Vec<String>,
+    /// The panel's styles written: each one's place in the panel and its name.
+    listed: Vec<(usize, String)>,
+    /// The names in [`Self::listed`].
+    listed_names: HashSet<String>,
+    /// The places in the panel of the styles still to write, in order ([`Writer::panel_styles`]).
+    waiting: Option<Vec<usize>>,
+    /// The names of the styles an object may name that wait ([`Writer::panel_styles`]), by the
+    /// graphic style's id, and the ids of those an object would have named.
+    held: HashMap<u32, String>,
+    wanted: HashSet<u32>,
     /// The names styles have, and the name of each object style by its text.
     names: HashSet<String>,
     by_text: HashMap<String, String>,
@@ -403,6 +414,30 @@ impl Styles {
         self.known.push((name.clone(), text));
         name
     }
+
+    /// How many styles are written so far, for [`Self::truncate`].
+    pub(super) fn written(&self) -> usize {
+        self.known.len()
+    }
+
+    /// Keep the first `len` styles written, when those after them are object styles.
+    pub(super) fn truncate(&mut self, len: usize) {
+        for (name, text) in self.known.drain(len.min(self.known.len())..) {
+            self.names.remove(&name);
+            self.by_text.remove(&text);
+        }
+    }
+}
+
+/// What the fills of a style paint on ([`Writer::style_text`]).
+#[derive(Clone, Copy)]
+pub(super) enum PaintOn<'a> {
+    /// Any object a graphic style is applied to: a gradient has no placement, only its angle, and a
+    /// pattern the graphic style's own.
+    Any,
+    /// The object the style is written for, with its outline and fill rule when it is a path or
+    /// compound path.
+    Object(Option<(&'a BezPath, FillRule)>),
 }
 
 /// One style as the reader's section holds it: `/KnownStyle :`, `(name) /Name ,`, its text.
@@ -547,25 +582,32 @@ impl Writer<'_> {
         let _ = write!(s, "/FillStyle : 0 O\n{ops}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n/Def ; \n {} ,\n", ps::bytes(key.as_bytes()));
     }
 
-    /// A fill's basic filter: a color, or a gradient placed on the object's outline (`on`: the
-    /// object's own outline and rule), filling by the object's rule (`UseEvenOdd`), by the non-zero
-    /// rule without an object. `None` for other paint.
-    fn fill_filter(&mut self, s: &mut String, f: &FillLayer, visible: bool, on: Option<(&BezPath, FillRule)>) -> Option<()> {
+    /// A fill's basic filter, filling by the object's rule (`UseEvenOdd`) and, in a graphic style or
+    /// on a group, by the non-zero rule: a color; a gradient, placed on the object's outline or, in a
+    /// graphic style, at its angle; or, in a graphic style, a pattern. `None` for other paint, and for
+    /// a graphic style's gradient that is placed or neither linear nor radial.
+    fn fill_filter(&mut self, s: &mut String, f: &FillLayer, visible: bool, on: PaintOn<'_>) -> Option<()> {
         if f.overprint {
             return None;
         }
-        // A color comes before the paint state, a gradient's instance after it.
-        let (color, gradient) = match &f.paint {
-            Paint::Solid { .. } => (self.color_ops(&f.paint, false), String::new()),
-            Paint::Gradient(_) => {
-                let (path, _) = on?;
+        // A color or a pattern comes before the paint state, a gradient's instance after it.
+        let (color, gradient) = match (&f.paint, on) {
+            (Paint::Solid { .. }, _) => (self.color_ops(&f.paint, false), String::new()),
+            (Paint::Gradient(_), PaintOn::Object(outline)) => {
+                let (path, _) = outline?;
                 let Paint::Gradient(placed) = self.placed(&f.paint, path.bounding_box()) else { return None };
                 (String::new(), format!("Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
-            Paint::Pattern { .. } | Paint::None => return None,
+            // The linear and radial gradients that stand for conic and diamond ones fit an object
+            // another way than those do.
+            (Paint::Gradient(g), PaintOn::Any) if g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) => {
+                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref())?)
+            }
+            (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, false).ok()?, String::new()),
+            (Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None, _) => return None,
         };
         basic(s, "Fill Style Filter", false, visible);
-        let even_odd = u8::from(matches!(on, Some((_, FillRule::EvenOdd))));
+        let even_odd = u8::from(matches!(on, PaintOn::Object(Some((_, FillRule::EvenOdd)))));
         let _ = write!(
             s,
             "/Dictionary : /NotRecorded ,\n{even_odd} /Bool (UseEvenOdd) ,\n/FillStyle : 0 O\n{color}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n{gradient}"
@@ -650,9 +692,9 @@ impl Writer<'_> {
     }
 
     /// An appearance item's filter: its basic filter, or a chain of it, its effects and its
-    /// transparency. `closed`: the closure of the outline `on` ([`bezpath_closure`]), for a stroke
-    /// whose width profile starts along it.
-    fn item_filter(&mut self, s: &mut String, item: &AppearanceItem, on: Option<(&BezPath, FillRule)>, closed: Option<bool>) -> Option<()> {
+    /// transparency. `closed`: the closure of the outline `on` holds ([`bezpath_closure`]), for a
+    /// stroke whose width profile starts along it.
+    fn item_filter(&mut self, s: &mut String, item: &AppearanceItem, on: PaintOn<'_>, closed: Option<bool>) -> Option<()> {
         let plain = item.opacity() >= 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty();
         let mut basic_text = String::new();
         // In a chain, the chain holds the item's visibility.
@@ -677,10 +719,9 @@ impl Writer<'_> {
 
     /// The text of a style of appearance `ap` and transparency `xy` (after its name): the chain
     /// of its stack (the fills and strokes that paint, the top one first, the contents among them
-    /// where the appearance puts them), its effects and its blend filter. A gradient fill is
-    /// placed on the outline of `on`, and a fill fills by its rule (`None`: the non-zero rule, on no
-    /// object). `None` when a fill, stroke or effect isn't one written here.
-    pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: Option<(&BezPath, FillRule)>) -> Option<String> {
+    /// where the appearance puts them), its effects and its blend filter. Its fills paint on `on`
+    /// ([`Self::fill_filter`]). `None` when a fill, stroke or effect isn't one written here.
+    pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: PaintOn<'_>) -> Option<String> {
         let mut s = String::from(
             "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
              /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n",
@@ -690,7 +731,10 @@ impl Writer<'_> {
         let below = painting.iter().filter(|(at, _)| *at < ci).count();
         // Found once for the stack, and only for a stroke that needs it: it reads the whole outline.
         let slid = painting.iter().any(|(_, i)| matches!(i, AppearanceItem::Stroke(st) if st.profile.is_some() && st.profile_start_norm() != 0.0));
-        let closed = on.filter(|_| slid).and_then(|(bp, _)| bezpath_closure(bp));
+        let closed = match on {
+            PaintOn::Object(Some((bp, _))) if slid => bezpath_closure(bp),
+            _ => None,
+        };
         // Listed top first: the contents go above the `below` fills and strokes under them.
         for (written, (_, item)) in painting.iter().rev().enumerate() {
             if painting.len() - written == below {
@@ -921,53 +965,200 @@ impl Writer<'_> {
     }
 
     /// The Graphic Styles panel's styles that the reader reads as they are: each checked, and
-    /// the others left out with a warning. Their names are taken before the art's styles are.
-    pub(in crate::ai_editing) fn panel_styles(&mut self) {
+    /// the others left out with a warning. Their names are taken before the art's styles are. Those
+    /// with pattern fills wait for [`Self::patterned_panel_styles`], apart from those of the names in
+    /// `refused`, which are left out. The list holds the first [`crate::import::MAX_LISTED`] styles in
+    /// the panel's order that can be written: where those that wait decide whether it has a place for
+    /// another style, that one waits too, unless an object is linked to it and may be written with it;
+    /// one of a name in `past` waits also then.
+    pub(in crate::ai_editing) fn panel_styles(&mut self, refused: &HashSet<String>, past: &HashSet<String>) {
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
         // still written when an object is linked to one of them, so that it keeps its link.
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
-        let linked = self.styled.values().chain(definitions).any(|n| n.extras().graphic_style.is_some());
-        if !linked && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
+        let linked: HashSet<u32> = self.styled.values().chain(definitions).filter_map(|n| n.extras().graphic_style).collect();
+        if linked.is_empty() && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
             return;
         }
         for g in doc.graphic_styles.iter() {
             self.styles.names.insert(g.name.clone());
         }
-        let mut readable: Vec<(&GraphicStyle, String)> = vec![];
-        let mut seen: HashSet<&str> = HashSet::new();
-        for g in doc.graphic_styles.iter() {
-            if readable.len() >= crate::import::MAX_LISTED || g.name.len() > crate::import::MAX_LISTED_NAME || seen.contains(g.name.as_str()) {
+        let mut waiting: Vec<usize> = vec![];
+        let mut held: HashSet<&str> = HashSet::new();
+        for (place, g) in doc.graphic_styles.iter().enumerate() {
+            // The list is full.
+            if self.styles.listed.len() >= crate::import::MAX_LISTED {
                 self.warn(PANEL_STYLES);
-                continue;
+                break;
             }
-            let xy = Xy { blend: g.blend, opacity: g.opacity.clamp(0.0, 1.0), isolate: g.isolate, knockout: g.knockout, shape: false };
-            let text = self.style_text(&g.appearance, xy, None).filter(|t| panel_reads(g, t, &mut self.styles.parsed));
-            let Some(text) = text else {
-                self.warn(PANEL_STYLES);
-                continue;
+            let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+            let waits = if patterned {
+                !refused.contains(&g.name) && self.patterned_style_fits(g)
+            } else {
+                self.styles.listed.len() + waiting.len() >= crate::import::MAX_LISTED
+                    && (past.contains(&g.name) || !(linked.contains(&g.id) && objects_name(g)))
+                    && self.name_free(&g.name)
+                    && self.panel_style_fits(g)
             };
-            seen.insert(g.name.as_str());
-            readable.push((g, text));
-        }
-        // The list as the reader reads it: names too long, and styles past its count, aren't.
-        let list: String = readable.iter().map(|(g, _)| ps::bytes(g.name.as_bytes()) + "\n").collect();
-        let listed: HashSet<String> = crate::import::read_style_list(list.as_bytes()).into_iter().collect();
-        for (g, text) in readable {
-            if !listed.contains(&g.name) {
+            // The first style of a name that can be written is: those after a style that waits wait
+            // with it.
+            if held.contains(g.name.as_str()) || waits {
+                held.insert(&g.name);
+                waiting.push(place);
+                if objects_name(g) {
+                    self.styles.held.insert(g.id, g.name.clone());
+                }
+            } else if patterned {
                 self.warn(PANEL_STYLES);
-                continue;
+            } else {
+                self.panel_style(place, g);
             }
-            if g.id != 0 {
-                self.styles.panel.insert(g.id, self.styles.known.len());
+        }
+        self.styles.waiting = Some(waiting);
+    }
+
+    /// The panel's styles that wait ([`Self::panel_styles`]), once the art and the palette are written:
+    /// the tiles of their patterns then name the styles written before, and take the room the art and
+    /// the pattern swatches leave. The first names returned are those of the styles written here that
+    /// an object is linked to and was written without: the styles with pattern fills before them could
+    /// not be written, and with those refused in [`Self::panel_styles`] the objects keep their links.
+    /// The second are those of the styles objects may be written with that the list has no place for.
+    pub(in crate::ai_editing) fn patterned_panel_styles(&mut self) -> (HashSet<String>, HashSet<String>) {
+        let doc = self.doc;
+        // None: the panel isn't written.
+        let Some(waiting) = self.styles.waiting.take() else { return Default::default() };
+        let early = self.styles.listed.len();
+        for (place, g) in waiting.into_iter().filter_map(|place| Some((place, doc.graphic_styles.get(place)?))) {
+            // The styles written that come before it in the panel: those written with the art, and
+            // those written here.
+            let listed = &self.styles.listed;
+            let before = listed.get(..early).map_or(0, |l| l.partition_point(|(p, _)| *p < place)) + listed.len().saturating_sub(early);
+            if before < crate::import::MAX_LISTED {
+                self.panel_style(place, g);
+            } else {
+                self.warn(PANEL_STYLES);
             }
-            self.styles.listed.push(g.name.clone());
-            self.styles.known.push((g.name.clone(), text));
+        }
+        self.styles.listed.sort_by_key(|(place, _)| *place);
+        // Only styles objects are linked to were written without knowing that the list has a place
+        // for them.
+        let kept = self.styles.listed.len().min(crate::import::MAX_LISTED);
+        let past: HashSet<String> = self.styles.listed.drain(kept..).map(|(_, name)| name).collect();
+        if !past.is_empty() {
+            self.warn(PANEL_STYLES);
+            self.warn(STYLE_LINKS);
         }
         // The reader gives a file without a style list a new document's styles.
         if self.styles.listed.is_empty() {
             self.warn(PANEL_EMPTY);
         }
+        let Styles { panel, held, wanted, .. } = &self.styles;
+        (wanted.iter().filter(|id| panel.contains_key(*id)).filter_map(|id| held.get(id).cloned()).collect(), past)
+    }
+
+    /// Does the reader read `name` in the style list, and has no style written it?
+    fn name_free(&self, name: &str) -> bool {
+        !self.styles.listed_names.contains(name) && name_listed(name)
+    }
+
+    /// Write graphic style `g`, at `place` in the panel, or leave it out with a warning.
+    fn panel_style(&mut self, place: usize, g: &GraphicStyle) {
+        let Some(text) = self.name_free(&g.name).then(|| self.panel_text(g)).flatten() else { return self.warn(PANEL_STYLES) };
+        if objects_name(g) {
+            self.styles.panel.insert(g.id, self.styles.known.len());
+        }
+        self.styles.listed_names.insert(g.name.clone());
+        self.styles.listed.push((place, g.name.clone()));
+        self.styles.known.push((g.name.clone(), text));
+    }
+
+    /// The style text of graphic style `g`, `None` when the reader wouldn't read it as it is. The
+    /// definitions only the panel's styles use are written with those only the palette uses. A style
+    /// that isn't written leaves no definition behind, no objects counted for one and no warning but
+    /// the object limit's and the symbol art limit's ([`Self::definitions_rollback`]).
+    fn panel_text(&mut self, g: &GraphicStyle) -> Option<String> {
+        let mark = self.definitions_mark();
+        let was = std::mem::replace(&mut self.in_palette, true);
+        let xy = Xy { blend: g.blend, opacity: g.opacity.clamp(0.0, 1.0), isolate: g.isolate, knockout: g.knockout, shape: false };
+        let text = self.style_text(&g.appearance, xy, PaintOn::Any).filter(|t| self.panel_reads(g, t));
+        self.in_palette = was;
+        if text.is_none() {
+            self.definitions_rollback(mark);
+        }
+        text
+    }
+
+    /// Can graphic style `g`, which has pattern fills, be written when there is room for its patterns:
+    /// each can be defined and placed, no visible Scribble draws over them (the reader leaves such a
+    /// style out), and the style is read with a color in their place? Defines nothing.
+    fn patterned_style_fits(&mut self, g: &GraphicStyle) -> bool {
+        let effects = g.appearance.effects.iter().chain(g.appearance.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects));
+        if effects.into_iter().any(|e| e.visible && e.id == "stylize.scribble") {
+            return false;
+        }
+        let mut plain = g.clone();
+        for item in &mut plain.appearance.items {
+            if let AppearanceItem::Fill(f) = item
+                && let Paint::Pattern { pattern, xf } = &f.paint
+            {
+                if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
+                    return false;
+                }
+                f.paint = Paint::solid(Color::BLACK);
+            }
+        }
+        self.panel_style_fits(&plain)
+    }
+
+    /// Does the reader read graphic style `g` as it is written now ([`Self::panel_text`])? Defines
+    /// nothing.
+    fn panel_style_fits(&mut self, g: &GraphicStyle) -> bool {
+        let mark = self.definitions_mark();
+        let fits = self.panel_text(g).is_some();
+        self.definitions_rollback(mark);
+        fits
+    }
+
+    /// Does the reader read graphic style `g` from style text `text` as it is, a gradient fill as
+    /// its definition holds it, without its link to a swatch, and a pattern fill under the name its
+    /// definition is written under? It leaves out a graphic style with a brush on a stroke that
+    /// paints. A style isn't read as it is either when a midpoint of its gradient would be moved
+    /// ([`midpoints_read`]) or its pattern's definition lacks a symbol's art.
+    fn panel_reads(&mut self, g: &GraphicStyle, text: &str) -> bool {
+        if g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none())) {
+            return false;
+        }
+        let mut expected = g.appearance.clone();
+        let mut tiles: HashMap<String, Rect> = HashMap::new();
+        for item in &mut expected.items {
+            let AppearanceItem::Fill(f) = item else { continue };
+            f.paint = match &f.paint {
+                Paint::Gradient(p) => {
+                    // A stop's process inks beside its spot ink have no place in a definition, whose
+                    // stops on a curve don't hold them.
+                    if p.gradient.stops.iter().any(|s| s.plates.is_some()) {
+                        return false;
+                    }
+                    let Some(gradient) = unplaced_gradient(&p.gradient).filter(midpoints_read) else { return false };
+                    Paint::Gradient(Box::new(GradientPaint { geom: p.geom, angle: p.angle, ..GradientPaint::new(gradient) }))
+                }
+                Paint::Pattern { pattern, xf } => {
+                    let (Some(def), Some(written)) = (self.doc.pattern(pattern), self.patterns.written_name(pattern)) else { return false };
+                    if !self.patterns.is_read(pattern) || !self.patterns.is_whole(pattern) {
+                        return false;
+                    }
+                    tiles.insert(written.to_owned(), written_tile(def.tile));
+                    Paint::Pattern { pattern: written.to_owned(), xf: *xf }
+                }
+                Paint::Solid { .. } | Paint::None => continue,
+            };
+        }
+        let (gradients, space) = (&self.gradients, self.to_art.inverse());
+        let read = |st| crate::import::read_panel_style(st, |name| gradients.named(name).cloned(), &tiles, space);
+        let Some((appearance, transparency)) = self.styles.parsed.get(text).and_then(read) else { return false };
+        // The opacity within the written number's precision.
+        transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
+            && same_appearance(&appearance, &expected)
     }
 
     /// Warn when fewer objects were written with their graphic style than `links` are linked to one.
@@ -994,14 +1185,19 @@ impl Writer<'_> {
         }
         let doc = self.doc;
         if let Some(id) = orig.extras().graphic_style
-            && let Some((name, text)) = self.styles.panel.get(&id).and_then(|i| self.styles.known.get(*i))
+            && (self.styles.panel.contains_key(&id) || self.styles.held.contains_key(&id))
             && let Some(g) = doc.graphic_style_by_id(id)
             && g.transparency_matches(orig)
             && g.appearance_on(orig).approx_eq(&orig.appearance)
             && !filled_even_odd(orig)
-            && object_reads(orig, text, &mut self.styles.parsed)
         {
-            return Some(name.clone());
+            match self.styles.panel.get(&id).and_then(|i| self.styles.known.get(*i)) {
+                Some((name, text)) if object_reads(orig, text, &mut self.styles.parsed) => return Some(name.clone()),
+                Some(_) => {}
+                None => {
+                    self.styles.wanted.insert(id);
+                }
+            }
         }
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
@@ -1023,7 +1219,7 @@ impl Writer<'_> {
         let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
         let rule = object_rule(orig);
         let text = self
-            .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
+            .style_text(&orig.appearance, Xy::of(orig), PaintOn::Object(path.as_ref().map(|p| (p, rule))))
             .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t)));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
@@ -1298,7 +1494,7 @@ impl Writer<'_> {
             return;
         }
         s.push_str("%AI5_Begin_NonPrinting\nNp\n%AI9_BeginArtStyleList\n");
-        for name in &self.styles.listed {
+        for (_, name) in &self.styles.listed {
             s.push_str(&ps::bytes(name.as_bytes()));
             s.push('\n');
         }
@@ -1354,16 +1550,21 @@ fn own_style_holds(ap: &Appearance) -> bool {
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
 }
 
-/// Does the reader read graphic style `g` from style text `text` as it is? It leaves out a graphic
-/// style with a brush on a stroke that paints. `parsed` holds the texts already parsed.
-fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
-    if g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none())) {
-        return false;
-    }
-    let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None)) else { return false };
-    // The opacity within the written number's precision.
-    read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
-        && same_appearance(&read.appearance, &g.appearance)
+/// Does graphic style `g` have a fill whose paint `is` one?
+fn has_fill(g: &GraphicStyle, is: impl Fn(&Paint) -> bool) -> bool {
+    g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if is(&f.paint)))
+}
+
+/// Can an object be written with graphic style `g` when the panel has it? The reader reads no pattern
+/// on an object's style, and an object's gradient has a placement, which the style's doesn't: it links
+/// no object to a style with either.
+fn objects_name(g: &GraphicStyle) -> bool {
+    g.id != 0 && !has_fill(g, |p| matches!(p, Paint::Gradient(_) | Paint::Pattern { .. }))
+}
+
+/// Does the reader read `name` in a style list?
+fn name_listed(name: &str) -> bool {
+    name.len() <= crate::import::MAX_LISTED_NAME && crate::import::read_style_list((ps::bytes(name.as_bytes()) + "\n").as_bytes()) == [name]
 }
 
 /// Does `n`, or a shown object in it, have a stroke that paints, and with `alone` no fill that does?

@@ -220,8 +220,12 @@ private editing data. VectorCraft:
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
   paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
-  Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). Styles with gradient or pattern fills,
-  with fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
+  Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). A
+  style's linear or radial gradient fill is written with its gradient and angle, fits each object the style is applied
+  to, and comes back without its link to a gradient swatch. A pattern fill is written with its pattern and placement.
+  An object linked to a style with a gradient or pattern fill comes back without that link, with a warning. Styles with
+  gradient or pattern strokes, with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks or has a midpoint
+  below 13% or above 87%, with a pattern that isn't written as a pattern, lacks a symbol's art at the limit of 16,000,000 objects of symbol art or is past the 4,096 patterns the reader reads, with other fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
   styles, with a warning. No art style is written on a large canvas. The Brushes panel's Calligraphic brushes, and its
   Scatter and Art brushes with their art, are written in its order: Scatter and Art brushes in Tints or keeping their

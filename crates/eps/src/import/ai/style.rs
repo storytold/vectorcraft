@@ -252,6 +252,18 @@ impl ArtStyle {
     pub fn moves_outline(&self) -> bool {
         self.effects.iter().any(|e| matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort"))
     }
+
+    /// Does a fill or stroke of it paint with a pattern?
+    pub fn patterned(&self) -> bool {
+        self.simple_pattern_fill || self.pattern_stroke || self.items.iter().any(|item| matches!(item, StyleItem::Pattern { .. }))
+    }
+
+    /// Does it paint with a pattern under a visible Scribble, on the object or on a fill or stroke?
+    /// A graphic style like that isn't read.
+    pub fn scribbled_pattern(&self) -> bool {
+        self.patterned()
+            && self.effects.iter().chain(self.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble")
+    }
 }
 
 // A stroke takes about 300 bytes and the other items about 100; a style holds a few of each.

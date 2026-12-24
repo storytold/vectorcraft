@@ -180,7 +180,9 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_panel_style, read_parsed_style, read_style_list,
+};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
@@ -195,9 +197,9 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-// The `.ai` writer defines symbols as this reader keeps them.
+// The `.ai` writer defines symbols and patterns as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
-pub(crate) use types::MAX_SYMBOLS;
+pub(crate) use types::{MAX_PATTERNS, MAX_SYMBOLS};
 // The `.ai` writer writes the Asset Export collection within these.
 pub(crate) use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSET_MEMBERS, MAX_TAGGED as MAX_ASSET_TAGGED};
 

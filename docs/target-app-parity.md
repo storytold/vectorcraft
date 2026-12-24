@@ -1133,7 +1133,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths and groups; Pattern and Bristle brushes; styles with gradient or pattern fills; pie and scatter graphs; Repeat, 3D and other live objects; 9-slice guides; brushes and styles on a large canvas;
+- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths and groups; Pattern and Bristle brushes; styles with gradient or pattern strokes; pie and scatter graphs; Repeat, 3D and other live objects; 9-slice guides; brushes and styles on a large canvas;
 
 - `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a path's own brush settings; dynamic symbol changes from other apps; and graph data in legacy files;
 

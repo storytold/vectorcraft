@@ -1482,8 +1482,17 @@ fn a_style_is_read_as_a_writer_checks_it() {
     let got = read(&data, Some(&own)).unwrap();
     assert_eq!(got.appearance.items.len(), 1);
     assert_eq!(got.appearance.items[0].paint(), &own);
-    assert_eq!(got.transparency.map(|t| (t.0, t.1)), Some((0.5, BlendMode::Multiply)));
     assert!(got.simple && !got.pathfinder);
+    // As a graphic style: the file's gradient of the name, and the style's transparency; nothing when
+    // the file has no such gradient.
+    let panel = |known: &str| {
+        let gradient = |name: &str| (name == known).then(vectorcraft_color::Gradient::default);
+        crate::import::read_panel_style(&parse(&data, "Odd").unwrap(), gradient, &HashMap::new(), craft_geom::Affine::IDENTITY)
+    };
+    let (appearance, transparency) = panel("G").unwrap();
+    assert!(matches!(appearance.items[0].paint(), Paint::Gradient(g) if g.geom.is_none()));
+    assert_eq!(transparency.map(|t| (t.0, t.1)), Some((0.5, BlendMode::Multiply)));
+    assert!(panel("Other").is_none());
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);

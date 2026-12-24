@@ -37,6 +37,9 @@ use super::obj::{NameEncoding, Names, V};
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
 
+/// The least and the greatest midpoint a stop is read with; one past them is moved to the nearer.
+pub(crate) const STOP_MIDPOINTS: (f64, f64) = (0.13, 0.87);
+
 /// A colour read with the swatch it names (spot and global colours).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Named {
@@ -214,7 +217,7 @@ impl GradientDef {
         let Some((color, named)) = stop_color(style, vals.get(..style_at).unwrap_or_default(), names) else { return };
         let mut stop = GradientStop::new((ramp / 100.0).clamp(0.0, 1.0) as f32, color);
         stop.opacity = opacity.clamp(0.0, 1.0) as f32;
-        stop.midpoint = (mid / 100.0).clamp(0.13, 0.87) as f32;
+        stop.midpoint = (mid / 100.0).clamp(STOP_MIDPOINTS.0, STOP_MIDPOINTS.1) as f32;
         if let Some(n) = named {
             stop.set_color(n.color.tinted(n.tint), Some((n.name.clone(), n.tint)));
             spots.push(n);
