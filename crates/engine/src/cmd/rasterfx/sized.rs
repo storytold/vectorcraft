@@ -15,6 +15,7 @@ use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::{dynamic_art, scales_art_strokes};
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 
+use super::super::brushsym::drawn_symbols;
 use super::report::FlattenReport;
 use super::{is_container, needs_shown};
 
@@ -59,9 +60,9 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     }
     // What still draws these: instances at the size of the art, inline graphics and live objects.
     // They change once all others are made from the art they had.
-    let replaced = sizing.unnamed();
+    let drawn = drawn_symbols(&sizing.out);
     let mut definitions = vec![];
-    for (i, s) in doc.symbols.iter().enumerate().filter(|(_, s)| !replaced.contains(&s.name)) {
+    for (i, s) in doc.symbols.iter().enumerate().filter(|(_, s)| drawn.contains(&s.name) || in_placed_document(&s.name)) {
         sizing.within.push(s.name.clone());
         if let Some(art) = all(&mut sizing, std::slice::from_ref(&s.art)).and_then(|art| art.into_iter().next()) {
             definitions.push((i, art));
@@ -71,9 +72,9 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     for (i, art) in definitions {
         sizing.out.symbols[i].art = art;
     }
-    // The new art of a definition names no symbol that it named at another size.
-    let unnamed = sizing.unnamed();
-    sizing.out.symbols.retain(|s| !unnamed.contains(&s.name));
+    // The new art of a definition no longer draws the symbols that it held at another size.
+    let undrawn = sizing.undrawn();
+    sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
     changed.then_some(sizing.out)
 }
@@ -91,24 +92,9 @@ fn has_pattern(n: &Node) -> bool {
     node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }))
 }
 
-/// The strings in `json`, quoted as they are there, without the keys of maps: the settings of
-/// symbols are kept by their names, which draws none.
-fn strings(json: &str) -> HashSet<&str> {
-    let bytes = json.as_bytes();
-    let (mut found, mut at) = (HashSet::new(), 0);
-    while let Some(start) = json.get(at..).and_then(|rest| rest.find('"')).map(|i| at + i) {
-        let mut end = start + 1;
-        while bytes.get(end).is_some_and(|b| *b != b'"') {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
-        }
-        at = end + 1;
-        if bytes.get(at) != Some(&b':')
-            && let Some(string) = json.get(start..at)
-        {
-            found.insert(string);
-        }
-    }
-    found
+/// Whether the symbol named `name` is a placed document's, which that document's own art draws.
+fn in_placed_document(name: &str) -> bool {
+    name.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX)
 }
 
 /// The names of the symbols of `doc` whose art `has` something, and of those that place such a
@@ -177,35 +163,14 @@ struct Sizing {
 }
 
 impl Sizing {
-    /// The symbols that nothing in the document names, among those made here and those they replace:
-    /// no instance, inline graphic, brush or setting. Their images would be made, and their
-    /// resolution reported, for no one. Placed documents name their own symbols, which stay.
-    fn unnamed(&self) -> HashSet<String> {
+    /// The symbols that nothing in the document draws ([`drawn_symbols`]), among those made here and
+    /// those they replace. Their images would be made, and their resolution reported, for no one.
+    /// The symbols of placed documents stay ([`in_placed_document`]).
+    fn undrawn(&self) -> HashSet<String> {
         let own = |(look, name): (&Look, &Option<String>)| name.clone().map(|name| [look.0.clone(), name]);
-        let mut unnamed: HashMap<String, String> = self
-            .made
-            .iter()
-            .filter_map(own)
-            .flatten()
-            .filter(|name| !name.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX))
-            .filter_map(|name| Some((serde_json::to_string(&name).ok()?, name)))
-            .collect();
-        if unnamed.is_empty() {
-            return HashSet::new();
-        }
-        let mut rest = self.out.clone();
-        let left_out: HashSet<&String> = unnamed.values().collect();
-        rest.symbols.retain(|s| !left_out.contains(&s.name));
-        let mut json = serde_json::to_string(&rest);
-        // Each round looks for the names in the art that the previous round kept.
-        while let Ok(text) = json {
-            let kept: HashSet<String> = strings(&text).into_iter().filter_map(|quoted| unnamed.remove(quoted)).collect();
-            if kept.is_empty() {
-                return unnamed.into_values().collect();
-            }
-            json = serde_json::to_string(&self.out.symbols.iter().filter(|s| kept.contains(&s.name)).map(|s| &s.art).collect::<Vec<_>>());
-        }
-        HashSet::new()
+        let drawn = drawn_symbols(&self.out);
+        let names = self.made.iter().filter_map(own).flatten();
+        names.filter(|name| !drawn.contains(name) && !in_placed_document(name)).collect()
     }
 
     /// `nodes` with [`Self::node`] applied, `None` when none changes.

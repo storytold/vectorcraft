@@ -168,38 +168,53 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
     v
 }
 
-/// The symbols an instance in `n` (its opacity masks included) places, pushed onto `out`.
+/// The symbols that the objects in `n` (its opacity masks included) draw, pushed onto `out`: by an
+/// instance, as an inline graphic in type, or as a graphic on a 3D object or a 3D type path.
 fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-            out.push(symbol.clone());
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
+            }
+            _ => {}
         }
-        // A graphic on a 3D object draws its symbol's art too.
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
     });
 }
 
-/// Select All Unused (#4918): the symbols nothing places. Instances in the art (opacity masks
-/// included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
-/// and the art of the document's brushes count, and so do the instances in the art of every symbol
-/// a counted instance places. A symbol placed only inside an unused symbol is unused too.
-pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
+/// The names of the symbols that something in `d` draws ([`art_symbols`]): the objects in the layers
+/// (hidden ones too), the graph designs, the pattern tiles and the tiles that pattern editing's
+/// Cancel puts back, the art of the document's brushes, a graphic in a graphic style, which draws
+/// wherever the style is applied, and the art of each symbol among these.
+pub(crate) fn drawn_symbols(d: &Document) -> std::collections::HashSet<String> {
     let mut todo = vec![];
     let lib = brush::library(d);
     let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
     let trees = d.layers.iter().map(|l| &**l).chain(d.graph_designs.iter().map(|g| &*g.art));
     trees.chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).chain(lib.iter().flat_map(|b| b.art())).for_each(|n| art_symbols(n, &mut todo));
-    // A graphic in a graphic style draws its symbol's art wherever the style is applied.
     todo.extend(d.graphic_styles.iter().flat_map(|g| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance)));
-    let mut used = std::collections::BTreeSet::new();
+    let mut art: std::collections::HashMap<&str, Vec<&Node>> = Default::default();
+    for sym in &d.symbols {
+        art.entry(&sym.name).or_default().push(&sym.art);
+    }
+    let mut drawn = std::collections::HashSet::new();
     while let Some(name) = todo.pop() {
-        if !used.contains(&name) {
-            d.symbols.iter().filter(|sym| sym.name == name).for_each(|sym| art_symbols(&sym.art, &mut todo));
-            used.insert(name);
+        if !drawn.contains(&name) {
+            art.get(name.as_str()).into_iter().flatten().for_each(|n| art_symbols(n, &mut todo));
+            drawn.insert(name);
         }
     }
-    let names: Vec<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect();
+    drawn
+}
+
+/// Select All Unused (#4918): the symbols that nothing draws ([`drawn_symbols`]). A symbol placed
+/// only inside an unused symbol is unused too.
+pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
+    let d = &s.doc()?.doc;
+    let drawn = drawn_symbols(d);
+    let names: Vec<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !drawn.contains(*n)).collect();
     Ok(json!({ "names": names }))
 }
 

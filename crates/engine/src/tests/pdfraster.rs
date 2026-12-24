@@ -442,9 +442,89 @@ fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
     d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(small) });
     let outer = instance(&mut d, "Outer", Affine::translate((10.0, 10.0)));
     add(&mut d, outer);
+    // The Symbols panel's current symbol and a layer have the name too, and draw nothing of it.
+    d.unknown.insert("currentSymbol".into(), json!("Huge"));
+    Arc::make_mut(&mut d.layers[0]).name = Some("Huge".into());
     let flat = crate::flatten_raster_effects(&d).unwrap();
     assert!(flat.symbols.iter().all(|s| s.name != "Huge") && flat.symbols.len() == 3, "{} symbols", flat.symbols.len());
     assert_written("a small instance of large art", &d);
+}
+
+/// A symbol whose instance is drawn at another size keeps its own art while anything else draws it:
+/// its name is looked for in every place that shows a symbol's art.
+#[test]
+fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_doc::{GraphDesign, GraphicStyle, InlineArt, OpacityMask, PatternDef, RepeatSpec, TextRun};
+
+    let graphic = || {
+        let params = json!({"graphics": [{"symbol": "Mark"}]});
+        Appearance { effects: vec![Effect { id: "threeD.extrude".into(), params, visible: true }], ..Default::default() }
+    };
+    let text = |d: &mut Document, change: &dyn Fn(&mut TextObject)| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        change(&mut t);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        add(d, n);
+    };
+    let mark = |d: &mut Document| instance(d, "Mark", Affine::IDENTITY);
+    let square = |d: &mut Document| rect(d, Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK);
+    type Place<'a> = (&'a str, &'a dyn Fn(&mut Document));
+    let places: [Place; 11] = [
+        ("an inline graphic", &|d| text(d, &|t| t.runs.push(TextRun::inline(InlineArt::new("Mark"), CharStyle::default())))),
+        ("a graphic on a type path", &|d| text(d, &|t| t.type_path_paint = Some(Box::new(graphic())))),
+        ("a graphic on a 3D object", &|d| {
+            let mut n = square(d);
+            n.appearance.effects = graphic().effects;
+            add(d, n);
+        }),
+        ("Map Art on a 3D object", &|d| {
+            let mut n = square(d);
+            let params = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+            n.appearance.effects = vec![Effect { id: "threeD.classicExtrude".into(), params, visible: true }];
+            add(d, n);
+        }),
+        ("an opacity mask", &|d| {
+            let (n, art) = (square(d), mark(d));
+            add(d, n.with_mask(Some(Box::new(OpacityMask::new(art, true)))));
+        }),
+        ("a repeat", &|d| {
+            let art = mark(d);
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0)));
+            add(d, n);
+        }),
+        ("a pattern", &|d| {
+            let art = mark(d);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+        }),
+        ("a brush", &|d| {
+            let art = mark(d);
+            let kind = BrushKind::Art(ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Marks".into(), kind }]);
+        }),
+        ("a graph design", &|d| {
+            let art = mark(d);
+            d.graph_designs.push(GraphDesign { name: "Column".into(), art: Arc::new(art) });
+        }),
+        ("a graphic style", &|d| d.graphic_styles.push(GraphicStyle::new("Boxed", graphic()))),
+        ("another symbol", &|d| {
+            let art = mark(d);
+            d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+            let n = instance(d, "Holder", Affine::IDENTITY);
+            add(d, n);
+        }),
+    ];
+    let keeps = |place: &dyn Fn(&mut Document)| {
+        let mut d = marked(shadow());
+        let large = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        place(&mut d);
+        crate::flatten_raster_effects(&d).unwrap().symbols.iter().any(|s| s.name == "Mark")
+    };
+    assert!(!keeps(&|_| ()), "the instance alone draws a copy at its size");
+    for (what, place) in places {
+        assert!(keeps(place), "{what}");
+    }
 }
 
 /// Instances of one size share the image of their effect, wherever they are.

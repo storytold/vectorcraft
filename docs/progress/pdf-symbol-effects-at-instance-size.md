@@ -8,4 +8,6 @@ PDF export makes the image of a shadow, glow, blur or other raster effect in a s
 - The images of the symbol's art at its own size are made only when something still draws them.
 - An effect on an instance of a symbol with 9-slice guides goes around the art as the guides place it.
 
-Inline graphics in type, instances in live objects (repeats, blends, envelopes) and symbols in placed documents are written as before. So are instances past 1,048,576 objects of art at their size, with a warning in PDF export. PDF 1.3 and EPS already matched the canvas. Tests: `crates/engine/src/tests/pdfraster.rs`.
+A symbol keeps its own art while something draws it: an instance (in a layer, an opacity mask, a live object, a pattern, a brush, a graph design or another symbol), an inline graphic in type, or a graphic or Map Art map on a 3D object, on a type path or in a graphic style. Select All Unused in the Symbols panel looks in the same places. It no longer lists a symbol that only type uses, as an inline graphic or a graphic on its 3D type path.
+
+Inline graphics in type, instances in live objects (repeats, blends, envelopes) and symbols in placed documents are written as before. So are instances past 1,048,576 objects of art at their size, with a warning in PDF export. PDF 1.3 and EPS already matched the canvas. Tests: `crates/engine/src/tests/pdfraster.rs` and `crates/engine/src/tests/brushsym.rs`.

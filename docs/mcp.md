@@ -8539,7 +8539,8 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's
+  Instances in the art (opacity masks included), inline graphics in type, graphics and Map Art maps on 3D objects and
+  type paths and in graphic styles, graph designs, pattern tiles (with the tiles that pattern editing's
   Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
   is used; a symbol placed only inside an unused symbol is unused too.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
