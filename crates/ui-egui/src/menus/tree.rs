@@ -178,6 +178,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Blend Front to Back", "edit.colors.blendFrontToBack"),
                         c("Blend Horizontally", "edit.colors.blendHorizontally"),
                         c("Blend Vertically", "edit.colors.blendVertically"),
+                        c("Convert to CMY", "edit.colors.toCMY"),
                         c("Convert to CMYK", "edit.colors.toCMYK"),
                         c("Convert to Grayscale", "edit.colors.toGrayscale"),
                         c("Convert to Indexed Color…", "ui.indexedColorDialog"),

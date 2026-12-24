@@ -570,6 +570,7 @@ const DIALOGS: &[Dialog] = &[
             "Canvas:",
             "Show Images in Outline Mode",
             "Highlight Substituted Glyphs",
+            "Don't Fill Open Paths",
             "Grid Size:",
             "Grid Colors:",
             "Simulate Colored Paper",

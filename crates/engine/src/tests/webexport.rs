@@ -109,6 +109,7 @@ fn two_colours_give_a_two_colour_palette() {
         let colors: Vec<&str> = pv["colors"].as_array().unwrap().iter().map(|c| c["color"].as_str().unwrap()).collect();
         assert_eq!(colors.len(), 2, "{format}: {colors:?}");
         assert!(colors.contains(&"#ff0000") && colors.contains(&"#0000ff"));
+        // test-lint: allow all-unguarded colors above holds one entry for each of these rows, and its length is checked
         assert!(pv["colors"].as_array().unwrap().iter().all(|c| c["webSafe"] == true && c["transparent"] == false));
     }
     // PNG-8 of two colours is one bit per pixel.
@@ -382,6 +383,40 @@ fn slices_give_one_image_each_and_a_page() {
     let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html"})));
     let html = String::from_utf8(f[0].1.clone()).unwrap();
     assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
+}
+
+/// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
+/// blank, as the image leaves the object out.
+#[test]
+fn a_slice_on_template_art_is_in_the_image() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#ff8800");
+    let notes = rect(&mut s, [200.0, 0.0, 30.0, 20.0], "#336699");
+    run(&mut s, "object.slice.make", json!({"ids": [notes]}));
+    s.edit("Template", |d, _| {
+        let id = d.alloc_id();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        let children = layer.children_mut().unwrap();
+        let at = children.iter().position(|c| c.id.0 == notes).unwrap();
+        let mut sublayer = Node::layer(id, "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children: held, template, .. } = &mut sublayer.kind {
+            *template = true;
+            held.push(children.remove(at));
+        }
+        children.push(Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [notes]}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected", "clipToArtboard": false, "format": "png24"})));
+    assert_eq!(f.len(), 1);
+    let image = pixels(&f[0].1);
+    assert_eq!(image.dimensions(), (30, 20));
+    assert_eq!(image.pixels().filter(|p| p.0[3] != 0).count(), 0, "the slice shows no template art");
 }
 
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)
@@ -1269,6 +1304,7 @@ fn optimize_to_file_size_measures_the_slices_as_use_says() {
     let r = optimize_to(&mut s, merge(&start, json!({"desiredK": (largest * 3 / 4) as f64 / 1024.0, "use": "eachSlice"})));
     let after = sizes(&mut s, &r["settings"]);
     assert_eq!(*after.iter().max().unwrap(), r["bytes"].as_u64().unwrap() as usize, "the largest slice file");
+    assert_eq!(after.len(), layout.len());
     assert!(r["achieved"].as_bool().unwrap() && after.iter().all(|n| *n <= r["targetBytes"].as_u64().unwrap() as usize), "{r}");
     let n = layout[0]["number"].as_u64().unwrap();
     let one_slice = written(&mut s, &merge(&start, json!({"slice": n})));

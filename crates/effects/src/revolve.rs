@@ -1176,17 +1176,17 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
             children.push(Arc::new(surface));
         }
         // Later geometry acts on the projected art as a whole through container evaluation.
-        remaining = past_effect(&n.appearance.effects, index);
+        remaining = past_effect(&n.appearance.effects, index, n.id.0);
         remaining.retain(|e| !is_revolve(&e.id));
     } else {
         let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&remaining);
+        remaining = crate::without_geometry(&remaining, n.id.0);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too. Each copy keeps its item beside it, which plug-in effects are told they sit
         // on.
         let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
         let mut items: Vec<AppearanceItem> = originals.iter().map(|i| (*i).clone()).collect();
-        crate::raster::follow_paints(&mut items, &n.appearance.effects);
+        crate::raster::follow_paints(&mut items, n);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (original, item) in originals.into_iter().zip(&items) {
@@ -1527,7 +1527,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     if let Some(image) = image {
         let mut art = n.clone();
         art.kind = NodeKind::Group { children: vec![image], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
+        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
         return Some(art);
     }
     if crate::solids::renders_wireframe(fx) {
@@ -1536,7 +1536,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
             shapes.iter().filter(|s| surface_item(&s.items).is_some() && !s.scopes.iter().any(|s| s.exclude_effect_paint)).map(|s| (&s.path, s.rule));
         let mut art = n.clone();
         art.kind = NodeKind::Group { children: vec![wire_art(n.id, paths, b, fx, options)?], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index), ..Default::default() }.into();
+        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
         return Some(art);
     }
     let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
@@ -1719,7 +1719,7 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
     // One shadow for every member's surface, behind them all.
     let mut children = children;
     children.splice(0..0, group_shadow(n.id, fx, &shapes, b, options, kept).ok()?);
-    let remaining = past_effect(&n.appearance.effects, index);
+    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
@@ -1876,6 +1876,7 @@ mod tests {
         assert_eq!(a.opacity, 0.6);
         let surface = &a.children().unwrap()[0];
         assert_eq!(surface.opacity, 0.4);
+        assert!(!surface.children().unwrap().is_empty());
         assert!(surface.children().unwrap().iter().all(|c| c.opacity == 1.0 && !has_revolve(c)));
     }
     #[test]
@@ -2060,6 +2061,7 @@ mod tests {
             Arc::new(n)
         };
         let art = revolve_art(&group_with(json!({"segments":16}), vec![faded(1, 0.0), faded(2, 200.0)])).unwrap();
+        assert!(!faces_in_order(&art).is_empty());
         assert!(faces_in_order(&art).iter().all(|(_, s)| s == &[(0.5, Default::default())]));
         assert_eq!(groups(&art), 2, "one group for each ring");
         // A tall cylinder inside both that paints nothing splits neither.
@@ -2458,6 +2460,7 @@ mod tests {
             assert!(runs.len() >= 2, "{opacity}: {} runs", runs.len());
             for run in &runs {
                 let ys: Vec<f64> = run.iter().filter_map(|f| f.visual_bounds()).map(|b| b.center().y).collect();
+                assert!(!ys.is_empty(), "{opacity}: a run holds faces");
                 assert!(ys.iter().all(|y| *y < 100.0) || ys.iter().all(|y| *y > 100.0), "{opacity}: a run holds one ring's faces: {ys:?}");
             }
             // Each ring's opacity applies once, to its faces and their underlays; inside, only a
@@ -2633,6 +2636,7 @@ mod tests {
                         surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, &mut Copies::default(), cast, false).unwrap().2
                     })
                     .collect();
+                assert_eq!(kept.len(), 2, "{id} {params}");
                 assert!(kept.iter().all(Option::is_some), "{id} {params}");
                 let drawn = group_shadow(g.id, &fx, &shapes, b, options, kept).unwrap();
                 let alone = group_shadow(g.id, &fx, &shapes, b, options, vec![]).unwrap();

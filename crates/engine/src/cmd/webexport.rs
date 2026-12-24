@@ -645,16 +645,23 @@ impl Session {
 
 // ---------- the pipeline ----------
 
-/// The region an export covers and its pixels per point.
-pub fn region(doc: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64), String> {
+/// The region an export of `doc` covers and its pixels per point. `drawn` is `doc` as the export draws
+/// it, without template sublayers. The slices are those of `doc`, also on objects that `drawn` leaves
+/// out.
+fn region(doc: &Document, drawn: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64), String> {
     let r = if s.clip_to_artboard {
         let i = s.artboard.unwrap_or(0);
         doc.artboards.get(i).map(|a| a.rect).ok_or_else(|| format!("no artboard {i} (0-based; the document has {})", doc.artboards.len()))?
     } else {
-        let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout() };
+        // The auto slices of `doc` can reach template art, which the image leaves out.
+        let slices = if s.slices == SliceScope::None {
+            vec![]
+        } else {
+            drawn.slice_layout().into_iter().chain(doc.slice_layout().into_iter().filter(|a| a.id.is_some())).collect()
+        };
         slices
             .iter()
-            .fold(vectorcraft_render::encode::art_bounds(doc), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
+            .fold(vectorcraft_render::encode::art_bounds(drawn), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
             .ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {
@@ -685,8 +692,9 @@ pub struct WebRender {
 /// (Appearance of Black › Printing / Exporting).
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
-    let doc = doc.without_template_sublayers();
-    let (region, scale) = region(&doc, s)?;
+    let drawn = doc.without_template_sublayers();
+    let (region, scale) = region(&doc, &drawn, s)?;
+    let doc = drawn;
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
     let doc = filled.as_ref().unwrap_or(&doc);
     let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 4]);
@@ -1351,7 +1359,7 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     }
     let mut doc = doc.clone();
     drop_templates(&mut doc.layers);
-    super::fileio::uncut_strokes_warning_over(&doc, written, false, before)
+    super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the
