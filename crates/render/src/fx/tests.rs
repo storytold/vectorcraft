@@ -3561,6 +3561,22 @@ fn shared_group_art_repeats_its_warnings_in_each_place() {
     assert_eq!(made, 1);
 }
 
+/// A frame shares nothing with the places of an image that an earlier frame stopped drawing part way.
+#[test]
+fn a_new_frame_lets_go_of_the_places_of_a_stopped_one() {
+    let d = Document::new(100.0, 100.0);
+    let mut r = Renderer::new();
+    r.fx_places = Some(std::rc::Rc::new(super::StagePlaces::of(d.layers[0].clone(), true)));
+    r.fx_placement = Some(std::rc::Rc::new(super::Kept::for_placements()));
+    r.fx_placed = Some(super::PlacedImages::default());
+    r.fx_place = 3;
+    r.begin_frame();
+    assert!(r.fx_places.is_none());
+    assert!(r.fx_placement.is_none());
+    assert!(r.fx_placed.is_none());
+    assert_eq!(r.fx_place, 0);
+}
+
 /// A stroke outline fallback in a Rasterize band reaches the draw only when the bands are kept,
 /// not when they are discarded for the frame-resolution retry.
 #[test]

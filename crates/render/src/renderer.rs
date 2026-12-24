@@ -633,6 +633,7 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
