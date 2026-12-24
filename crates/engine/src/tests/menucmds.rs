@@ -6488,6 +6488,29 @@ fn selection_tool_drags_a_ruler_guide() {
     assert_eq!((guides(&s), bounds(&s, a).x0), (vec![(true, 170.0)], 120.0));
 }
 
+/// A guide drag ends where the button is released, as a copy when Alt is down then, in one undo step
+/// named for the copy or the move it made.
+#[test]
+fn a_ruler_guide_goes_where_it_is_released_with_the_alt_of_the_release() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    for (held, released, after, label) in
+        [(false, true, vec![(true, 150.0), (true, 180.0)], "Copy Guide"), (true, false, vec![(true, 180.0)], "Move Guide")]
+    {
+        let mut s = session();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        let n = undo_len(&s);
+        for (kind, x, alt) in [(PointerKind::Down, 150.0, held), (PointerKind::Drag, 170.0, held), (PointerKind::Up, 180.0, released)] {
+            s.pointer(&PointerEvent::new(kind, x, 120.0).with_mods(Mods { alt, ..Default::default() }), v).unwrap();
+        }
+        assert_eq!(guides(&s), after);
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (n + 1, label));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(guides(&s), [(true, 150.0)]);
+    }
+}
+
 // ---------- File ----------
 
 #[test]

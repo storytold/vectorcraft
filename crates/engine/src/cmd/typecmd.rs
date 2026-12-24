@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -675,10 +675,12 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED || message == INCOMPLETE_PLANE_OUTLINES || message == INCOMPLETE_CLIPPING_OUTLINES)
+    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
 /// Text objects among `ids` and their descendants.
@@ -747,7 +749,8 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if n == 0 {
-            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            let reason =
+                skipped.first().map_or("Scale Text Attributes: selected type has no scale that its attributes can take", |(_, reason)| *reason);
             return Err(EngineError::Other(reason.into()));
         }
         Ok((n, skipped))
@@ -832,7 +835,13 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
             let at = children.len() - usize::from(upper);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-            take_instances(&mut letters, &placed);
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
         letters
     } else {
@@ -1057,15 +1066,17 @@ fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
 /// Replace live object `live`, in a clipping path that holds type `tid`, by the region it clips to,
 /// since outlines would lay out its copies anew. An error when the geometry effects of type on a
 /// perspective plane that shapes that region cannot be applied in full, and `None` when the live
-/// object gives no region. An omitted ruby layout also prevents replacing the live object.
-/// Otherwise this returns the id of the region.
-fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId) -> Result<Option<NodeId>> {
+/// object gives no region. An omitted ruby layout, or more objects than live evaluation makes, also
+/// prevents replacing the live object; `work` is what the edit may still evaluate. Otherwise this
+/// returns the id of the region.
+fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut super::flatten::LiveClipWork) -> Result<Option<NodeId>> {
     for id in text_ids_where(d, &[live], |t| !t.ruby.is_empty()) {
         let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    Ok(super::flatten::outline_text_in_place(d, tid, &|_| {}).map(|region| region.id))
+    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    Ok(region.map(|region| region.id))
 }
 
 /// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
@@ -1124,6 +1135,13 @@ fn clear_paint(n: &mut Node) {
     }
 }
 
+/// Whether `art` holds a symbol instance, the art of its opacity masks included.
+fn holds_instances(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::SymbolInstance { .. })
+        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
+        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
@@ -1148,8 +1166,15 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                     break 'glyph;
                 }
                 let id = d.alloc_id();
-                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
+                let placement = d.inline_placement(&art.symbol, t.xf * ig.xf);
+                let mut inst = Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+                // The strokes keep the weight they have in the type. The type scales the art's own
+                // strokes and not those of the instances in it, which the instance would scale too,
+                // so art that holds instances keeps the symbol's weights.
+                if d.symbols.iter().find(|s| s.name == art.symbol).is_some_and(|s| !holds_instances(&s.art)) {
+                    inst.scale_art_strokes(placement.stroke_scale);
+                }
+                children.push(Arc::new(inst));
                 break 'glyph;
             }
             // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
@@ -1244,6 +1269,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         let mut pieces: HashSet<NodeId> = HashSet::new();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
+        let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
@@ -1254,8 +1280,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(live) } = clips
-                && let Some(region) = outline_live_clip(d, tid, live)?
+            if let Clips::Part { live: Some(live), .. } = clips
+                && let Some(region) = outline_live_clip(d, tid, live, &mut live_clips)?
             {
                 let kept = new_sel.len();
                 new_sel.retain(|id| d.node(*id).is_some());

@@ -2687,6 +2687,17 @@ fn confined_svg_output_checks_only_the_linked_images_it_writes() {
     let (mut s, _, a) = setup();
     s.execute("object.hide", &json!({"ids": [a.0]})).unwrap();
     hidden_art(&mut s, "hidden-object");
+    // A hidden image that clips is left out too: the file clips by its frame.
+    let (mut s, layer, a) = setup();
+    let square = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let square = NodeId(square["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut clip = doc.remove(a).unwrap();
+    std::sync::Arc::make_mut(&mut clip).visible = false;
+    let members = vec![clip, doc.remove(square).unwrap()];
+    let group = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(layer), 0, group).unwrap();
+    hidden_art(&mut s, "hidden-clip");
     // A template layer is never written, not even with hidden layers kept.
     let (mut s, layer, _) = setup();
     s.execute("layer.setProps", &json!({"ids": [layer.0], "template": true})).unwrap();

@@ -223,6 +223,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
     // crop marks).
     let shown = plotted(&doc.layers, false).map(|layers| {
@@ -886,7 +888,14 @@ impl<'a> Walk<'a> {
                 &s.paint
             }
             (None, Some(f)) => f,
-            (None, None) => return,
+            (None, None) => {
+                // An open path that Document Setup leaves unfilled: a plot draws a fill as its
+                // outline, so this one is drawn as the path itself, which stays open.
+                if n.appearance.keeps_outline() {
+                    self.draw([0; 3], bp, false);
+                }
+                return;
+            }
         };
         let rgb = self.flat(paint);
         self.draw(rgb, bp, fill.is_some() || self.closing);
@@ -1022,7 +1031,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// visible Crop Marks effect, or with a Vector Halftone effect that makes dots, is not one of them.
 /// A clipping path still clips when the plot draws nothing of it.
 pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none();
+    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none() && !n.appearance.keeps_outline();
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0

@@ -1,6 +1,7 @@
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
+use super::fragment::round_drawn_length;
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
@@ -60,15 +61,21 @@ impl TextObject {
         Some(style)
     }
 
-    /// Bakes the object's scale ([`style_scale`]) into character attributes and removes that
-    /// scale from `xf`, so panels show document-point sizes without a separate transform factor.
+    /// Bakes the object's scale ([`style_scale`]) into character attributes, the lengths of its
+    /// paragraphs and its area or path options, and removes that scale from `xf`, so panels show
+    /// document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
     /// keep the size they are drawn at.
     ///
+    /// Vertical type keeps any stretch in `xf`: across the column it makes letters that lie on their
+    /// side taller and characters that stand upright wider, so no one Horizontal Scale gives both.
+    ///
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
     /// non-uniform scale of the path would move, and a uniform one keeps.
+    /// Area type with an inset and type with inline graphics do too: an inset is one value for four
+    /// sides, and an inline graphic keeps its own proportions.
     pub fn scale_text_attributes(&mut self) -> bool {
         matches!(self.try_scale_text_attributes(), Ok(true))
     }
@@ -96,7 +103,12 @@ impl TextObject {
         if sx <= 1e-12 || sy <= 1e-12 {
             return Ok(false);
         }
-        if matches!(self.kind, TextKind::OnPath { .. }) {
+        if self.vertical || matches!(self.kind, TextKind::OnPath { .. }) {
+            scale.horizontal = 1.0;
+            sx = sy;
+        }
+        let inset = matches!(self.kind, TextKind::Area { .. }) && self.area.inset > 0.0;
+        if inset || self.runs.iter().any(|run| run.inline.is_some()) {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -137,6 +149,28 @@ impl TextObject {
         }
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
+            if let Some(inline) = &mut run.inline {
+                inline.baseline_shift = round_drawn_length(inline.baseline_shift * scale.points);
+            }
+        }
+        let across = scale.points * scale.horizontal;
+        let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
+        // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
+        // goes to one, as new type of its size has it.
+        let tabs = self.runs.iter().any(|run| run.text.contains('\t'));
+        for para in self.para_styles_mut() {
+            let before = para.clone();
+            para.scale_lengths(along, between);
+            if !tabs && para.list.is_none() && (ParaStyle { default_tab_interval: None, ..para.clone() }) == before {
+                *para = before;
+            }
+            para.keep_spacing_in_range();
+        }
+        self.normalize_paras();
+        match self.kind {
+            TextKind::Area { .. } => self.area.scale_lengths(along, between),
+            TextKind::OnPath { .. } => self.path_spacing = round_drawn_length(self.path_spacing * scale.points),
+            TextKind::Point => {}
         }
         self.xf *= Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
         match &mut self.kind {

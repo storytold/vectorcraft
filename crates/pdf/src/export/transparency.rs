@@ -393,7 +393,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let mut node = (*sym.art).clone();
             let origin = self.mounted_origin;
             let source = vectorcraft_doc::placed_document::mounted_source_xf(n, xf, origin);
-            node.transform(source.unwrap_or(xf) * ig.xf * self.ex.doc.symbol_natural_xf(&g.symbol), true);
+            self.ex.doc.inline_placement(&g.symbol, source.unwrap_or(xf) * ig.xf).place(&mut node);
             if source.is_some() {
                 vectorcraft_doc::placed_document::rebase_mounted_art(&mut node, origin);
             } else {
@@ -674,7 +674,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let mut art = (*sym.art).clone();
             let origin = self.mounted_origin;
             let source = vectorcraft_doc::placed_document::mounted_source_xf(n, text.xf, origin);
-            art.transform(source.unwrap_or(text.xf) * ig.xf * self.ex.doc.symbol_natural_xf(&g.symbol), true);
+            self.ex.doc.inline_placement(&g.symbol, source.unwrap_or(text.xf) * ig.xf).place(&mut art);
             if source.is_some() {
                 vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, origin);
             } else {

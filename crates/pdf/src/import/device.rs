@@ -19,6 +19,9 @@ const BOX_ROUNDING: f64 = 1.0;
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
 const SHADING_REACH: f64 = 4096.0;
 
+/// Told apart from a mask's white pixels: its gray ones, which a color colorizes.
+const GRAY_STENCIL_KEY: u128 = 0x6a7_57e9c;
+
 /// Are `a` and `b` one rectangle, each side within `tol`?
 fn same_rect(a: craft_geom::Rect, b: craft_geom::Rect, tol: f64) -> bool {
     [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= tol)
@@ -300,19 +303,33 @@ impl<'a> Device<'a> for Builder<'_> {
         // where it cuts art (#14127).
         let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
-        self.clips.push((self.clipped_view().intersect(path.bounding_box()), to_box));
+        let area = self.clipped_view().intersect(path.bounding_box());
+        let around = self.frame_len();
+        let rule = fill_rule(clip_path.fill);
+        if self.clip_pair.opens(path, rule, around) {
+            self.flush();
+            // Unless text waited to be drawn between the two clips.
+            if self.frame_len() == around {
+                self.clips.push((area, false));
+                self.stack.push(Frame::new(FrameKind::Repeated(Box::new((path.clone(), rule)))));
+                return;
+            }
+        }
+        self.clips.push((area, to_box));
         if to_box {
+            self.clip_pair.opened(path, rule, around);
             return;
         }
         self.flush();
         let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, fill_rule(clip_path.fill))))
+            FrameKind::Clip(Box::new(self.clip_node(path, rule)))
         } else if self.page_boxes.is_empty() {
             FrameKind::Skip
         } else {
-            FrameKind::Covering(Box::new((path.clone(), fill_rule(clip_path.fill))))
+            FrameKind::Covering(Box::new((path.clone(), rule)))
         };
         self.stack.push(Frame::new(kind));
+        self.clip_pair.opened(path, rule, 0);
     }
 
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
@@ -569,12 +586,15 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             Image::Stencil(s) => {
                 let white = self.white_images;
-                let key = craft::pdf::interpret::CacheKey::cache_key(&s) ^ if white { WHITE_KEY } else { 0 };
+                let image_key = craft::pdf::interpret::CacheKey::cache_key(&s);
+                let key = image_key ^ if white { WHITE_KEY } else { 0 };
                 // A mask painted in a solid color comes in as a grayscale image of what it paints
                 // (black, the rest white) colorized by that color, as the `.ai` reader opens an
                 // image mask: Fill and Recolor Artwork reach the color, a spot color keeps its ink,
-                // and the mask drawn again in another color keeps that color. Inside an alpha soft
-                // mask, or painted with a pattern (which isn't drawn), its pixels are white or black.
+                // and the mask drawn again in another color keeps that color. Painted with a
+                // gradient or a pattern, it is that paint seen through the mask
+                // ([`Builder::fill_stencil`]). Inside an alpha soft mask, where only what it covers
+                // counts, its pixels are white; a gradient's own area counts there too.
                 let mut decoded: Option<Decoded> = None;
                 let mut colorize = None;
                 s.with_stencil(
@@ -585,10 +605,16 @@ impl<'a> Device<'a> for Builder<'_> {
                                 colorize = Some(self.paint(paint, false, None).0);
                                 luma.data.iter().map(|a| u8::MAX - a).collect()
                             }
-                            _ => {
-                                let v = if white { u8::MAX } else { 0 };
-                                luma.data.iter().flat_map(|a| [v, v, v, *a]).collect()
+                            // A swatch keeps its colors in an alpha soft mask, which would weigh them.
+                            craft::pdf::interpret::Paint::Pattern(p) if !white || matches!(p.as_ref(), Pattern::Shading(_)) => {
+                                let gray: Vec<u8> = luma.data.iter().map(|a| u8::MAX - a).collect();
+                                let xf = transform * Affine::scale_non_uniform(luma.scale_factors.0 as f64, luma.scale_factors.1 as f64);
+                                let area = xf * craft_geom::Rect::new(0.0, 0.0, luma.width as f64, luma.height as f64).to_path(0.1);
+                                // The key of the same mask painted in a color, whose pixels these are.
+                                let key = image_key ^ crate::import_scan::hash128(&gray) ^ GRAY_STENCIL_KEY;
+                                return self.fill_stencil(key, (gray, luma.width, luma.height), paint, &area, xf);
                             }
+                            _ => luma.data.iter().flat_map(|a| [u8::MAX, u8::MAX, u8::MAX, *a]).collect(),
                         };
                         decoded = Some((px, luma.width, luma.height, luma.scale_factors));
                     },
@@ -602,7 +628,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 match colorize {
                     // Its own key: its pixels are the gray ones, whatever color paints it.
                     Some(paint) => self.add_image_masked(
-                        key ^ 0x6a7_57e9c,
+                        key ^ GRAY_STENCIL_KEY,
                         || gray_png(px, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)),
                         xf,
                         None,
@@ -616,11 +642,26 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        if self.clips.pop().is_some_and(|(_, to_box)| to_box) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
             return;
         }
-        self.flush();
-        self.pop_frame();
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
     }
 
     // The interpreter tells the flags of a form's group right after pushing it. (It draws a group

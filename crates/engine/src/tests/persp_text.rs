@@ -655,6 +655,32 @@ fn outlining_type_in_perspective_puts_its_inline_graphics_on_the_plane() {
     assert!(turned[0].to_point().distance(turn * still[0].to_point()) < 1e-6, "the instance turns with the letters");
 }
 
+/// Create Outlines of type in perspective keeps the shadow that each copy of its Transform effect
+/// carries on that copy, with the copy of the type's inline graphic an instance on the plane.
+#[test]
+fn outlining_type_in_perspective_keeps_the_shadow_of_each_copy() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 2, "symbol": "Box"})).unwrap();
+    let shadow = json!({"x": 10, "y": 0, "blur": 4});
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
+    let copies = json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1});
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": copies})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    assert!(out.appearance.effects.is_empty(), "no effect is left around both: {:?}", out.appearance.effects);
+    let (mut offsets, mut instances) = (vec![], 0);
+    out.walk(&mut |c| {
+        offsets.extend(c.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").map(|e| e.params["x"].as_f64().unwrap()));
+        instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }) && c.projection().is_some());
+    });
+    assert_eq!(offsets.len(), 2, "{offsets:?}");
+    assert!((offsets[0] - 20.0).abs() < 1e-9 && (offsets[1] - 10.0).abs() < 1e-9, "the copy's, then the type's: {offsets:?}");
+    assert_eq!(instances, 2, "the graphic and its copy are on the plane");
+}
+
 /// Letters beside an inline graphic, in one run or two, are copied and roughened as the canvas draws
 /// them, and each copy has the graphic, roughened with them.
 #[test]
@@ -894,6 +920,30 @@ fn outlining_type_of_one_inline_graphic_in_perspective_turns_it() {
     assert!(a.abs() < 1e-9 && b < 0.0, "turned a quarter: {xf:?}");
 }
 
+/// Type in perspective that holds only an inline graphic keeps the shadow of each copy of its
+/// Transform effect.
+#[test]
+fn outlining_type_of_one_inline_graphic_in_perspective_keeps_the_shadow_of_each_copy() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 0, "symbol": "Box"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+    t.runs.retain(|r| r.inline.is_some());
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": {"x": 10, "y": 0, "blur": 4}})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveV": 80, "copies": 1}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    let (mut shadows, mut instances) = (0, 0);
+    out.walk(&mut |c| {
+        shadows += c.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").count();
+        instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    });
+    assert_eq!((instances, shadows), (2, 2), "each graphic has its shadow");
+}
+
 /// The gradients of warped letters are placed by the letters alone, not by an inline graphic too.
 #[test]
 fn outlining_warped_type_in_perspective_keeps_gradients_with_inline_graphics() {
@@ -1002,8 +1052,8 @@ fn flat_corners(s: &Session, id: NodeId) -> Vec<Point> {
     let doc = &s.doc().unwrap().doc;
     let (symbols, bounds) = (doc.symbol_boxes().quick(), doc.inline_bounds());
     let mut corners = vec![];
-    let place = |art: &vectorcraft_doc::Node, xf: craft_geom::Affine| {
-        corners.extend(path_points(art).into_iter().map(|p| xf * p));
+    let place = |art: &vectorcraft_doc::Node, placement: vectorcraft_doc::InlinePlacement| {
+        corners.extend(path_points(art).into_iter().map(|p| placement.xf * p));
         Ok::<_, ()>(None)
     };
     vectorcraft_render::effects::outline_text_with_inlines(&symbols, &bounds, doc.node(id).unwrap(), &Default::default(), |_| Ok(()), place).unwrap();

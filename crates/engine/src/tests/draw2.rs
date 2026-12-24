@@ -4237,7 +4237,7 @@ fn smoothing_keeps_no_small_jag_as_a_corner() {
     smooth_pass(&mut s, &smooth_drag_along(200.5, 90.0, 310.0));
     let p = path(&s, id);
     let sp = &p.subpaths[0];
-    assert!(sp.anchors.len() < 50, "the jags are smoothed: {} anchors", sp.anchors.len());
+    assert!((2..50).contains(&sp.anchors.len()), "the jags are smoothed: {} anchors", sp.anchors.len());
     let most = smooth_anchor_turns(sp).into_iter().fold(0.0, f64::max);
     assert!(most <= 57.5, "a jag is kept, turning {most}°");
 }
