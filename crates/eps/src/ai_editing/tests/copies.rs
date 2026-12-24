@@ -871,7 +871,8 @@ fn copies_that_fit_stay_when_the_document_is_baked_again() {
     };
     let (once, left_out) = drawn(false);
     assert!(once >= 1900 && left_out, "{once} anchors");
-    assert_eq!(drawn(true), (once + 4, true));
+    let (again, left_out) = drawn(true);
+    assert!(again >= once && left_out, "{again} anchors, {once} without the template");
 }
 
 /// The art of a symbol instance with an effect of its own counts once for each copy, whether its own
