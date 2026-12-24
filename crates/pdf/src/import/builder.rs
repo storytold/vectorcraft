@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
-    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE,
+    RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -1513,6 +1513,10 @@ impl<'p> Builder<'p> {
             self.glyphs.join(g, composites);
         } else {
             self.write_glyphs();
+            // With no objects left, `g` is left out instead.
+            if composites && self.objects_left > 0 {
+                self.warn(GLYPHS_PARTED);
+            }
             self.start_glyphs(g, line);
         }
     }
@@ -3437,21 +3441,25 @@ mod tests {
     }
 
     /// Glyphs drawn alike share a path only up to the length of outlines kept: past it they go on in
-    /// another one, and none is left out.
+    /// another one, and none is left out. See-through ones may then show through each other, which the
+    /// import says.
     #[test]
     fn the_outlines_of_glyphs_kept_stay_within_their_length() {
         let one = glyph(0, true, false).path.elements().len();
-        let drawn = |length: usize, glyphs: u32| {
+        let drawn = |length: usize, glyphs: u32, opacity: f32| {
             with_builder(100, length, |b| {
                 for i in 0..glyphs {
-                    b.outline_glyph(glyph(i, true, false));
+                    b.outline_glyph(GlyphRun { opacity, ..glyph(i, true, false) });
                 }
-                state(b)
+                (state(b), b.warnings.iter().any(|w| w == GLYPHS_PARTED))
             })
         };
-        assert_eq!(drawn(3 * one, 3), (vec![1], 0, false));
-        assert_eq!(drawn(3 * one, 4), (vec![1], 1, false));
-        assert_eq!(drawn(3 * one - 1, 3), (vec![1], 1, false));
-        assert_eq!(drawn(1, 2), (vec![1], 1, false), "a glyph longer than that alone");
+        for opacity in [0.5, 1.0] {
+            let parted = opacity < 1.0;
+            assert_eq!(drawn(3 * one, 3, opacity), ((vec![1], 0, false), false));
+            assert_eq!(drawn(3 * one, 4, opacity), ((vec![1], 1, false), parted));
+            assert_eq!(drawn(3 * one - 1, 3, opacity), ((vec![1], 1, false), parted));
+            assert_eq!(drawn(1, 2, opacity), ((vec![1], 1, false), parted), "a glyph longer than that alone");
+        }
     }
 }

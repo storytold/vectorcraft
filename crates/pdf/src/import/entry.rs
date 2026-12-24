@@ -51,6 +51,10 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
+/// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
+pub(super) const GLYPHS_PARTED: &str =
+    "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
