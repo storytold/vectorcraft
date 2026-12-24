@@ -193,28 +193,31 @@ fn type_in_a_named_font_is_not_kerned() {
 fn hand_spaced_letters_take_the_kerning_they_follow() {
     let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 50.0, ..Default::default() };
-    let laid =
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "AVAToYo", style));
-    let kerned: Vec<f64> = laid.glyphs.iter().map(|g| g.advance).collect();
-    let spaced = |moves: &[f64]| {
+    let kerned = |text: &str| -> Vec<f64> {
+        let t = TextObject::point(craft_geom::Point::ZERO, text, style.clone());
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect()
+    };
+    let spaced = |text: &str, moves: &[f64]| {
         let list: String = moves.iter().map(|m| format!("{m} ")).collect();
-        let r = read(&format!("{set} (AVAToYo) [{list}] xshow"));
+        let r = read(&format!("{set} ({text}) [{list}] xshow"));
         let t = texts(&r)[0].clone();
         let o = origins(&t);
         assert_eq!(o.len(), moves.len());
         assert!(o.windows(2).zip(moves).all(|(o, m)| (o[1] - o[0] - m).abs() < 0.05), "{o:?} {moves:?}");
         t
     };
-    let t = spaced(&kerned);
-    assert_eq!((t.runs.len(), t.runs[0].style.kerning), (1, None), "{:?}", t.runs);
+    for text in ["AVAToYo", "AV"] {
+        let t = spaced(text, &kerned(text));
+        assert_eq!((t.runs.len(), t.runs[0].style.kerning), (1, None), "{:?}", t.runs);
+    }
     // One letter moved from where the font's kerning, then its widths, would put it.
-    let mut some = kerned.clone();
+    let mut some = kerned("AVAToYo");
     some[1] += 5.0;
-    assert_eq!(spaced(&some).runs[0].style.kerning, None);
+    assert_eq!(spaced("AVAToYo", &some).runs[0].style.kerning, None);
     let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
     let mut odd = widths.clone();
     odd[3] += 5.0;
-    assert_eq!(spaced(&odd).runs[0].style.kerning, Some(0.0));
+    assert_eq!(spaced("AVAToYo", &odd).runs[0].style.kerning, Some(0.0));
 
     let r = read(&format!("{set} 6 0 (AVAToYo) ashow"));
     let t = texts(&r);
