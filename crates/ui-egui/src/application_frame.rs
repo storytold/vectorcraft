@@ -56,6 +56,13 @@ pub(crate) struct FrameState {
     pointer: PointerArea,
 }
 
+impl FrameState {
+    /// The windows a full-screen mode keeps for its end.
+    pub(crate) fn shelved_windows(&mut self) -> impl Iterator<Item = &mut crate::doc_windows::DocWindow> {
+        self.shelved.iter_mut().map(|shelved| &mut shelved.window)
+    }
+}
+
 /// Where the main window shows something the pointer can reach while the Application Frame is off, in
 /// the main window's points, as its last pass drew it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,7 +114,7 @@ pub struct DocumentPlace {
     at: Option<Rect>,
     /// Where Zoom put the window, and its place before.
     zoomed: Option<(Rect, Rect)>,
-    /// UI Scaling at the last look. The document windows move when it changes.
+    /// UI Scaling at the last look. The smallest size of a document window changes with it.
     scale: f32,
 }
 
@@ -219,8 +226,9 @@ impl VectorcraftApp {
         // The host moves the main window over the screen and back; the document windows, which are
         // placed from it, stay where they are.
         let moved = crate::doc_windows::main_window_moved(self, ctx);
-        let shown = self.ui.floating.iter_mut().filter(|_| self.frame.phase != Phase::Framed);
-        for window in shown.chain(self.frame.shelved.iter_mut().map(|shelved| &mut shelved.window)) {
+        let apart = self.frame.phase != Phase::Framed;
+        let shown = self.ui.floating.iter_mut().filter(|_| apart);
+        for window in shown.chain(self.frame.shelved_windows()) {
             window.place = window.place.translate(-moved);
         }
         let off = self.wants_frame_off();

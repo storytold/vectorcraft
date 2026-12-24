@@ -126,6 +126,10 @@ pub struct Windows {
     /// Where the main window was on the desktop when [`main_window_moved`] last ran, in the OS's
     /// points, which UI Scaling does not change.
     main_at: Option<egui::Vec2>,
+    /// UI Scaling when the host measured the main window's place for this frame ([`note_input`]).
+    measured_at: Option<f32>,
+    /// UI Scaling when [`follow_scaling`] last ran.
+    scaling: Option<f32>,
     /// The current window ([`views::key`]) when the windows were last drawn: a floating window
     /// that becomes the current one comes to the front.
     current: Option<(u64, u32)>,
@@ -359,28 +363,47 @@ pub(crate) fn float_docked(app: &mut VectorcraftApp) -> Vec<(u64, u32)> {
 
 /// How far the main window's OS window moved on the desktop since the last call, in its points now.
 pub(crate) fn main_window_moved(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Vec2 {
-    let zoom = ctx.zoom_factor();
-    let Some(at) = desktop_origin(ctx).map(|at| at * zoom) else { return egui::Vec2::ZERO };
-    (at - app.canvas.windows.main_at.replace(at).unwrap_or(at)) / zoom
+    let Some(at) = desktop_origin(app, ctx) else { return egui::Vec2::ZERO };
+    (at - app.canvas.windows.main_at.replace(at).unwrap_or(at)) / ctx.zoom_factor()
 }
 
-/// Where the main window's points start on the desktop; `None` while the OS does not say, and while the
-/// floating windows are inside the main window.
-fn desktop_origin(ctx: &egui::Context) -> Option<egui::Vec2> {
+/// Where the main window's points start on the desktop, in the OS's points; `None` while the OS does not say, and
+/// while the floating windows are inside the main window.
+fn desktop_origin(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<egui::Vec2> {
+    follow_scaling(app, ctx);
+    let measured = app.canvas.windows.measured_at.unwrap_or(ctx.zoom_factor());
     let at = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).filter(|p| p.is_finite())?;
-    WindowHost::of(ctx).viewports_available().then(|| at.to_vec2())
+    WindowHost::of(ctx).viewports_available().then(|| at.to_vec2() * measured)
 }
 
-/// [`desktop_origin`], or where it was last while the OS does not say: a minimized main window leaves the
-/// document windows where they are.
+/// [`desktop_origin`] in the main window's points, or where it was last while the OS does not say: a minimized
+/// main window leaves the document windows where they are.
 fn last_desktop_origin(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Vec2 {
-    let zoom = ctx.zoom_factor();
-    if let Some(at) = desktop_origin(ctx) {
-        app.canvas.windows.main_at = Some(at * zoom);
-        return at;
+    if let Some(at) = desktop_origin(app, ctx) {
+        app.canvas.windows.main_at = Some(at);
     }
     let known = app.canvas.windows.main_at.filter(|_| WindowHost::of(ctx).viewports_available());
-    known.map_or(egui::Vec2::ZERO, |at| at / zoom)
+    known.map_or(egui::Vec2::ZERO, |at| at / ctx.zoom_factor())
+}
+
+/// Notes the UI Scaling at which the host measured the place `raw`, a window's input before its frame, gives the
+/// main window. A new scaling applies only as that frame begins, after the host measured.
+pub(crate) fn note_input(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egui::RawInput) {
+    if raw.viewport_id == egui::ViewportId::ROOT {
+        app.canvas.windows.measured_at = Some(ctx.zoom_factor());
+    }
+}
+
+/// Follows UI Scaling, which changes the size of a point: the documents' OS windows keep their places and sizes on
+/// the desktop, so [`DocWindow::place`] changes. A window inside the main window keeps its place in points.
+fn follow_scaling(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let now = ctx.zoom_factor();
+    let last = app.canvas.windows.scaling.replace(now).unwrap_or(now);
+    if last != now && WindowHost::of(ctx).viewports_available() {
+        for window in app.ui.floating.iter_mut().chain(app.frame.shelved_windows()) {
+            window.place = window.place * (last / now);
+        }
+    }
 }
 
 /// The current window's key, whether it floats or not.
@@ -490,6 +513,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 /// [`show`]'s windows.
 fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    // Also while Presentation Mode hides the windows.
+    follow_scaling(app, ui.ctx());
     let live: Vec<(u64, u32)> = windows(app).into_iter().filter_map(|w| key(app, w)).collect();
     app.ui.floating.retain(|w| live.contains(&(w.uid, w.view)));
     let current = current(app).and_then(|w| key(app, w));

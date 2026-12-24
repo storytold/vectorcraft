@@ -570,6 +570,7 @@ impl VectorcraftApp {
         }
         // Before any of its keys is taken out.
         menus::model::note_input(self, raw);
+        crate::doc_windows::note_input(self, ctx, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
         self.check_text_pastes(ctx, raw);
     }

@@ -359,7 +359,7 @@ fn a_zoomed_document_window_fills_the_room_between_the_bars() {
     assert_eq!(place.follow(screen, true, middle, 1.0), moved);
 }
 
-/// UI Scaling makes the bars larger and moves the document windows; a zoomed one still fills the room.
+/// UI Scaling makes the bars larger. A zoomed document window still fills the room, also when the change moved it.
 #[test]
 fn a_zoomed_document_window_stays_zoomed_when_ui_scaling_changes() {
     let middle = Rect::from_min_max(pos2(50.0, 40.0), pos2(1000.0, 700.0));
@@ -529,6 +529,25 @@ fn a_full_screen_mode_leaves_the_documents_windows_as_they_were() {
     window.app.ui.screen_mode = 0;
     window.settle();
     assert_eq!((window.app.frame_phase(), window.floating()), (Phase::Framed, 0));
+}
+
+/// UI Scaling changed during a full-screen mode: the document's window comes back where it was on the desktop.
+#[test]
+fn ui_scaling_during_a_full_screen_mode_leaves_the_documents_window_in_place() {
+    let mut window = Window::new(1);
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    let place = Rect::from_min_size(pos2(300.0, 200.0), vec2(500.0, 400.0));
+    window.app.ui.floating[0].place = place;
+    window.settle();
+    window.app.ui.screen_mode = 2;
+    window.settle();
+    // From here on the documents' windows are OS windows.
+    window.ctx.set_embed_viewports(false);
+    window.app.session.prefs.ui_scaling = 2.0;
+    window.settle();
+    let kept: Vec<_> = window.app.frame.shelved_windows().map(|window| window.place).collect();
+    assert_eq!(kept, [place * 0.5], "half as many points, each twice the size");
 }
 
 /// A document fitted to its window still follows the window's size after a full-screen mode.
