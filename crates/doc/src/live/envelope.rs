@@ -1,4 +1,4 @@
-use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
+use super::expand::{Hooks, Outliner, Tiles, Warper, map_node, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
@@ -885,6 +885,7 @@ pub(super) fn expand_envelope(
         prepaid: None,
         hidden: false,
         scope: MaskScope::default(),
+        tiles: Tiles::None,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }

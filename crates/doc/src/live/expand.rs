@@ -26,9 +26,15 @@ impl<'a> DepthOutliner<'a> {
 }
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
-/// `region` (see [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for
-/// a fill that needs too many tiles, which stays a pattern fill.
-pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
+/// `region`, made of its art as the last argument evaluates it (see
+/// [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for a fill that
+/// needs too many tiles, which stays a pattern fill.
+pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect, TileArt) -> Option<Vec<Node>>;
+
+/// Evaluates an object of a pattern's tile where the pattern stores it: its strokes and geometry
+/// effects baked into plain art, which the tile's placement then scales as the canvas does. `None`
+/// when the evaluation's budget refuses the art.
+pub type TileArt<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
@@ -58,8 +64,8 @@ pub struct Hooks<'a> {
     pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
-    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
-    /// opacity masks in it bend with.
+    /// In a clipping path and in type's glyph outlines, the `appearance` and `pattern` hooks of
+    /// painted art, which the linked opacity masks and the pattern tiles in them bend with.
     #[doc(hidden)]
     pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
@@ -170,9 +176,61 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// What the art being mapped has to do with the tiles of a pattern fill.
+    pub(super) tiles: Tiles,
+}
+
+/// How far Distort Pattern Fills is with the art being mapped: it evaluates a tile's art where the
+/// pattern stores it, places the tiles and bends them.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tiles {
+    /// The art is not in a tile, or bends as it is evaluated.
+    None,
+    /// Art of a tile that this places: it is evaluated and not bent ([`Warper::tile_art`]).
+    Evaluate(Affine),
+    /// The group of [`pattern_art`], whose clip groups hold the tiles.
+    Around,
+    /// Art of a placed tile, which bends. What its evaluation left live, past [`MAX_HOOK_DEPTH`],
+    /// stays live.
+    Bend,
+}
+
+impl Tiles {
+    /// What places the tile whose art is evaluated.
+    fn evaluated(self) -> Option<Affine> {
+        if let Self::Evaluate(placed) = self { Some(placed) } else { None }
+    }
+
+    /// For the opacity mask of an object this is for.
+    fn mask(self) -> Self {
+        if self == Self::Around { Self::None } else { self }
+    }
+
+    /// For member `n` of a container this is for.
+    fn member(self, n: &Node) -> Self {
+        match self {
+            Self::Around if matches!(n.kind, NodeKind::Group { .. }) => Self::Bend,
+            Self::Around => Self::None,
+            tiles => tiles,
+        }
+    }
 }
 
 impl Warper<'_> {
+    /// Object `art` of a pattern's tile evaluated where the pattern stores it, for tiles placed by
+    /// `placed` ([`TileArt`]). Its opacity masks are evaluated with it, unlinked ones included, as
+    /// the tile's placement moves them all. Type keeps its strokes as strokes, whose weight the
+    /// placement scales, unless it stretches or slants them.
+    fn tile_art(&self, art: &Node, placed: Affine) -> Option<Node> {
+        let appearance = self.hooks.painted_hooks.map_or(self.hooks.appearance, |(appearance, _)| appearance);
+        let options = EnvelopeOptions { distort_linear_gradients: false, distort_pattern_fills: false, ..self.options };
+        let hooks = Hooks { appearance, ..self.hooks };
+        map_node(
+            art,
+            &Warper { hooks, options, type_outlines: false, prepaid: None, scope: MaskScope::TILE, tiles: Tiles::Evaluate(placed), ..*self },
+        )
+    }
+
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
@@ -280,9 +338,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.patterns()
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p))
+        && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, &|art, placed| d.tile_art(art, placed)))
     {
-        let inner = Warper { options: EnvelopeOptions { distort_pattern_fills: false, ..d.options }, ..*d };
+        let options = EnvelopeOptions { distort_pattern_fills: false, ..d.options };
+        let inner = Warper { options, tiles: Tiles::Around, ..*d };
         return inner.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -290,6 +349,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     let before = PlacementBudget::left();
     match &n.kind {
+        _ if w.tiles == Tiles::Bend => {}
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
             if let Some(d) = deeper {
                 // Type outlined while expanding this artwork stays type under the outer warp.
@@ -315,8 +375,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
 /// `n` itself through the warp of `w`, whose scope is that of `n`'s own mask and children.
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A warped vector node takes work even if another member later refuses the expansion.
-    // Images reserve their mesh pieces separately.
-    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve_node()) {
+    // Images reserve their mesh pieces separately, and are not cut where nothing bends.
+    let in_tile = w.tiles.evaluated();
+    if PlacementBudget::refused() || ((in_tile.is_some() || !matches!(&n.kind, NodeKind::Image(_))) && !w.reserve_node()) {
         return None;
     }
     let reserve = |nodes| w.hooks.reserve.is_none_or(|reserve| reserve(nodes));
@@ -340,17 +401,21 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
     }
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
-    // masks; another unlinked one stays where it is.
+    // masks; another unlinked one stays where it is, except in a pattern's tile being evaluated.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
         let hooks = w.hooks.mask_art();
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
         // not show, without generating more of it.
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
-        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })?);
+        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, scope: w.scope.mask_art(), tiles: w.tiles.mask(), ..*w })?);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
-            *path = map_nonlinear(path, w.piece, w.f);
+            if in_tile.is_none() {
+                *path = map_nonlinear(path, w.piece, w.f);
+            }
+            // Placing the tile stretches the corners of a live shape too, which stay round while
+            // the shape is live.
             *live = None;
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
@@ -358,8 +423,12 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // bent outlines at their own weight, as `.ai` files draw them (#6644). Their pieces are
             // baked by `type_appearance`, which keeps strokes as strokes; their geometry effects,
             // gradients and pattern fills follow the options as a path's do. The group's opacity
-            // mask, mapped above, bends as other art does.
-            let typed = Warper { hooks: Hooks { appearance: w.hooks.type_appearance, ..w.hooks }, ..*w };
+            // mask, mapped above, bends as other art does. In a pattern's tile that is stretched or
+            // slanted, where no weight fits them, the strokes are baked as a path's are.
+            let stretched = in_tile.is_some_and(|placed| crate::stroke_geometry::placed_width_scale(placed).is_none());
+            let appearance = if stretched { w.hooks.appearance } else { w.hooks.type_appearance };
+            let painted_hooks = w.hooks.painted_hooks.or(Some((w.hooks.appearance, w.hooks.pattern)));
+            let typed = Warper { hooks: Hooks { appearance, painted_hooks, ..w.hooks }, ..*w };
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
             // The contours of a compound clipping path stay paths: baking the compound path applied
             // their effects, and those on their own fills and strokes do not reshape the region.
@@ -374,16 +443,20 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.member(index == 0 && clips);
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
+                let tiles = w.tiles.member(c);
+                // The strokes left in the type outlines of a placed tile are type's: evaluating the
+                // tile baked the strokes of outlines that are plain art.
+                let type_outlines = w.type_outlines || tiles == Tiles::Bend;
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, tiles, type_outlines, ..*w })?);
             }
         }
-        NodeKind::Mesh(m) => {
+        NodeKind::Mesh(m) if in_tile.is_none() => {
             m.map(w.f);
             if let Some(extras) = out.extras_if_any() {
                 extras.mesh_grid = None;
             }
         }
-        NodeKind::Image(im) if !w.hidden => {
+        NodeKind::Image(im) if !w.hidden && in_tile.is_none() => {
             let im = im.clone();
             let art = warp_image(&out, &im, w);
             return (!PlacementBudget::refused() && reserve(0)).then_some(art);
@@ -558,8 +631,9 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill that `tiles` gives tiles for.
-fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
+/// without a pattern fill that `tiles` gives tiles for. `tile_art` evaluates an object of a tile that
+/// the pattern places as given ([`Warper::tile_art`]).
+fn pattern_art(n: &Node, tiles: PatternTiles, tile_art: &dyn Fn(&Node, Affine) -> Option<Node>) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
     if !n.appearance.items.iter().any(pattern_fill) {
@@ -568,7 +642,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let bounds = path.bounds()?;
     let def = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) if f.visible => match &f.paint {
-            Paint::Pattern { pattern: name, xf } => tiles(name, *xf, bounds).map(|t| (t, f.opacity, f.blend)),
+            Paint::Pattern { pattern: name, xf } => tiles(name, *xf, bounds, &|art| tile_art(art, *xf)).map(|t| (t, f.opacity, f.blend)),
             _ => None,
         },
         _ => None,
@@ -1070,6 +1144,14 @@ impl PlacementBudget {
         }
     }
 
+    /// Refuse without debiting anything when there is no room for `count`.
+    fn fits(count: usize) -> bool {
+        if Self::active() && Self::left() < count {
+            Self::refuse();
+        }
+        !Self::refused()
+    }
+
     /// Debit work a hook already completed, even when its output exceeds the allowance.
     fn charge_generated(count: usize) -> bool {
         let Some(mut work) = PLACEMENT_BUDGET.get() else { return true };
@@ -1101,6 +1183,42 @@ impl Drop for PlacementBudget {
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
+/// What was left of the budgets before a pattern's art was evaluated for the tiles of a fill.
+pub(crate) struct TileWork {
+    placement: usize,
+    generated: Option<usize>,
+}
+
+impl TileWork {
+    /// Before evaluating art of `size` objects for `copies` tiles. `None` when a bounded placement
+    /// has no room for them: it is refused with what is left of its allowance.
+    pub(crate) fn start(size: impl FnOnce() -> usize, copies: usize) -> Option<Self> {
+        if PlacementBudget::active() && !PlacementBudget::fits(size().saturating_mul(copies)) {
+            return None;
+        }
+        Some(Self { placement: PlacementBudget::left(), generated: generation_left() })
+    }
+
+    /// Reserve `copies` (at least one) of the evaluated art, `size` objects each, before cloning
+    /// them. Evaluating the art paid for the first. The live art in the others is charged as if each
+    /// were evaluated.
+    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, copies: usize) -> bool {
+        if let (Some(before), Some(left)) = (self.generated, generation_left()) {
+            let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1));
+            if more > left {
+                PlacementBudget::refuse();
+                GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+                return false;
+            }
+            GENERATED_LEFT.set(Some(left - more));
+        }
+        reserve_placement_work(|| {
+            let spent = self.placement.saturating_sub(PlacementBudget::left());
+            size().saturating_mul(copies) - spent.min(size())
+        })
+    }
 }
 
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.

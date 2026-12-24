@@ -399,6 +399,14 @@ pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> 
     region_by(path, rule, st, trims_inner_lobes(), false, &clean, &clip_region).map(|(region, _)| region)
 }
 
+/// [`try_outline_region`] for a stroke that `placed` places, as [`outline_region_placed`] makes it.
+pub fn try_outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, TooComplex> {
+    match enlarged(&path.to_bezpath(), st, placed) {
+        Some((large, st, back)) => try_outline_region(&PathData::from_bezpath(&large), rule, &st).map(|region| region.transformed(back)),
+        None => try_outline_region(path, rule, st),
+    }
+}
+
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.
 fn clip_region(region: &PathData, path: &PathData, rule: FillRule, op: BoolOp) -> Result<PathData, PathOpsError> {
     craft_pathops::try_boolean(region, FillRule::NonZero, path, rule, op, DEFAULT_PRECISION)

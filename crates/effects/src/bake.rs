@@ -35,7 +35,7 @@ use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
     outline_nested_text, paint_type_clip, reshape_leaves,
 };
-use crate::stroke::{TooComplex, try_outline_region};
+use crate::stroke::TooComplex;
 use crate::{
     GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
@@ -227,7 +227,7 @@ impl Default for WrittenArt {
 ///
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
-/// linked or in a graph's copy of a design ([`MaskScope`]) and, with Distort Pattern Fills, the tiles
+/// linked, in a graph's copy of a design or in a tile ([`MaskScope`]) and, with Distort Pattern Fills, the tiles
 /// of fills and of strokes that it outlines (not brushed ones or those of type, except the
 /// characters' in type scaled unevenly or sheared). The symbols, masks and tiles that the expansion
 /// leaves in the art do not: the writer comes to each of them itself, bakes or places it or leaves it
@@ -249,6 +249,9 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// What places the object, which decides whether an envelope takes the strokes of characters
         /// in as fills, and whether a Repeat makes copies.
         scale: Scale,
+        /// The object is in a pattern's tile that is placed unevenly or sheared, or in more than one
+        /// way, after its art is evaluated.
+        stretched: bool,
         /// Which opacity masks the envelopes take in.
         masks: MaskScope,
     }
@@ -298,6 +301,13 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// In art that can be scaled unevenly or sheared in more than one way.
         fn varied(self) -> Self {
             Self { scale: Scale::Varied, ..self }
+        }
+
+        /// In the tile of a pattern that `xf` places. An envelope evaluates the art, with all its
+        /// opacity masks, where the pattern stores it.
+        fn in_tile(self, xf: Affine) -> Self {
+            let stretched = self.stretched || self.settled().placed(xf).scale != Scale::Even;
+            Self { stretched, scale: Scale::Even, masks: MaskScope::TILE, ..self }
         }
 
         /// In a symbol, live object or pattern that the envelopes take in.
@@ -371,7 +381,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
 
         /// The tiles of the pattern named `name`, placed by `xf`.
         fn pattern(&mut self, name: &str, xf: Affine, bent: Bent, within: Within) -> bool {
-            let bent = bent.settled().placed(xf).settled();
+            let bent = bent.in_tile(xf);
             let doc = within.map_or(self.doc, |(_, read)| read);
             let inner = Bent { tiles: bent.tiles.saturating_sub(1), ..bent.deeper() };
             self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), bent))
@@ -426,7 +436,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let is_text = matches!(n.kind, NodeKind::Text(_));
             let stays_a_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if is_text || s.brush.is_some());
             // Type scaled unevenly or sheared has its characters' strokes as fills of their outlines.
-            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if bent.placed(t.xf).scale != Scale::Even);
+            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if bent.stretched || bent.placed(t.xf).scale != Scale::Even);
             let characters =
                 runs.iter().flat_map(|r| [Some(&r.style.fill), (filled_strokes && r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
@@ -1556,7 +1566,7 @@ pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(try_outline_region)))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(crate::geometry::try_live_outline_region)))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -1667,7 +1677,8 @@ fn bake_gradient_stroke(
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
         *clipping = true;
     }
-    let meshes = crate::stroke::gradient_meshes_reserving(&path.to_bezpath(), rule, stroke, gradient, || reserve_placement_work(|| 1));
+    let placed = crate::geometry::outlines_placed();
+    let meshes = crate::stroke::gradient_meshes_reserving(&path.to_bezpath(), rule, stroke, gradient, placed, || reserve_placement_work(|| 1));
     if !reserve_placement_work(|| 0) {
         return None;
     }

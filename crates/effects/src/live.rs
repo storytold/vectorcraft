@@ -6,13 +6,14 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::image_quad::{Density, max_stretch};
-use vectorcraft_doc::live::{self, Hooks, Outliner};
+use vectorcraft_doc::live::{self, Hooks, Outliner, TileArt};
 use vectorcraft_doc::placed_document::rebase_materialized_art;
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
 
@@ -71,14 +72,26 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
+    // Is the art of a pattern's tile being evaluated? The fill that places the tile is rebased already.
+    let in_tile = Cell::new(false);
     let outline = |n: &Node| {
         let mut placed = outline_object(doc, n)?;
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && !in_tile.get() {
             rebase_materialized_art(&mut placed, origin);
         }
         Some(placed)
     };
-    let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
+    // Everything in a tile scales with the pattern, as the canvas draws it.
+    let scaling = Scaling { strokes: true, effects: Some(crate::scale_effect), symbol_art_strokes: true, patterns: true, ..Default::default() };
+    let tiles = |name: &str, xf: Affine, region: Rect, art: TileArt| {
+        let art = |n: &Node| {
+            let outer = in_tile.replace(true);
+            let art = crate::geometry::with_outlines_placed(xf, || art(n));
+            in_tile.set(outer);
+            art
+        };
+        doc?.pattern(name)?.instances_in_for_warp(xf, region, scaling, &art)
+    };
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     f(Hooks {
@@ -366,6 +379,244 @@ mod tests {
         assert_eq!(patterned, bent(1e-3, false).0);
         let (patterned, solid) = bent(1.0, true);
         assert!(patterned.is_empty() && solid > 0, "{patterned:?}, {solid}");
+    }
+
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, Dash, StrokeLayer};
+
+    /// A document whose pattern "Tiles" has a 10 by 10 pt tile of `art`.
+    fn tiled_doc(art: Node) -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(art)]);
+        pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(pattern);
+        doc
+    }
+
+    /// A 40 by 40 pt square that "Tiles" placed by `xf` fills, in an envelope that keeps its shape,
+    /// with Distort Appearance and Distort Pattern Fills.
+    fn enveloped(xf: Affine) -> Node {
+        let look = Appearance::basic(Paint::Pattern { pattern: "Tiles".into(), xf }, Paint::None, 0.0);
+        let square = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| craft_geom::Point::new(x, y)).to_vec();
+        Node::new(
+            NodeId(3),
+            NodeKind::Envelope {
+                content: vec![Arc::new(square)],
+                kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            },
+        )
+    }
+
+    /// A 6 by 0 pt line with a 1 pt stroke that `change` changes.
+    fn stroked_line(change: impl FnOnce(&mut StrokeLayer)) -> Node {
+        let line = shapes::line(craft_geom::Point::new(2.0, 5.0), craft_geom::Point::new(8.0, 5.0));
+        let mut n = Node::path(NodeId(1), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        change(n.appearance.stroke_mut().unwrap());
+        n
+    }
+
+    /// The shapes with a solid fill in `n`, and the widths of the strokes left in it.
+    fn painted(n: &Node) -> (Vec<Node>, Vec<f64>) {
+        let (mut filled, mut widths) = (vec![], vec![]);
+        n.walk(&mut |n| {
+            for item in &n.appearance.items {
+                match item {
+                    AppearanceItem::Fill(f) if matches!(f.paint, Paint::Solid { .. }) => filled.push(n.clone()),
+                    AppearanceItem::Stroke(s) if !matches!(s.paint, Paint::None) => widths.push(s.width),
+                    _ => {}
+                }
+            }
+        });
+        (filled, widths)
+    }
+
+    /// The strokes in a pattern's tile that an envelope bends are as wide as the pattern's placement
+    /// draws them, their dashes as long, and a stretched tile stretches them.
+    #[test]
+    fn an_envelope_scales_the_strokes_in_a_pattern_with_the_pattern() {
+        let dashes = |st: &mut StrokeLayer| st.dash = Some(Dash { pattern: vec![2.0, 2.0], offset: 0.0, align_corners: false });
+        for (xf, line, parts, size) in [
+            (Affine::IDENTITY, stroked_line(|_| {}), 1, (6.0, 1.0)),
+            (Affine::scale(4.0), stroked_line(|_| {}), 1, (24.0, 4.0)),
+            (Affine::scale(4.0), stroked_line(dashes), 2, (24.0, 4.0)),
+            (Affine::scale_non_uniform(4.0, 1.0), stroked_line(|_| {}), 1, (24.0, 1.0)),
+            (Affine::scale_non_uniform(2.0, 4.0), stroked_line(|_| {}), 1, (12.0, 4.0)),
+        ] {
+            let (outlines, strokes) = painted(&expand_live_deep(Some(&tiled_doc(line)), &enveloped(xf)));
+            assert!(!outlines.is_empty() && strokes.is_empty(), "{xf:?}: {} outlines, {strokes:?}", outlines.len());
+            for outline in outlines {
+                let b = outline.geometric_bounds().unwrap();
+                assert!((b.width() - size.0).abs() < 0.01 && (b.height() - size.1).abs() < 0.01, "{xf:?}: {b:?}, not {size:?}");
+                assert_eq!(outline.path_data().unwrap().subpaths.len(), parts, "{xf:?}");
+            }
+        }
+    }
+
+    /// The outline of a stroke in a much enlarged tile is as close to the stroke as on the page.
+    #[test]
+    fn an_envelope_outlines_the_strokes_of_an_enlarged_pattern_for_the_page() {
+        let circle = shapes::ellipse(Rect::new(0.02, 0.02, 0.06, 0.06));
+        let mut art = Node::path(NodeId(1), circle, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01));
+        // A width profile, so that the outline is one of its own.
+        art.appearance.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let mut doc = tiled_doc(art);
+        doc.patterns[0].tile = Rect::new(0.0, 0.0, 0.08, 0.08);
+        let (outlines, _) = painted(&expand_live_deep(Some(&doc), &enveloped(Affine::scale(500.0))));
+        assert!(!outlines.is_empty());
+        for outline in outlines {
+            let middle = outline.geometric_bounds().unwrap().center();
+            for anchor in outline.path_data().unwrap().subpaths.iter().flat_map(|s| &s.anchors) {
+                let r = anchor.p.distance(middle);
+                assert!((r - 7.5).abs().min((r - 12.5).abs()) < 0.1, "{r} pt from the middle");
+            }
+        }
+    }
+
+    /// The mesh of a gradient across a stroke in a much enlarged tile reaches past the stroke by as
+    /// little as on the page.
+    #[test]
+    fn an_envelope_cuts_the_stroke_gradients_of_an_enlarged_pattern_for_the_page() {
+        let circle = shapes::ellipse(Rect::new(0.02, 0.02, 0.06, 0.06));
+        let ramp = Paint::Gradient(Box::new(vectorcraft_doc::color::GradientPaint::new(vectorcraft_doc::color::Gradient::default())));
+        let mut art = Node::path(NodeId(1), circle, Appearance::basic(Paint::None, ramp, 0.01));
+        art.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Across;
+        let mut doc = tiled_doc(art);
+        doc.patterns[0].tile = Rect::new(0.0, 0.0, 0.08, 0.08);
+        let mut points = 0;
+        expand_live_deep(Some(&doc), &enveloped(Affine::scale(500.0))).walk(&mut |n| {
+            let NodeKind::Mesh(mesh) = &n.kind else { return };
+            for p in &mesh.points {
+                // The stroke is from 7.5 to 12.5 pt from the middle.
+                let r = p.p.distance(craft_geom::Point::new(20.0, 20.0));
+                assert!((5.0..15.0).contains(&r), "{r} pt from the middle");
+                points += 1;
+            }
+        });
+        assert!(points > 0, "no mesh");
+    }
+
+    /// Bending the evaluated tiles does not go on into a symbol that shows itself, past the depth at
+    /// which evaluating them stopped.
+    #[test]
+    fn an_envelope_expands_a_symbol_in_a_pattern_to_one_depth() {
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::IDENTITY });
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(NodeId(5), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), look);
+        let mut doc = tiled_doc(Node::group(NodeId(6), vec![Arc::new(square.clone()), Arc::new(instance.clone())]));
+        let art = Node::group(NodeId(7), vec![Arc::new(square), Arc::new(instance)]);
+        doc.symbols.push(Symbol { name: "Loop".into(), dynamic: false, art: Arc::new(art) });
+        // Four times the size, one tile covers the square.
+        let (squares, _) = painted(&expand_live_deep(Some(&doc), &enveloped(Affine::scale(4.0))));
+        let depth = live::MAX_HOOK_DEPTH as usize;
+        assert!(squares.len() > 1 && squares.len() <= depth + 1, "{} squares", squares.len());
+    }
+
+    /// A brushed stroke and the strokes of type stay strokes, as wide as the pattern's placement draws
+    /// them. In a stretched tile, type's strokes are outlines, which stretch.
+    #[test]
+    fn an_envelope_scales_the_strokes_it_keeps_in_a_pattern() {
+        let brushed = stroked_line(|st| st.brush = Some("Pen".into()));
+        let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(1.0, 9.0), "A", style);
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let strokes = |art: &Node, xf| painted(&expand_live_deep(Some(&tiled_doc(art.clone())), &enveloped(xf))).1;
+        for art in [&brushed, &text] {
+            let widths = strokes(art, Affine::scale(4.0));
+            assert!(!widths.is_empty() && widths.iter().all(|w| (w - 4.0).abs() < 1e-6), "{widths:?}");
+        }
+        assert_eq!(strokes(&text, Affine::scale_non_uniform(4.0, 2.0)), Vec::<f64>::new());
+    }
+
+    /// The round corners of a live rectangle in a stretched tile stretch with it.
+    #[test]
+    fn an_envelope_stretches_the_corners_in_a_pattern() {
+        let live = vectorcraft_doc::LiveShape::Rectangle {
+            w: 8.0,
+            h: 8.0,
+            radii: [2.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::translate((1.0, 1.0)),
+        };
+        let mut art = Node::path(NodeId(1), live.to_path(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let NodeKind::Path { live: shape, .. } = &mut art.kind else { panic!("a path") };
+        *shape = Some(Box::new(live));
+        let (rects, _) = painted(&expand_live_deep(Some(&tiled_doc(art)), &enveloped(Affine::scale_non_uniform(4.0, 2.0))));
+        assert!(!rects.is_empty());
+        for rect in rects {
+            let b = rect.geometric_bounds().unwrap();
+            let top = rect.path_data().unwrap().subpaths.iter().flat_map(|s| &s.anchors).filter(|a| (a.p.y - b.y0).abs() < 1e-3);
+            let start = top.map(|a| a.p.x - b.x0).fold(f64::INFINITY, f64::min);
+            assert!((start - 8.0).abs() < 0.1, "the top edge starts {start} pt from the left");
+        }
+    }
+
+    /// A pattern in a pattern's tile, painted directly or by a symbol's art, is placed with the tile,
+    /// also for a writer of a mounted placement, whose fills are rebased already.
+    #[test]
+    fn an_envelope_places_the_patterns_in_a_pattern_with_the_pattern() {
+        let look = Appearance::basic(Paint::Pattern { pattern: "Inner".into(), xf: Affine::translate((1.0, 0.0)) }, Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), look);
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        for art in [square.clone(), instance] {
+            let mut doc = tiled_doc(art);
+            doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(square.clone()) });
+            doc.patterns.push(PatternDef::new("Inner", vec![Arc::new(stroked_line(|_| {}))]));
+            for origin in [Vec2::ZERO, Vec2::new(100.0, 0.0)] {
+                let mut placed = vec![];
+                expand_live_deep_mounted(&doc, &enveloped(Affine::scale(4.0)), origin, Affine::IDENTITY).walk(&mut |n| {
+                    if let Paint::Pattern { xf, .. } = n.appearance.fill_paint() {
+                        placed.push(xf.as_coeffs());
+                    }
+                });
+                let with_tile = |xf: &[f64; 6]| *xf == [4.0, 0.0, 0.0, 4.0, 4.0, 0.0];
+                assert!(!placed.is_empty() && placed.iter().all(with_tile), "rebased by {origin:?}: {placed:?}");
+            }
+        }
+    }
+
+    /// The strokes in an unlinked opacity mask in a pattern's tile scale with the pattern too.
+    #[test]
+    fn an_envelope_scales_the_strokes_in_the_masks_of_a_pattern() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(5), shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), look);
+        for linked in [false, true] {
+            let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(stroked_line(|_| {}), true) };
+            art.extras_mut().mask = Some(Box::new(mask));
+            let (masked, _) = painted(&expand_live_deep(Some(&tiled_doc(art.clone())), &enveloped(Affine::scale_non_uniform(4.0, 2.0))));
+            assert!(!masked.is_empty());
+            for n in masked {
+                let (outlines, strokes) = painted(&n.extras().mask.as_ref().unwrap().art);
+                assert!(outlines.len() == 1 && strokes.is_empty(), "linked: {linked}, {} outlines, {strokes:?}", outlines.len());
+                let b = outlines[0].geometric_bounds().unwrap();
+                assert!((b.width() - 24.0).abs() < 0.01 && (b.height() - 2.0).abs() < 0.01, "linked: {linked}, {b:?}");
+            }
+        }
+    }
+
+    /// The strokes of type that is outlines already, in the mask of the object a pattern fills, bend as
+    /// the strokes of other art do: only type in the pattern keeps its strokes.
+    #[test]
+    fn an_envelope_outlines_the_mask_strokes_of_an_object_that_a_pattern_fills() {
+        let mut outlines = Node::group(NodeId(5), vec![Arc::new(stroked_line(|_| {}))]);
+        outlines.extras_mut().type_outlines = true;
+        let mut envelope = enveloped(Affine::IDENTITY);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("an envelope") };
+        let mask = vectorcraft_doc::OpacityMask { linked: true, ..vectorcraft_doc::OpacityMask::new(outlines, true) };
+        Arc::make_mut(&mut content[0]).extras_mut().mask = Some(Box::new(mask));
+        let mut masks = vec![];
+        expand_live_deep(Some(&tiled_doc(stroked_line(|_| {}))), &envelope).walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                let (outlines, strokes) = painted(&mask.art);
+                masks.push((outlines.len(), strokes));
+            }
+        });
+        assert_eq!(masks, [(1, vec![])]);
     }
 
     #[test]

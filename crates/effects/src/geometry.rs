@@ -641,14 +641,44 @@ pub fn live_outlines_failed() -> bool {
     LIVE_OUTLINE_FAILED.get() == Some(true)
 }
 
+thread_local! {
+    /// How the art being evaluated is placed ([`with_outlines_placed`]).
+    static OUTLINES_PLACED: std::cell::Cell<craft_geom::Affine> = const { std::cell::Cell::new(craft_geom::Affine::IDENTITY) };
+}
+
+/// Evaluate art that `placed` then places: its stroke outlines are as close to the strokes there as
+/// other outlines are, however much `placed` enlarges them.
+pub(crate) fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
+    struct Restore(craft_geom::Affine);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OUTLINES_PLACED.set(self.0);
+        }
+    }
+
+    let _restore = Restore(OUTLINES_PLACED.replace(OUTLINES_PLACED.get() * placed));
+    evaluate()
+}
+
+/// How the art being evaluated is placed ([`with_outlines_placed`]).
+pub(crate) fn outlines_placed() -> craft_geom::Affine {
+    OUTLINES_PLACED.get()
+}
+
+/// The filled outline of stroke `st` along `path` as the art being evaluated is placed
+/// ([`with_outlines_placed`]), with an error for a stroke too complex to outline completely.
+pub(crate) fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
+    stroke::try_outline_region_placed(path, rule, st, OUTLINES_PLACED.get())
+}
+
 /// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
 /// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
 /// is reported as a failure of the enclosing evaluation.
 pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
     if !requires_complete_outlines() {
-        return stroke::outline_region(path, rule, st);
+        return stroke::outline_region_placed(path, rule, st, OUTLINES_PLACED.get());
     }
-    stroke::try_outline_region(path, rule, st).unwrap_or_else(|_| {
+    try_live_outline_region(path, rule, st).unwrap_or_else(|_| {
         LIVE_OUTLINE_FAILED.set(Some(true));
         PathData::default()
     })
