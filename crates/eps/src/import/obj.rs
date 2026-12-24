@@ -414,12 +414,12 @@ impl Obj {
         }
     }
 
-    /// Is this the name or the string `name`? Its text is read in place, and only when it is as
-    /// long as `name`.
+    /// Is `name` this object's [`Self::text`]? A string longer than `name` isn't read: its text is
+    /// at least as long as it is.
     pub fn is(&self, name: &str) -> bool {
         match self {
             Self::Name(n) | Self::Exec(n) => **n == *name,
-            Self::Str(s) | Self::ExecStr(s) => *s.borrow() == *name.as_bytes(),
+            Self::Str(s) | Self::ExecStr(s) => s.len() <= name.len() && String::from_utf8_lossy(&s.borrow()) == *name,
             _ => false,
         }
     }
