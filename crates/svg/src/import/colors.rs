@@ -22,7 +22,7 @@ use craft_svg::tree::usvg::roxmltree;
 
 use super::css::{self, Styles, XNode, parse_decls, strip_comments};
 use super::variables::content;
-use super::{Edits, SVG_NS, href};
+use super::{Edits, SVG_NS, budget, href};
 
 /// The properties that hold a color.
 const COLORS: [&str; 6] = ["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"];
@@ -191,7 +191,8 @@ fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
                 linked = *known;
                 break;
             }
-            let content = n.children().any(|c| c.is_element() && (pattern || c.tag_name().name() == "stop"));
+            // usvg doesn't read a `<title>` or an element it doesn't know.
+            let content = n.children().filter_map(budget::svg_name).any(|name| if pattern { name != "style" } else { name == "stop" });
             let own = Server { content, sides: ["width", "height"].map(|name| n.attribute(name).map(side)) };
             // A circle of links ends here.
             found.insert(id, own);
@@ -303,6 +304,15 @@ fn declaration(text: &str) -> Option<(String, String, bool)> {
     parse_decls(text).into_iter().next().filter(|_| is_color)
 }
 
+/// `css` past the white space and comments it starts with.
+fn past_comments(css: &str) -> &str {
+    let mut rest = css.trim_start();
+    while let Some((_, after)) = rest.strip_prefix("/*").and_then(|comment| comment.split_once("*/")) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// `css` without the declarations of colors that `reading` (given the property, the value and the
 /// importance) says can't be read, and with the others written as it says. For a style sheet, `blocks`
 /// is how many blocks are open where `css` starts, and becomes how many are where it ends: outside
@@ -346,7 +356,7 @@ fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str
         let mut past = range.end;
         while new.is_empty()
             && let Some(rest) = css.get(past..)
-            && let Some(more) = rest.trim_start().strip_prefix(';')
+            && let Some(more) = past_comments(rest).strip_prefix(';')
         {
             past += rest.len() - more.len();
         }
@@ -603,9 +613,12 @@ impl Pass<'_> {
             });
             props.contains(prop)
         };
+        // Whether a rule gives each property one, asked once however often the `style` sets it.
+        let by_rule = RefCell::new(HashMap::new());
+        let in_sheets = |prop: &str| *by_rule.borrow_mut().entry(prop.to_string()).or_insert_with(|| self.in_sheets(n, prop));
         let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value) {
             // Read as the initial color, and kept to be edited in an SVG filter's text.
-            Reading::Unread if !is_inherited(prop) && !has_other(prop) && !self.in_sheets(n, prop) => Reading::Kept,
+            Reading::Unread if !is_inherited(prop) && !has_other(prop) && !in_sheets(prop) => Reading::Kept,
             Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
             // As in a style sheet ([`Pass::sheet`]).
             Reading::As(v) if v == "inherit" && important && is_inherited(prop) => {
@@ -896,6 +909,8 @@ mod tests {
         // No `;` is left at the start.
         assert_eq!(css("fill:lab(1 2 3); ;;stroke:red").as_deref(), Some("stroke:red"));
         assert_eq!(css("fill:lab(1 2 3);;fill:oklch(1 2 3) ;; ").as_deref(), Some(" "));
+        assert_eq!(css("fill:lab(1 2 3);/* a */ /* b */;stroke:red").as_deref(), Some("stroke:red"));
+        assert_eq!(css("fill:lab(1 2 3);/* a */stroke:red").as_deref(), Some("/* a */stroke:red"));
         // An `inherit` a later declaration of the block overrides goes too.
         assert_eq!(css("fill:unset;stroke:unset;fill:#00f").as_deref(), Some("stroke:inherit;fill:#00f"));
         assert_eq!(css("fill:unset!important;fill:#00f").as_deref(), Some("fill:inherit!important;fill:#00f"));
@@ -996,7 +1011,7 @@ mod tests {
     fn a_fallback_for_a_paint_server_that_is_missing_is_named() {
         let named = |link: &str| {
             let svg = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop/></linearGradient><radialGradient id="linked" href="#g"/><linearGradient id="empty"/><pattern id="p"/><pattern id="round" href="#p"/><linearGradient id="self" href="#self"/><pattern id="mixed" href="#g"/><pattern id="tile" width="5" height="5"><path/></pattern><pattern id="tiled" href="#tile"/><pattern id="flat" width="0" href="#tile"/><pattern id="sizeless"><path/></pattern><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop/></linearGradient><radialGradient id="linked" href="#g"/><linearGradient id="empty"/><pattern id="p"/><pattern id="round" href="#p"/><linearGradient id="self" href="#self"/><pattern id="mixed" href="#g"/><pattern id="tile" width="5" height="5"><path/></pattern><pattern id="tiled" href="#tile"/><pattern id="flat" width="0" href="#tile"/><pattern id="sizeless"><path/></pattern><pattern id="titled" width="5" height="5"><title/></pattern><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"##
             );
             let before = roxmltree::Document::parse(&svg).unwrap();
             let text = readable(&svg, &before).0.unwrap();
@@ -1011,7 +1026,7 @@ mod tests {
         assert!(named("#tile").is_empty());
         assert!(named("#tiled").is_empty(), "it has the content and size of the one it links to");
         // One without stops, content or a size has the fallback's color.
-        for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless"] {
+        for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless", "titled"] {
             assert_eq!(named(&format!("#{id}")), [format!("url(#{id}) lab(1 2 3)")]);
         }
     }
