@@ -162,6 +162,8 @@ struct Kept {
     unlisted: AtomicBool,
     locked: AtomicBool,
     no_saving: AtomicBool,
+    /// Saving fails after it removed what was there.
+    loses: AtomicBool,
     no_removing: AtomicBool,
 }
 
@@ -187,6 +189,7 @@ impl SignInStore for Kept {
 
     fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
         self.refuse(&self.no_saving)?;
+        self.refuse(&self.loses).inspect_err(|_| *self.saved.lock().unwrap() = None)?;
         *self.saved.lock().unwrap() = Some(saved.clone());
         Ok(())
     }
@@ -687,6 +690,16 @@ fn an_account_list_that_cannot_be_read_is_no_sign_out() {
     assert!(rig.says("The last known balance was 512 credits"));
     assert!(rig.says("@mira"));
     assert_eq!(rig.app.ui.artcraft.known, known);
+    // Nor does the page say that nobody is signed in when the first reading fails.
+    let mut rig = Rig::new();
+    rig.kept.sign_in_as("user_1", "mira");
+    rig.kept.unlisted.store(true, Ordering::SeqCst);
+    rig.open_page();
+    assert!(rig.says("could not be read"));
+    assert!(!rig.says("Sign In with Browser"));
+    rig.kept.unlisted.store(false, Ordering::SeqCst);
+    rig.click("Try Again");
+    rig.see("512 credits");
 }
 
 /// A window of its own counts its passes from the start, whatever the count of the one before.
@@ -794,7 +807,11 @@ fn a_locked_password_storage_is_no_sign_out() {
     rig.open_page();
     assert!(rig.says("could not open your saved sign-in"));
     assert_eq!(rig.service.total(), 0);
+    // Coming back to the window does not ask for the password again.
     rig.kept.locked.store(false, Ordering::SeqCst);
+    rig.frame(READ_AGAIN_SECS, false, vec![]);
+    rig.settle();
+    assert!(rig.app.artcraft_account.read.is_none());
     rig.click("Try Again");
     rig.see("512 credits");
 }
@@ -927,9 +944,65 @@ fn quitting_ends_a_session_nobody_confirmed() {
     let mut rig = Rig::open();
     rig.sign_in_waits().send(approved()).unwrap();
     rig.see("Is this you?");
-    rig.app.finish_artcraft(GIVE_UP);
+    assert!(!rig.app.finish_artcraft(GIVE_UP));
     assert_eq!(rig.service.ended(), [SESSION]);
     assert!(!rig.kept.holds_session());
+}
+
+#[test]
+fn quitting_while_a_sign_in_is_saved_keeps_whose_it_is() {
+    let mut rig = Rig::open();
+    let who = Who::new("user_1".to_owned(), "mira").unwrap();
+    // The job's news come after the last frame.
+    let mut quit_after = |news: News| {
+        rig.app.artcraft_account.finishing.insert(u64::MAX);
+        for news in [news, News::Over] {
+            rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news }).unwrap();
+        }
+        (rig.app.finish_artcraft(GIVE_UP), rig.app.ui.artcraft.known.clone())
+    };
+    assert_eq!(quit_after(News::Saved(who.clone())), (true, who.mark()), "the preferences need saving");
+    assert_eq!(quit_after(News::Saved(who.clone())), (false, who.mark()));
+    assert_eq!(quit_after(News::SignedOut), (true, String::new()));
+}
+
+/// The dialogs of a sign-in and of a session that stays open have one name.
+#[test]
+fn no_sign_in_starts_while_an_earlier_one_is_being_ended() {
+    let mut rig = Rig::open();
+    let approval = rig.sign_in_waits();
+    rig.escape();
+    for _ in 0..3 {
+        rig.service.then(LOGOUT, None);
+    }
+    approval.send(approved()).unwrap();
+    rig.see("it could not be ended");
+    rig.app.artcraft_account.ending.as_mut().expect("the dialog that tries again").job = Some(u64::MAX);
+    rig.escape();
+    rig.click("Sign In with Browser");
+    assert!(rig.app.artcraft_account.sign_in.is_none());
+    assert!(rig.app.ui.status.contains("still ending"), "{}", rig.app.ui.status);
+}
+
+#[test]
+fn an_account_lost_by_a_failed_save_is_reported_and_can_be_ended() {
+    let mut rig = Rig::signed_in();
+    let approval = rig.service.hold();
+    rig.click("Use Another Account...");
+    rig.see("Waiting for your approval...");
+    approval.send(approved()).unwrap();
+    rig.see("Is this you?");
+    rig.kept.loses.store(true, Ordering::SeqCst);
+    rig.click("Continue");
+    rig.see("This computer could not save your sign-in");
+    rig.jobs_end();
+    rig.escape();
+    rig.see("The old account is signed out here");
+    let before = rig.service.ended().len();
+    rig.click("Try Again");
+    rig.jobs_end();
+    assert_eq!(rig.service.ended().len(), before + 1);
+    assert!(rig.app.artcraft_account.left_open.is_empty());
 }
 
 #[test]

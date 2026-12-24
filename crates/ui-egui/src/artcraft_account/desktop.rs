@@ -9,6 +9,7 @@
 //! only other place it goes to. The clipboard is cleared of it when the request ends.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,6 +24,7 @@ use craft::artcraft_ui::{
 };
 use craft::i18n::{DateTime, TimeZone};
 use craft::suite_account::{Keychain, Store, TokenStore};
+use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::dialog::{DialogHost, DialogId, DialogResult};
@@ -62,9 +64,9 @@ pub struct SharedStore<S: TokenStore = Keychain> {
 }
 
 impl SharedStore<Keychain> {
-    /// The suite folder of this computer and its password storage.
-    pub fn open() -> Self {
-        Self::new(Store::open(), Store::open())
+    /// The account list in `folder` and this computer's password storage. `None` keeps nothing.
+    pub fn at(folder: Option<PathBuf>) -> Self {
+        Self::new(Store::at(folder.clone(), Keychain), Store::at(folder, Keychain))
     }
 }
 
@@ -168,6 +170,9 @@ enum News {
     Approved(AccountName),
     Saved(Who),
     NotSaved,
+    /// The session saved before, which the store may have lost while it could not save the new one. The person may still
+    /// be signed in with it, which the reading after [`News::NotSaved`] tells.
+    Displaced(StillOpen),
     /// A session that ArtCraft still accepts, and what the dialog says of it.
     LeftOpen(SignInProblem, StillOpen),
     /// An answer that may have held a session was lost for good, so nothing here can end that session.
@@ -295,6 +300,10 @@ pub struct Runtime {
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
     left_open: Vec<(SignInProblem, StillOpen)>,
     left_open_told: bool,
+    /// A session the store may have lost ([`News::Displaced`]), with the mark of its account.
+    displaced: Option<(String, StillOpen)>,
+    /// The shared list could not be read, and no account is known from before.
+    unread: bool,
     ending: Option<Ending>,
     /// The approval link Copy Link put on the clipboard.
     copied: Option<Secret>,
@@ -323,6 +332,8 @@ impl Default for Runtime {
             sign_out: None,
             left_open: Vec::new(),
             left_open_told: true,
+            displaced: None,
+            unread: false,
             ending: None,
             copied: None,
             clear_tries: 0,
@@ -503,8 +514,10 @@ fn sign_in(host: &ArtCraftHost, cancel: &CancelToken, answers: &Receiver<bool>, 
                 report.send(News::LeftOpen(SignInProblem::OldAccountNotEnded, open));
             }
         }
-        // `not_restored` holds a session the person may still be signed in with, so it is not ended here.
-        Err(SaveFailed { still_open, .. }) => {
+        Err(SaveFailed { still_open, not_restored, .. }) => {
+            if let Some(open) = not_restored.and_then(|lost| lost.earlier) {
+                report.send(News::Displaced(open));
+            }
             report.send(News::NotSaved);
             if let Some(open) = still_open {
                 report.send(News::LeftOpen(SignInProblem::NotEndedAfterCancel, open));
@@ -554,6 +567,7 @@ fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool) {
         report.send(News::Read(found));
     });
     runtime.read = Some(Reading { job, asked });
+    runtime.unread = false;
     runtime.read_at = Some(ctx.input(|input| input.time));
     if let Some(Account::SignedIn(signed_in)) = &mut runtime.account {
         signed_in.refreshing = true;
@@ -569,6 +583,20 @@ fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
 
 /// Shows what the reading `asked` for found.
 fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
+    let saved = match &found {
+        Found::Nobody(_) => Some(String::new()),
+        Found::Here(who, _) => Some(who.mark()),
+        // Not known yet: a later reading tells.
+        Found::Unread | Found::Locked(_) => None,
+    };
+    let runtime = &mut app.artcraft_account;
+    if let Some(saved) = saved
+        && let Some((mark, open)) = runtime.displaced.take()
+        && mark != saved
+    {
+        runtime.left_open.push((SignInProblem::OldAccountNotEnded, open));
+        runtime.left_open_told = false;
+    }
     match found {
         Found::Nobody(why) => {
             // An account this app knew is gone from the list: another Craft app signed out.
@@ -617,6 +645,11 @@ fn begin_sign_in(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Contex
     }
     if runtime.sign_out.as_ref().is_some_and(|out| out.job.is_some()) {
         app.status(tl!("ArtCraft is still signing out. Try again in a moment."));
+        return;
+    }
+    // Its dialog has the name of the new one, and closes or changes when its job is over.
+    if runtime.ending.as_ref().is_some_and(|ending| ending.job.is_some()) {
+        app.status(tl!("ArtCraft is still ending an earlier sign-in. Try again in a moment."));
         return;
     }
     let mut dialog = SignInDialog::new(crate::os_window::name()).page_name(PAGE_NAME);
@@ -751,6 +784,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             read_anew(app, ctx);
         }
         News::NotSaved => not_saved(app, nested, ctx, job),
+        News::Displaced(open) => app.artcraft_account.displaced = Some((app.ui.artcraft.known.clone(), open)),
         News::LeftOpen(problem, open) => {
             app.artcraft_account.left_open.push((problem, open));
             // The dialog that tries again says how it went once its job is over.
@@ -823,7 +857,7 @@ fn no_answer(app: &mut VectorcraftApp) {
             }
         }
         Some(_) => {}
-        None => runtime.account = Some(Account::SignedOut(SignedOut::ByChoice)),
+        None => runtime.unread = true,
     }
 }
 
@@ -1074,6 +1108,13 @@ pub(super) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
     read_when_due(app, ui.ctx());
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
+        if runtime.unread {
+            Text::new(tl!("This computer's list of signed-in accounts could not be read.")).show(ui);
+            if Button::new(tl!("Try Again")).show(ui).clicked() && by_person(app) {
+                start_reading(app, ui.ctx(), true);
+            }
+            return None;
+        }
         Text::new(tl!("Checking your ArtCraft sign-in…")).shade(Shade::Muted).show(ui);
         return None;
     };
@@ -1136,6 +1177,7 @@ fn turn(app: &mut VectorcraftApp, on: bool) {
     runtime.account = None;
     runtime.last = None;
     runtime.failures = 0;
+    runtime.unread = false;
     runtime.from_other_app = None;
     runtime.notices = AccountNotices::default();
 }
@@ -1155,28 +1197,40 @@ fn read_when_due(app: &mut VectorcraftApp, ctx: &Context) {
     let rested = runtime.read_at.is_none_or(|at| now - at >= READ_AGAIN_SECS);
     // The confirmed sign-in being saved is read when it is there.
     let saving = runtime.sign_in.is_some();
-    if person && !saving && (runtime.account.is_none() || (rested && (opened || back))) {
+    // Reading a locked storage can make the system ask for a password, so only the person starts that again.
+    let locked = matches!(runtime.account, Some(Account::Locked(_)));
+    let unknown = runtime.account.is_none() && !runtime.unread;
+    if person && !saving && !locked && (unknown || (rested && (opened || back))) {
         start_reading(app, ctx, false);
     }
 }
 
 impl VectorcraftApp {
     /// The app is quitting: gives up a sign-in under way, so that a session that arrives is ended, and waits up to
-    /// `most` for that and for a sign-out that runs.
-    pub fn finish_artcraft(&mut self, most: Duration) {
+    /// `most` for that and for a sign-out that runs. Whether that changed the preferences, which then need saving again.
+    #[must_use]
+    pub fn finish_artcraft(&mut self, most: Duration) -> bool {
         let runtime = &mut self.artcraft_account;
         runtime.sign_in = None;
         let start = Instant::now();
+        let mut known = None;
         while !runtime.finishing.is_empty()
             && let Ok(update) = runtime.updates.1.recv_timeout(most.saturating_sub(start.elapsed()))
         {
-            if matches!(update.news, News::Over) {
-                runtime.finishing.remove(&update.job);
+            match update.news {
+                News::Over => {
+                    runtime.finishing.remove(&update.job);
+                }
+                News::Saved(who) => known = Some(who.mark()),
+                News::SignedOut => known = Some(String::new()),
+                _ => {}
             }
         }
         if runtime.copied.is_some() {
             clear_copied_link(self);
         }
+        let changed = known.filter(|known| *known != self.ui.artcraft.known);
+        changed.map(|known| remember(self, known)).is_some()
     }
 }
 

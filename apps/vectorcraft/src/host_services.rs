@@ -981,27 +981,32 @@ pub(crate) fn artcraft() -> Option<ArtCraftHost> {
             return None;
         }
     };
-    Some(ArtCraftHost {
-        account,
-        store: Arc::new(SharedStore::open()),
-        open_page: Arc::new(opens_in_browser),
-        installation: shared_with(&paths::resolve(&paths::Probe::default()).rule),
-    })
+    let (folder, installation) = sign_in_folder(paths::resolve(&paths::Probe::default()), crate::prefs_dir::profile::portable_dir());
+    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation })
 }
 
-/// Which Craft apps use the sign-in, from the rule that chose the shared folder.
-fn shared_with(rule: &paths::Rule) -> Installation {
-    match rule {
-        paths::Rule::Portable => Installation::PortableFolder,
-        _ => Installation::Shared,
+/// The folder of the account list and which Craft apps use it. A copy with `portable` settings keeps the list beside
+/// them, in the folder the other portable Craft apps there use, also where only VectorCraft's own rule finds the copy
+/// portable: by `VectorCraft.portable`, or beside an AppImage.
+fn sign_in_folder(suite: paths::Resolved, portable: Option<std::path::PathBuf>) -> (Option<std::path::PathBuf>, Installation) {
+    match (suite.rule, portable.as_deref().and_then(std::path::Path::parent)) {
+        (paths::Rule::Platform | paths::Rule::Nowhere, Some(beside)) => (Some(beside.join(paths::PORTABLE_DIR)), Installation::PortableFolder),
+        (paths::Rule::Portable, _) => (suite.dir, Installation::PortableFolder),
+        _ => (suite.dir, Installation::Shared),
     }
 }
 
 #[cfg(test)]
 #[test]
-fn a_portable_copy_shares_its_sign_in_with_its_folder_only() {
-    assert_eq!(shared_with(&paths::Rule::Platform), Installation::Shared);
-    assert_eq!(shared_with(&paths::Rule::Portable), Installation::PortableFolder);
+fn a_portable_copy_keeps_its_sign_in_in_its_own_folder() {
+    let resolved = |dir: &str, rule| paths::Resolved { dir: Some(dir.into()), rule };
+    let portable = || Some(std::path::PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+    let beside = || Some(std::path::Path::new("/usb/VectorCraft").join(paths::PORTABLE_DIR));
+    assert_eq!(sign_in_folder(resolved("/home/artcraft", paths::Rule::Platform), None), (Some("/home/artcraft".into()), Installation::Shared));
+    assert_eq!(sign_in_folder(resolved("/home/artcraft", paths::Rule::Platform), portable()), (beside(), Installation::PortableFolder));
+    assert_eq!(sign_in_folder(resolved("/usb/suite", paths::Rule::Portable), portable()), (Some("/usb/suite".into()), Installation::PortableFolder));
+    // A folder the launch names wins.
+    assert_eq!(sign_in_folder(resolved("/named", paths::Rule::EnvVar), portable()), (Some("/named".into()), Installation::Shared));
 }
 
 /// Opens `url` in the browser and says whether it opened, as far as the system tells. Not for the interface thread:
@@ -1011,7 +1016,8 @@ fn opens_in_browser(url: &str) -> bool {
     {
         let Ok(mut c) = link_command(url) else { return false };
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        matches!(spawn_detached(&mut c), Ok(Some(reaper)) if !fails_within(&reaper_status(reaper), XDG_OPEN_SECS))
+        let Ok(Some(reaper)) = spawn_detached(&mut c) else { return false };
+        !fails_within(&reaper_status(reaper), XDG_OPEN_SECS)
     }
     #[cfg(any(target_os = "macos", windows))]
     {
