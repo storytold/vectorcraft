@@ -96,7 +96,7 @@ pub use ai::blend_work;
 #[cfg(test)]
 pub(crate) use ai::objects_read;
 #[cfg(test)]
-pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
+pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN, WARPED_TYPE_DRAWN};
 pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
     MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
@@ -105,6 +105,7 @@ pub(crate) use ai::{
     read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
+pub(crate) use ai::{WarpedTypeSave, warps};
 pub(crate) use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
     record_version, spacing_share, turn_under,

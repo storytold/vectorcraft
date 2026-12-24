@@ -9697,6 +9697,229 @@ fn assert_type_appearance(got: &Node, want: &Node, what: &str) {
     assert!(writer::same_appearance(&got, &want), "{what}: {got:?}\n{want:?}");
 }
 
+/// `doc` holds type only, which is written as type with an art style each, without a warning; read
+/// back from its editing data alone, each object is still type with its characters, state,
+/// transparency and appearance, and none came in as its drawn look.
+fn assert_type_stays_live(doc: &Document, what: &str) {
+    let (p, warnings) = private_data(doc, &opts()).unwrap();
+    assert!(warnings.is_empty(), "{what}: {warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    assert!(!notes.iter().any(|n| n.starts_with(crate::import::WARPED_TYPE_DRAWN)), "{what}: {notes:?}");
+    same_lines(&type_lines(&back), &type_lines(doc));
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (got, want) in got.iter().zip(want) {
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{what}: {got:?}");
+        assert_type_appearance(got, want, what);
+    }
+}
+
+/// Type with a Warp on the whole object is written as type and opens as type with the same Warp, for
+/// each style on both axes, with a bend either way and distortions.
+#[test]
+fn type_keeps_a_warp_of_each_style() {
+    let styles = [
+        "arc",
+        "arcLower",
+        "arcUpper",
+        "arch",
+        "bulge",
+        "shellLower",
+        "shellUpper",
+        "flag",
+        "wave",
+        "fish",
+        "rise",
+        "fisheye",
+        "inflate",
+        "squeeze",
+        "twist",
+    ];
+    for style in styles {
+        for params in [
+            serde_json::json!({"bend": 30.0, "horizontal": 10.0, "vertical": -5.0, "orientation": "vertical"}),
+            serde_json::json!({"bend": -30.0, "horizontal": 0.0, "vertical": 0.0, "orientation": "horizontal"}),
+        ] {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut n = label(&mut doc, 50.0, 60.0, "Bent type");
+            n.appearance.effects = vec![fx(&format!("warp.{style}"), params.clone())];
+            put(&mut doc, n);
+            assert_type_stays_live(&doc, &format!("{style} {params}"));
+        }
+    }
+}
+
+/// Every kind of type keeps its Warp: point type under fills and strokes of its own, area type,
+/// vertical type, type on a path, turned type, half-opaque locked type, hidden type, type with two
+/// Warps, and type with a Warp among effects that move or grow its outlines.
+#[test]
+fn every_kind_of_type_keeps_its_warp() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let flag = || fx("warp.flag", serde_json::json!({"bend": 25.0, "horizontal": 10.0, "orientation": "vertical"}));
+    let point = |text: &str| TextObject::point(craft_geom::Point::new(60.0, 100.0), text, style(18.0, Color::BLACK));
+    let mut area = point("Area type on two lines");
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 120.0)) };
+    area.xf = Affine::IDENTITY;
+    let mut down = point("Down");
+    down.vertical = true;
+    let mut on_path = point("On a path");
+    on_path.kind = TextKind::OnPath { path: shapes::line((40.0, 110.0).into(), (160.0, 80.0).into()), start: 0.0, end: None };
+    on_path.xf = Affine::IDENTITY;
+    let mut turned = point("Turned");
+    turned.xf = Affine::translate((60.0, 60.0)) * Affine::rotate(0.5) * Affine::scale(1.5);
+    let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}));
+    let grown = fx("path.offsetPath", serde_json::json!({"offset": 1.0}));
+    let cases = [
+        ("fills and strokes", point("Painted"), Appearance { effects: vec![arc()], ..sky_over_type() }),
+        ("area type", area, Appearance { effects: vec![arc()], ..Appearance::default() }),
+        ("vertical type", down, Appearance { effects: vec![flag()], ..Appearance::default() }),
+        ("type on a path", on_path, Appearance { effects: vec![flag()], ..Appearance::default() }),
+        ("turned type", turned, Appearance { effects: vec![arc()], ..Appearance::default() }),
+        ("two Warps", point("Twice"), Appearance { effects: vec![arc(), flag()], ..Appearance::default() }),
+        ("other effects", point("Moved"), Appearance { effects: vec![moved, arc(), grown], ..Appearance::default() }),
+    ];
+    for (what, t, appearance) in cases {
+        let mut doc = one_swatch_document(200.0, 200.0);
+        let mut n = named(text_node(&mut doc, t), what);
+        n.appearance = appearance.into();
+        put(&mut doc, n);
+        assert_type_stays_live(&doc, what);
+    }
+    for (what, visible, locked, opacity) in [("half-opaque, locked type", true, true, 0.5), ("hidden type", false, false, 1.0)] {
+        let mut doc = one_swatch_document(200.0, 200.0);
+        let mut n = named(text_node(&mut doc, point("State")), what);
+        n.appearance.effects = vec![arc()];
+        (n.visible, n.locked, n.opacity) = (visible, locked, opacity);
+        put(&mut doc, n);
+        assert_type_stays_live(&doc, what);
+    }
+}
+
+/// Type with a Warp and an opacity mask keeps both.
+#[test]
+fn type_with_a_warp_keeps_its_opacity_mask() {
+    let mut doc = one_swatch_document(200.0, 200.0);
+    let mut n = label(&mut doc, 60.0, 100.0, "Masked");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    assert_eq!(mask_each_type(&mut doc), 1);
+    assert_type_stays_live(&doc, "a mask");
+    let back = read_back(&doc);
+    assert!(back.layers[0].children().unwrap()[0].extras().mask.is_some());
+}
+
+/// A thread keeps the Warps of its frames, beside a shadow too: threaded type isn't compared with its
+/// drawn look.
+#[test]
+fn threaded_type_keeps_a_warp_on_a_frame() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    doc.node_mut(ids[0]).unwrap().appearance.effects = vec![arc()];
+    doc.node_mut(ids[2]).unwrap().appearance.effects = vec![arc(), drop_shadow()];
+    assert_thread_kept(&doc, &ids, &[], "a Warp on two frames");
+}
+
+/// Type written as its outlines for a shadow beside its Warp, however much there is of it, leaves the
+/// comparisons to type after it.
+#[test]
+fn warped_type_that_is_not_compared_leaves_room_for_the_rest() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..=crate::import::ENVELOPE_CHECKS {
+        let mut n = label(&mut doc, 60.0, 60.0, "x");
+        n.appearance.effects = vec![arc(), drop_shadow()];
+        put(&mut doc, n);
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Last");
+    n.appearance.effects = vec![arc()];
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let typed: Vec<_> =
+        back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
+    assert_eq!(typed, [Some("Last")]);
+}
+
+/// Type with a Warp takes one of the reader's checks, as envelopes and images with a Warp do: past
+/// them it is written as its outlines, with the warning, and what was written live opens live. The
+/// envelopes keep their checks whether they are above the type or below it.
+#[test]
+fn warped_type_past_the_readers_checks_is_written_as_its_outlines() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    for type_first in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let add_type = |doc: &mut Document| {
+            for text in ["First", "Second"] {
+                let mut n = label(doc, 60.0, 60.0, text);
+                n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+                put(doc, n);
+            }
+        };
+        if type_first {
+            add_type(&mut doc);
+        }
+        for _ in 0..limit - 1 {
+            let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+            let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+            let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+            put(&mut doc, envelope);
+        }
+        if !type_first {
+            add_type(&mut doc);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        assert!(!notes.iter().any(|n| n.starts_with(crate::import::WARPED_TYPE_DRAWN) || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+        let a = back.layers[0].children().unwrap();
+        let live = a.iter().filter(|n| matches!(n.kind, NodeKind::Envelope { .. })).count();
+        let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
+        assert_eq!((live, typed), (limit - 1, vec![Some("First")]), "{notes:?}");
+    }
+}
+
+/// Envelopes written as their art, here for a Fidelity that isn't a whole number, take none of the
+/// checks from type with a Warp; an instance written as its art, here for its isolation, takes one
+/// for each envelope in its symbol.
+#[test]
+fn only_envelopes_written_live_take_checks_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let bent = |doc: &mut Document, fidelity: f64| {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        envelope_node(doc, EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }, fidelity, false, EnvelopeOptions::NEW)
+    };
+    for (isolated, stays) in [(false, true), (true, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut n = label(&mut doc, 60.0, 60.0, "First");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        if isolated {
+            let art = bent(&mut doc, 50.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+        }
+        for _ in 0..limit {
+            let n = if isolated {
+                let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY });
+                n.isolate = true;
+                n
+            } else {
+                bent(&mut doc, 50.5)
+            };
+            put(&mut doc, n);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(!warnings.iter().any(|w| w == writer::TYPE), stays, "{warnings:?}");
+        let (back, _) = crate::ai_alone(&p.data).unwrap();
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(stays));
+    }
+}
+
 /// A radial gradient of two stops, the outer one see-through.
 fn glow() -> Gradient {
     ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 0.25, 0.5)])
@@ -10267,7 +10490,7 @@ fn type_written_as_outlines_takes_back_its_gradient() {
     let (mut threaded, ids) = threaded_slices(&["One story ", "in two"]);
     threaded.node_mut(ids[0]).unwrap().appearance =
         Appearance { items: vec![hidden()], effects: vec![drop_shadow()], ..Appearance::default() }.into();
-    threaded.node_mut(ids[1]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))];
+    threaded.node_mut(ids[1]).unwrap().appearance.effects = vec![old_warp()];
     for (what, doc) in [("alone", alone), ("a thread", threaded)] {
         writer::GRADIENTS_UNDONE.set(0);
         let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -10293,7 +10516,7 @@ fn type_written_as_outlines_takes_back_its_pattern() {
     threaded.patterns = alone.patterns.clone();
     threaded.node_mut(ids[0]).unwrap().appearance =
         Appearance { items: vec![hidden()], effects: vec![drop_shadow()], ..Appearance::default() }.into();
-    threaded.node_mut(ids[1]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))];
+    threaded.node_mut(ids[1]).unwrap().appearance.effects = vec![old_warp()];
     // Above the thread, so that its frames are written with room for these.
     for x in [10.0, 30.0] {
         let n = square(&mut threaded, Rect::new(x, 70.0, x + 10.0, 80.0), SKY);
@@ -10381,7 +10604,8 @@ fn type_with_an_effect_keeps_its_variable() {
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
-/// lies at two places or is moved by an effect, a Warp, an Art, Scatter or Pattern brush, a brush that
+/// lies at two places or is moved by an effect, a Warp without a map version, beside a shadow, on a
+/// fill or on type too faint to compare, an Art, Scatter or Pattern brush, a brush that
 /// isn't in the document, a Calligraphic brush at settings of the stroke's own, on a stroke with a
 /// gradient, a pattern, dashes, an arrowhead, a width profile or an alignment inside the path, or on a
 /// large canvas, dashes aligned to corners), its story leaves out what it paints (an underline, its
@@ -10402,7 +10626,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
         put(doc, n);
     }
-    let cases: [(&str, Make); 39] = [
+    let cases: [(&str, Make); 42] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10526,8 +10750,24 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![tiled_fill("Dots", Affine::IDENTITY)], vec![moved]);
             put(doc, n);
         }),
-        ("a Warp", |doc| {
-            let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
+        ("a Warp without a map version", |doc| {
+            let n = with(doc, vec![], vec![old_warp()]);
+            put(doc, n);
+        }),
+        ("a Warp beside a shadow", |doc| {
+            let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({})), drop_shadow()]);
+            put(doc, n);
+        }),
+        ("a Warp on a fill", |doc| {
+            let bent = FillLayer { effects: vec![fx("warp.arc", serde_json::json!({}))], ..FillLayer::new(solid(SKY)) };
+            let n = with(doc, vec![AppearanceItem::Fill(bent)], vec![]);
+            put(doc, n);
+        }),
+        ("a Warp on type drawn too faintly to compare", |doc| {
+            let faint = FillLayer { opacity: 0.01, ..FillLayer::new(solid(SKY)) };
+            let mut n = with(doc, vec![AppearanceItem::Fill(faint)], vec![fx("warp.arc", serde_json::json!({}))]);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.runs[0].style.fill = Paint::None;
             put(doc, n);
         }),
         ("an Art brush", |doc| with_brush(doc, &brush_library(), brush_line("Ribbon", 1.0))),
@@ -10576,10 +10816,10 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
             put(doc, n);
         }),
-        ("a thread with a Warp on one frame", |doc| {
+        ("a thread with a Warp without a map version on one frame", |doc| {
             use vectorcraft_doc::{TextKind, TextObject};
             let mut frames = vec![];
-            for (y, text, effect) in [(10.0, "One story ", drop_shadow()), (60.0, "in two frames", fx("warp.arc", serde_json::json!({})))] {
+            for (y, text, effect) in [(10.0, "One story ", drop_shadow()), (60.0, "in two frames", old_warp())] {
                 let mut t = TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
                 t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, y, 90.0, y + 20.0)) };
                 t.xf = Affine::IDENTITY;
@@ -10841,7 +11081,7 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             let items = vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
         }),
-        ("a Warp", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))]),
+        ("a Warp without a map version", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![old_warp()]),
         ("an underline in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.underline = true),
         ("a paragraph with other attributes in the next frame", |doc, ids| {
             text_of(doc, ids[1]).set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
@@ -13324,6 +13564,11 @@ fn put(doc: &mut Document, n: Node) {
 
 fn drop_shadow() -> vectorcraft_doc::Effect {
     fx("stylize.dropShadow", serde_json::json!({}))
+}
+
+/// A Warp without the map `version` that new Warps have, which draws with the first map.
+fn old_warp() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50.0}), visible: true }
 }
 
 fn black_fill() -> Paint {

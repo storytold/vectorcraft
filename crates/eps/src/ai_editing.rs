@@ -159,10 +159,11 @@
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
-//!   lines. The style holds its gradients, on fills and within strokes (`1 Bb`), as linear and radial
-//!   ones, which the reader places as the drawn look has them, by their names. It holds the patterns
-//!   of type (`p`, `P` for a stroke) by the names of their definitions, each with its matrix, which
-//!   places a pattern that the drawn look doesn't have.
+//!   lines. Type under a Warp, outside threads, is written so where it draws as those outlines, by
+//!   the comparison the reader makes. The style holds its gradients, on fills and within strokes
+//!   (`1 Bb`), as linear and radial ones, which the reader places as the drawn look has them,
+//!   by their names. It holds the patterns of type (`p`, `P` for a stroke) by the names of their
+//!   definitions, each with its matrix, which places a pattern that the drawn look doesn't have.
 //!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
@@ -511,6 +512,7 @@ fn export_held_inner(
     let mut w = Writer::new(doc, to_art, origin);
     w.v14 = v14;
     w.template_settings = eps_page.is_some();
+    w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;

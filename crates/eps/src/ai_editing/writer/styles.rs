@@ -31,7 +31,7 @@ pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes and images with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
+pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
@@ -1140,15 +1140,17 @@ impl Writer<'_> {
         false
     }
 
-    /// Does the reader give type `n` an art style of its appearance without weighing it against the
-    /// drawn look: without a Warp or dashes aligned to corners and path ends (such type may come in as
+    /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
+    /// effects go: without a Warp on a fill or a stroke, a Warp drawn with another map than the one the
+    /// reader gives every Warp, dashes aligned to corners and path ends (such type may come in as
     /// its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic brush written
     /// live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in perspective:
-    /// its text object is flat.
+    /// its text object is flat. [`Self::warp_reads`] says whether type under a Warp stays type.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
         let warp = |e: &Effect| e.id.starts_with("warp.");
-        if n.projection().is_some() || ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects)).any(warp) {
+        let other_map = |e: &Effect| warp(e) && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
+        if n.projection().is_some() || ap.effects.iter().any(other_map) || ap.items.iter().flat_map(AppearanceItem::effects).any(warp) {
             return false;
         }
         if brushed(n) {
@@ -1161,6 +1163,80 @@ impl Writer<'_> {
             }
             _ => true,
         })
+    }
+
+    /// Does the reader keep type `orig`, which is in no thread, under its Warps: does it draw as `n`,
+    /// the type as baking left it, or its outlines? The reader makes that comparison once the type is
+    /// laid out, within what it has for one file ([`crate::import::WarpedTypeSave`],
+    /// [`Writer::checks_left`]), and the drawn look takes the type's place where it fails. True for type
+    /// without a Warp that shows, which isn't compared.
+    fn warp_reads(&mut self, n: &Node, orig: &Node) -> bool {
+        if !crate::import::warps(&orig.appearance) {
+            return true;
+        }
+        // The drawn look is written without raster effects, so it never draws as type with one.
+        let raster = |e: &Effect| e.visible && vectorcraft_effects::is_raster(&e.id);
+        let items = orig.appearance.items.iter().filter(|i| i.visible()).flat_map(AppearanceItem::effects);
+        if self.checks_left == 0 || orig.appearance.effects.iter().chain(items).any(raster) {
+            return false;
+        }
+        let doc = self.doc;
+        let shown = doc.ancestry(orig.id).is_some_and(|ids| ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.visible)));
+        let outlines = if matches!(n.kind, NodeKind::Text(_)) { vectorcraft_effects::outline_text(n) } else { Some(n.clone()) };
+        let Some(look) = outlines else { return false };
+        let mut save = self.warped_type.take().unwrap_or_else(|| self.warped_type_save());
+        let live = save.opens_live(doc, orig, &look, shown);
+        self.warped_type = Some(save);
+        live
+    }
+
+    /// The comparisons of type under a Warp for this file: with its artboards and the box of its art,
+    /// or an EPS's page, beside its envelopes and images with a Warp, which the reader compares with
+    /// them first. Envelopes in opacity masks, pattern tiles, art cut to a clipping object and other
+    /// envelopes' contents are not among them, nor are those the reader opens in another shape: they
+    /// are written as their art ([`super::ENVELOPES`]).
+    fn warped_type_save(&self) -> crate::import::WarpedTypeSave {
+        // The envelopes in `n` that may be written live, and the symbol instances in it.
+        fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
+            match &n.kind {
+                NodeKind::Envelope { .. } if super::envelopes::recorded(n) => f(n),
+                NodeKind::SymbolInstance { .. } => f(n),
+                NodeKind::Envelope { .. } => {}
+                NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+                    if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
+                _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, f)),
+            }
+        }
+        let doc = self.doc;
+        let symbols = doc.symbol_boxes();
+        let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+        let art = self.eps_page.or_else(drawn);
+        let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
+        let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| warped_image(n)).map(|n| reach(n)).collect();
+        // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
+        let mut held: HashMap<&str, usize> = HashMap::new();
+        for s in &doc.symbols {
+            let mut count = 0;
+            envelopes(&s.art, &mut |n| count += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+            held.insert(&s.name, count);
+            others.extend(std::iter::repeat_n(None, count));
+        }
+        for l in &doc.layers {
+            envelopes(l, &mut |n| match &n.kind {
+                // An instance written as its art writes the envelopes in it again.
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    let count = held.get(symbol.as_str()).copied().unwrap_or(0);
+                    let room = crate::import::ENVELOPE_CHECKS.saturating_sub(others.len());
+                    if count > 0 && room > 0 && !(self.symbols_live && self.instance_holds(n, symbol, *xf)) {
+                        others.extend(std::iter::repeat_n(reach(n), count.min(room)));
+                    }
+                }
+                _ => others.push(reach(n)),
+            });
+        }
+        let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
+        others.extend(definitions.filter(|n| warped_image(n)).map(|_| None));
+        crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others)
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
@@ -1202,15 +1278,21 @@ impl Writer<'_> {
             }
             let before = self.texts.written();
             let typed = self.styled_type(orig.id, t);
-            name = typed.as_ref().and_then(|_| self.object_style(n, orig));
+            name = typed.as_ref().filter(|_| self.warp_reads(n, orig)).and_then(|_| self.object_style(n, orig));
             self.objects -= own;
             self.painted -= own;
+            // Its check is taken before images with a Warp in its opacity mask take theirs.
+            let check = usize::from(name.is_some() && crate::import::warps(&orig.appearance));
+            self.checks_left = self.checks_left.saturating_sub(check);
             let written = match (&name, &typed) {
                 (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
                 _ => false,
             };
             if !written {
+                self.checks_left += check;
                 self.texts.take_back(before);
+            } else if let Some(save) = self.warped_type.as_mut().filter(|_| check > 0) {
+                save.written();
             }
         }
         if name.is_none() && !holds_type(n) {

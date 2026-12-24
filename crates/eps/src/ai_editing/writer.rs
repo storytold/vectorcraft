@@ -69,7 +69,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps on a fill or a stroke, Warps an earlier version of VectorCraft made, Warps beside effects that the drawn look is written without (shadows, glows, feathers and blurs), Warps on type that draws unlike its drawn look or whose comparison with it the reader has no room for (256 envelopes, images with a Warp and objects of type with a Warp a file, and 1,024 comparisons with artboards), gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -194,6 +194,8 @@ struct EnvelopeContents {
 pub(super) struct Writer<'a> {
     /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
     pub(super) template_settings: bool,
+    /// The page of an EPS that carries the data, which its reader compares the art with.
+    pub(super) eps_page: Option<craft_geom::Rect>,
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
@@ -392,9 +394,13 @@ pub(super) struct Writer<'a> {
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
-    /// How many more envelopes and images with a Warp may be written live: as many as the reader
-    /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
+    /// How many more envelopes, images with a Warp and objects of type with a Warp, outside threads,
+    /// may be written live: as many as the reader checks in one file
+    /// ([`crate::import::ENVELOPE_CHECKS`]), which it spends on all of them.
     checks_left: usize,
+    /// The comparisons of type with a Warp with its drawn look, once there is one
+    /// ([`Self::warp_reads`]).
+    warped_type: Option<crate::import::WarpedTypeSave>,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
@@ -443,6 +449,7 @@ impl<'a> Writer<'a> {
     pub(super) fn new(doc: &'a Document, to_art: Affine, origin: (f64, f64)) -> Self {
         Self {
             template_settings: false,
+            eps_page: None,
             doc,
             to_art,
             v14: false,
@@ -520,6 +527,7 @@ impl<'a> Writer<'a> {
             meshes_live: true,
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            warped_type: None,
             objects: 0,
             painted: 0,
             undistorted: 0,

@@ -133,6 +133,20 @@ fn type_with_a_calligraphic_brush_stays_type() {
     assert_eq!(vectorcraft_brush::library(&back), nibs());
 }
 
+/// Type with a Warp on the whole object stays type with that Warp in this form too.
+#[test]
+fn type_with_a_warp_stays_type() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 50.0, 60.0, "Bent");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n.clone());
+    let (program, back, warnings) = written(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+    assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
+    assert_type_appearance(got, &n, "version 14");
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]

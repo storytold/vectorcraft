@@ -795,7 +795,7 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
 /// add up to on each page the art may be compared with, as shares of that page drawn as the page
 /// check draws it: half of what that check allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]),
 /// so they never make the file open from its PDF part instead. Each page has its own share.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Spent {
     /// Each page with the shares of it spent so far: of pixels that differ at all, and of those
     /// whose neighbors all differ too.
@@ -816,6 +816,101 @@ impl Spent {
             Some(spent) => *spent = (page, any, solid),
             None => self.pages.push((page, any, solid)),
         }
+    }
+}
+
+/// The comparisons a save makes of type under a Warp with its drawn look: the ones
+/// [`WarpedType::settle`] makes when the file is opened, with what the file's envelopes and images
+/// with a Warp, which are compared before the type, are expected to leave.
+#[derive(Debug)]
+pub(crate) struct WarpedTypeSave {
+    /// The pages the art may be compared with, in the document.
+    pages: Vec<Rect>,
+    /// The type's own shares of those pages, and the comparisons with pages used or kept.
+    spent: Spent,
+    /// `spent` with the type last compared, when it draws alike.
+    tried: Option<Spent>,
+    /// How many more objects may be drawn to compare them, written live or not ([`MAX_CHECKED`]).
+    left: usize,
+    /// How many more objects of type may be written live: the checks that the envelopes and images
+    /// don't take.
+    room: usize,
+}
+
+impl WarpedTypeSave {
+    /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
+    /// one page, and an envelope or image with a Warp for each of `others`: the box it draws in, or
+    /// `None` for one that may be on any page. For each, a check and a comparison with every page it is
+    /// on are kept, and for all those on a page half of what the comparisons may differ by there.
+    pub(crate) fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>]) -> Self {
+        let mut pages: Vec<Rect> = vec![];
+        for page in boxes {
+            let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
+            if !pages.iter().any(same) {
+                pages.push(page);
+            }
+        }
+        let room = MAX_CHECKED.saturating_sub(others.len());
+        let mut spent = Spent::default();
+        // With no room, no type is compared.
+        for &page in pages.iter().filter(|_| room > 0) {
+            let on = |b: &Rect| b.x0 < page.x1 && page.x0 < b.x1 && b.y0 < page.y1 && page.y0 < b.y1;
+            let there = others.iter().filter(|b| b.as_ref().is_none_or(on)).count();
+            if there > 0 {
+                spent.compared = spent.compared.saturating_add(there);
+                spent.set(page, MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
+            }
+        }
+        Self { pages, spent, tried: None, left: MAX_CHECKED, room }
+    }
+
+    /// The object of type last compared was written live.
+    pub(crate) fn written(&mut self) {
+        self.room = self.room.saturating_sub(1);
+        if let Some(spent) = self.tried.take() {
+            self.spent = spent;
+        }
+    }
+
+    /// Does `text`, type of `doc` under a Warp, draw as `look`, its outlines as baking left them,
+    /// without the effects that a drawn look is written without? Both are compared shown and opaque,
+    /// without the opacity mask, which the file writes on the type, and with the pages only when
+    /// `shown`: the type and all that holds it are. A look that paints nothing is not compared. What
+    /// the comparison spends counts once the type is [`Self::written`].
+    pub(crate) fn opens_live(&mut self, doc: &Document, text: &Node, look: &Node, shown: bool) -> bool {
+        self.tried = None;
+        if self.left == 0 || self.room == 0 {
+            return false;
+        }
+        self.left -= 1;
+        let (mut live, mut drawn) = (text.clone(), look.clone());
+        without_effects(&mut drawn);
+        for n in [&mut live, &mut drawn] {
+            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
+            }
+        }
+        if !paints(&drawn, 0) {
+            return true;
+        }
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let on: &[Rect] = if shown { &self.pages } else { &[] };
+        let mut spent = self.spent.clone();
+        let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
+        self.tried = alike.then_some(spent);
+        alike
+    }
+}
+
+/// Take the effects off `n`, its fills and strokes and what is in it.
+fn without_effects(n: &mut Node) {
+    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        n.appearance.effects.clear();
+        n.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        without_effects(Arc::make_mut(c));
     }
 }
 
@@ -1358,7 +1453,7 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
 }
 
 /// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes?
-pub(super) fn warps(appearance: &Appearance) -> bool {
+pub(crate) fn warps(appearance: &Appearance) -> bool {
     let warp = |e: &Effect| e.visible && e.id.starts_with("warp.");
     appearance.effects.iter().any(warp) || appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(warp))
 }

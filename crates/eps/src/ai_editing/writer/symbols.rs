@@ -198,25 +198,12 @@ impl Writer<'_> {
     /// that keeps the art's area as it is written and scales it as the definition allows
     /// ([`Self::keeps_scale`]).
     pub(super) fn live_instance(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let doc = self.symbol_doc;
-        let sym = doc.symbols.iter().find(|s| s.name == symbol);
-        let dynamic = sym.is_some_and(|s| s.dynamic);
+        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
         let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some()
-            || n.extras().repeater_color.is_some()
-            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
-            || (!dynamic && !overrides.is_empty());
-        let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
-        // The matrix as written (to ten decimals) must still keep the art's area.
-        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
         (self.symbols_live || self.in_symbol)
             && self.defining.is_empty()
             && self.clip.is_none()
-            && !own
-            && !group_state
-            && self.doc.symbol_nine_slice(symbol).is_none()
-            && m.as_coeffs().iter().all(|v| v.is_finite())
-            && m.determinant().abs() >= 1e-12
+            && self.instance_holds(n, symbol, xf)
             && self.define_symbol(symbol)
             && !self.symbol_paints_pattern(symbol)
             && self.keeps_scale(symbol, xf)
@@ -227,6 +214,24 @@ impl Writer<'_> {
                     self.instance_entries = Some((n.id, e));
                     true
                 }))
+    }
+
+    /// Does instance `n` of symbol `symbol`, placed by `xf`, have only what a written instance holds,
+    /// by a matrix that is written, of a symbol without 9-slice guides ([`Self::live_instance`])?
+    pub(super) fn instance_holds(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        let dynamic = self.symbol_doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| s.dynamic);
+        let overrides = &n.extras().symbol_overrides;
+        let own = vectorcraft_brush::stain(n).is_some()
+            || n.extras().repeater_color.is_some()
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            || (!dynamic && !overrides.is_empty());
+        let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
+        // The matrix as written (to ten decimals) must still keep the art's area.
+        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        !own && !group_state
+            && self.doc.symbol_nine_slice(symbol).is_none()
+            && m.as_coeffs().iter().all(|v| v.is_finite())
+            && m.determinant().abs() >= 1e-12
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
