@@ -438,6 +438,7 @@ impl Writer<'_> {
                     .flatten();
                 match (window, &read) {
                     (Some(window), Some(read)) => {
+                        self.rebound();
                         let at = self.body.len();
                         self.raster(&samples.window(window), im.xf * fit * Affine::translate((f64::from(window[0]), f64::from(window[1]))));
                         self.windowed =

@@ -1410,7 +1410,7 @@ fn is_type_slot(n: &Node) -> bool {
 }
 
 /// Does `node` hold a text slot?
-fn has_text_slot(node: &Node) -> bool {
+pub(super) fn has_text_slot(node: &Node) -> bool {
     let mut slots = vec![];
     envelope_text_slots(node, &mut slots);
     !slots.is_empty()

@@ -183,6 +183,11 @@
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
 //!   any other graph, and a graph with art left out, as its art, with a warning.
+//! - Objects on Path groups, as the reader reads them (`read/on_path.rs`): the group as any other,
+//!   its members' `/ArtDictionary`s with their `Persistent ID` and their part in it (`KeyPath`, or
+//!   `ConstraintArtOrderId` and `BBAccumRotation`), and a record naming them, with Pivot and Rotate,
+//!   in the `/Document` dictionary's `Constraint Data` (`writer::on_path`). One the reader would
+//!   leave plain has no record, with a warning.
 //! - Gradient meshes, as the reader reads them (`mesh.rs`): `/Mesh X!`, `2 /Version`, the grid's type
 //!   and size, `/Data` (the reader passes over the version and `/Data`), and each patch's place, color
 //!   space and four corners (color, opacity, point and handles) as `X#` entries on `%_` lines,
@@ -464,6 +469,7 @@ fn export_held_inner(
     let wraps_held = if keep_wraps { writer::wraps_held(doc, &styled) } else { HashSet::new() };
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
+    let unbaked_on_path = writer::unbaked_on_path(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
     let doc = baked.as_ref().unwrap_or(doc);
@@ -505,6 +511,7 @@ fn export_held_inner(
     w.meshes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
+    w.unbaked_on_path = unbaked_on_path;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
@@ -536,7 +543,7 @@ fn export_held_inner(
     if scale == 1.0 {
         w.lost_links(links);
     }
-    let library = w.variable_library() + &w.asset_collection();
+    let library = w.variable_library() + &w.asset_collection() + &w.constraint_data();
     let first = to_art.transform_rect_bbox(board);
     let symbols = doc.symbol_boxes();
     let art = match eps_page {
@@ -1174,8 +1181,9 @@ fn ruler_units(u: Unit) -> u8 {
 
 /// The `/Document` dictionary: the artboards ([`artboards`], or in version 14 data [`crop_areas`]),
 /// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
-/// names, else the first), the canvas's size and the `library` of variables. They are written in
-/// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
+/// names, else the first), the canvas's size and the `library` of variables, with the entries of the
+/// Asset Export collection and the Objects on Path groups after it. They are written in the
+/// `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
 /// document's ICC `profile`, if any ([`assigned_profile`]).
 fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
