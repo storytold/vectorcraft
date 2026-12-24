@@ -635,7 +635,8 @@ mod tests {
     }
 
     /// An Outline Stroke effect without a width on clipping type gives the region of its characters'
-    /// strokes, 4 pt wide here, also when the envelope takes the paint of the type apart.
+    /// strokes, 4 pt wide here, also when the envelope takes the paint of the type apart. The fill of
+    /// the characters covers that region.
     #[test]
     fn envelopes_keep_the_stroke_that_outline_stroke_takes_on_clipping_type() {
         use craft_geom::Shape;
@@ -673,8 +674,19 @@ mod tests {
                     let [_behind, inner, over] = art.children().unwrap().as_slice() else {
                         panic!("{what}: the frame, the clip group and the stroke: {art:?}")
                     };
-                    let clip = &inner.children().unwrap()[0];
+                    let [clip, fill, _shown] = inner.children().unwrap().as_slice() else {
+                        panic!("{what}: the region, the fill and the art: {inner:?}")
+                    };
                     let region = bounds(clip);
+                    fill.walk(&mut |n| {
+                        let mut strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+                        assert!(!strokes.any(crate::paints), "{what}: the fill paints no stroke: {n:?}");
+                    });
+                    if text.appearance.items.is_empty() {
+                        let fill = bounds(fill);
+                        assert!((fill.x0 - region.x0).abs() < 0.01 && (fill.x1 - region.x1).abs() < 0.01, "{what}: {fill:?}, want {region:?}");
+                        assert!((fill.y0 - region.y0).abs() < 0.01 && (fill.y1 - region.y1).abs() < 0.01, "{what}: {fill:?}, want {region:?}");
+                    }
                     assert!((region.x0 - nested.x0).abs() < 0.01 && (region.x1 - nested.x1).abs() < 0.01, "{what}: {region:?}, want {nested:?}");
                     assert!((region.y0 - nested.y0).abs() < 0.01 && (region.y1 - nested.y1).abs() < 0.01, "{what}: {region:?}, want {nested:?}");
                     assert!(inner.clips() && !crate::clip_paints(clip), "{what}: the region paints nothing: {clip:?}");

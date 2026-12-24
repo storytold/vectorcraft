@@ -1693,6 +1693,9 @@ fn outline_text_art<E>(
         }
         let mut piece = Node::path(n.id, PathData::from_bezpath(bp), Appearance::default());
         let mut stroke = try_paint_type_piece(&mut piece, &run.style, bounds, t.xf, &reserve)?;
+        if n.extras().hidden_text_strokes {
+            hide_stroke_items(&mut piece.appearance.items);
+        }
         for item in piece.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
             let row = if matches!(item, AppearanceItem::Fill(_)) { &rows.fill } else { &rows.stroke };
             item.effects_mut().extend_from_slice(row);
@@ -2240,6 +2243,35 @@ fn with_outlined_stroke(clip: &Node, mut fill: Node) -> Node {
     fill
 }
 
+/// Turn the strokes among `items` into [`hidden_stroke`]s.
+fn hide_stroke_items(items: &mut [AppearanceItem]) {
+    for item in items {
+        if let AppearanceItem::Stroke(stroke) = item {
+            *item = hidden_stroke(stroke);
+        }
+    }
+}
+
+/// `fill`, the fills of clipping type `clip`, with the type's strokes as [`hidden_stroke`]s when an
+/// Outline Stroke effect takes its settings from them. The strokes of its characters are hidden when
+/// the type is outlined ([`vectorcraft_doc::NodeExtras::hidden_text_strokes`]). Type placed unevenly
+/// stays without them, as [`clipping_text_runs`] drops them.
+fn with_outlined_text_strokes(clip: &Node, mut fill: Node) -> Node {
+    let takes_stroke = outlines_stroke(&clip.appearance.effects) || fill.appearance.items.iter().any(|i| outlines_stroke(i.effects()));
+    let (NodeKind::Text(from), NodeKind::Text(to)) = (&clip.kind, &mut fill.kind) else { return fill };
+    if !takes_stroke || !is_similarity(from.xf) {
+        return fill;
+    }
+    for (to, from) in to.runs.iter_mut().zip(&from.runs) {
+        to.style.stroke = from.style.stroke.clone();
+    }
+    fill.appearance.items = clip.appearance.items.clone();
+    fill.appearance.contents_index = clip.appearance.contents_index;
+    hide_stroke_items(&mut fill.appearance.items);
+    fill.extras_mut().hidden_text_strokes = true;
+    fill
+}
+
 fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
@@ -2362,6 +2394,7 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     if !paints || !first.visible {
         paint = Default::default();
     }
+    paint.fill = paint.fill.map(|fill| with_outlined_text_strokes(first, fill));
     *first = clipping_type_region(first.clone());
     for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
         part.set_clipping_path(false);
