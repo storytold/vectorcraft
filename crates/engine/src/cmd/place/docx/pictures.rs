@@ -180,7 +180,9 @@ impl Space {
     /// A VML length without a unit is in pixels, 96 to an inch.
     const VML: Self = Self { scale: (0.75, 0.75), ..Self::DRAWING };
 
-    /// The space of the sides of a shape in this one with a `turn` and `flip` of its own.
+    /// The space of the sides of a shape in this one with a `turn` and `flip` of its own. A turned
+    /// shape in a stretched group is stretched along its own sides, not skewed (ECMA-376 Part 1
+    /// §L.4.7.5).
     fn turned(self, turn: f64, flip: (bool, bool)) -> Self {
         // A shape nearer to a quarter turn than to none has its width along the group's height.
         let quarter = (turn.rem_euclid(180.0) - 90.0).abs() < 45.0;
