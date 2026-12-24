@@ -10017,9 +10017,8 @@ material draws the surface as it was drawn before materials existed; in shaded r
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
-an object with a library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`. An
-unlit library material has neither factor there: USD has `inputs:metallic` at 1 and no `inputs:roughness`, and the MTL
-file leaves out `Pr` and `Pm`. A `material` that
+an object with a lit library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`.
+For an unlit one, USD has `inputs:metallic` at 1 and no roughness, and the MTL file has neither factor. A `material` that
 is not an object or that contains invalid surface parameters is refused before the document changes. The three
 Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
@@ -19480,8 +19479,12 @@ beside the file as above ([three-d.md](three-d.md#material-library) lists what e
 when a surface whose alpha mode is Mask lies on art that is not opaque; OBJ, USDA and USDZ export it. In an OBJ with a
 library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
-keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` lists what an export changed or left out. The pictures of one
+keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
+when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
+picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
+the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ), or
+for a mirror image that OBJ draws beside a picture. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures

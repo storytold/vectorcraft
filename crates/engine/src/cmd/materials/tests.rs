@@ -126,6 +126,8 @@ fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
             json!({"name":name,"role":"baseColor","linear":false,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}),
         );
         let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let smaller = "The glTF material has pictures of at most 4096 pixels along a side; larger maps were made smaller.";
+        assert_eq!(exported["warnings"], json!([smaller]));
         let imported = command(
             &mut s,
             "material.import",

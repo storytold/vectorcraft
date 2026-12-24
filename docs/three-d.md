@@ -673,7 +673,7 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). When the object uses a library
-  material, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
+  material that is lit, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
   ([Material library](#material-library)). An unlit library material has neither factor there: USD has `inputs:metallic`
   at 1 and no `inputs:roughness`, and the MTL file leaves out `Pr` and `Pm`.
 - Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
@@ -708,10 +708,17 @@ the textures and the solid's UV coordinates preserve the applied material, inclu
 glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
 `<name>-texture-1.png`, `-texture-2.png` and so on.
 
-- USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each map
+- USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each picture
   (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
   an unlit material becomes emitted light, which the export result reports. A see-through material has
   `opacityMode` `presence`, so its opacity fades its highlights and emitted light too, as glTF's alpha does.
+- The base color picture, the roughness and metallic picture and a normal map made of a height map are at most 4096
+  pixels along a side; larger maps are scaled down with a warning, which is VectorCraft's own rule.
+- An unlit material keeps its roughness and metallic factors in glTF only. USD writes `inputs:metallic` as 1 and no
+  roughness, so that the surface reflects no light, and the MTL file writes `illum 0` without `Pr` and `Pm`.
+- OBJ, USDA and USDZ leave out maps that have no effect on the surface, without a warning: every map of an unlit
+  material except base color and opacity, the emissive map of a material whose emissive color is black, and in OBJ an
+  ambient occlusion map with a strength of 0.
 - OBJ writes `Kd`, `d` and `illum` with `map_Kd` and `map_d` (<http://paulbourke.net/dataformats/mtl/>), and `Pr`, `Pm`
   and `Ke` with `map_Pr`, `map_Pm`, `map_Ke` and `norm` from the format's PBR extension
   (<https://ben3d.ca/blog/extended-wavefront-obj-mtl-for-pbr>). `Kd` and `Ke` are in sRGB like the pictures, and the
