@@ -149,10 +149,10 @@ fn a_huge_stretch_still_outlines_the_stroke() {
     }
 }
 
-/// With Trim Inner Stroke Lobes on Tight Curves, enlarged tiny type loses the lobes that the same
-/// type loses at that size.
+/// With Trim Inner Stroke Lobes on Tight Curves, the canvas decides the lobes of character strokes
+/// in text space, where a lobe of tiny type is too short to trim.
 #[test]
-fn enlarged_tiny_type_trims_its_inner_lobes() {
+fn enlarged_tiny_type_keeps_the_lobes_the_canvas_keeps() {
     use kurbo::Shape;
     // A three-quarter arc of radius 30 under a 150 pt stroke, 3 times as wide on the page: the lobe
     // past its center shows in the quarter between the caps.
@@ -167,10 +167,9 @@ fn enlarged_tiny_type_trims_its_inner_lobes() {
         let filled = stroke::with_trim_inner_lobes(trim, || paint_type_piece(&mut piece, &st, BOX, stretch * Affine::scale(scale)));
         filled.expect("a filled stroke").path_data().unwrap().to_bezpath().winding(stretch * kurbo::Point::new(14.0, -14.0)) != 0
     };
-    for scale in [1.0, 20_000.0] {
-        assert!(paints_lobe(scale, false), "{scale}: strokes keep their lobes");
-        assert!(!paints_lobe(scale, true), "{scale}: the lobe is trimmed");
-    }
+    assert!(paints_lobe(1.0, false), "strokes keep their lobes with trimming off");
+    assert!(!paints_lobe(1.0, true), "type at its size loses the lobe");
+    assert!(paints_lobe(200_000.0, true), "tiny type keeps it");
 }
 
 /// A thin stroke of tiny type that is too complex to outline at the size it is shown at is an error
