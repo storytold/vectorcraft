@@ -756,6 +756,11 @@ fn text_boxes_count_towards_the_limits() {
     let ended = [paragraph(&words("Box")), half("")].concat();
     let e = refused(&[paragraph(&[words("Text"), run(&boxed(&ended))].concat()), half("")].concat());
     assert!(e.contains("too much text or formatting"), "{e}");
+    // More paragraphs than are placed, with no text before the last text box. The last paragraph of
+    // the blank text and of each blank text box counts too.
+    let blank = [half(""), paragraph("").repeat(49_999)].map(|text| run(&boxed(&text))).concat();
+    let e = refused(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat()));
+    assert!(e.contains("too much text or formatting"), "{e}");
 }
 
 /// Pictures of one file share its image, and the same picture shown again shares its symbol.

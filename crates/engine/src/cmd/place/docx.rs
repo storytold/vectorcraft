@@ -490,6 +490,8 @@ struct Dropped {
     paras: usize,
     /// The runs of one character formatting.
     runs: usize,
+    /// The formatting of the last paragraph mark dropped with no text before it.
+    mark: Option<Chars>,
 }
 
 #[derive(Default)]
@@ -1019,7 +1021,7 @@ impl<'a> Reader<'a> {
         self.field_overflow = 0;
         // The paragraph a hidden mark ends doesn't go on in the next story.
         let joined = self.joined.take().map(|(_, mark)| (self.para, mark));
-        let last = self.pending.take().or(joined).unwrap_or((self.para, self.mark));
+        let last = self.pending.take().or(joined);
         let from = self.story;
         // The first of the breaks after the story's last text: its place, its formatting, and the
         // number of breaks from it on.
@@ -1042,14 +1044,26 @@ impl<'a> Reader<'a> {
         }
         if blank {
             // Nothing of the story is kept.
+            if from.pending.is_none() {
+                // No text is before the story, so no paragraph break is written again before the
+                // next text. The story's last paragraph and its break count here, and so does its
+                // first run, unless it goes on in the formatting of the mark before it.
+                self.dropped.runs += usize::from(self.spans.first().is_some_and(|(_, chars)| Some(*chars) != self.dropped.mark));
+                if let Some((_, mark)) = last {
+                    self.dropped.paras += 1;
+                    self.dropped.len += 1;
+                    self.dropped.mark = Some(mark);
+                }
+            }
             self.keep(from.len, from.paras);
+            self.full |= self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS;
             self.pending = from.pending;
         } else if let Some((len, mark, breaks)) = cut {
             let paras = self.paras.len().saturating_sub(breaks);
             self.pending = self.paras.get(paras).map(|para| (*para, mark));
             self.keep(len, paras);
         } else {
-            self.pending = Some(last);
+            self.pending = Some(last.unwrap_or((self.para, self.mark)));
         }
         self.story = StoryStart { len: self.len, paras: self.paras.len(), pending: self.pending };
         !blank
@@ -1067,7 +1081,7 @@ impl<'a> Reader<'a> {
             self.len -= s.len() - kept;
             s.truncate(kept);
             // The run at `len` starts with the paragraph break that is written again before the next
-            // text, and counts then.
+            // text, and counts then. [`Self::end_story`] counts one that no break starts.
             if self.spans.pop_if(|(s, _)| s.is_empty()).is_some() && self.len > len {
                 self.dropped.runs += 1;
             }
@@ -1381,21 +1395,29 @@ mod tests {
     }
 
     /// The paragraph break before a blank text box is written again for the next one, so it is one
-    /// run however many text boxes are blank. Each blank text box's paragraph and text still count.
+    /// run however many text boxes are blank. Each blank text box's paragraph and text still count,
+    /// and as much when no text is before them.
     #[test]
     fn blank_text_boxes_count_the_break_before_them_as_one_run() {
         let story =
             |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}"><w:p>{inside}</w:p></w:txbxContent>"#, W[0]), "box", "test").unwrap();
         let empty = story("");
         let blank = story("<w:r><w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
-        let dropped = |boxes: Vec<&El>| {
+        let dropped = |text: &str, boxes: Vec<&El>| {
             let mut r = Reader { boxes, ..Reader::default() };
-            r.push('a', Chars { bold: true, ..Chars::default() });
+            text.chars().for_each(|c| r.push(c, Chars { bold: true, ..Chars::default() }));
             r.text_boxes();
-            assert_eq!((r.len, r.spans.len(), r.full), (1, 1, false));
+            assert_eq!((r.len, r.spans.len(), r.full), (text.len(), text.len(), false));
             (r.dropped.len, r.dropped.paras, r.dropped.runs)
         };
-        assert_eq!(dropped(vec![&empty; 3]), (3, 3, 0));
-        assert_eq!(dropped(vec![&empty, &blank]), (6, 2, 2));
+        for text in ["a", ""] {
+            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, 0), "{text:?}");
+            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2), "{text:?}");
+        }
+        // Blank text boxes in the formatting of their marks are one run: the one the break written
+        // again starts, or the first text box's.
+        let plain = story("<w:r><w:t>\u{A0}</w:t></w:r>");
+        assert_eq!(dropped("a", vec![&plain; 3]), (9, 3, 0));
+        assert_eq!(dropped("", vec![&plain; 3]), (9, 3, 1));
     }
 }
