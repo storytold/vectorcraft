@@ -11289,7 +11289,9 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-An outline failure in art that the clipping paths around it hide completely does not stop the command.
+An outline failure in art that the clipping paths around it hide completely does not stop the command. The command
+compares bounding rectangles here: art outside a round clipping path but inside the rectangle around that path counts
+as shown, so its outline failure stops the command.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -11302,8 +11304,8 @@ of a placed file counts too, and so do the art of the blends, envelopes and repe
 effects and the objects that effects such as Transform add to the masks. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
 (for the clipping path of a clip group, an effect that changes shapes). Nor does the mask of an object that the
-clipping paths around it hide completely. In EPS, PDF and print output that flattens
-transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
+clipping paths around it hide completely, by the same comparison of bounding rectangles.
+In EPS, PDF and print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
 effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
 file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
 the file. In a blend, envelope or repeat of the file, the masks of the copies and steps in the exported area count, or
