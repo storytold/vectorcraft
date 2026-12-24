@@ -231,6 +231,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
     // crop marks).
     let shown = plotted(&doc.layers, false).map(|layers| {
@@ -1286,7 +1288,14 @@ impl<'a> Walk<'a> {
                 &s.paint
             }
             (None, Some(f)) => f,
-            (None, None) => return,
+            (None, None) => {
+                // An open path that Document Setup leaves unfilled: a plot draws a fill as its
+                // outline, so this one is drawn as the path itself, which stays open.
+                if n.appearance.keeps_outline() {
+                    self.draw([0; 3], bp, false);
+                }
+                return;
+            }
         };
         let rgb = self.flat(paint);
         self.draw(rgb, bp, fill.is_some() || self.closing);
@@ -1470,7 +1479,8 @@ pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node
 /// strokes in `doc`: calls for the nodes of one document share it.
 pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
     let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
-    let unpainted = || !shown(&n.appearance.effects) && !paints(doc, brushes, n) && !vectorcraft_effects::has_painted_effects(n);
+    let painted = || paints(doc, brushes, n) || vectorcraft_effects::has_painted_effects(n) || n.appearance.keeps_outline();
+    let unpainted = || !shown(&n.appearance.effects) && !painted();
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0

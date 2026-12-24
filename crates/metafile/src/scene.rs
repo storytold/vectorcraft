@@ -101,6 +101,11 @@ pub(crate) enum Op {
         path: BezPath,
         pen: Pen,
     },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
     /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
     /// `opacity`.
     Image {
@@ -550,6 +555,9 @@ impl<'a> Scene<'a> {
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
+        }
+        if n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {

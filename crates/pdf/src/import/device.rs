@@ -303,19 +303,33 @@ impl<'a> Device<'a> for Builder<'_> {
         // where it cuts art (#14127).
         let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
-        self.clips.push((self.clipped_view().intersect(path.bounding_box()), to_box));
+        let area = self.clipped_view().intersect(path.bounding_box());
+        let around = self.frame_len();
+        let rule = fill_rule(clip_path.fill);
+        if self.clip_pair.opens(path, rule, around) {
+            self.flush();
+            // Unless text waited to be drawn between the two clips.
+            if self.frame_len() == around {
+                self.clips.push((area, false));
+                self.stack.push(Frame::new(FrameKind::Repeated(Box::new((path.clone(), rule)))));
+                return;
+            }
+        }
+        self.clips.push((area, to_box));
         if to_box {
+            self.clip_pair.opened(path, rule, around);
             return;
         }
         self.flush();
         let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, fill_rule(clip_path.fill))))
+            FrameKind::Clip(Box::new(self.clip_node(path, rule)))
         } else if self.page_boxes.is_empty() {
             FrameKind::Skip
         } else {
-            FrameKind::Covering(Box::new((path.clone(), fill_rule(clip_path.fill))))
+            FrameKind::Covering(Box::new((path.clone(), rule)))
         };
         self.stack.push(Frame::new(kind));
+        self.clip_pair.opened(path, rule, 0);
     }
 
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
@@ -627,11 +641,26 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        if self.clips.pop().is_some_and(|(_, to_box)| to_box) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
             return;
         }
-        self.flush();
-        self.pop_frame();
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
     }
 
     // The interpreter tells the flags of a form's group right after pushing it. (It draws a group

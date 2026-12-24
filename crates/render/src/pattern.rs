@@ -81,6 +81,8 @@ struct Deps {
     /// shortcut: any change to the document's other data draws the tile again, not only a brush
     /// edit; compare the brush library alone if that ever costs a frame.
     unknown: Weak<vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>>,
+    /// Whether the brushes' open paths draw without their fills ([`Document::hides_open_fills`]).
+    open_fills_hidden: bool,
     fonts: u64,
 }
 
@@ -100,6 +102,7 @@ impl Deps {
             swatches: vectorcraft_doc::Shared::downgrade(&doc.swatches),
             swatch_groups: vectorcraft_doc::Shared::downgrade(&doc.swatch_groups),
             unknown: vectorcraft_doc::Shared::downgrade(&doc.unknown),
+            open_fills_hidden: doc.hides_open_fills(),
             fonts: vectorcraft_text::layout_inputs(),
         }
     }
@@ -107,6 +110,7 @@ impl Deps {
     /// Does `doc` hold what the tile was drawn from?
     fn current(&self, doc: &Document) -> bool {
         self.fonts == vectorcraft_text::layout_inputs()
+            && self.open_fills_hidden == doc.hides_open_fills()
             && std::ptr::eq(self.swatches.as_ptr(), &*doc.swatches)
             && std::ptr::eq(self.swatch_groups.as_ptr(), &*doc.swatch_groups)
             && std::ptr::eq(self.unknown.as_ptr(), &*doc.unknown)
@@ -945,6 +949,8 @@ pub fn render_pattern_swatch_words(doc: &Document, name: &str, size: u32) -> Opt
 }
 
 fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Option<Rendered<P>> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let def = doc.pattern(name)?;
     let (w, h) = (def.width(), def.height());
     let side = w.max(h);

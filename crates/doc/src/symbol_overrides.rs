@@ -62,7 +62,7 @@ impl SymbolOverride {
             }
         } else {
             if let Some(p) = &self.fill {
-                n.appearance.set_fill(p.clone());
+                crate::open_fills::set_instance_fill(n, p);
             }
             if let Some(p) = &self.stroke {
                 // A stroke without paint has no weight; painting it gives it 1 pt.
@@ -74,6 +74,7 @@ impl SymbolOverride {
                     s.width = 1.0;
                 }
                 n.appearance.set_stroke(p.clone());
+                crate::open_fills::settle_stroke(&mut n.appearance);
                 if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
                     stroke.plate_source = plate_stroke.cloned().map(Box::new);
                 }

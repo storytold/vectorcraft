@@ -767,6 +767,10 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
 fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
     let doc = &state.doc;
     let selected = select_print_layers(doc, which);
+    let selected = match selected.with_open_fills_hidden() {
+        Cow::Borrowed(_) => selected,
+        Cow::Owned(drawn) => drawn,
+    };
     match super::place::document::full_print_documents(&selected, doc, super::links::LinkBase::of(state)) {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,

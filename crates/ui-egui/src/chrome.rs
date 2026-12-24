@@ -12,7 +12,7 @@ use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
-use craft::ui::shell::{Frame, Title, TitleBar};
+use craft::ui::shell::{Frame, MacInset, Title, TitleBar};
 use craft::ui::style::{GlyphRole, SurfaceKind, Variant};
 use egui::Ui;
 use serde_json::json;
@@ -170,7 +170,7 @@ pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option
         ctx,
         "title-slot",
         (
-            (host.frame(), shell.window.state, shell.double_click),
+            (host.frame(), app.titlebar_inset, shell.window.state, shell.double_click),
             native_menu,
             menus::home_showing(app),
             app.session.prefs.alt_selects_menu_bar,
@@ -185,23 +185,32 @@ pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option
     ))
 }
 
+/// macOS: the main window's frame with the room its window buttons take once they are centered on the app bar
+/// ([`VectorcraftApp::titlebar_inset`]). `None` for a frame without them and while they stand where the OS puts them.
+fn centered_buttons_frame(app: &VectorcraftApp, ctx: &egui::Context) -> Option<Frame> {
+    match WindowHost::of(ctx).frame() {
+        Frame::Inset(inset) if app.titlebar_inset > 0.0 => Some(Frame::Inset(MacInset { leading: app.titlebar_inset, ..inset })),
+        _ => None,
+    }
+}
+
 /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
 /// the search and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
 /// menu bar, where the bar has the room the menus leave.
 pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     let titled = app.services.native_menu.is_some();
+    let mut bar = TitleBar::new().surface(SurfaceKind::Background);
+    if let Some(frame) = centered_buttons_frame(app, ui.ctx()) {
+        bar = bar.frame(frame);
+    }
     let app = RefCell::new(app);
     // Both closures need the app; the bar runs them one after the other.
     let start = |ui: &mut Ui, _: &mut BodyCx<'_>| leading(ui, &mut app.borrow_mut());
     let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
     // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
     let title = caption_title();
-    let out = if titled {
-        TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(title), start, end)
-    } else {
-        TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, start, end)
-    };
+    let out = if titled { bar.show_titled(ui, Title::new(title), start, end) } else { bar.show_fitted(ui, start, end) };
     // The title bar reports a caption Close click in its output and never acts on it. The window host sends the close,
     // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
     // for an OS close.

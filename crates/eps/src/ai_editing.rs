@@ -452,9 +452,10 @@ fn export_held_inner(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
+    let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages.
-    let doc = &*source.with_read_symbols_apart();
+    let doc = &*drawn.with_read_symbols_apart();
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());

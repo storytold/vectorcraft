@@ -63,6 +63,7 @@ mod linear_rgb;
 mod server_transform;
 mod symbol_units;
 mod text;
+mod uneven_stroke;
 mod unused_symbols;
 mod variables;
 mod vector_effect;
@@ -275,6 +276,8 @@ pub(crate) fn import_finding(
         files,
         image_keys: HashMap::new(),
         non_scaling: found.non_scaling,
+        non_scaling_lost: found.non_scaling_lost,
+        uneven: uneven_stroke::Uneven::default(),
         data: found.data,
         events: found.events,
         foreign: found.foreign,
@@ -440,6 +443,8 @@ pub(crate) fn import_finding(
     if let Some(err) = im.error {
         return Err(err);
     }
+    let size = im.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+    im.warnings.extend(im.uneven.warning(size));
     if !im.sublayer_groups.is_empty() {
         for l in &mut im.doc.layers {
             promote_sublayers(Arc::make_mut(l), &im.sublayer_groups);
@@ -508,6 +513,11 @@ struct Importer {
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
+    /// Ids of the shapes that ask for a non-scaling stroke and can't always keep it, with an empty
+    /// one for their copies, which nothing tells from other copies ([`vector_effect::find`]).
+    non_scaling_lost: HashSet<String>,
+    /// The strokes that came in with the mean width of an uneven scale.
+    uneven: uneven_stroke::Uneven,
     /// The `data-*` attributes of elements, by id ([`user_data`]).
     data: HashMap<String, Extras>,
     /// The event attributes of elements, by id ([`user_events`]).
