@@ -1060,6 +1060,7 @@ pub(in crate::ai_editing) struct TextMark {
     values: usize,
     lost: bool,
     planned: usize,
+    kept: usize,
 }
 
 /// The text document being written.
@@ -1073,6 +1074,8 @@ pub(in crate::ai_editing) struct TextDoc {
     threaded: HashMap<NodeId, (usize, usize)>,
     /// The threads (by their first frame) already planned.
     planned: HashSet<NodeId>,
+    /// How many definitions kept the stories they hold ([`Self::keep`]).
+    kept: usize,
     /// Whether the patterns of each thread looked at (by its first frame) are held
     /// ([`Self::patterns_held`]), one answer for all its frames.
     threads_held: HashMap<NodeId, bool>,
@@ -1639,13 +1642,20 @@ impl TextDoc {
 
     /// Where the text document written so far ends, for [`Self::take_back`].
     pub(in crate::ai_editing) fn written(&self) -> TextMark {
-        TextMark { at: self.mark(), values: self.doc_values, lost: self.lost, planned: self.planned.len() }
+        TextMark { at: self.mark(), values: self.doc_values, lost: self.lost, planned: self.planned.len(), kept: self.kept }
+    }
+
+    /// The stories added since `m` are those of a definition that stays written whatever is left out
+    /// around it: [`Self::take_back`] to a mark before them takes nothing out.
+    pub(in crate::ai_editing) fn keep(&mut self, m: TextMark) {
+        self.kept += usize::from(self.stories.len() > m.at.1);
     }
 
     /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was planned since, its frames name its story, so nothing is taken out.
+    /// a thread was planned since, its frames name its story, and where a definition's stories were
+    /// kept since ([`Self::keep`]), its type names them, so nothing is taken out.
     pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
-        if self.planned.len() != m.planned {
+        if (self.planned.len(), self.kept) != (m.planned, m.kept) {
             return;
         }
         let (frames, stories, bytes, text, fonts) = m.at;

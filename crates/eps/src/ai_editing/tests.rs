@@ -8771,18 +8771,75 @@ fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {
     same_type(&type_in_masks(&back), &type_in_masks(&doc.layers[0]), "the envelope's mask");
 }
 
+/// The symbol `Box`, of the type "Badge" when `typed` and of a black rectangle otherwise, in `doc`, and
+/// an instance of it.
+fn boxed_instance(doc: &mut Document, typed: bool) -> Node {
+    let art = if typed { black_type(doc, (0.0, 6.0), "Badge") } else { square(doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK) };
+    doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(art) });
+    instance(doc, "Box", Affine::translate((60.0, 42.0)))
+}
+
+/// A line stroked with the Scatter brush `Scattered` of `doc`, whose art is a square and `placed`.
+fn scattered_line(doc: &mut Document, placed: Node) -> Node {
+    let dot = square(doc, Rect::new(50.0, 42.0, 68.0, 48.0), Color::BLACK);
+    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter {
+        art: group(doc, vec![dot, placed], false),
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    });
+    vectorcraft_brush::store(doc, &[vectorcraft_brush::Brush { name: "Scattered".into(), kind }]);
+    let line = shapes::line((10.0, 50.0).into(), (40.0, 50.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    line
+}
+
 /// A mask that doesn't fit within the object limit takes the story of its type out of the text
 /// document with it: the document holds the story at most once, and only with a stub that names it.
-/// So does a mask that is the first to use a symbol, whose definition stays.
+/// So does a mask that is the first to use a symbol, whose definition stays with the story of its own
+/// type: an instance of it in the mask, in a symbol written as its art there, or in the art of a brush
+/// on a path or on type's frame.
 #[test]
 fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
-    for symbol in [false, true] {
+    let cases = [
+        ("no symbol", false),
+        ("an instance", false),
+        ("an instance in an isolated one", false),
+        ("an instance in an isolated one", true),
+        ("an instance in a brush", false),
+        ("an instance in a brush", true),
+        ("an instance in the brush of a frame", true),
+    ];
+    for (what, typed) in cases {
+        let symbol = what != "no symbol";
         let mut doc = Document::new(200.0, 100.0);
         let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
         if symbol {
-            let boxed = square(&mut doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK);
-            doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(boxed) });
-            art.push(instance(&mut doc, "Box", Affine::translate((60.0, 42.0))));
+            let placed = boxed_instance(&mut doc, typed);
+            art.push(match what {
+                "an instance in an isolated one" => {
+                    // An instance with isolation of its own is written as its symbol's art.
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(placed) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated
+                }
+                "an instance in a brush" => scattered_line(&mut doc, placed),
+                "an instance in the brush of a frame" => {
+                    // Type with a painted frame is written as its outlines and the frame.
+                    let line = scattered_line(&mut doc, placed);
+                    let mut area = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Hi", style(8.0, Color::BLACK));
+                    let frame = shapes::rectangle(Rect::new(12.0, 52.0, 42.0, 72.0));
+                    (area.kind, area.xf) = (vectorcraft_doc::TextKind::Area { frame }, Affine::IDENTITY);
+                    area.type_path_paint = Some(Box::new((*line.appearance).clone()));
+                    text_node(&mut doc, area)
+                }
+                _ => placed,
+            });
         }
         for i in 0..6 {
             let x = f64::from(i) * 10.0;
@@ -8800,12 +8857,56 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
             limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
             let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
             let stubs = text.matches("/AI11Text :").count();
-            defined_alone += usize::from(stubs == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
             let decoded = text_document(&text);
-            assert!(decoded.matches("Masked words").count() <= stubs.min(1), "symbol {symbol}, room for {max}: {stubs} stubs, {decoded}");
+            // Each text object names a story of its own, that of the symbol's type included.
+            let (masked, own) = (decoded.matches("Masked words").count(), decoded.matches("Badge").count());
+            defined_alone += usize::from(masked == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert!(masked <= 1 && masked + own <= stubs, "{what}, typed {typed}, room for {max}: {stubs} stubs, {decoded}");
         }
-        assert!(limited > 0);
-        assert_eq!(defined_alone > 0, symbol, "a mask left out after its symbol is defined");
+        assert!(limited > 0, "{what}, typed {typed}");
+        assert_eq!(defined_alone > 0, symbol, "{what}, typed {typed}: a mask left out after its symbol is defined");
+    }
+}
+
+/// An envelope of type that doesn't fit within the object limit takes the story of its type out of the
+/// text document with it, also when it is the first to use a symbol of type, whose definition stays:
+/// one that the brush of a stroke in its contents places, or one in the envelope's own opacity mask.
+#[test]
+fn an_envelope_left_out_for_the_object_limit_leaves_no_story() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for what in ["a brush", "the envelope's mask"] {
+        let mut doc = Document::new(200.0, 100.0);
+        let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+        let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        let words = black_type(&mut doc, (60.0, 62.0), "Bent words");
+        let placed = boxed_instance(&mut doc, true);
+        let line = if what == "a brush" {
+            Some(scattered_line(&mut doc, placed))
+        } else {
+            let square = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
+            let art = group(&mut doc, vec![square, placed], false);
+            envelope.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+            None
+        };
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        content.push(Arc::new(words));
+        content.extend(line.map(Arc::new));
+        put(&mut doc, envelope);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8_lossy(&all.program).replace("\r\n", "\n");
+        assert!(text.contains("AIDeformOptionsKey") && text_document(&text).contains("Bent words"), "{what}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut defined_alone = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            let stubs = text.matches("/AI11Text :").count();
+            let decoded = text_document(&text);
+            let (bent, own) = (decoded.matches("Bent words").count(), decoded.matches("Badge").count());
+            defined_alone += usize::from(!text.contains("AIDeformOptionsKey") && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert!(bent <= 1 && bent + own <= stubs, "{what}, room for {max}: {stubs} stubs, {decoded}");
+        }
+        assert!(defined_alone > 0, "{what}: an envelope left out after the symbol is defined");
     }
 }
 

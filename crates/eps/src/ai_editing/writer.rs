@@ -301,6 +301,16 @@ pub(super) struct Writer<'a> {
     /// The document symbols are defined from: on a large canvas, the document at its own size
     /// (symbols' art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
+    typed_symbols: bool,
+    /// What the art of each symbol written as its art in a mask places ([`Self::define_mask_symbols`]).
+    placed_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// The same of each symbol whose instances all ask for definitions: an inline graphic's or one in a
+    /// brush's art ([`Self::define_placed_symbols`]).
+    inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// What the document's brushes and placed documents draw, once worked out
+    /// ([`Self::resource_symbols`]).
+    resource_symbols: Option<Arc<symbols::ResourceSymbols<'a>>>,
     /// A symbol's art is being written ([`Self::define_symbol`]).
     in_symbol: bool,
     /// The document → the space an instance's `RTransformMatrix` takes its symbol's art to: art
@@ -468,6 +478,10 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
+            placed_symbols: HashMap::new(),
+            inline_symbols: HashMap::new(),
+            resource_symbols: None,
             in_symbol: false,
             instance_space: to_art,
             symbol_defs: vec![],
@@ -1279,24 +1293,77 @@ impl<'a> Writer<'a> {
         art
     }
 
-    /// Writes the definitions of the symbols that the instances in mask art `art` ask for, when it has
-    /// type. They outlive a mask that is left out, so they are written before its type's stories,
-    /// which go with it ([`Self::mask`]).
+    /// Writes the definitions of the symbols that mask art `art` asks for ([`symbols::asked_symbols`]),
+    /// when it, a symbol or a brush has type. They outlive a mask that is left out, so they are written
+    /// before its type's stories, which go with it ([`Self::mask`]).
     fn define_mask_symbols(&mut self, art: &Node) {
+        if self.typed_symbols || holds_text(art) || self.resource_symbols().typed {
+            self.define_asked_symbols(art);
+        }
+    }
+
+    /// Writes the definitions of the symbols that `art`, a mask's or an envelope, asks for
+    /// ([`symbols::asked_symbols`]), before the marks of what may be left out.
+    fn define_asked_symbols(&mut self, art: &Node) {
         // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
-        // symbol's definition has written those of the symbols in its art's masks already.
+        // symbol's definition has written those of the symbols in its art already.
         if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
             return;
         }
-        let (mut typed, mut used) = (false, vec![]);
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| match &n.kind {
-            NodeKind::Text(_) => typed = true,
-            NodeKind::SymbolInstance { symbol, xf } if self.needs_definition(n, symbol, *xf) => used.push(symbol.as_str()),
-            _ => {}
-        });
-        for symbol in used.into_iter().filter(|_| typed) {
+        let resources = self.resource_symbols();
+        let mut placed = std::mem::take(&mut self.placed_symbols);
+        let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &asks, &resources, &mut placed);
+        self.placed_symbols = placed;
+        for symbol in asked {
             self.define_symbol(symbol);
         }
+    }
+
+    /// Writes the definitions of every symbol that `art` places, those that its brushes, inline graphics
+    /// and placed documents place included, before art that may be left out around them.
+    fn define_placed_symbols(&mut self, art: &Node) {
+        let resources = self.resource_symbols();
+        let mut inline = std::mem::take(&mut self.inline_symbols);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &|_, _, _| true, &resources, &mut inline);
+        self.inline_symbols = inline;
+        for symbol in asked {
+            self.define_symbol(symbol);
+        }
+    }
+
+    /// What the document's brushes and placed documents draw, worked out once. Empty for a document
+    /// without symbols.
+    fn resource_symbols(&mut self) -> Arc<symbols::ResourceSymbols<'a>> {
+        if let Some(known) = &self.resource_symbols {
+            return known.clone();
+        }
+        let doc = self.symbol_doc;
+        let names: HashSet<&'a str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+        let mut found = symbols::ResourceSymbols::default();
+        // A brush's art is looked through without its own strokes' brushes, which it isn't drawn with.
+        let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
+        if !names.is_empty() {
+            let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
+            let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+            let mut known = vectorcraft_brush::Known::new();
+            let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
+            for brush in &library {
+                let mut placed = symbols::PlacedSymbols::default();
+                for art in brush.art() {
+                    found.typed |= holds_text(art);
+                    let own = symbols::PlacedSymbols::of(art, &asks, &no_brushes);
+                    placed.asked.extend(own.asked.into_iter().filter_map(&mut drawn));
+                    placed.drawn.extend(own.drawn.into_iter().filter_map(&mut drawn));
+                }
+                if !placed.asked.is_empty() || !placed.drawn.is_empty() {
+                    found.brushes.entry(brush.name.clone()).or_insert(placed);
+                }
+            }
+            self.brushes = Some(library);
+        }
+        (found.doc, found.names) = (Some(self.doc), names);
+        self.resource_symbols.insert(Arc::new(found)).clone()
     }
 
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
@@ -1311,7 +1378,7 @@ impl<'a> Writer<'a> {
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
         let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
+        let texts = self.texts.written();
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1352,10 +1419,7 @@ impl<'a> Writer<'a> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // A committed definition may still refer to stories written after the mark.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.texts.take_back(texts);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             return false;
         }
@@ -2230,6 +2294,14 @@ impl<'a> Writer<'a> {
             })
             .collect()
     }
+}
+
+/// Is `art`, an object in it or one in its opacity masks type, or a placed document, whose art may hold
+/// type?
+fn holds_text(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
+    found
 }
 
 /// `n`'s geometric bounds, when they are finite.
