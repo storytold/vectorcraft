@@ -8489,11 +8489,13 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
 }
 
 /// The strokes of non-native art are kept within the range a document takes at the size the art is
-/// drawn at: a 1-point square stretched to 1,000 points.
+/// drawn at. The object's box is 1,000 points: a 1-point square whose stroke stays on the PDF's
+/// 10-point page is drawn 1,000 times as large, and one whose stroke reaches past the page, which
+/// clips it, 100 times.
 #[test]
 fn non_native_arts_strokes_are_kept_in_range() {
     let max = vectorcraft_doc::MAX_COORD;
-    for (weight, want) in [(2, 2000.0), (5000, max)] {
+    for (weight, want) in [(2, 2000.0), (50_000, max)] {
         let pdf = tiny_pdf(10.0, &format!("{weight} w 4 4 1 1 re S"));
         let foreign = format!(
             "/ForeignObject :\n1 /Version ,\n100 0 0 100 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
