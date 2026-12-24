@@ -643,6 +643,10 @@ pub struct Scaling {
     /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
     /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
     pub stroke_scale: Option<f64>,
+    /// The bounding box keeps the angle it has: a shear slants the axes instead of turning them,
+    /// so no single angle describes them. Set for shear operations; every other transform tracks
+    /// where it takes the object's x axis, as before.
+    pub keep_box_angle: bool,
 }
 
 impl Scaling {

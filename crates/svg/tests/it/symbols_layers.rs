@@ -734,10 +734,10 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// objects, as on the canvas: of two instances whose art placed through the guides could hold
 /// about 9,009,000 objects each (a gradient square in all nine cells, each copy with a disabled
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
-/// second is left out. With a small mask both are written. One such instance over a square in a
-/// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. The
-/// same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// second is left out. With a small mask both are written. One such instance at half opacity over a
+/// square in a knockout group is written twice, as itself and in the group's knockout mask, which
+/// copies it with the count it was written with: after another such instance, it is left out of
+/// both. The same goes for an instance after one in an opacity mask, which the knockout mask uses again
 /// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
@@ -767,7 +767,9 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         let l = d.layers[0].id;
         if layout == "knockout" {
             let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
-            let top = panel(&mut d, 60.0);
+            let mut top = panel(&mut d, 60.0);
+            // At full opacity it would be drawn over the square without a mask.
+            top.opacity = 0.5;
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();

@@ -2440,16 +2440,17 @@ fn a_layer_keeps_its_own_transparency() {
     assert_eq!(art(&doc)[0].opacity, 0.5, "the group's own state");
     // A layer whose last object is a gradient mesh: an `Xy` right after the mesh's end is the
     // layer's when `LB` follows (directly or after the layer's `Xd` and `7 () XW`), and the mesh's
-    // when its own `6 () XW` follows.
+    // when its own `6 () XW` follows. So it is for a mesh that comes in as a group of its patches.
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[1 1 1 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
-    let mesh = format!(
-        "0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
+    let patch = format!(
+        "%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n",
         corner(0, 0, (0, 10), (10, 0)),
         corner(0, 40, (10, 40), (0, 30)),
         corner(40, 40, (40, 30), (30, 40)),
         corner(40, 0, (30, 0), (40, 10)),
     );
+    let mesh = |patches: usize| format!("0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n{}/End X!\n", patch.repeat(patches));
     for (after, layer_state, mesh_state) in [
         ("1 0.35 0 0 0 Xy\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
         ("1 0.35 0 0 0 Xy\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
@@ -2457,11 +2458,13 @@ fn a_layer_keeps_its_own_transparency() {
         // The stroke style in the layer's state block.
         ("1 0.35 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
     ] {
-        let doc = read_ok(&layer(&format!("{mesh}{after}"))).doc;
-        let l = &doc.layers[0];
-        assert!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), "{after:?}");
-        assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {after:?}");
-        assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the mesh's state after {after:?}");
+        for patches in [1, 2] {
+            let doc = read_ok(&layer(&format!("{}{after}", mesh(patches)))).doc;
+            let l = &doc.layers[0];
+            assert_eq!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), patches == 1, "{:?}", art(&doc)[0].kind);
+            assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {patches} patches and {after:?}");
+            assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the state of {patches} patches after {after:?}");
+        }
     }
 }
 
@@ -6256,6 +6259,61 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_eq!(texts[0].paragraph_count(), 2);
     assert_ne!(texts[cases.len()].runs[0].style.font_style, test.1, "an Identity CMap is not read");
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
+}
+
+/// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
+/// are in the font's own encoding (#9375): GBK for SimSun and its kin, Big5 for MingLiU and its kin,
+/// with `TE`'s encoding left out and `\r` still ending a paragraph. Re-encoded by its `TZ`'s pairs, the font
+/// decodes byte by byte, as does a font that isn't Chinese.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["[128/Adieresis\nTE\n".to_string(), plain("SimSun"), plain("MicrosoftYaHei"), plain("DFKaiShu-SB-Estd-BF"), plain("PMingLiU")]
+        .concat()
+        + "%AI3_BeginEncoding: _SimHei SimHei\n[ 214/Udieresis\n/_SimHei/SimHei 0 0 1 TZ\n%AI3_EndEncoding TrueType\n";
+    // 中文 is D6D0 CEC4 in GBK, A4A4 A4E5 in Big5.
+    assert_eq!(legacy_chars(&setup, &["_SimSun", "_MicrosoftYaHei"], "\\326\\320\\316\\304PET"), ["中文PET", "中文PET"]);
+    assert_eq!(legacy_chars(&setup, &["_DFKaiShu-SB-Estd-BF", "_PMingLiU"], "\\244\\244\\244\\345"), ["中文", "中文"]);
+    // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
+    assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
+    let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    assert_eq!(texts.iter().map(|t| (t.plain_text(), t.paragraph_count())).collect::<Vec<_>>(), [("中\n文".to_string(), 2)]);
+}
+
+/// The Traditional face of a family with a Simplified one is in Big5, and a font whose name only
+/// starts like a Chinese one decodes byte by byte. In a plain Chinese font, a string with bytes that
+/// aren't valid in its encoding keeps its two-byte characters, and decodes byte by byte when it has
+/// none. The euro sign that GBK has at the single byte 0x80 is not one of them.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_keeps_strings_its_encoding_does_not_cover() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["STSongti-SC-Regular", "STSongti-TC-Regular", "DFKaiSho-W5", "SimSun"].map(plain).concat();
+    assert_eq!(legacy_chars(&setup, &["_STSongti-SC-Regular"], "\\326\\320\\316\\304"), ["中文"]);
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular", "_DFKaiSho-W5"], "\\244\\244\\244\\345"), ["中文", "¤¤¤å"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 1"), ["café 1"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 1"), ["中\u{FFFD} 1"]);
+    // € is 80 or A2E3 in GBK, and only A3E1 in Big5, where 80 isn't valid.
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular"], "\\243\\341 \\200"), ["€ \u{FFFD}"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 \\200"), ["café €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320 \\200"), ["中 €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 \\200"), ["中\u{FFFD} €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\242\\343\\351 \\200"), ["€\u{FFFD} €"]);
+}
+
+/// Strings in a font with a Chinese name decode byte by byte unless its `TZ` leaves them in the
+/// font's own encoding: with `useDefault` 1, or with no `TZ`, they are in `TE`'s, and a face for
+/// characters outside GBK and Big5, or a name that ends in a CMap that isn't read, has another
+/// encoding. A plain Chinese font set after one of these still decodes by its own.
+#[test]
+fn legacy_type_in_a_chinese_font_without_its_own_encoding_decodes_byte_by_byte() {
+    let declared = |f: &str, te: u8| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 {te} TZ\n%AI3_EndEncoding AdobeType\n");
+    let own = ["SimSun-ExtB", "SimSun-ExtG,Bold", "SimSun-Identity-H", "SimSun-Identity-V", "SimSun"];
+    let setup = declared("SimHei", 1) + &own.map(|f| declared(f, 0)).concat();
+    let fonts = ["_SimHei", "_KaiTi", "_SimSun-ExtB", "_SimSun-ExtG,Bold", "_SimSun-Identity-H", "_SimSun-Identity-V", "_SimSun"];
+    let got = legacy_chars(&setup, &fonts, "\\326\\320\\316\\304");
+    assert_eq!(got, ["ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "中文"]);
 }
 
 /// A font whose `TZ` gives encoding pairs is not a composite font, even when its name ends in a
@@ -11172,6 +11230,18 @@ pub(super) fn straight_mesh(cols: usize, rows: usize, step: (f64, f64)) -> Strin
         (x + (u - x) / 3.0, y + (v - y) / 3.0)
     };
     mesh_text(cols, rows, &at, &third, None)
+}
+
+/// A mesh too wide to be one grid comes in as a group of its patches; one of over 16,384 patches is
+/// left unread.
+#[test]
+fn a_mesh_of_too_many_separate_patches_is_unread() {
+    let grouped = |cols, rows| read_ok(&layer(&format!("u\n{}{}U\n", envelope_content(), straight_mesh(cols, rows, (0.5, 0.5)))));
+    let result = grouped(257, 1);
+    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    let group = &art(&result.doc)[0];
+    assert!(group.children().unwrap().iter().any(|n| n.children().is_some_and(|c| c.len() == 257)));
+    assert_unread(&grouped(257, 64), "gradient meshes it can't read");
 }
 
 /// The red rectangle 40 20 160 80 in art space, which is the same box in the document's.
