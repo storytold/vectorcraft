@@ -494,8 +494,9 @@ fn as_drawn(n: &Node) -> bool {
 /// outlined otherwise. The other paths give the series' stroke, and without them the series has none.
 /// In a line graph, a series with a band and no stroke on its other paths, or of filled marks alone
 /// without a stroke, keeps no stroke at all, so when the graph draws thin lines, its line has the
-/// series color at 1 pt, as for a graph drawn here. `None` when they differ, a band has another
-/// outline or dashes, or the group, its own appearance or a path is drawn otherwise than [`as_drawn`].
+/// series color at 1 pt, as for a graph drawn here, unless [`keep_empty_lines`] keeps it empty. `None`
+/// when they differ, a band has another outline or dashes, or the group, its own appearance or a path
+/// is drawn otherwise than [`as_drawn`].
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -536,6 +537,22 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
         };
     }
     Some(paints)
+}
+
+/// Keep an empty stroke for each series of line graph `spec` without a stroke that joins two neighboring values with a
+/// line: its art shows only marks, so the graph draws its line again without paint. A series with no such values had no
+/// line to show, and gets the graph's own once it has them. With filled lines the graph draws bands, which take no stroke.
+fn keep_empty_lines(spec: &mut GraphSpec) {
+    if !spec.connect_points || spec.filled_lines {
+        return;
+    }
+    let cells = spec.cells();
+    for (i, slot) in spec.series_paints.iter_mut().enumerate().filter(|(_, slot)| slot.stroke.is_none()) {
+        let value = |row: &Vec<Option<f64>>| row.get(i).is_some_and(Option::is_some);
+        if cells.windows(2).any(|rows| rows.iter().all(value)) {
+            slot.stroke = Some(Paint::None);
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -669,6 +686,9 @@ impl<'a> Reader<'a> {
             let line = spec.kind == GraphKind::Line;
             let Some(paints) = series_paints(art, &tags, line, line && spec.filled_lines) else { return false };
             spec.series_paints = paints;
+            if line {
+                keep_empty_lines(&mut spec);
+            }
             spec.placed = Some(placed);
             spec.placed_art = art.children().and_then(|c| vectorcraft_doc::graph::graph_art_without_type(c));
             tag_series(art, &tags);

@@ -12038,18 +12038,27 @@ fn a_series_keeps_at_most_64_dash_lengths() {
     }
 }
 
-/// Draw Filled Lines draws its bands with the thin solid outline, and the drop shadows of a dashed series are dashed.
+/// Draw Filled Lines draws its bands with the thin solid outline, and the drop shadows of a dashed series are dashed. The
+/// markers and the swatch have the series' dashes also when its stroke has the paint and weight of a band's outline.
 #[test]
 fn filled_line_bands_have_no_dashes_and_drop_shadows_have_their_marks_dashes() {
-    let (mut s, id, _) = band_graph();
-    s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
-    let line = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a thin line").id;
-    dash_mark(&mut s, line);
-    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
-    let (bands, others): (Vec<_>, Vec<_>) = series_parts(&s, id, 0).into_iter().partition(|m| m.appearance.stroke_width() == 0.25);
-    assert_eq!(looks(&bands), [None], "one band");
-    assert!(!others.is_empty());
-    assert_eq!(looks(&others), vec![Some(dashed_look()); others.len()], "the markers and the swatch");
+    for (color, weight) in [("#ff0000", 2.0), ("#000000", 0.25)] {
+        let (mut s, id, _) = band_graph();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
+        let line = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a thin line").id;
+        dash_mark(&mut s, line);
+        let row = top_row(&s, line, false);
+        s.execute("appearance.setItem", &json!({"ids": [line.0], "index": row, "color": color, "weight": weight})).unwrap();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "dropShadow": true})).unwrap();
+        // The band runs across the plot; the markers and the swatch are at most 8 pt wide.
+        let (bands, others): (Vec<_>, Vec<_>) =
+            series_parts(&s, id, 0).into_iter().partition(|m| m.geometric_bounds().is_some_and(|b| b.width() > 20.0));
+        assert_eq!(looks(&bands), [None], "one band, {color}");
+        assert_eq!(looks(&others), vec![Some(dashed_look()); 4], "three markers and the swatch, {color}");
+        assert!(others.iter().all(|m| m.appearance.stroke_width() == weight), "{color}");
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        assert_eq!(looks(group(&n, "Drop Shadow").children().unwrap().iter().map(|c| &**c)), [None], "the band's shadow, {color}");
+    }
 
     let (mut s, id) = dashed_columns();
     s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true})).unwrap();

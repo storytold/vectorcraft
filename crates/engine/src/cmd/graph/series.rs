@@ -1,7 +1,7 @@
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::SeriesStrokeStyle;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{SeriesStrokeStyle, StrokeLayer};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
@@ -35,35 +35,21 @@ pub(super) fn series_marks(g: &GraphSpec, i: usize, series_fill: bool, stroke: P
     (fill, stroke, width)
 }
 
-/// The caps, joins, miter limit and dashes series `i` keeps with its stroke, as its marks are drawn with them.
-pub(super) struct SeriesStroke<'a> {
-    style: &'a SeriesStrokeStyle,
-    /// The series draws Filled Lines bands, whose outline is not the series' stroke.
-    bands: bool,
+/// The caps, joins, miter limit and dashes series `i` keeps with its stroke, as its marks are drawn with them
+/// ([`vectorcraft_doc::SeriesPaint::stroke_style`]). `None` when it keeps no stroke or only the default ones.
+pub(super) fn series_stroke_style(g: &GraphSpec, i: usize) -> Option<&SeriesStrokeStyle> {
+    g.series_paints.get(i).filter(|p| p.stroke.is_some())?.stroke_style.as_ref()
 }
 
-/// The kept stroke style of series `i`, when it keeps one with its stroke ([`vectorcraft_doc::SeriesPaint::stroke_style`]).
-pub(super) fn series_stroke(g: &GraphSpec, i: usize) -> Option<SeriesStroke<'_>> {
-    let slot = g.series_paints.get(i).filter(|p| p.stroke.is_some())?;
-    Some(SeriesStroke { style: slot.stroke_style.as_ref()?, bands: series_draws_bands(g, i) })
-}
-
-impl SeriesStroke<'_> {
-    /// Give the stroke of `n`, a path drawn for the series, the kept style. A Filled Lines band keeps its thin black
-    /// outline, and other art, such as a graph design, its own strokes.
-    pub(super) fn style(&self, n: &mut Arc<Node>) {
-        if !matches!(n.kind, NodeKind::Path { .. }) || !n.appearance.stroke().is_some_and(|st| !self.bands || !band_outline(st)) {
-            return;
-        }
-        if let Some(st) = Arc::make_mut(n).appearance.stroke_mut() {
-            self.style.apply(st);
-        }
+/// Give the stroke of `n`, a path drawn for a series, the series' kept `style`. Other art, such as a graph design, keeps
+/// its own strokes.
+pub(super) fn style_series_path(style: &SeriesStrokeStyle, n: &mut Arc<Node>) {
+    if !matches!(n.kind, NodeKind::Path { .. }) || n.appearance.stroke().is_none() {
+        return;
     }
-}
-
-/// Is `st` the outline the graph draws around a Filled Lines band?
-fn band_outline(st: &StrokeLayer) -> bool {
-    st.width == vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH && st.paint == Paint::solid(Color::BLACK)
+    if let Some(st) = Arc::make_mut(n).appearance.stroke_mut() {
+        style.apply(st);
+    }
 }
 
 /// The paths directly inside series `i`'s group (`items`) with the series' kept fill and stroke opacity and blend mode on

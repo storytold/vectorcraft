@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::axis::LABEL_SIZE;
 use super::columns::{Allowance, ColumnArt};
 use super::markers::fit_design;
@@ -14,6 +16,8 @@ pub(super) struct Gen<'a> {
     pub(super) styles: &'a vectorcraft_doc::LabelStyles,
     /// What the column designs may still add.
     pub(super) columns: Allowance,
+    /// The Filled Lines bands drawn so far ([`Self::data_line`]), whose outline is not their series' stroke.
+    pub(super) bands: HashSet<NodeId>,
 }
 
 /// What a graph label shows, for its kept character style.
@@ -244,7 +248,9 @@ impl Gen<'_> {
             let slot = g.series_paints.get(s);
             let fill =
                 slot.and_then(|p| p.fill.clone().or_else(|| p.stroke.clone().filter(|st| !st.is_none()))).unwrap_or_else(|| default_series_paint(s));
-            return self.path(band, fill, Paint::solid(Color::BLACK), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
+            let n = self.path(band, fill, Paint::solid(Color::BLACK), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
+            self.bands.insert(n.id);
+            return n;
         }
         let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s), 1.0);
         self.path(pd, fill, stroke, w)
