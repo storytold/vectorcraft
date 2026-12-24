@@ -82,7 +82,7 @@ pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
 #[cfg(test)]
 pub(crate) use thumbs::layer_thumbnails;
-pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
+pub(crate) use thumbs::{LINK_THUMBS, NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -259,7 +259,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
     let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
-    let source = crate::ink_retry::InkRetry::new(ui.ctx(), &source);
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), thumbs::layer_store(uid), &source);
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)

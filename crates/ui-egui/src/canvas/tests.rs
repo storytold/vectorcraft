@@ -11900,7 +11900,7 @@ fn a_thumbnail_without_the_memory_for_an_images_inks_is_made_again() {
     let request = ThumbRequest::for_cell(100.0, 1.0);
     for (later, ink) in [(false, [0, 199, 23, 71]), (true, [0, 201, 29, 73])] {
         let source = Pictures(std::sync::Arc::new(cmyk_image_doc(ink)));
-        let retried = crate::ink_retry::InkRetry::new(&ctx, &source);
+        let retried = crate::ink_retry::InkRetry::new(&ctx, "ink-retry-test", &source);
         let make = || {
             if let ThumbRender::Later(job) = retried.render(&later, &request) {
                 assert!(job(&craft::host::queue::Cancel::new()).is_ok());

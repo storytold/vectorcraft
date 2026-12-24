@@ -2925,6 +2925,13 @@ impl Resolved {
     pub fn to_json(&self) -> Value {
         json!({ "missingLinks": self.missing, "modifiedLinks": self.modified, "updatedLinks": self.updated })
     }
+
+    /// Add `note` to [`Self::warnings`], once however many artboards or pages of its file are shown.
+    fn warn(&mut self, note: Option<String>) {
+        if let Some(note) = note.filter(|note| !self.warnings.contains(note)) {
+            self.warnings.push(note);
+        }
+    }
 }
 
 /// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
@@ -2990,12 +2997,17 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names).and_then(|read| {
-                    out.warnings.extend(no_preview_note(&read));
-                    install_read(d, &g.ids, read, force, Some(&g))
+                let read = read_for(&mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names);
+                match read.and_then(|read| {
+                    let note = no_preview_note(&read);
+                    install_read(d, &g.ids, read, force, Some(&g)).map(|()| note)
                 }) {
-                    Ok(()) if unread => {}
-                    Ok(()) => out.updated.extend(row),
+                    Ok(note) => {
+                        out.warn(note);
+                        if !unread {
+                            out.updated.extend(row);
+                        }
+                    }
                     Err(_) => out.missing.extend(row),
                 }
             }
@@ -3005,9 +3017,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let read = if stale(d, &g) { Some(read_for(&mut f, &g, "document.open", &mut image_reads)) } else { None };
                 match read {
                     Some(Ok(read)) => {
-                        out.warnings.extend(no_preview_note(&read));
-                        if install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)).is_err() {
-                            out.missing.extend(row);
+                        let note = no_preview_note(&read);
+                        match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)) {
+                            Ok(()) => out.warn(note),
+                            Err(_) => out.missing.extend(row),
                         }
                     }
                     Some(Err(_)) => out.missing.extend(row),

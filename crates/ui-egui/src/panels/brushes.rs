@@ -180,7 +180,7 @@ fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value,
     let thumbs = Thumbnails::<BrushThumb>::in_context(ctx, THUMBS, ThumbnailOptions::new());
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
     let pictures = BrushPictures { doc, def };
-    let pictures = crate::ink_retry::InkRetry::new(ctx, &pictures);
+    let pictures = crate::ink_retry::InkRetry::new(ctx, THUMBS, &pictures);
     let state = thumbs.state(ctx, &pictures, &BrushThumb::of(key, rect), &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(egui::Color32::WHITE)));
 }

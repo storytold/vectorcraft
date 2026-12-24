@@ -121,7 +121,8 @@ type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 /// The preview as drawn: for what, and its texture.
 #[derive(Default)]
 struct Drawn {
-    key: Option<Key>,
+    /// Also which making of the picture this is ([`crate::ink_retry::KeptPicture::tries`]).
+    key: Option<(Key, u64)>,
     tex: Option<egui::TextureHandle>,
 }
 
@@ -296,7 +297,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The preview: the whole snapshot rendered once per [`Key`], grey under a highlight with the
+/// The preview: the whole snapshot rendered once per [`Key`], and again while it lacks a CMYK image
+/// for want of memory ([`crate::ink_retry`]), grey under a highlight with the
 /// highlighted art in the theme's error colour, in a pane that zooms and pans it.
 /// A click zooms in 2× about the point clicked and an Alt-click zooms out 2×, within [`fitting_view`]'s range.
 fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32, h: Highlight, overprints: Overprints) {
@@ -309,10 +311,12 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let kept = crate::ink_retry::KeptPicture::new(ui.ctx(), "flattener-preview", (k.0, h.label(), k.2, k.3, k.4, k.5, k.6));
+    let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
         let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-        let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);
+        let img = kept.draw(|| render(r, shot, shot.fit, [px, px], h, overprints, highlight));
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
             None => *tex = Some(ui.ctx().load_texture("flattener-preview", img, egui::TextureOptions::LINEAR)),

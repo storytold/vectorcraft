@@ -127,13 +127,15 @@ type Look = Vec<usize>;
 type Revision = (u64, u64);
 
 /// The key of an asset thumbnail: its objects' look, the size, a CMYK document, the color settings
-/// and the stroke trimming generation.
-type ThumbKey = (Look, u32, bool, u64, u64);
+/// and the stroke trimming generation; and which making of it this is
+/// ([`crate::ink_retry::KeptPicture::tries`]).
+type ThumbKey = ((Look, u32, bool, u64, u64), u64);
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per size and look of its objects (an edited object is a new allocation, so its address is a free change
 /// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming.
+/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming,
+/// and again while it lacks a CMYK image for want of memory ([`crate::ink_retry`]).
 pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
@@ -155,9 +157,11 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
     let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
+    let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
+    let key = (key, kept.tries());
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
-        let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
+        let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
         let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
         CACHE.with(|c| {
             let mut c = c.borrow_mut();

@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Place Cursor",
             [],
             None,
-            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, except an HP-GL plot is centered where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning; a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last; headless, a click's placement notes (warnings from file.place), if any, appear as one {\"status\": \"message\"} entry in the pointer_gesture reply's requests; an encrypted PDF, .ai or .ait file stays in the cursor at 612 × 792 pt (VectorCraft's own size) with needsPassword: true and no thumbnail, and a click on it in the app asks for its password (headless, its file.place fails for want of the password) → {count, files: [{name, format, width, height, thumbnailBase64?, needsPassword?}], skipped: [{name, error}]}",
+            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, except an HP-GL plot is centered where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning; a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last; headless, a click's placement notes (warnings from file.place), if any, appear as one {\"status\": \"message\"} entry in the pointer_gesture reply's requests; an encrypted PDF, .ai or .ait file stays in the cursor at 612 × 792 pt (VectorCraft's own size) with needsPassword: true and no thumbnail, and a click on it in the app asks for its password (headless, its file.place fails for want of the password) → {count, files: [{name, format, width, height, thumbnailBase64?, warnings? (what the thumbnail lacks), needsPassword?}], skipped: [{name, error}]}",
             has_doc,
             queue
         ),
@@ -741,7 +741,7 @@ pub(crate) fn pdf_art(
         && let Some(base) = base
         && let Some(_reading) = document::Reading::enter(bytes)
     {
-        super::links::resolve(&mut doc, base, false, false);
+        warnings.extend(super::links::resolve(&mut doc, base, false, false).warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
     vectorcraft_doc::cancel::check()?;
@@ -979,7 +979,7 @@ fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Nod
     match &old.kind {
         NodeKind::Group { children, clip: true } if new_image => match &children[..] {
             [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
-                NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| b.separated().is_none()) => image,
+                NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| !b.is_separated()) => image,
                 _ => old,
             },
             _ => old,
@@ -1568,7 +1568,11 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>, limit: f64) -> Result<Queu
                 let mut f = json!({ "name": l.name, "format": l.format.id, "width": w, "height": h });
                 entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h, "format": l.format.id }));
                 if let Some(px) = thumbnail {
-                    f["thumbnailBase64"] = json!(thumbnail_png(l, px)?);
+                    let mut warnings = vec![];
+                    f["thumbnailBase64"] = json!(thumbnail_png(l, px, &mut warnings)?);
+                    if !warnings.is_empty() {
+                        f["warnings"] = json!(warnings);
+                    }
                 }
                 files.push(f);
             }
@@ -1685,15 +1689,33 @@ pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64.
-fn thumbnail_png(l: Loaded, px: f64) -> Result<String> {
+/// The note for the plates of a file whose names can't be read for want of memory.
+pub(crate) const NO_PLATE_NAMES: &str = "the file's plates aren't listed: there isn't enough memory to read them";
+
+/// The names of the plates of `blob`, none with [`NO_PLATE_NAMES`] added to `warnings` when there
+/// isn't enough memory to read them.
+pub(crate) fn plate_names(blob: &vectorcraft_doc::ImageBlob, warnings: &mut Vec<String>) -> Vec<String> {
+    match blob.try_separated() {
+        Ok(plates) => plates.map(|s| s.plates.iter().map(|p| p.name.clone()).collect()).unwrap_or_default(),
+        Err(_) => {
+            warnings.push(NO_PLATE_NAMES.into());
+            vec![]
+        }
+    }
+}
+
+/// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64; an
+/// image that can't be decoded is missing from it, with the note added to `warnings`.
+fn thumbnail_png(l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
     let node = build(&mut d, l, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
+    let failed = vectorcraft_render::decode_failures();
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))
 }
 
@@ -1714,12 +1736,12 @@ pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
     // A PDF/.ai page linked or not has the same size and art.
     let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None, limit)?;
     let natural = l.natural;
+    let mut warnings = std::mem::take(&mut l.warnings);
     let mut out = json!({
         "name": l.name,
         "format": l.format.id,
         "width": natural.width(),
         "height": natural.height(),
-        "warnings": std::mem::take(&mut l.warnings),
     });
     if matches!(l.format.id, "psd" | "psb") {
         out["slices"] = json!(slices.len());
@@ -1737,12 +1759,12 @@ pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
         out["pixelHeight"] = json!(a.img.height);
         out["ppi"] = json!([x, y]);
         out["colorMode"] = json!("CMYK");
-        let plates: Vec<String> = a.img.blob.separated().map(|s| s.plates.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-        out["plates"] = json!(plates);
+        out["plates"] = json!(plate_names(&a.img.blob, &mut warnings));
     }
     if let Some(px) = p.get("thumbnail").and_then(Value::as_f64) {
-        out["thumbnailBase64"] = json!(thumbnail_png(l, px)?);
+        out["thumbnailBase64"] = json!(thumbnail_png(l, px, &mut warnings)?);
     }
+    out["warnings"] = json!(warnings);
     Ok(out)
 }
 

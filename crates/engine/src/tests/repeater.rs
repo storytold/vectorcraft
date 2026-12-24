@@ -505,6 +505,7 @@ fn a_boundary_edit_is_refused_without_the_memory_for_an_images_inks() {
 
     // An edit of something else that has it sampled again goes through, and the sample stays. The
     // image's content is new, so its inks are decoded again.
+    let loose = rect(&mut s, 60.0, 60.0, 5.0, 5.0);
     let other = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 214, 198, 11].repeat(16)).unwrap()).unwrap();
     with_image_room(1, || {
         s.edit("Resolution", |d, _| {
@@ -515,6 +516,11 @@ fn a_boundary_edit_is_refused_without_the_memory_for_an_images_inks() {
     })
     .unwrap();
     assert_eq!(backdrop_sample(&s, r), sampled, "the sample stays");
+
+    // So does grouping the Repeater, which leaves its boundary as it was.
+    select(&mut s, &[r, loose]);
+    with_image_room(1, || s.execute("object.group", &json!({}))).unwrap();
+    assert_eq!(backdrop_sample(&s, r), sampled, "the sample stays in the group");
 }
 
 /// A boundary filled with a pattern of a filled layer is sampled without the shapes of the layer's

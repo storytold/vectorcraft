@@ -82,10 +82,13 @@ impl ThumbSource<PaneKey> for PaneSource {
     }
 }
 
+/// The name of the store of the [`thumbnails`].
+const PANE_PICTURES: &str = "vectorcraft.panes";
+
 /// The thumbnails the panes' pictures live in.
 fn thumbnails(ctx: &egui::Context) -> Thumbnails<PaneKey> {
     let max_side = ctx.input(|i| i.max_texture_side) as u32;
-    Thumbnails::in_context(ctx, "vectorcraft.panes", ThumbnailOptions::new().max_side(max_side))
+    Thumbnails::in_context(ctx, PANE_PICTURES, ThumbnailOptions::new().max_side(max_side))
 }
 
 /// The windows' pane state of the tiled and floating windows other than the current one.
@@ -198,7 +201,7 @@ pub(super) fn pane_picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
     let space = space.view.rect;
     let request = ThumbRequest::for_cell(space.width().max(space.height()), ctx.pixels_per_point());
     let (key, placed) = (source.frame.key, source.frame.placed);
-    let state = thumbnails(&ctx).state(&ctx, &InkRetry::new(&ctx, &source), &key, &request, Priority::VISIBLE);
+    let state = thumbnails(&ctx).state(&ctx, &InkRetry::new(&ctx, PANE_PICTURES, &source), &key, &request, Priority::VISIBLE);
     if let Some(texture) = state.shown() {
         ui.painter_at(space).image(texture.id, placed, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
     }

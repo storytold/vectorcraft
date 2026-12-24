@@ -205,7 +205,7 @@ fn loaded_art(
     if let Some(base) = base
         && let Some(_reading) = Reading::enter(bytes)
     {
-        super::super::links::resolve(&mut l.doc, base, false, false);
+        l.warnings.extend(super::super::links::resolve(&mut l.doc, base, false, false).warnings);
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();

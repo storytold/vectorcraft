@@ -122,6 +122,21 @@ fn a_dcs_file_places_as_one_linked_image_of_its_plates() {
     assert!(s.doc().unwrap().doc.swatch("PANTONE 185 C").is_none());
 }
 
+/// The plates `file.place.info` lists: a warning says why none are when there isn't the memory to
+/// read them.
+#[test]
+fn plates_that_cannot_be_read_for_want_of_memory_are_warned_of() {
+    use crate::cmd::place::{NO_PLATE_NAMES, plate_names};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![31, 137] };
+    let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(2, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    let mut warnings = vec![];
+    let names = vectorcraft_doc::cmyk::with_image_room(1, || plate_names(&blob, &mut warnings));
+    assert_eq!((names, warnings), (vec![], vec![NO_PLATE_NAMES.to_string()]));
+    let mut warnings = vec![];
+    assert_eq!((plate_names(&blob, &mut warnings), warnings), (vec!["Ink".to_string()], vec![]));
+}
+
 fn not_an_image() -> ! {
     panic!("an image")
 }

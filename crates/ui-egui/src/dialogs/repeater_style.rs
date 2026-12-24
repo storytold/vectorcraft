@@ -21,7 +21,7 @@ use vectorcraft_doc::repeater_sources::SourceSelection;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
 use crate::VectorcraftApp;
-use crate::panels::layers::{NodeThumb, NodeThumbs, link_thumbnails};
+use crate::panels::layers::{LINK_THUMBS, NodeThumb, NodeThumbs, link_thumbnails};
 use crate::panels::repeater::{dimmed_for, layout_option, selected_template};
 
 mod adjustment;
@@ -276,7 +276,7 @@ fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<
                 let ctx = painter.painter.ctx();
                 let store = link_thumbnails(ctx);
                 let nodes = NodeThumbs::new(&doc, |id| (art.id == id).then(|| art.clone()));
-                let nodes = crate::ink_retry::InkRetry::new(ctx, &nodes);
+                let nodes = crate::ink_retry::InkRetry::new(ctx, LINK_THUMBS, &nodes);
                 let request = ThumbRequest::for_cell(rect.width().max(rect.height()), painter.pixels_per_point());
                 let state = store.state(ctx, &nodes, &NodeThumb { uid, node: art.id }, &request, Priority::VISIBLE);
                 store.paint(painter, rect, &state, &ThumbPaint::default());

@@ -456,11 +456,13 @@ pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> Thumb
     source.render(&style.style().name, &ThumbRequest::for_cell(100.0, 1.0))
 }
 
-/// Paint `key`'s thumbnail of `source` into `rect`; white until the picture is there.
-fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleKey>, source: &dyn ThumbSource<StyleKey>, key: &StyleKey) {
+/// Paint `key`'s thumbnail of `source`, kept in the cache named `store` ([`thumbnails`]), into `rect`; white until the
+/// picture is there.
+fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, store: &'static str, source: &dyn ThumbSource<StyleKey>, key: &StyleKey) {
     let ctx = cx.painter.ctx().clone();
+    let thumbs = thumbnails(&ctx, store);
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-    let state = thumbs.state(&ctx, &crate::ink_retry::InkRetry::new(&ctx, source), key, &request, Priority::VISIBLE);
+    let state = thumbs.state(&ctx, &crate::ink_retry::InkRetry::new(&ctx, store, source), key, &request, Priority::VISIBLE);
     if !thumbs.paint(cx, rect, &state, &ThumbPaint::default().checker(false)) {
         cx.with_draw(|draw| draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), DataColor::new(Color32::WHITE)));
     }
@@ -469,21 +471,25 @@ fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleK
 /// Style `g` on a copy of the first selected object (else on the preview shape), `px` pixels square
 /// on white; a style with no fill and no stroke shows the object outlined in black and filled with
 /// white, under a red slash, as [`render`] shows it. One texture, made again only when the
-/// document, the style's look, the size or stroke trimming changes.
+/// document, the style's look, the size or stroke trimming changes, or it lacks a CMYK image for
+/// want of memory ([`crate::ink_retry`]).
 fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, look: u64, preview: Preview, px: u32) -> Option<TextureHandle> {
     let st = app.session.active()?;
     let slot = egui::Id::unique("gs-large");
     let trim = vectorcraft_render::effects::stroke::trim_generation();
-    let key = egui::Id::unique((st.uid, st.revision, look, px, preview, app.session.prefs.override_char_color, trim));
+    let selected = st.selection.objects.first().copied();
+    let shown = (st.uid, st.revision, selected, look, px, preview, app.session.prefs.override_char_color, trim);
+    let kept = crate::ink_retry::KeptPicture::new(ctx, "gs-large", shown);
+    let key = egui::Id::unique((shown, kept.tries()));
     if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(egui::Id, TextureHandle)>(slot))
         && k == key
     {
         return Some(tex);
     }
-    let image = match st.selection.objects.first().and_then(|id| st.doc.node(*id)) {
-        Some(n) => render_object(app, &st.doc, n, g, px)?,
-        None => render(Paints::of(&st.doc), g, ThumbLook::of(app, preview), px)?,
-    };
+    let image = kept.draw(|| match selected.and_then(|id| st.doc.node(id)) {
+        Some(n) => render_object(app, &st.doc, n, g, px),
+        None => render(Paints::of(&st.doc), g, ThumbLook::of(app, preview), px),
+    })?;
     let tex = ctx.load_texture("gs-large", image, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(slot, (key, tex.clone())));
     Some(tex)
@@ -538,7 +544,7 @@ fn large_tip(app: &VectorcraftApp, thumbs: &StyleThumbs, ui: &mut Ui, key: &Styl
 fn style_source(thumbs: StyleThumbs<'_>, in_place: bool) -> PresetSource<'_, StyleKey> {
     let fns = PresetFns::new(|t: &StyleThumbs, _| t.d.graphic_styles.iter().map(|g| PresetRow::item(g.name.clone(), g.name.clone(), 0)).collect())
         .can_delete(|t, key| key != DEFAULT_GRAPHIC_STYLE && t.d.graphic_style_index(key).is_some())
-        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), t.store), t, info.key));
+        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, t.store, t, info.key));
     let fns = if in_place { fns.can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(thumbs, fns)
 }
@@ -954,7 +960,7 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<Butto
     let shown = linked.clone().unwrap_or_default();
     // Decorative: the chip's description names the style.
     let face = Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| {
-        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), STYLE_THUMBS), &thumbs, &shown);
+        paint_thumb(cx, rect, STYLE_THUMBS, &thumbs, &shown);
     });
     let chip = Button::new(tl!("Graphic Styles"))
         .painted("")
@@ -1288,7 +1294,7 @@ impl LibraryKind for GraphicStyleLibraries {
     /// The style on the Graphic Styles panel's preview shape.
     fn thumb(look: &ThumbLook, cx: &ContentPainterCx<'_>, r: Rect, s: &LibStyle) {
         let source = LibThumbs { style: s, look: *look };
-        paint_thumb(cx, r, &thumbnails(cx.painter.ctx(), "vc-style-lib-thumbs"), &source, &s.style().name);
+        paint_thumb(cx, r, "vc-style-lib-thumbs", &source, &s.style().name);
     }
     fn describe(s: &LibStyle) -> String {
         describe(s.style())

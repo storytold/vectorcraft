@@ -1237,10 +1237,9 @@ impl Session {
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
-        crate::file_access::app_folder_read(|| {
-            super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
-        });
+        let links = crate::file_access::app_folder_read(|| super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false));
         vectorcraft_doc::cancel::check()?;
+        warnings.extend(links.warnings);
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }

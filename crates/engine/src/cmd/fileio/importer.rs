@@ -313,6 +313,7 @@ pub(crate) fn read_for_place(src: &PlaceSource<'_, '_>, plugin: &Plugin, p: &Val
     // The relative paths belonged to the placed file. Saving rebases them to the destination.
     doc.update_links_where(|link| link.relative.is_some(), |link| link.relative = None);
     warnings.extend(links.missing.iter().filter_map(|row| row["name"].as_str()).map(|name| format!("Linked image '{name}' shows its preview.")));
+    warnings.extend(links.warnings);
     Ok((format, doc, warnings))
 }
 

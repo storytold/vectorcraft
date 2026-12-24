@@ -295,11 +295,14 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
+/// The name of the store of the [`bookmark_thumbnails`].
+const BOOKMARK_THUMBS: &str = "vc-history-bookmarks";
+
 /// The store of the bookmarks' pictures, for every document: each is at most
 /// [`vectorcraft_engine::BOOKMARK_THUMBNAIL_SIDE`] pixels on its longest side, the size the
 /// history's memory budget counts for it.
 fn bookmark_thumbnails(ctx: &egui::Context) -> Thumbnails<BookmarkThumb> {
-    Thumbnails::in_context(ctx, "vc-history-bookmarks", ThumbnailOptions::new().max_side(vectorcraft_engine::BOOKMARK_THUMBNAIL_SIDE))
+    Thumbnails::in_context(ctx, BOOKMARK_THUMBS, ThumbnailOptions::new().max_side(vectorcraft_engine::BOOKMARK_THUMBNAIL_SIDE))
 }
 
 /// Keeps thumbnails for bookmarks that still exist in open documents.
@@ -343,7 +346,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let thumbs = bookmark_thumbnails(ui.ctx());
     let pictures = BookmarkThumbs::of(&st.history);
-    let pictures = crate::ink_retry::InkRetry::new(ui.ctx(), &pictures);
+    let pictures = crate::ink_retry::InkRetry::new(ui.ctx(), BOOKMARK_THUMBS, &pictures);
     let document = st.uid;
     let current = st.history.undo.len();
     // The bookmark whose fields show under the list, while it is still the active document's.

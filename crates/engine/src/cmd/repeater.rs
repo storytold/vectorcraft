@@ -262,11 +262,19 @@ struct BackdropSampler<'a> {
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     /// The inputs that changed, and the document before the refresh that follows them.
     inputs: Option<(RenderInputs, &'a Document)>,
+    /// The document before the edit.
+    before: Option<&'a Document>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+    }
+
+    /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
+    fn had_boundary(&self, id: NodeId, boundary: &Arc<Node>) -> bool {
+        let was = self.before.and_then(|before| before.stored_node(id)).map(|(node, _)| &node.kind);
+        matches!(was, Some(NodeKind::Repeat(was)) if was.boundary() == Some(boundary))
     }
 
     fn inputs_affect(&mut self, boundary: &Node) -> bool {
@@ -580,6 +588,7 @@ fn refresh_layer_backdrops(
 ) -> Result<bool> {
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
@@ -712,6 +721,7 @@ fn refresh_stored_backdrops(
     // All samples in this pass read the same document. Apply the staged results together.
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
@@ -877,8 +887,8 @@ fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &m
 
 /// Rebuild only branches that need a new sample, including artwork stored in opacity masks. An edit
 /// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
-/// that the copies don't keep the colors of the earlier boundary. A Repeater the edit left alone
-/// keeps its sample then.
+/// that the copies don't keep the colors of the earlier boundary. A Repeater whose boundary the edit
+/// left as it was keeps its sample then, also when the edit put it elsewhere, as grouping it does.
 fn refreshed_backdrop(
     sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
@@ -918,7 +928,7 @@ fn refreshed_backdrop(
                 changes.inputs.is_none() && (boundary_changed || (grid.backdrop.sample.is_none() && old.is_none_or(|node| !Arc::ptr_eq(node, root))));
             let sample = match sampler.sample(boundary) {
                 Ok(sample) => sample.map(Arc::new),
-                Err(e) if edited => return Err(e),
+                Err(e) if edited && !(old.is_none() && grid.backdrop.sample.is_some() && sampler.had_boundary(root.id, boundary)) => return Err(e),
                 Err(e) => {
                     log::warn!("a Repeater keeps the colors it sampled before: {e}");
                     grid.backdrop.sample.clone()

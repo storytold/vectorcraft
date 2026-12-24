@@ -1264,16 +1264,76 @@ fn updating_a_placed_file_says_it_has_no_preview_without_the_memory_for_its_inks
     let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
     write_card([187, 0, 92, 21], 40.0);
     let mut s = session();
+    // Its artboard and its art's bounds, each read for itself.
     place(&mut s, &src);
+    s.execute("file.place", &json!({"path": src, "at": [100, 150], "crop": "bounding"})).unwrap();
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
     write_card([186, 0, 93, 200], 400.25);
     let mut opened = session();
     opened.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
     let r = with_image_room(1, || open(&mut opened, &doc_path));
-    assert!(r["warnings"].as_array().unwrap().contains(&json!(warning)), "{r}");
+    assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| **w == json!(warning)).count(), 1, "once for both: {r}");
     let r = with_image_room(1, || s.execute("links.update", &json!({}))).unwrap();
     assert_eq!(r["warnings"], json!([warning]), "{r}");
+}
+
+/// Placing a document says that a file placed in it has no preview, when the document lost that
+/// file's bytes, so that the file is read again, and there isn't the memory for the inks of a CMYK
+/// image in it.
+#[test]
+fn placing_a_document_says_that_a_file_in_it_has_no_preview() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks-nested");
+    let card = dir.file("card.vectorcraft");
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [185, 0, 94, 27].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    // A file read without a preview isn't remembered, so it is read again below.
+    let placed_card = with_image_room(1, || place(&mut s, &card));
+    let key = placed(&s, placed_card).key;
+    let mut poster = (*s.doc().unwrap().doc).clone();
+    poster.images.remove(&key);
+    let src = dir.file("poster.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&poster));
+    let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
+    let placed_now = |link: bool| {
+        let r = session().execute("file.place", &json!({"path": src, "at": [200, 150], "link": link})).unwrap();
+        r["warnings"].as_array().is_some_and(|w| w.contains(&json!(warning)))
+    };
+    for link in [true, false] {
+        assert!(with_image_room(1, || placed_now(link)), "link: {link}");
+    }
+    assert!(!placed_now(true), "the file has its preview once there is memory");
+}
+
+/// The thumbnail `file.place.info` draws lacks a CMYK image without the memory for its inks, and the
+/// warnings say so.
+#[test]
+fn a_placed_files_thumbnail_says_that_it_lacks_an_image() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [184, 0, 95, 29].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let mut lacks = |thumbnail: bool| {
+        let mut p = json!({"name": "card.vectorcraft", "dataBase64": data});
+        if thumbnail {
+            p["thumbnail"] = json!(64);
+        }
+        let r = s.execute("file.place.info", &p).unwrap();
+        r["warnings"].as_array().unwrap().contains(&json!(crate::cmd::rasterfx::UNDECODED))
+    };
+    assert!(with_image_room(1, || lacks(true)));
+    assert!(!with_image_room(1, || lacks(false)), "nothing is drawn");
+    assert!(!lacks(true), "the thumbnail shows the image");
 }
 
 #[test]
