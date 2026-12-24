@@ -58,6 +58,7 @@ craft-stream-codecs = { git = "https://github.com/storytold/craft-libs", rev = "
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0" }
 craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0" }
+craft-rtf = { git = "https://github.com/storytold/craft-libs", rev = "f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0" }
 # The metallic-roughness BRDF and environment light the 3D effects' Roughness and Metallic shade with.
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.

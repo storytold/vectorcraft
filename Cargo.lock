@@ -2400,6 +2400,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-rtf"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0#f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0"
+dependencies = [
+ "craft-codepage",
+ "encoding_rs",
+]
+
+[[package]]
 name = "craft-settings"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0#f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0"
@@ -9101,6 +9110,7 @@ dependencies = [
  "craft-pbr",
  "craft-proof",
  "craft-psd",
+ "craft-rtf",
  "craft-stream-codecs",
  "craft-texture",
  "craft-xml",
