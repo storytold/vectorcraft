@@ -296,13 +296,15 @@ pub(super) enum PathBrush {
 /// Does an Art brush draw `art` as the file does? It bends paths in solid colors: other objects
 /// are left out of the pieces, a gradient or pattern stays where it was and takes no color from the
 /// stroke, an effect isn't bent with its path, a stroke's outline isn't stretched along it, and art
-/// with no length along the path draws nothing.
+/// with no length along the path draws nothing. A plain stroke with butt caps on a path that is one
+/// point draws nothing in either, so it doesn't count.
 pub(super) fn art_bends(art: &Node) -> bool {
     let mut bends = art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
     art.walk(&mut |n| {
+        let stroked = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none() && (marks_a_point(s) || !points_alone(n)));
         bends &= paints_alone(n)
             && n.appearance.effects.is_empty()
-            && n.appearance.items.iter().all(|i| i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none()))
+            && n.appearance.items.iter().all(|i| i.effects().is_empty() && !stroked(i))
             && vectorcraft_doc::swatches::node_paints(n).all(|p| matches!(p, Paint::Solid { .. } | Paint::None));
     });
     bends
@@ -336,10 +338,10 @@ pub(super) struct ArtPaints {
 /// What comparing the colors of one copy of a brush's art in a drawn look takes, its hidden objects
 /// counted too: what [`Self::compared`] works the number out from.
 #[derive(Clone, Copy, Debug, Default)]
-struct CopyWork {
+pub(super) struct CopyWork {
     /// The objects visited.
     objects: usize,
-    /// The paints that paint, repeats included.
+    /// The paints the reader compares ([`shown_paints`]), repeats included.
     paints: usize,
     /// The sum of those paints' [`paint_work`].
     paint_work: usize,
@@ -348,7 +350,7 @@ struct CopyWork {
 impl CopyWork {
     /// The work of comparing a copy with `colors` colors, one more for the group the copy is in.
     /// `solid`: the stroke is a solid color, which colors the art in shades that no swatch gives.
-    fn compared(self, colors: usize, solid: bool) -> usize {
+    pub(super) fn compared(self, colors: usize, solid: bool) -> usize {
         let each = if solid { self.paints } else { self.paint_work };
         each.saturating_mul(colors).saturating_add(self.objects).saturating_add(1)
     }
@@ -403,9 +405,21 @@ pub(super) fn paints_alone(n: &Node) -> bool {
 /// stroke with butt caps draws nothing on it, so those are left out too. Round or square caps may draw
 /// a dot, and arrowheads and brushes their art.
 pub(super) fn shown_paints(n: &Node, point: bool) -> impl Iterator<Item = &Paint> {
-    let marks = |s: &StrokeLayer| s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some();
-    let draws = move |i: &&AppearanceItem| !point || matches!(i, AppearanceItem::Stroke(s) if marks(s));
+    let draws = move |i: &&AppearanceItem| !point || matches!(i, AppearanceItem::Stroke(s) if marks_a_point(s));
     n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).filter(draws).map(AppearanceItem::paint).filter(|p| !p.is_none())
+}
+
+/// May stroke `s` draw something on a path that is one point: a cap, an arrowhead or a brush's art?
+fn marks_a_point(s: &StrokeLayer) -> bool {
+    s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some()
+}
+
+/// Does `n` have a stroke that draws with a brush, whose art may have colors other than the stroke's?
+pub(super) fn draws_brushed(n: &Node) -> bool {
+    n.appearance
+        .items
+        .iter()
+        .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
 }
 
 /// Is `n` a path or a compound path with no length and no height, which fills nothing?
@@ -414,19 +428,19 @@ pub(super) fn points_alone(n: &Node) -> bool {
 }
 
 impl BrushArt {
-    fn of(art: &Node) -> Self {
+    pub(super) fn of(art: &Node) -> Self {
         let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
         Self { weight: art_weight(art), length, paints: OnceCell::new(), copy: OnceCell::new(), taken: Cell::new(false) }
     }
 
     /// What a copy of the art `art` (the one this was worked out from) in a drawn look takes to
     /// compare.
-    fn copy(&self, art: &Node) -> CopyWork {
+    pub(super) fn copy(&self, art: &Node) -> CopyWork {
         *self.copy.get_or_init(|| {
             let mut work = CopyWork::default();
             let _ = walk_painted(art, &mut |n| {
                 work.objects += 1;
-                for p in vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none()) {
+                for p in shown_paints(n, points_alone(n)) {
                     work.paints += 1;
                     work.paint_work = work.paint_work.saturating_add(paint_work(p));
                 }
@@ -447,8 +461,9 @@ impl BrushArt {
     }
 
     /// The solid paints of the art `art` (the one this was worked out from): `None` for art an Art
-    /// brush doesn't draw as the file does, that draws with more than [`MAX_LOOK_COLORS`] (hidden ones
-    /// past it are left out), or with more work than `left`, which collecting them the first time
+    /// brush doesn't draw as the file does, that draws a clipping group (what its clip leaves of a color
+    /// isn't worked out; a hidden one is left out), that draws with more than [`MAX_LOOK_COLORS`]
+    /// (hidden ones past it are left out), or with more work than `left`, which collecting them the first time
     /// takes its work off. The answer is kept, `None` too: work left only goes down, so colors that
     /// were too much to collect once stay so.
     fn paints(&self, art: &Node, left: &mut usize) -> Option<&ArtPaints> {
@@ -473,6 +488,9 @@ impl BrushArt {
                 if !rest && !n.visible {
                     left_out = true;
                     return ControlFlow::Continue(false);
+                }
+                if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+                    return if rest { ControlFlow::Continue(false) } else { ControlFlow::Break(()) };
                 }
                 for p in shown_paints(n, points_alone(n)) {
                     if !spend(left, paints.len().saturating_mul(paint_work(p))) {
@@ -1217,6 +1235,8 @@ pub(crate) struct BrushRead {
     /// its stroke: a Calligraphic brush, or an Art brush whose art an Art brush draws as the file
     /// does ([`art_bends`]) and whose settings VectorCraft draws as the file does ([`art_options`],
     /// with guides that leave art between them and without Scale Proportionately: [`opens_live`]).
+    /// For a brush in Tints and Shades, [`BrushesRead::style_reads`] also counts what each path
+    /// written with it takes to compare; nothing is collected here for a brush no path has.
     pub live: bool,
 }
 
@@ -1235,10 +1255,7 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
     let live = kept_noted(&drafts, &art).first().copied().unwrap_or(false)
         && match &drafts[0].kind {
             DraftKind::Calligraphic(_) => true,
-            DraftKind::Art { settings: Some(s), art: name, .. } => {
-                art.get(name).and_then(|a| a.length).is_some_and(|length| opens_live(s, length))
-                    && shades_compare(s, name, &sections, &art, (1, &Paint::None, &[]), &mut { WRITTEN_LOOK_COMPARISONS })
-            }
+            DraftKind::Art { settings: Some(s), art: name, .. } => art.get(name).and_then(|a| a.length).is_some_and(|length| opens_live(s, length)),
             _ => false,
         };
     let [draft] = drafts;

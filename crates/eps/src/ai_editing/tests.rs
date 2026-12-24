@@ -14733,6 +14733,26 @@ fn a_save_looks_at_the_art_of_shaded_paths_as_often_for_many_as_for_few() {
     assert_eq!(many_live, [vec![true; first], vec![false; 24 - first]].concat());
 }
 
+/// The colors of a brush's art in Tints and Shades are collected only for a path that has the brush: a
+/// save looks at no art of the brushes in the panel that no path has.
+#[test]
+fn a_save_doesnt_look_at_the_art_of_shaded_brushes_no_path_has() {
+    let visits = |used: bool| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        if used {
+            brushed(&mut doc, "First", (20.0, 20.0), (280.0, 20.0), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+        visits
+    };
+    assert_eq!(visits(false), 0);
+    assert!(visits(true) > 0);
+}
+
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its
 /// stroke; a filled ellipse with it comes back with its fill and the brush.
 #[test]

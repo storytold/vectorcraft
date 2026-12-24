@@ -1301,7 +1301,8 @@ impl StylePaints<'_> {
 /// color that none of the style's fills and strokes paints: each as it displays (within 1/50 per
 /// channel) and linked to the same swatch or none. It has a gradient or a pattern only where the
 /// style does, and draws nothing but paths, compound paths and groups in their own fills and strokes:
-/// an image's or type's colors aren't compared. What the look doesn't draw is left out: hidden
+/// the colors of an image, type or a brush's art aren't compared, nor what a clipping group leaves of
+/// its members. What the look doesn't draw is left out: hidden
 /// members (unless the look is hidden itself), hidden fills and strokes, members, fills and strokes
 /// with an opacity of 0, guides, what a point's fills and strokes don't draw
 /// ([`super::super::brush::shown_paints`]) and the copies on `%_` lines, `copies`. No, once the import
@@ -1315,7 +1316,9 @@ fn shaded_as_look(
     copies: Option<&HashSet<NodeId>>,
     left: &mut usize,
 ) -> bool {
-    use crate::import::ai::brush::{PathBrush, drawn_paints, paint_work, paints_alone, points_alone, shades, shown_paints, spend, walk_painted};
+    use crate::import::ai::brush::{
+        PathBrush, drawn_paints, draws_brushed, paint_work, paints_alone, points_alone, shades, shown_paints, spend, walk_painted,
+    };
     use crate::import::ai::style::StyleItem;
     use std::ops::ControlFlow;
     fn solid(p: &Paint) -> Option<([f32; 3], Option<&str>)> {
@@ -1362,8 +1365,10 @@ fn shaded_as_look(
         if undrawn(n) {
             return ControlFlow::Continue(false);
         }
-        // What else draws has colors that nothing here compares.
-        if !paints_alone(n) || slot_of(n.name.as_deref()).is_some() {
+        // What else draws, a brush's art included, has colors that nothing here compares, and a clip
+        // may hide a color the look has.
+        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
+        if clips || !paints_alone(n) || draws_brushed(n) || slot_of(n.name.as_deref()).is_some() {
             return ControlFlow::Break(());
         }
         // What a point's stroke may draw is none of the brush's art, which is filled.
