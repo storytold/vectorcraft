@@ -932,6 +932,72 @@ fn a_circle_of_patterns_is_refused_and_left_out_of_images() {
     assert_eq!(rects(&d), 2);
 }
 
+/// `n` clip paths, each with two rectangles clipped by the next, and a rectangle clipped by the
+/// first.
+fn clip_layers(n: usize) -> String {
+    let rect = |next: usize| {
+        let clip = if next < n { format!(r#"clip-path="url(#c{next})""#) } else { String::new() };
+        format!(r#"<rect width="60" height="60" {clip}/>"#)
+    };
+    let clips: String = (0..n).map(|i| format!(r#"<clipPath id="c{i}">{}</clipPath>"#, rect(i + 1).repeat(2))).collect();
+    svg(&format!("{clips}{}", rect(0)))
+}
+
+/// `n` filters, each with two images of a rectangle with the next, and a rectangle with the first.
+fn filter_layers(n: usize) -> String {
+    let filters: String = (0..n)
+        .map(|i| {
+            let filter = if i + 1 < n { format!(r#"filter="url(#f{})""#, i + 1) } else { String::new() };
+            let image = format!(r##"<feImage href="#r{i}"/>"##);
+            format!(r#"<filter id="f{i}">{}</filter><defs><rect id="r{i}" width="9" height="9" {filter}/></defs>"#, image.repeat(2))
+        })
+        .collect();
+    svg(&format!(r#"{filters}<rect width="60" height="60" filter="url(#f0)"/>"#))
+}
+
+/// Resources in layers that double their uses are refused before usvg converts them: clip paths
+/// that usvg makes once and reads at each use, and filters it makes at each use. Fewer layers are
+/// read, and an SVG image past the limit refuses the SVG showing it.
+#[test]
+fn resources_converted_or_read_past_the_limits_are_refused() {
+    let read_too_much = |e: &SvgError| matches!(e, SvgError::TooLarge(50_000_000));
+    let err = import_with(&clip_layers(24), &ImportOptions::default()).unwrap_err();
+    assert!(read_too_much(&err), "{err:?}");
+    let err = import_with(&svg(&image_of("image/svg+xml", &clip_layers(24))), &ImportOptions::default()).unwrap_err();
+    assert!(read_too_much(&err), "{err:?}");
+    assert!(import_with(&clip_layers(5), &ImportOptions::default()).is_ok());
+
+    let err = import_with(&filter_layers(20), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    assert!(import_with(&filter_layers(5), &ImportOptions::default()).is_ok());
+}
+
+/// An SVG image in a pattern counts each time the pattern is used, and one beside it once.
+#[test]
+fn an_svg_image_in_a_pattern_counts_at_each_use() {
+    // About 15,000 elements, and one.
+    let (large, small) = (image_of("image/svg+xml", &use_chain(10, "")), image_of("image/svg+xml", &svg("")));
+    let tiled = |image: &str, uses: usize| {
+        let shapes = r#"<rect width="60" height="60" fill="url(#p)"/>"#.repeat(uses);
+        format!(r#"<pattern id="p" width="20" height="10" patternUnits="userSpaceOnUse">{image}</pattern>{shapes}"#)
+    };
+    let err = import_with(&svg(&tiled(&large, 3500)), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&format!("{}{large}", tiled(&small, 3500))), &ImportOptions::default()).unwrap();
+    assert!(rects(&d) >= 3500, "{}", rects(&d));
+}
+
+/// A mask many objects use is read for each of them, whether usvg keeps it or not.
+#[test]
+fn a_mask_used_many_times_masks_each_object() {
+    for units in ["userSpaceOnUse", "objectBoundingBox"] {
+        let mask = format!(r#"<mask id="m" maskUnits="{units}" x="0" y="0" width="1" height="1"><rect width="60" height="60" fill="white"/></mask>"#);
+        let masked = r#"<rect width="60" height="60" mask="url(#m)"/>"#.repeat(2000);
+        let (d, _) = import_with(&svg(&format!("{mask}{masked}")), &ImportOptions::default()).unwrap();
+        assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 2000, "{units}");
+    }
+}
+
 /// An SVG image whose styles expand past the limit refuses the SVG showing it, and the SVG images
 /// share the limit with the SVG showing them.
 #[test]

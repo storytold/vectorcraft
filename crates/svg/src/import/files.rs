@@ -27,6 +27,7 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
+use super::circles::{Images, Usage};
 use super::{Edits, budget, circles, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
@@ -96,8 +97,13 @@ pub(in crate::import) struct Files {
     /// Images were left out for their data URLs decoding past [`MAX_DATA_URL_BYTES`].
     too_much_data: AtomicBool,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
-    /// elements, bytes of copied style values and selector tests.
+    /// elements, bytes of copied style values, selector tests, and the elements made and read
+    /// converting patterns, masks, clip paths, filters and markers.
     spent: Mutex<budget::Cost>,
+    /// What usvg does with the images of the SVG being read ([`circles::measure`]).
+    images: Mutex<Images>,
+    /// What it does with the image it last asked for.
+    asked: Mutex<Option<Usage>>,
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
@@ -602,10 +608,41 @@ impl Files {
         notes
     }
 
-    /// What usvg makes of the SVG holding the images ([`budget::check`]): its images make at most
-    /// what is left of [`budget::Cost::limits()`].
-    pub(in crate::import) fn spent_by_svg(&self, spent: budget::Cost) {
+    /// What usvg makes of the SVG holding the images ([`budget::check`], [`circles::measure`]): its
+    /// images make at most what is left of [`budget::Cost::limits()`]. `images` is what usvg does
+    /// with them, by the `href`s it asks for them by.
+    pub(in crate::import) fn spent_by_svg(&self, spent: budget::Cost, images: Images) {
         self.set_spent(spent);
+        self.set_images(images);
+    }
+
+    /// Changes [`Files::images`], giving what it was.
+    fn set_images(&self, images: Images) -> Images {
+        self.images.lock().map(|mut i| std::mem::replace(&mut *i, images)).unwrap_or_default()
+    }
+
+    /// `images`, by the keys of their hrefs where [`Files::take_data_urls`] gave them one.
+    fn by_key(&self, mut images: Images) -> Images {
+        if let Ok(data) = self.data.lock() {
+            let key = |href: String| data.numbers.get(href.as_str()).map(|n| format!("{DATA_URL_KEY}{n}")).unwrap_or(href);
+            images.by_href = images.by_href.into_iter().map(|(href, usage)| (key(href), usage)).collect();
+        }
+        images
+    }
+
+    /// Notes that usvg asks for the image `href`.
+    fn ask(&self, href: &str) {
+        let usage = self.images.lock().ok().map(|mut i| i.ask(href));
+        if let Ok(mut asked) = self.asked.lock() {
+            *asked = usage;
+        }
+    }
+
+    /// Refuses the SVG holding the images for `e`, unless an earlier image did.
+    fn refuse(&self, e: SvgError) {
+        if let Ok(mut refused) = self.refused.lock() {
+            refused.get_or_insert(e);
+        }
     }
 
     fn spent(&self) -> budget::Cost {
@@ -646,6 +683,7 @@ impl Files {
                 self.show(self.decoded(mime, bytes), opts)
             }),
             resolve_string: Box::new(move |h, opts| {
+                self.ask(h);
                 let link = match self.data_number(h).map(|n| self.data_url(n, opts)) {
                     Some(Ok(image)) => return image,
                     Some(Err(link)) => link,
@@ -824,9 +862,7 @@ impl Files {
             Ok(cost) => cost,
             Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
             Err(e) => {
-                if let Ok(mut refused) = self.refused.lock() {
-                    refused.get_or_insert(e);
-                }
+                self.refuse(e);
                 return None;
             }
         };
@@ -856,12 +892,19 @@ impl Files {
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
-        if circles::endless(&xml) {
-            return leave_out(&self.endless, true);
+        let Some(reuse) = circles::measure(&xml) else { return leave_out(&self.endless, true) };
+        let usage = self.asked.lock().ok().and_then(|a| *a).unwrap_or(Usage::ONCE);
+        let all = spent.add(cost).add(reuse.cost(cost.elements, usage));
+        match all.conversions_within(vectorcraft_render::installed_memory()) {
+            Ok(all) => self.set_spent(all),
+            Err(e) => {
+                self.refuse(e);
+                return None;
+            }
         }
-        self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
         self.take_data_urls(&xml, &mut edits);
+        let inside = self.by_key(reuse.into_images(usage));
         let keyed = edits.apply(text);
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
@@ -881,15 +924,18 @@ impl Files {
             },
             ..usvg::Options::default()
         };
+        let around = self.set_images(inside);
         let tree = usvg::Tree::from_str(&keyed, &nested);
+        self.set_images(around);
         if within && let Ok(mut w) = self.within.lock() {
             w.pop();
         }
         self.depth.store(used, Ordering::Relaxed);
         let Ok(tree) = tree else {
-            // Restore the element and copied-style counts and keep the selector tests of this
-            // image and the images inside it.
-            self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
+            // Keep only the selector tests of this image and the images inside it: usvg fails
+            // before it converts anything.
+            let after = self.spent();
+            self.set_spent(budget::Cost { tests: after.tests, rule_tests: after.rule_tests, ..spent });
             return None;
         };
         self.note_text(text);

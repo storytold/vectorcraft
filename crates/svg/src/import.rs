@@ -221,12 +221,12 @@ pub(crate) fn import_finding(
     };
     let read = prepared.as_ref().unwrap_or(&xml);
     let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
-    // Before usvg converts them by recursion.
-    if circles::endless(read) {
-        return Err(SvgError::EndlessLinks);
-    }
+    // Before usvg converts them by recursion, each as many times as the SVG makes it.
+    let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;
+    let once = circles::Usage::ONCE;
+    let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
-    files.spent_by_svg(spent);
+    files.spent_by_svg(spent, reuse.into_images(once));
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,
