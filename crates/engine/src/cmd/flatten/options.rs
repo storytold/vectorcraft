@@ -75,6 +75,12 @@ pub struct FlattenOptions {
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
     pub clip_layer_groups: Vec<NodeId>,
+    /// The flat art of a layer goes in the layer, as Object › Flatten Transparency puts it, so a
+    /// layer that paints nothing counts as the objects in it, and one that flattens with
+    /// transparency of its own stays out of a layer that prints, shows or is a template where it
+    /// differs. Off for exports. Not a preset option.
+    #[serde(skip)]
+    pub in_layers: bool,
 }
 
 impl Default for FlattenOptions {
@@ -127,6 +133,7 @@ impl FlattenOptions {
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
+            in_layers: false,
         }
     }
 
@@ -357,6 +364,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Plan and apply the flattening using the current trimming setting.
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions) -> Result<Value> {
+    o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();

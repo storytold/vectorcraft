@@ -1509,6 +1509,11 @@ fn the_options_change_the_art_of_a_layer_that_paints_nothing() {
         run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
         for preserve in [true, false] {
             let steps = s.doc().unwrap().history.undo.len();
+            let params = json!({"ids": [layer], "preserveOverprints": preserve, "highlight": "allAffected"});
+            let regions = run(&mut s, "flattener.preview", params)["regions"].clone();
+            let shown: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
+            let affected = if paints { vec![layer] } else { [art].into_iter().filter(|_| !preserve).collect() };
+            assert_eq!(shown, affected, "preserve {preserve}: the preview reports what the command changes");
             let (ids, vector, _) = flatten(&mut s, json!({"ids": [layer], "preserveOverprints": preserve, "strokesToOutlines": true}));
             if paints {
                 assert!(vector > 0 && !exists(&s, art), "the stroke is flat art");
@@ -1605,6 +1610,101 @@ fn a_hidden_look_or_template_layer_keeps_its_art() {
         let (ids, _, _) = flatten(&mut s, json!({"ids": [layer], "balance": 0}));
         assert_eq!(ids, [art], "opacity {opacity}");
         assert_eq!(s.doc().unwrap().doc.layers, before, "opacity {opacity}");
+    }
+}
+
+/// A layer that holds a sublayer at 0% opacity, inside another sublayer too, keeps its own opacity,
+/// and the sublayer stays with its art and its opacity.
+#[test]
+fn a_layer_with_a_sublayer_at_zero_opacity_keeps_its_own_opacity() {
+    let _settings = settings_lock();
+    for nested in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        let mut parent = layer;
+        for _ in 0..=usize::from(nested) {
+            parent = run(&mut s, "layer.newSublayer", json!({"parent": parent}))["id"].as_u64().unwrap();
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": parent}));
+        let faint = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#0000ff");
+        for (id, opacity) in [(parent, 0), (layer, 50)] {
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+        }
+        let before = s.doc().unwrap().doc.layers.clone();
+        let (mut ids, _, _) = flatten(&mut s, json!({"ids": [layer]}));
+        ids.sort_unstable();
+        assert_eq!(ids, [red, faint], "nested {nested}: the layer stands for the art in it");
+        assert_eq!(s.doc().unwrap().doc.layers, before, "nested {nested}");
+    }
+}
+
+/// A layer that flattens with its own opacity and does not print stays apart from an object over it
+/// in a layer that prints, which stays as it is. In a layer that prints, they flatten together.
+#[test]
+fn a_flattened_layer_stays_out_of_a_layer_that_prints() {
+    let _settings = settings_lock();
+    for prints in [false, true] {
+        let mut s = session();
+        let lower = s.doc().unwrap().doc.layers[0].id.0;
+        let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        let upper = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "layer.setCurrent", json!({"id": upper}));
+        let blue = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#0000ff");
+        run(&mut s, "transparency.set", json!({"ids": [lower], "opacity": 50}));
+        run(&mut s, "layer.setProps", json!({"id": lower, "printable": prints}));
+        // The whole document flattens as an export flattens it, which puts no art back in layers.
+        for (mut params, together) in [(json!({"ids": [lower, blue]}), prints), (json!({}), true)] {
+            params["highlight"] = json!("allAffected");
+            let regions = run(&mut s, "flattener.preview", params)["regions"].clone();
+            let shown: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
+            assert!(shown.contains(&lower), "prints {prints}: {shown:?}");
+            assert_eq!(shown.contains(&blue), together, "prints {prints}: the preview of the object over it");
+        }
+        let before = picture(&s);
+        flatten(&mut s, json!({"ids": [lower, blue], "preset": "high"}));
+        assert!(!exists(&s, red), "prints {prints}: the layer is flat");
+        assert_eq!(exists(&s, blue), !prints, "prints {prints}: the object over it");
+        assert_eq!(held(&s, lower).len(), usize::from(!prints), "prints {prints}: the flat art of the layer that doesn't print stays in it");
+        assert_eq!(held(&s, upper).len(), 1, "prints {prints}");
+        assert!(changed(&before, &picture(&s)) < 0.01, "prints {prints}: the picture changed");
+    }
+}
+
+/// The see-through paint of a clipping layer's clipping path flattens with all of the layer's art, a
+/// sublayer with its own opacity included. A clipping layer with its own opacity flattens whole.
+#[test]
+fn a_clipping_layer_flattens_with_sublayers_that_flatten_whole() {
+    let _settings = settings_lock();
+    for faded in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        let path = rect(&mut s, 30.0, 30.0, 120.0, 120.0, "#20a040");
+        run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
+        run(&mut s, "paint.setFill", json!({"color": "#20a040", "ids": [path]}));
+        run(&mut s, "transparency.set", json!({"ids": [path], "opacity": 50}));
+        let sublayer = run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap();
+        run(&mut s, "layer.setCurrent", json!({"id": sublayer}));
+        let blue = rect(&mut s, 60.0, 60.0, 60.0, 60.0, "#0000ff");
+        run(&mut s, "transparency.set", json!({"ids": [sublayer], "opacity": 50}));
+        if faded {
+            run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+        }
+        assert!(node(&s, layer).clips(), "faded {faded}");
+        let before = picture(&s);
+        flatten(&mut s, json!({"ids": [layer], "preset": "high"}));
+        for id in [red, path, sublayer, blue] {
+            assert!(!exists(&s, id), "faded {faded}: all of the layer is flat");
+        }
+        let layer = node(&s, layer);
+        assert_eq!((layer.clips(), layer.opacity), (false, 1.0), "faded {faded}");
+        // Points in each area, away from the edges, which an image resamples.
+        let after = picture(&s);
+        for (x, y) in [(25.0, 25.0), (50.0, 50.0), (70.0, 70.0), (100.0, 100.0), (135.0, 135.0), (170.0, 170.0)] {
+            let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+            assert!(was.iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 2), "faded {faded}, at {x}, {y}: {was:?} became {is:?}");
+        }
     }
 }
 

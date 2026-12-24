@@ -360,6 +360,10 @@ fn plan_keeping(
         groups.into_iter().map(|group| (group, false)).collect()
     };
     queue.reverse();
+    // What flattens with one of these stays in its layer: the clip groups that hold the art of
+    // clipping layers, and the layers that flatten with transparency of their own.
+    let own = |id: &NodeId| o.in_layers && src.node(*id).is_some_and(|n| n.is_layer() && n.shows_own_transparency());
+    let layered: Vec<NodeId> = roots.iter().copied().filter(|id| o.clip_layer_groups.contains(id) || own(id)).collect();
     let mut backdrops = vec![];
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
@@ -374,7 +378,7 @@ fn plan_keeping(
         // replaces only the objects inside them, over the others, which are flattened on their own.
         // What is left of the group can still hold art that keeps apart, so it is split until it does not.
         let (mut g, mut under) = (g, vec![]);
-        while let Some((inside, below)) = inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &o.clip_layer_groups)) {
+        while let Some((inside, below)) = inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &layered)) {
             under.extend(below);
             g = inside;
         }
@@ -1176,13 +1180,13 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
-/// groups that hold the art of clipping layers: the objects from the topmost one down that can be
-/// drawn in its layer, and those under them. The latter start at the first object in a layer that
-/// prints, shows or is a template where that layer differs, or that a layer or group with opacity, a
-/// blend mode, isolation, an opacity mask or effects holds without the topmost object, or the other
-/// way round. Only a clip group of `groups` and the objects under one keep apart. With ordinary art
-/// on top, those objects do so only where their layers print, show or are templates differently.
-/// `None` when there is no such object.
+/// groups that hold the art of clipping layers and the layers that flatten with transparency of
+/// their own: the objects from the topmost one down that can be drawn in its layer, and those under
+/// them. The latter start at the first object in a layer that prints, shows or is a template where
+/// that layer differs, or that a layer or group with opacity, a blend mode, isolation, an opacity
+/// mask or effects holds without the topmost object, or the other way round. Only one of `groups`
+/// and the objects under one keep apart. With ordinary art on top, those objects do so only where
+/// their layers print, show or are templates differently. `None` when there is no such object.
 fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
     let top = roots[*g.last()?];
     let highest = g.iter().rposition(|&i| groups.contains(&roots[i]))?;

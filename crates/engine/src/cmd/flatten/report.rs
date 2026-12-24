@@ -80,15 +80,16 @@ pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
 
 /// Whether layer `n` of `d` flattens as one object, with its own opacity, blend mode, opacity mask
 /// and raster effects: it has such transparency, it paints, it is not a template, and its visible
-/// art and that of its sublayers and groups is unlocked and in sublayers that print as it does and
-/// are not templates. Guides don't count. The art of a layer at 0% opacity stays: flattened with the
-/// layer, nothing of it would be left.
+/// art and that of its sublayers and groups is unlocked and in sublayers that print as it does, are
+/// not templates and are above 0% opacity. Guides don't count. The art of a layer or sublayer at 0%
+/// opacity stays: flattened with the layer, nothing of it would be left.
 fn flattens_whole(d: &Document, n: &Node) -> bool {
     fn art(n: &Node) -> impl Iterator<Item = &Node> {
         n.children().into_iter().flatten().map(|c| &**c).filter(|c| c.visible && !c.is_guide())
     }
     fn unlocked(n: &Node, editable: &dyn Fn(NodeId) -> bool) -> bool {
-        art(n).all(|c| editable(c.id) && if c.is_layer() { output(c) == output(n) && unlocked(c, editable) } else { !holds_locked(c) })
+        let kept = |c: &Node| if c.is_layer() { c.opacity <= 0.0 || output(c) != output(n) || !unlocked(c, editable) } else { holds_locked(c) };
+        art(n).all(|c| editable(c.id) && !kept(c))
     }
     // Whether a group or other object holds visible locked art, at any depth.
     fn holds_locked(n: &Node) -> bool {
@@ -405,18 +406,20 @@ impl FlattenReport {
     }
 }
 
-/// What flattening `roots` of `doc` with `o` would do.
+/// What flattening `roots` of `doc` with `o` would do. With [`FlattenOptions::in_layers`], a layer of
+/// `roots` that paints nothing counts as the objects in it ([`Plan::with_art_of_kept_layers`]).
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
+    let changed = |plan: Plan, d: &Document| if o.in_layers { plan.with_art_of_kept_layers(d, o) } else { plan };
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
         let mut placed = std::collections::HashSet::new();
         let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(&mut placed);
         let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result = report_with_plan(&prepared, || plan_placed_sources(&prepared, &roots, o, false))?;
+        let mut result = report_with_plan(&prepared, || Ok(changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared)))?;
         result.prepared = Some(prepared);
         return Ok(result);
     }
-    report_with_plan(doc, || plan(doc, roots, o, false, None))
+    report_with_plan(doc, || Ok(changed(plan(doc, roots, o, false, None)?, doc)))
 }
 
 /// What flattening `targets` of `doc` with `o` would do.
@@ -506,7 +509,8 @@ impl Session {
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
-        let (targets, art) = if named_ids(p)?.is_some() {
+        o.in_layers = named_ids(p)?.is_some();
+        let (targets, art) = if o.in_layers {
             (target_roots(self, p)?, Cow::Borrowed(doc))
         } else {
             let art = doc.without_template_layers();

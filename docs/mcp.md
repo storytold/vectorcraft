@@ -11315,7 +11315,7 @@ sublayer above the flat art that keeps the layer's look, those of its visible su
 A copy that clips has no fills or strokes of its own. When a layer or group has some, the copies of the clip groups in
 it go in a second copy without them, so a layer can leave two hidden sublayers. Hidden parts of a live object, such as the source image of an Image Trace object, are removed with it. The command fails and
 changes nothing when that sublayer would nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity,
-a layer whose art has no visible fills or strokes, and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that differs from it in
+a layer whose art paints nothing, and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that is at 0% opacity or differs from it in
 Print or Template keep their own transparency. They, and layers without transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
 its own that is targeted in the Layers panel counts with the selection while all of its art is selected. Hidden and
 locked objects in `ids` or directly in the layers and sublayers that stand for their art stay as they are. A group or
@@ -11375,7 +11375,8 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
+A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
+a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
@@ -11383,7 +11384,8 @@ masks. Art below it stays out of the layer, and is flattened on its own, when it
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
-clipping layer stays out of a layer above in all of these cases. Its hidden objects and paths made into guides stay,
+clipping layer stays out of a layer above in all of these cases. A layer flattened with its own transparency keeps
+apart from the art of other layers in the same cases. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
 effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
