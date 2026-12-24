@@ -13,8 +13,8 @@
 //!   a text box or a picture that can be read is the one placed, and a form with something hidden is
 //!   not replaced by another.
 //! - An embedded object (`w:object`, Part 1 §17.3.3.19) holds a picture of what it looks like, as
-//!   VML shapes or drawings. Each of them is read as a form of that picture, those in alternate
-//!   content last, and the object itself never is.
+//!   VML shapes or drawings. Its shapes together are read as one form of that picture, then each
+//!   drawing as another, then those in alternate content, and the object itself never is.
 //! - PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster files whose header gives their size are
 //!   read, and EMF, WMF and PICT pictures as vector art. A part's bytes tell its format, not its
 //!   name.
@@ -224,9 +224,11 @@ impl<'a> Drawings<'a> {
                 self.first(forms, |d, form, held| d.shapes(form, space, held), found);
             }
             "w:object" => {
-                let alternate = |c: &&El| c.name == "mc:AlternateContent";
-                let forms = n.elements().filter(|c| !alternate(c)).chain(n.elements().filter(alternate));
-                self.first(forms, |d, form, held| d.shape(form, Space::VML, held), found);
+                // The VML shapes are the parts of one form.
+                let named = |name: &'static str| n.elements().filter(move |c| c.name == name).map(|c| vec![c]);
+                let shapes = n.elements().filter(|c| !matches!(c.name.as_str(), "w:drawing" | "mc:AlternateContent")).collect();
+                let forms = std::iter::once(shapes).chain(named("w:drawing")).chain(named("mc:AlternateContent"));
+                self.first(forms, |d, form, held| form.into_iter().for_each(|c| d.shape(c, Space::VML, held)), found);
             }
             "w:drawing" => {
                 // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
@@ -266,12 +268,7 @@ impl<'a> Drawings<'a> {
     /// Adds what the first of `forms` with a text box or a picture that can be read, or that the
     /// document doesn't show, holds, each read by `read`. When there is none, the pictures left out
     /// are those of the first form that has any.
-    fn first<'e>(
-        &mut self,
-        forms: impl Iterator<Item = &'e El>,
-        mut read: impl FnMut(&mut Self, &'e El, &mut Found<'e>),
-        found: &mut Found<'e>,
-    ) {
+    fn first<'e, T>(&mut self, forms: impl Iterator<Item = T>, mut read: impl FnMut(&mut Self, T, &mut Found<'e>), found: &mut Found<'e>) {
         let mut left_out = None;
         for form in forms {
             let mut held = Found::default();

@@ -811,6 +811,26 @@ fn a_picture_has_room_in_the_frame() {
     }
 }
 
+/// A picture as wide as a line that starts a numbered paragraph keeps the size the document gives
+/// it, on the line after the marker's.
+#[test]
+fn a_picture_with_no_room_after_a_list_marker_goes_to_the_next_line() {
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        TRANSITIONAL[0]
+    );
+    let list = r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#;
+    let main = main_part(&paragraph(&[list.to_string(), run(&inline("rId1", (290, 60)))].concat()));
+    let parts = [("word/media/image1.png", &png(20, 10, RED)[..]), ("word/numbering.xml", numbering.as_bytes())];
+    let t = place_in(&mut session(), &package(&main, &[("rId1", "media/image1.png")], &parts), 300);
+    assert_eq!(t.plain_text(), format!("1)\t{ART}"));
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let [art] = &layout.inlines[..] else { panic!("the picture isn't in the frame") };
+    assert_size(art.bounds, (290.0, 60.0));
+    let marker = layout.glyphs[0].origin.y;
+    assert!(art.bounds.y0 >= marker, "the picture starts at {} and the marker is at {marker}", art.bounds.y0);
+}
+
 /// A picture taller than the largest leading is scaled down to it, so that it stays below the line
 /// above it in a frame that has room for more.
 #[test]
@@ -1096,6 +1116,33 @@ fn an_object_shows_the_groups_and_text_boxes_of_its_preview() {
     }
 }
 
+/// The shapes side by side in an object are the parts of one preview: all of them are placed but
+/// the hidden ones, and one that can't be read is left out with a warning.
+#[test]
+fn an_object_shows_all_the_shapes_of_its_preview() {
+    let mut s = session();
+    let shape = |id: &str, style: &str| format!(r#"<v:shape style="{style}"><v:imagedata r:id="{id}"/></v:shape>"#);
+    let label = format!("<v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape>", paragraph(&words("Label")));
+    let shapes = [
+        shape("rId1", "width:10pt;height:5pt;visibility:hidden"),
+        shape("rId1", "width:30pt;height:15pt"),
+        label,
+        shape("rIdNone", "width:20pt;height:10pt"),
+        shape("rId1", "width:60pt;height:30pt"),
+    ]
+    .concat();
+    // The drawing is another form of the same preview.
+    let object = run(&format!("<w:object>{shapes}{}</w:object>", inline("rId1", (90, 45))));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Sum "), object].concat())));
+    assert_eq!(t.plain_text(), format!("Sum {ART}{ART}\nLabel"));
+    assert_eq!(warnings, [BOXES, "1 picture in the Word document was left out: missing from the document or damaged"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 2);
+    for ((bounds, _), size) in art.iter().zip([(30.0, 15.0), (60.0, 30.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
 /// An object whose preview picture can't be read is left out with a warning, a hidden one, also
 /// with a second form, and one without a preview picture without one.
 #[test]
@@ -1104,8 +1151,7 @@ fn an_object_without_a_picture_to_place_is_left_out() {
     let object = |inside: &str| format!("<w:object>{inside}</w:object>");
     let shape = |data: &str| object(&format!(r#"<v:shape style="width:30pt;height:15pt">{data}</v:shape>"#));
     let hidden = format!("<w:rPr><w:vanish/></w:rPr>{}", shape(r#"<v:imagedata r:id="rId1"/>"#));
-    let unseen =
-        object(&format!(r#"<v:shape style="visibility:hidden"><v:imagedata r:id="rId1"/></v:shape>{}"#, inline("rId1", (30, 15))));
+    let unseen = object(&format!(r#"<v:shape style="visibility:hidden"><v:imagedata r:id="rId1"/></v:shape>{}"#, inline("rId1", (30, 15))));
     let missing = shape(r#"<v:imagedata r:id="rIdNone"/>"#);
     let linked = shape(r#"<v:imagedata r:id="rId2"/>"#);
     let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat();

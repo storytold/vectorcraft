@@ -47,9 +47,10 @@
 //! deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text and text boxes
 //! together have more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
 //! [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are refused; a document
-//! whose numbering part can't be read is placed without its lists, with a warning. Tables, content
-//! controls and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields
-//! nested deeper.
+//! whose numbering part can't be read is placed without its lists, with a warning. So is one whose
+//! package lacks the numbering, styles or theme part that a relationship names, without what that
+//! part holds. Tables, content controls and other containers nested more than [`MAX_DEPTH`] deep are
+//! skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
@@ -150,23 +151,34 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
     let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
-    let theme = relationship(&zip, &main, "theme", cmd)?.unwrap_or_else(|| format!("{folder}theme/theme1.xml"));
+    // What is left out because the package lacks a part that a relationship names.
+    let mut missing = vec![];
+    let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
+        let Some(name) = relationship(&zip, &main, kind, cmd)? else { return Ok(format!("{folder}{default}")) };
+        if !zip.contains(&name) {
+            // The name is kept as short as a font's.
+            missing.push(format!("the Word document's {what} were left out: its package has no `{}`", font_name(&name)));
+        }
+        Ok(name)
+    };
+    let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
     if let Some(xml) = part(&zip, &theme, cmd)? {
         r.theme_fonts(&parse(&xml, &theme, cmd)?);
     }
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
-    let numbering = relationship(&zip, &main, "numbering", cmd)?.unwrap_or_else(|| format!("{folder}numbering.xml"));
+    let lists = "list numbers, bullets and list indents";
+    let numbering = named("numbering", "numbering.xml", lists)?;
     let mut unread = None;
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
         Ok(Some(doc)) => r.numbering(&doc),
         Ok(None) => {}
         Err(e) => {
             let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
-            unread = Some(format!("the Word document's list numbers, bullets and list indents were left out: {why}"));
+            unread = Some(format!("the Word document's {lists} were left out: {why}"));
         }
     }
-    let styles = relationship(&zip, &main, "styles", cmd)?.unwrap_or_else(|| format!("{folder}styles.xml"));
+    let styles = named("styles", "styles.xml", "styles")?;
     if let Some(xml) = part(&zip, &styles, cmd)? {
         r.styles(&parse(&xml, &styles, cmd)?);
     }
@@ -177,7 +189,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
-    let warnings = unread.into_iter().chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
+    let warnings = missing.into_iter().chain(unread).chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
