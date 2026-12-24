@@ -92,6 +92,74 @@ fn two_links_and_a_font_are_collected_and_relinked() {
     assert!(s.doc().unwrap().doc.images.values().all(|b| !b.is_proxy()), "the copies' pixels");
 }
 
+#[test]
+fn package_copies_distinct_font_versions_with_the_same_file_name() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let dir = Folder::new("package-font-versions");
+    let mut s = session();
+    let family = "Package Versioned Sans";
+    let variants = [
+        ("Version 1.000", "PackageVersionedSans-One", "A/Family.ttf", "Family.ttf"),
+        ("Version 2.000", "PackageVersionedSans-Two", "C/family 2.ttf", "family 2.ttf"),
+        ("Version 3.000", "PackageVersionedSans-Three", "B/Family.ttf", "Family 3.ttf"),
+    ];
+    let mut expected = Vec::new();
+    for (i, (version, postscript, source, copy)) in variants.into_iter().enumerate() {
+        let bytes = named_copy(false, (family, "Regular", version, postscript)).unwrap();
+        write(&dir.file(&format!("Fonts/{source}")), &bytes);
+        expected.push((version, format!("Fonts/{copy}"), bytes));
+        let text = run(&mut s, "text.create", json!({"x": 10, "y": 40 + 40 * i, "text": "Label", "font": family, "style": "Regular"}));
+        let id = NodeId(text["id"].as_u64().unwrap());
+        s.edit("Set font version", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+            t.runs[0].style.font_version = Some(version.into());
+            Ok(())
+        })
+        .unwrap();
+    }
+    run(&mut s, "text.create", json!({"x": 10, "y": 160, "text": "Label", "font": family, "style": "Regular"}));
+    save(&mut s, &dir.file("doc.vectorcraft"));
+    let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
+    assert_eq!(loaded["fonts"].as_array().unwrap().len(), expected.len(), "{loaded}");
+
+    let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
+    assert_eq!(r["fonts"], json!(expected.len()), "{r}");
+    let root = std::path::Path::new(r["folder"].as_str().unwrap());
+    let report = std::fs::read_to_string(root.join("doc Report.txt")).unwrap();
+    for (version, path, bytes) in expected {
+        assert!(r["files"].as_array().unwrap().contains(&json!(path)), "{r}");
+        assert_eq!(std::fs::read(root.join(&path)).unwrap(), bytes, "{path}");
+        assert!(report.contains(&format!("{family} Regular ({version}) → {path}\n")), "{report}");
+    }
+}
+
+#[test]
+fn package_copies_the_font_used_only_in_a_graph_design() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
+
+    let dir = Folder::new("package-graph-font");
+    let family = "Package Graph Label Sans";
+    let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageGraphLabelSans-Regular")).unwrap();
+    write(&dir.file("Fonts/Label.ttf"), &bytes);
+    let mut s = session();
+    let style = CharStyle { font_family: family.into(), ..Default::default() };
+    let text = TextObject::point(craft_geom::Point::new(10.0, 40.0), "Label", style);
+    let design = GraphDesign { name: "Label".into(), art: Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text)))) };
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
+    save(&mut s, &dir.file("doc.vectorcraft"));
+    let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
+    assert_eq!(loaded["fonts"][0]["family"], family, "{loaded}");
+    assert_eq!(run(&mut s, "text.fonts", json!({})), json!([]));
+
+    let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
+    assert_eq!(r["fonts"], 1, "{r}");
+    let root = std::path::Path::new(r["folder"].as_str().unwrap());
+    assert_eq!(std::fs::read(root.join("Fonts/Label.ttf")).unwrap(), bytes);
+}
+
 /// A file linked only from a stored brush's art is copied, and the packaged document's brush
 /// links to the copy.
 #[test]
