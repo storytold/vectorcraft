@@ -69,15 +69,16 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         let [r, g, b] = s.rgb;
         shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
     };
-    let c = |x: f32, y: f32| m * Point::new(x as f64, y as f64);
+    let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
     let (kind, geom, stops) = if *axial {
-        let geom = GradientGeom { start: c(coords[0], coords[1]), end: c(coords[2], coords[3]), aspect: 1.0, focal: None };
+        // Its lines of one color are square to its axis in its own space, not after an uneven scale.
+        let mut geom = GradientGeom { start: p(coords[0], coords[1]), end: p(coords[2], coords[3]), aspect: 1.0, focal: None };
+        geom.transform(m, GradientKind::Linear);
         (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
     } else {
         let (r0, r1) = (coords[2].max(0.0), coords[5].max(1e-6));
         // The end circle, mapped (as an ellipse) into the page; a start circle off its centre
         // gives the focal point.
-        let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
         let centre = p(coords[3], coords[4]);
         let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1 as f64, 0.0), aspect: 1.0, focal: None };
         geom.set_focal(Some(p(coords[0], coords[1])));
@@ -1156,7 +1157,8 @@ pub(crate) fn mesh_shading(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: O
     Some(out)
 }
 
-/// The only painted leaf of mask art (through groups of one object and clip groups of one).
+/// The only painted leaf of mask art (through groups of one object and clip groups of one), when no
+/// opacity mask of its own hides some of it.
 fn only_leaf(n: &Node) -> Option<&Node> {
     match &n.kind {
         NodeKind::Group { children, clip } => {
@@ -1166,7 +1168,7 @@ fn only_leaf(n: &Node) -> Option<&Node> {
                 _ => None,
             }
         }
-        NodeKind::Path { .. } => Some(n),
+        NodeKind::Path { .. } if n.extras().mask.is_none() => Some(n),
         _ => None,
     }
 }
