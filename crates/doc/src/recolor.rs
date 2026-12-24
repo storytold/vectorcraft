@@ -11,8 +11,8 @@ use crate::{AppearanceItem, Document, Node, NodeKind};
 
 /// What a recolouring pass does to the colours it meets.
 pub trait ColorVisitor {
-    /// A fill's or stroke's paint (an object's, or a text run's) or the solid paint of a
-    /// gradient-mesh point linked to a swatch: true when it changed.
+    /// A fill's or stroke's paint (an object's, a text run's or a type path's) or the solid paint
+    /// of a gradient-mesh point linked to a swatch: true when it changed.
     fn paint(&mut self, p: &mut Paint) -> bool;
     /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
@@ -23,6 +23,10 @@ pub trait ColorVisitor {
     /// `new`, along with the image's colors. By default it stays as it is, and the engine makes the
     /// masked pixels again from the new ones.
     fn color_mask(&mut self, _mask: &mut ColorMask, _own: &str, _new: &str) {}
+    /// Whether the pass recolors the fills and strokes of type paths with their type.
+    fn type_paths(&self) -> bool {
+        false
+    }
     /// Whether the pass recolors child `n` of a container: false leaves `n` and everything inside
     /// it as they are.
     fn enters(&mut self, _n: &Node) -> bool {
@@ -45,9 +49,10 @@ impl Reach {
 }
 
 /// Recolour `n` and everything inside it through `v`: the paints of its fills and strokes and of
-/// its text runs, its gradient-mesh points and an embedded image's pixels (linked and colorized
-/// images keep their pixels), with its color mask. Members that change are replaced by copies; the
-/// others stay shared. Returns the number of paints, meshes and images that changed.
+/// its text runs (its type path too when [`ColorVisitor::type_paths`] says so), its gradient-mesh
+/// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
+/// color mask. Members that change are replaced by copies; the others stay shared. Returns the
+/// number of paints, meshes and images that changed.
 pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
     let mut changed = 0;
     let colorized = matches!(&n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some();
@@ -76,6 +81,14 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
                 }
                 if reach.stroke {
                     changed += v.paint(&mut r.style.stroke) as usize;
+                }
+            }
+            let path = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths());
+            for it in path.into_iter().flat_map(|a| &mut a.items) {
+                match it {
+                    AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
+                    AppearanceItem::Stroke(l) if reach.stroke => changed += v.paint(&mut l.paint) as usize,
+                    _ => {}
                 }
             }
         }
