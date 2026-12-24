@@ -234,10 +234,10 @@ fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T
     made.filter(|_| fits).map(|(art, _)| art)
 }
 
-/// Applies the geometry effects of the members of `n` ([`crate::group::members_as_drawn`]) and
-/// takes the objects they make, opacity masks included, from `nodes`: `false` when `nodes` refuses
-/// them, with only some of the effects applied. Objects that [`draws`] leaves out with `knockout`,
-/// that of `n`, stay as they are.
+/// Applies the geometry effects of the members of `n`
+/// ([`crate::group::members_as_drawn_without_masks`]) and takes the objects they make, opacity masks
+/// included, from `nodes`: `false` when `nodes` refuses them, with only some of the effects applied.
+/// Objects that [`draws`] leaves out with `knockout`, that of `n`, stay as they are.
 fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout: Option<bool>) -> bool {
     let mut undrawn = vec![];
     undrawn_members(n, knockout, &mut vec![], &mut undrawn);
@@ -249,17 +249,8 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
             Arc::make_mut(c).visible = false;
         }
     }
-    // The art of symbol instances with effects of their own has the room that `nodes` has left, and
-    // takes at least what it counts there.
-    let instances = SymbolNodes::default();
-    instances.restart_with(nodes.left());
-    let draw = || {
-        let before = instances.left();
-        crate::group::counted_in(&instances, || crate::group::members_as_drawn(Some(doc), n));
-        let used = if instances.spent() { usize::MAX } else { usize::try_from(before - instances.left()).unwrap_or(usize::MAX) };
-        ((), used)
-    };
-    let fits = within(nodes, draw).is_some();
+    // [`masks_as_art`] draws the masks of the members that show.
+    let fits = within(nodes, || (crate::group::members_as_drawn_without_masks(Some(doc), n), 0)).is_some();
     for (path, was) in aside {
         if let Some(c) = member_at(n, &path) {
             *c = was;
@@ -296,7 +287,7 @@ fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
 /// that hold instances or geometry effects by their evaluated art. Applies the geometry effects of the
 /// members of each replacement before recursively replacing its instances, so effects around
 /// an instance leave its art as the canvas draws it. `nodes` limits replacements and the art made of
-/// instances with effects of their own ([`crate::group::counted_in`]), and `shown` names
+/// instances with effects of their own ([`members_as_drawn`]), and `shown` names
 /// the enclosing symbols. Objects that [`draws`] leaves out with `knockout` stay as they are.
 fn members_as_art(
     doc: &Document,
@@ -323,14 +314,14 @@ fn members_as_art(
         if let Some(mut art) = art.flatten() {
             let mut names = shown.to_vec();
             names.push(symbol.clone());
-            let drawn = crate::group::in_symbols(&names, || {
-                let drawn = members_as_drawn(doc, &mut art, nodes, knockout);
-                if drawn {
+            let fits = crate::group::in_symbols(&names, || {
+                let fits = members_as_drawn(doc, &mut art, nodes, knockout);
+                if fits {
                     members_as_art(doc, &mut art, outline, nodes, &names, (depth + 1, knockout));
                 }
-                drawn
+                fits
             });
-            if !drawn {
+            if !fits {
                 return;
             }
             art.name = n.name.clone();

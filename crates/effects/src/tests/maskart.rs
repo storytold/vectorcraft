@@ -228,9 +228,28 @@ fn copies_past_the_reach_of_a_document_are_not_charged() {
     assert!(n != source && left > 0, "{left} of 50 objects left");
 }
 
+/// The same holds for a symbol instance, whose copies each hold the art of its symbol.
+#[test]
+fn copies_of_an_instance_past_the_reach_of_a_document_are_not_charged() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id: u64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+    };
+    d.symbols.push(Symbol { name: "Two".into(), art: Arc::new(Node::group(NodeId(3), vec![square(4), square(5)])), dynamic: false });
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Two".into(), xf: Affine::IDENTITY });
+    instance.appearance.effects.push(fx("distort.transform", json!({"scaleH": 1000, "scaleV": 1000, "copies": 1000})));
+    let source = masked(1, instance);
+    let mut n = source.clone();
+    let mut left = 1000;
+    assert!(draw_masks(&d, &mut n, &mut left), "the copies made fit");
+    assert!(n != source && left > 500, "{left} of 1000 objects left");
+}
+
 /// An object at 0% opacity in a mask keeps its geometry effects and takes nothing from the budget,
 /// except where it still gives shape: in a knockout group, in a compound shape and in a group with a
-/// fill of its own.
+/// fill of its own. The same goes for one in the linked mask of an object in the mask, and for any
+/// object in such a mask that is disabled.
 #[test]
 fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     let d = Document::new(100.0, 100.0);
@@ -243,8 +262,12 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     shape.extras_mut().compound_shape = true;
     let mut filled = group(5, vec![clear.clone()]);
     filled.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let mut disabled = masked(6, Node { opacity: 1.0, ..(*clear).clone() });
+    disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
     let cases = [
         ("a member", clear.clone(), Knockout::Neutral, true),
+        ("an object in the mask of a member", Arc::new(masked(6, group(5, vec![clear.clone()]))), Knockout::Neutral, true),
+        ("an object in the disabled mask of a member", Arc::new(disabled), Knockout::Neutral, true),
         ("a member of a group", Arc::new(group(5, vec![clear.clone()])), Knockout::Neutral, true),
         ("a member of a knockout group", clear.clone(), Knockout::On, false),
         ("a member of a compound shape", Arc::new(shape), Knockout::Neutral, false),

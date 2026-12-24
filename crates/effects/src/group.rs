@@ -1405,17 +1405,28 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
 /// through the groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and
 /// mask art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members, those in the art of a symbol instance counted apart
-/// ([`counting_own_members`]): past either limit, members stay as they are. The art of the images and
-/// symbol instances among them keeps to a total of its own ([`DrawnPlaced`]), and one it has no room
-/// for keeps its effects and those in its mask. Once a placement limit
+/// ([`counting_own_members`]): past either limit, members stay as they are. Once a placement limit
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members left stay as they are
-/// too. A member that a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic
-/// makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). An image or symbol
-/// instance that stays by rule, without `doc` or for a mask or the effects of an instance around it
-/// ([`DrawnPlaced::stays`], [`drawn_instance`]), does not: its effects run after those of `n`. A limit
-/// on the work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement
-/// adds and making it did not reserve.
+/// too. The art of the images and symbol instances among them keeps to a total of its own
+/// ([`DrawnPlaced`]), and one it has no room for keeps its effects and those in its mask. A member that
+/// a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
+/// incomplete ([`crate::reshape::note_inline_art_left`]). An image or symbol instance that stays by
+/// rule, without `doc` or for a mask or the effects of an instance around it ([`DrawnPlaced::stays`],
+/// [`drawn_instance`]), does not: its effects run after those of `n`. A limit on the work
+/// ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds, those in
+/// a mask included, and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, true);
+}
+
+/// [`members_as_drawn`] that leaves the opacity masks of the members of `n`, and of those of the plain
+/// groups in it, as they are, for a caller that draws the ones that show before any effect around `n`.
+pub(crate) fn members_as_drawn_without_masks(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, false);
+}
+
+/// [`members_as_drawn`], or with `masks` off [`members_as_drawn_without_masks`].
+fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
     let frame = if refused() { None } else { DrawnFrame::enter() };
     let Some(_frame) = frame else {
@@ -1453,26 +1464,30 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             continue;
         }
         if instance {
-            if let Some(art) = replaced(c, &|| doc.and_then(|d| drawn_instance(d, c))) {
+            if let Some(art) = replaced(c, &|| drawn_instance(doc?, c, masks)) {
                 *c = Arc::new(art);
             }
             continue;
         }
         if image {
-            if let Some(art) = replaced(c, &|| drawn_image(doc, c)) {
+            if let Some(art) = replaced(c, &|| drawn_image(doc, c, masks)) {
                 *c = Arc::new(art);
             }
             continue;
         }
-        if has_undrawn_mask(c) {
-            let masked = || {
+        if masks && has_undrawn_mask(c) {
+            let masked = replaced(c, &|| {
                 let mut masked = (**c).clone();
                 draw_mask(doc, &mut masked);
                 Some(masked)
+            });
+            // Refused: the members left stay as they are, this one included.
+            let Some(masked) = masked else {
+                crate::reshape::note_inline_art_left(|| true);
+                three_d::note_members_left();
+                return;
             };
-            if let Some(masked) = replaced(c, &masked) {
-                *c = Arc::new(masked);
-            }
+            *c = Arc::new(masked);
         }
         // A group or layer that still has its 3D effect stays whole: the geometry effects listed after
         // that effect reshape its 3D art.
@@ -1491,9 +1506,9 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         match art {
             Some(a) => *c = Arc::new(a),
             None if is_container(c) && !three_d::reshapes_three_d_members(c) => {
-                three_d::keeping_three_d_members(|| members_as_drawn(doc, Arc::make_mut(c)));
+                three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
             }
-            None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
+            None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
             None => {}
         }
     }
@@ -1505,8 +1520,8 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 /// would pass the total of [`DrawnPlaced`]: checked before it is made
 /// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
 /// those in its mask can make more objects. Art that is made counts toward the total even when it does
-/// not fit, so the images after it do not make more.
-fn drawn_image(doc: Option<&Document>, n: &Node) -> Option<Node> {
+/// not fit, so the images after it do not make more. With `masks` off, its mask stays as it is.
+fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
     let fits = |nodes: u64| {
         let fits = DrawnPlaced::has_image_room(nodes);
         if !fits {
@@ -1518,7 +1533,7 @@ fn drawn_image(doc: Option<&Document>, n: &Node) -> Option<Node> {
         return None;
     }
     let mut source = std::borrow::Cow::Borrowed(n);
-    if has_undrawn_mask(n) {
+    if masks && has_undrawn_mask(n) {
         draw_mask(doc, source.to_mut());
     }
     let art = crate::reshape::own_effects_art(doc, &source)?;
@@ -1537,8 +1552,11 @@ fn drawn_image(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// that total, which then takes no more art, and when an effect around the art could not reach every
 /// object in it ([`crate::reshape::holds_placed_mask`]). The same goes for an instance inside the art
 /// of its own symbol ([`SHOWN`]), and for one inside the art of another symbol whose art would pass the
-/// limit of an export on such art ([`crate::bake::nested_reaches`]).
-fn drawn_instance(doc: &Document, n: &Node) -> Option<Node> {
+/// limit of an export on such art ([`crate::bake::nested_reaches`]). A limit on the work
+/// ([`vectorcraft_doc::live::counts_work`]) stands in for both: it takes the symbol's art before that is
+/// made and each copy as it is made, so copies that the effects ask for and do not make do not count.
+/// With `masks` off, the instance's mask stays as it is.
+fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let (cycle, inside) = SHOWN.with_borrow(|shown| (shown.contains(symbol), !shown.is_empty()));
     if cycle {
@@ -1546,9 +1564,13 @@ fn drawn_instance(doc: &Document, n: &Node) -> Option<Node> {
     }
     let before = DrawnPlaced::state().0;
     let nested = crate::bake::nested_count(inside);
+    let work = vectorcraft_doc::live::counts_work();
     // Does the art, `count` objects that are `made` or not yet, keep to both limits? Art that one of
     // them refuses before it is made takes nothing from the other.
     let fits = |count: u64, made: bool| {
+        if work {
+            return true;
+        }
         let nested_total = nested.map(|nested| nested.saturating_add(count));
         let nested_room = made || nested_total.is_none_or(crate::bake::nested_has_room);
         let placed = nested_room && DrawnPlaced::reaches(before.saturating_add(count));
@@ -1560,13 +1582,18 @@ fn drawn_instance(doc: &Document, n: &Node) -> Option<Node> {
         fits
     };
     // Counting the symbol's art takes as long as it is large, so an instance past the total does not.
-    let nodes = if DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
+    let nodes = if work || DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
     if !fits(nodes, false) {
+        return None;
+    }
+    // The symbol's art goes in a group for the instance.
+    let source_nodes = || doc.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| s.art.count_with_masks().saturating_add(1));
+    if work && !vectorcraft_doc::live::reserve_placement_work(source_nodes) {
         return None;
     }
     let images = DRAWN_IMAGES.get();
     let mut source = std::borrow::Cow::Borrowed(n);
-    if has_undrawn_mask(n) {
+    if masks && has_undrawn_mask(n) {
         draw_mask(Some(doc), source.to_mut());
     }
     let art = crate::reshape::own_effects_art(Some(doc), &source);
