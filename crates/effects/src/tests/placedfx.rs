@@ -301,7 +301,8 @@ fn drawn(n: &Node) -> Vec<PathData> {
 
 /// A Transform effect keeps its reference point in turned art wherever the effect is: on a group,
 /// before a drop shadow that its copies carry, and on a fill, with Scale Strokes & Effects and a
-/// second Transform effect after its copies.
+/// second Transform effect after its copies. The room of a drop shadow listed before it, or stored
+/// on it, turns with the art.
 #[test]
 fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
     let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -320,12 +321,21 @@ fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
                 n
             };
             let mut filled = path(1, 10.0);
-            *filled.appearance.items[0].effects_mut() = vec![transform(scaling), transform(params.clone()), transform(copies.clone())];
+            *filled.appearance.items[0].effects_mut() = vec![transform(scaling.clone()), transform(params.clone()), transform(copies.clone())];
+            let mut shaded = path(1, 10.0);
+            *shaded.appearance.items[0].effects_mut() = vec![shadow(), transform(scaling), transform(params.clone())];
+            // Export and Expand Appearance store the shadow on the Transform effect and take it out.
+            let mut taken_out = vec![shadow(), transform(params.clone())];
+            crate::raster::pin_list(&mut taken_out);
+            taken_out.remove(0);
             for (what, n) in [
                 ("a group", on_object(group(), vec![transform(params.clone())])),
                 ("a group's copies", on_object(group(), vec![shadow(), transform(copies.clone())])),
                 ("a path's copies", on_object(path(1, 10.0), vec![shadow(), transform(copies.clone())])),
                 ("a fill", filled),
+                ("a path after its shadow", on_object(path(1, 10.0), vec![shadow(), transform(params.clone())])),
+                ("a path whose shadow was taken out", on_object(path(1, 10.0), taken_out)),
+                ("a fill after its shadow", shaded),
             ] {
                 let want: Vec<PathData> = drawn(&n).iter().map(|p| p.transformed(a)).collect();
                 let mut placed = n;

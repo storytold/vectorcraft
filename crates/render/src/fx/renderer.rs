@@ -815,6 +815,9 @@ impl Renderer {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
+                if let Some(drawn) = self.effects_around(&art).map(<[_]>::to_vec) {
+                    self.drawn_effects.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), drawn));
+                }
                 if cache
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
@@ -860,7 +863,7 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects_of(effects::outer_effects(a), a.id.0)
+            effects::raster_effects_of(self.effects_around(art).unwrap_or_else(|| effects::outer_effects(a)), a.id.0)
         };
         match cull_bounds(f.symbols, art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
@@ -1046,6 +1049,14 @@ impl Renderer {
         art
     }
 
+    /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
+    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// has its object's own ([`effects::outer_effects`]).
+    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+        let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
+        std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
+    }
+
     /// The bounds of `art`, art [`Self::fx_art`] made for an object, when it is a 3D effect's art
     /// ([`super::three_d_art_bounds`]), measured once while it is kept; `None` for any other art.
     pub(crate) fn three_d_art_bounds(&mut self, symbols: &SymbolBoxes, art: &Arc<Node>) -> Option<Option<Rect>> {
@@ -1128,8 +1139,17 @@ impl Renderer {
         // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
         let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
         let mut art = self.adjusted_art(doc, art, outer.as_ref());
-        // A path's geometry effects still apply when it is drawn.
+        // A path's geometry effects still apply when it is drawn, its Transform effects about the
+        // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if path {
+            effects::pin_transforms(&mut art);
+        }
+        // Its raster effects are drawn around it; kept here when they are not its object's own.
+        let drawn = match effects::drawn_outer_effects(a, &art) {
+            std::borrow::Cow::Owned(drawn) => Some(drawn),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;
@@ -1139,6 +1159,10 @@ impl Renderer {
         // knockout setting says).
         art.knockout = if container { a.knockout } else { vectorcraft_doc::Knockout::Off };
         let art = Arc::new(art);
+        if let Some(drawn) = drawn {
+            self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
+            self.drawn_effects.insert(Arc::as_ptr(&art) as usize, (Arc::downgrade(&art), drawn));
+        }
         if three_d {
             // A renderer that only measures (an export, Fit to Artwork Bounds) ends no frame: what
             // it no longer holds is let go here too.

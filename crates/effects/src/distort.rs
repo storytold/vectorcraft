@@ -300,7 +300,8 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them, unless [`pin_reference`] found it; `seed` for Random),
+/// (the reference point lies on them, with the room of the raster effects before the effect that `p`
+/// holds, [`crate::raster::reference_box`], unless [`pin_reference`] found it; `seed` for Random),
 /// whatever Transform Objects says. Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
@@ -308,7 +309,8 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = pinned_reference(p).unwrap_or_else(|| craft_geom::reference_point(b, reference(p))).to_vec2();
+    let on_box = || craft_geom::reference_point(crate::raster::reference_box(b, p, seed, Affine::IDENTITY), reference(p));
+    let o = pinned_reference(p).unwrap_or_else(on_box).to_vec2();
     let m = move_values(p);
     let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
     if let Some(map) = move_map(p) {
@@ -384,14 +386,17 @@ pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
 /// art that a placement turned or skewed ([`REFERENCE_MAP`]). `measure` gives the reference box of
 /// the geometry the effect takes, moved by the map it is given, which turns the geometry back to
-/// how its file has it. The point goes in `p` in place of the map, and [`transform_affine`] uses it.
-pub(crate) fn pin_reference(id: &str, p: &mut Value, measure: impl FnOnce(Affine) -> Option<Rect>) {
+/// how its file has it. What the raster effects before the effect add to that box
+/// ([`crate::raster::reference_box`], on the object `seed` names) is turned back too. The point goes
+/// in `p` in place of the map, and [`transform_affine`] uses it.
+pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl FnOnce(Affine) -> Option<Rect>) {
     if id != "distort.transform" {
         return;
     }
     let Some(map) = reference_map(p) else { return };
-    let Some(b) = measure(map.inverse()) else { return };
-    let at = map * craft_geom::reference_point(b, reference(p));
+    let back = map.inverse();
+    let Some(b) = measure(back) else { return };
+    let at = map * craft_geom::reference_point(crate::raster::reference_box(b, p, seed, back), reference(p));
     if at.is_finite()
         && let Some(p) = p.as_object_mut()
     {

@@ -8781,6 +8781,7 @@ fn the_editing_data_limit_follows_installed_memory() {
 #[test]
 fn editing_data_past_512_mib_is_read_where_memory_allows() {
     if max_data() < 601 << 20 {
+        eprintln!("skipped: 600 MiB of editing data is past the limit for this machine's memory");
         return;
     }
     let mut body = stream(&format!("{}{}", layer(&rect_path(0.0, 0.0, 10.0, 10.0)), layer(&rect_path(20.0, 20.0, 30.0, 30.0)))).into_bytes();
@@ -11522,6 +11523,7 @@ fn a_mesh_envelope_bent_halfway_round_opens_the_same_way_wherever_it_is() {
             let EnvelopeKind::Mesh { rows, cols, points: got, .. } = live_envelope(&a[0]).1 else { panic!("at {cx}: {a:#?}") };
             assert_eq!((*rows, *cols), (4, 1), "at {cx}");
             let EnvelopeKind::Mesh { points: want, .. } = &want else { panic!("{want:?}") };
+            assert_eq!(got.len(), 10, "at {cx}");
             assert!(got.iter().zip(want).all(|(p, q)| (*p - *q).hypot() < 1e-6), "at {cx}: {got:?}");
         }
     }
@@ -12808,11 +12810,13 @@ fn canvas_wide_guide_paths_are_ruler_guides_of_their_layer() {
     assert_eq!(kids.len(), 2, "the square and the sublayer");
     assert!(matches!(kids[0].kind, NodeKind::Path { guide: false, .. }));
     let sub = &kids[1];
+    assert_eq!(sub.children().unwrap().len(), 1);
     assert!(sub.children().unwrap().iter().all(|c| c.is_ruler_guide()));
     let at = |vertical, pos, layer| Guide { layer: Some(layer), ..Guide::new(vertical, pos) };
     let want = [at(false, 60.0, top.id), at(true, 25.0, top.id), at(false, 10.0, sub.id)];
     assert_eq!(guide_lines(&doc), want);
     // The guides sit above the layers' art.
+    assert_eq!(top.children().unwrap().len(), 4);
     assert!(top.children().unwrap()[2..].iter().all(|c| c.is_ruler_guide()));
 }
 
@@ -13441,6 +13445,7 @@ fn wrap_dictionary_bad_offset() {
     let r = read_ok(&layer(&body));
     let offsets: Vec<Option<f64>> = art(&r.doc).iter().map(|n| wrap_of(n).map(|w| w.offset)).collect();
     assert_eq!(offsets, [Some(6.0), Some(1000.0), Some(6.0), Some(1000.0), Some(-1000.0), None]);
+    // test-lint: allow all-unguarded the offsets asserted above are those of the 6 objects
     assert!(art(&r.doc).iter().take(5).all(|n| wrap_of(n).is_some_and(|w| w.invert)));
 }
 
@@ -15994,6 +15999,7 @@ fn notes_on_names_that_arent_utf8_are_capped() {
         .collect();
     let s = read_names(&layers, "macintosh");
     let names: Vec<_> = s.doc.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect();
+    assert_eq!(names.len(), 6, "{names:?}");
     assert!(names.iter().all(|n| n.ends_with(" Café")), "{names:?}");
     let notes = name_notes(&s);
     assert_eq!(notes.len(), 4, "{notes:?}");
