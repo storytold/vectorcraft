@@ -553,7 +553,8 @@ More about installed fonts:
 
 `document.installFont {family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?}` does the same for the
 active drawing and saves no settings. In a `command.batch` it installs the drawing as the earlier steps left it,
-and the font stays installed when a later step fails. It returns `family`, `style`, `format`, `glyphs` and `changed`,
+and the font stays installed when a later step fails. In a batch with `discard: true` it installs the drawing as it
+was before the batch, and the font stays installed too. It returns `family`, `style`, `format`, `glyphs` and `changed`,
 which is false when the installed font already matches, and `families` and `faces` when it scanned the fonts again.
 `document.removeInstalledFont {family?, style?}` removes one style and returns `installed: false`. Both fail under
 automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
