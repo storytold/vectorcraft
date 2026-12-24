@@ -752,8 +752,8 @@ pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 const MAX_FACE_COMPOSITES: usize = 30_720;
 
 /// The shapes a 3D effect on group or layer `n` builds its solids from: every visible path,
-/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, blends
-/// and clipping groups), at any depth of its groups, each through its own geometry
+/// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, blends,
+/// envelopes, repeats and clipping groups), at any depth of its groups, each through its own geometry
 /// effects, then those of each group it is in (on that group's members together), and painted
 /// with its own fills and strokes. Like the effect on a group in the
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather

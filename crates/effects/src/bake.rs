@@ -1423,15 +1423,20 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
-/// `art`, the solids that the 3D effects of `n` draw, baked. As on the canvas, the solids of a live
-/// object or a symbol instance never knock each other out; those of a group or layer do as its
-/// Knockout Group setting says.
+/// `art`, the solids that the 3D effects of `n` draw, baked.
 fn bake_solids(d: &mut Document, n: &Node, art: Node) -> Node {
-    let mut art = evaluate_container(Some(d), &art).unwrap_or(art);
+    let art = evaluate_container(Some(d), &art).unwrap_or(art);
+    bake_pieces(d, solids_as_drawn(n, art))
+}
+
+/// `art`, the solids that the 3D effects of `n` draw, with the Knockout Group the canvas draws them
+/// with: the solids of a live object or a symbol instance never knock each other out; those of a
+/// group or layer do as its setting says.
+fn solids_as_drawn(n: &Node, mut art: Node) -> Node {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) || crate::solids::resolves_live(n) {
         art.knockout = Knockout::Off;
     }
-    bake_pieces(d, art)
+    art
 }
 
 /// Turns one brushed stroke of a path (the path after its geometry effects, its fill rule, the
@@ -1615,7 +1620,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         return Ok(None);
     }
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
-        return Ok(Some(m));
+        return Ok(Some(solids_as_drawn(n, m)));
     }
     if !matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
         return Ok(None);

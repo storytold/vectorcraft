@@ -414,7 +414,9 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
 - Hidden members and guides are left out. A group holding a gradient mesh, a placed document or an
   Intertwine is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
 
-## Clipping groups, blends and symbol instances
+<a id="clipping-groups-blends-and-symbol-instances"></a>
+
+## Clipping groups, blends, envelopes, repeats and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
 group, a blend, an envelope, a repeat or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
@@ -430,8 +432,8 @@ solids are ([Groups](#groups)), turned about one shared axis.
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
 - An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
-  boundary of a clipped Repeater. Expanding either leaves the effect on a plain group of that art, which draws the
-  same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
+  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
+  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
@@ -928,7 +930,7 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
 - Paths, compound paths, type, clipping groups, blends, envelopes, repeats, symbol instances and groups or layers of them (see
-  [Groups](#groups) and [Clipping groups, blends and symbol instances](#clipping-groups-blends-and-symbol-instances));
+  [Groups](#groups) and [Clipping groups, blends, envelopes, repeats and symbol instances](#clipping-groups-blends-and-symbol-instances));
   images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points

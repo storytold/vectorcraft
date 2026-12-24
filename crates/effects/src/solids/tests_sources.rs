@@ -346,14 +346,15 @@ fn faces(n: &Node) -> Vec<Rect> {
     out
 }
 
-/// Every 3D effect draws an envelope or a Repeat as it draws the plain group Expand makes of it, the
-/// faces and their order included, alone and in a group.
+/// Every 3D effect draws an envelope or a Repeat as it draws the group Expand makes of it (a clipping
+/// group for a clipped Repeater), the faces and their order included, alone and in a group.
 #[test]
 fn an_envelopes_and_a_repeats_solid_is_that_of_the_group_expand_makes() {
     let d = document();
     for (what, live) in live_sources() {
         let expanded = crate::expanded_live_group(Some(&d), &live);
-        assert!(is_container(&expanded), "{what}");
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
+        assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
         let in_group = |n: &Node| Node::group(NodeId(90), vec![Arc::new(n.clone()), Arc::new(rect(91, 600.0, 600.0, 650.0, 650.0, 0.0))]);
         for id in TYPES {
             for (place, n, same) in [("alone", live.clone(), expanded.clone()), ("in a group", in_group(&live), in_group(&expanded))] {
@@ -413,9 +414,33 @@ fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
         let n = with(repeat(full.clone()), id, json!({}));
         let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
         assert!(err.contains("hold too many objects"), "{id}: {err}");
+        // Copies counted only once they are made end past the limit.
         let work = source::WORK.with(std::cell::Cell::get);
         assert!(work <= source::MAX_WORK, "{id}: {work}");
         assert!(art(&d, &n, id).is_none(), "{id}");
+    }
+}
+
+/// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
+/// show through each other, whatever the Knockout Group of the object; those of a group keep the
+/// group's setting.
+#[test]
+fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let d = document();
+    let knocking = |n: &Node, id: &str| {
+        let mut n = with(n.clone(), id, json!({}));
+        n.knockout = Knockout::On;
+        crate::bake_appearance(Some(&d), &n).unwrap().knockout
+    };
+    let mut sources = live_sources();
+    sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+    for id in TYPES {
+        for (what, n) in &sources {
+            assert_eq!(knocking(n, id), Knockout::Off, "{id} on the {what}");
+        }
+        assert_eq!(knocking(&group, id), Knockout::On, "{id} on a group");
     }
 }
 

@@ -109,7 +109,7 @@ fn envelope_expand_keeps_the_envelopes_own_effects() {
 }
 
 /// Each 3D effect draws the solid of the art that a Repeat or an envelope shows, and Expand, which
-/// leaves the effect on a plain group of that art, leaves the drawing as it was.
+/// leaves the effect on a group of that art, leaves the drawing as it was.
 #[test]
 fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
     for kind in REPEATS.into_iter().chain(["envelope"]) {
