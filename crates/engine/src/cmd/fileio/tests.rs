@@ -1048,6 +1048,35 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     }
 }
 
+/// The crop of an exported instance that has an effect leaves the template sublayer of its symbol out,
+/// as the file does, also when an instance without one, which isn't exported, shows the symbol, on its
+/// own or in a repeat that its box places.
+#[test]
+fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() {
+    let crop = |sublayer, beside: &str| {
+        let (mut doc, id, _) = dressed_instance("fill", sublayer);
+        // Nothing in the symbol's art reads its template sublayer.
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(effect);
+        if beside != "nothing" {
+            let mut other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+            if beside == "a repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::radial(vec![std::sync::Arc::new(other)], 3, Some(40.0));
+                other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, other).unwrap();
+        }
+        super::export::export_crop(&doc, &[id]).unwrap()
+    };
+    let empty = crop(Sublayer::EmptyTemplate, "nothing");
+    assert_ne!(crop(Sublayer::Art, "nothing"), empty, "an ordinary sublayer counts");
+    for beside in ["nothing", "an instance", "a repeat"] {
+        assert_eq!(crop(Sublayer::Template, beside), empty, "beside it: {beside}");
+    }
+}
+
 /// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
 /// bounds measure it.
 #[test]
@@ -1062,6 +1091,74 @@ fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
         let notes = drawn.layers[0].children().unwrap()[1].clone();
         assert!(notes.is_template() && notes.children().unwrap().is_empty(), "{look}: the page holds no template art");
     }
+}
+
+/// Export As offers a native template file of a document whose only art is in a template sublayer
+/// that a layer effect reads, as the file keeps that art, and no format that draws nothing of it.
+#[test]
+fn only_a_native_template_exports_template_sublayers_alone() {
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+    for (format, exports) in [("template", true), ("png", false), ("svg", false), ("pdf", false)] {
+        assert_eq!(super::encode::export_art_bounds(&doc, format).is_some(), exports, "{format}");
+    }
+    let file = super::encode::encode(&doc, "template", &json!({})).unwrap();
+    assert!(vectorcraft_format::load(&file).unwrap().node(blue).is_some());
+}
+
+/// The bleed check of a PDF measures a group and symbol art without their template sublayers, which
+/// the page does not draw.
+#[test]
+fn the_bleed_check_leaves_out_template_sublayers() {
+    let grouped = |sublayer| {
+        let (mut doc, layer, _) = dressed_layer("fill", sublayer);
+        let id = doc.alloc_id();
+        let layer = doc.node_mut(layer).unwrap();
+        layer.appearance = Default::default();
+        let held = layer.children_mut().unwrap();
+        let group = vectorcraft_doc::Node::group(id, std::mem::take(held));
+        held.push(std::sync::Arc::new(group));
+        doc
+    };
+    let placed = |sublayer| dressed_instance("fill", sublayer).0;
+    let short = |mut doc: vectorcraft_doc::Document| {
+        // The blue square reaches the right edge.
+        doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+        super::pdf::short_of_bleed(&doc, [9.0; 4], None, false)
+    };
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(grouped(s))), [1, 0], "a group");
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(placed(s))), [1, 0], "symbol art");
+    // Symbol art that is all template art draws nothing. The right edge is at the side of the square
+    // that measures an instance without art.
+    let mut doc = placed(Sublayer::Template);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
+    doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "symbol art that is all template art");
+    // The same through another symbol, also when no fill reads the template sublayer.
+    let instance = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() };
+    let outer = vectorcraft_doc::Node::new(doc.alloc_id(), instance("S"));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art: std::sync::Arc::new(outer), dynamic: false });
+    let placed = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(placed).unwrap().kind = instance("Outer");
+    for fill in ["with a fill", "without a fill"] {
+        // The right edge is at the side of the template art, then at the side of that square.
+        for edge in [80.0, vectorcraft_doc::SYMBOL_HALF] {
+            doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, edge, 100.0);
+            let short = super::pdf::short_of_bleed(&doc, [9.0; 4], None, false);
+            assert_eq!(short, 0, "a symbol of a symbol that is all template art, {fill}, edge at {edge}");
+        }
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    }
+    // An ordinary sublayer that is hidden draws nothing either. Shown, its square reaches the edge.
+    let sublayer = std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap();
+    if let NodeKind::Layer { template, .. } = &mut std::sync::Arc::make_mut(&mut sublayer[0]).kind {
+        *template = false;
+    }
+    std::sync::Arc::make_mut(&mut sublayer[0]).visible = false;
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "a symbol of a symbol that is all hidden art");
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap()[0]).visible = true;
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 1, "a symbol of a symbol with art");
 }
 
 /// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
