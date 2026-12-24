@@ -134,7 +134,8 @@ impl Blue {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Cms, ColorSettings, FOGRA51_CMYK, FOGRA52_CMYK, GENERIC_CMYK, Intent, delta_e76, delta_e2000};
+    use super::super::lab::srgb_to_lab;
+    use super::super::{Cms, CmykSpace, ColorSettings, FOGRA51_CMYK, FOGRA52_CMYK, GENERIC_CMYK, GenericCmyk, Intent, delta_e76, delta_e2000};
     use super::Lab;
     use crate::libraries::srgb_to_oklab;
 
@@ -164,6 +165,34 @@ mod tests {
                     assert!(turned.abs() < 10.0, "{press} {intent:?} #{blue:06x}: the hue turns by {turned:.1}° with {inks:?}");
                     assert!(inks.iter().sum::<f32>() < 3.001, "{press} {intent:?} #{blue:06x}: {inks:?}");
                 }
+            }
+        }
+    }
+
+    /// With absolute colorimetry a strong blue prints blue, and no dark blue is grayed with yellow or
+    /// magenta to get darker, or ends clearly farther from its source than the CIELAB match.
+    #[test]
+    fn absolute_colorimetric_keeps_navies() {
+        let absolute = Intent::AbsoluteColorimetric;
+        for (press, cms) in presses() {
+            let CmykSpace::Generic(g) = &cms.cmyk else { panic!("{press} is a built-in press") };
+            let blue = turn(rgb(0x00_00ff), cms.cmyk_to_srgb(cms.srgb_to_cmyk(rgb(0x00_00ff), absolute), true));
+            assert!(blue.abs() < 10.0, "{press}: the hue of blue turns by {blue:.1}°");
+            for step in 0..13 * 9 * 9u16 {
+                let [hue, saturation, value] = [step / 81, step / 9 % 9, step % 9].map(f32::from);
+                // Red, green and blue of HSB hues 200 to 260.
+                let color = [5.0, 3.0, 1.0].map(|n: f32| {
+                    let k = (n + (200.0 + 5.0 * hue) / 60.0) % 6.0;
+                    (0.25 + 0.05 * value) * (1.0 - (0.4 + 0.075 * saturation) * k.min(4.0 - k).clamp(0.0, 1.0))
+                });
+                let source = srgb_to_lab(color);
+                let [c, m, y, k] = cms.srgb_to_cmyk(color, absolute);
+                let target = g.gamut_map(source, absolute, false);
+                let cielab = GenericCmyk::solve_cmy_in(|[c, m, y]| g.to_lab_rel([c, m, y, k]), target, [c, m, y]);
+                assert!(m < cielab[1] + 0.002 && y < cielab[2] + 0.002, "{press} {color:?}: {:?}, not {cielab:?}", [c, m, y, k]);
+                let off = |[c, m, y]: [f32; 3]| delta_e2000(g.to_lab_abs([c, m, y, k]), source);
+                let farther = off([c, m, y]) - off(cielab);
+                assert!(farther < 0.9, "{press} {color:?}: ΔE2000 {farther:.2} farther with {:?} than with {cielab:?}", [c, m, y, k]);
             }
         }
     }

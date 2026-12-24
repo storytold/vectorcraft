@@ -19,7 +19,8 @@
 //!   removal enforces the total area coverage (TAC) limit by adding K and re-solving, then scaling
 //!   CMY as a last resort. The nearest color is the nearest in CIELAB, except that a blue or violet
 //!   outside the gamut is matched mostly in OKLab, where it does not turn purple
-//!   (`super::blues`). The black point, which source black separates to and which displays as
+//!   (`super::blues`). With absolute colorimetry that match may not add magenta or yellow, nor
+//!   print much farther from the source than the CIELAB one. The black point, which source black separates to and which displays as
 //!   black with black-point compensation, is [`BlackGeneration::black_point_k`] black with neutral
 //!   CMY filling the TAC. With compensation, a build darker than it in every XYZ channel also
 //!   displays as black (see [`GenericCmyk::display_xyz`]).
@@ -127,6 +128,10 @@ const GBD_H: usize = 72; // 5° bins
 
 /// ΔE76 up to which a solved build counts as printing its target.
 const IN_GAMUT: f32 = 0.1;
+
+/// ΔE2000 by which the OKLab match of a blue may be farther from the source than the CIELAB match,
+/// with absolute colorimetry. VectorCraft's own value.
+const FARTHER: f32 = 0.8;
 
 fn lab_differences(x: Lab, y: Lab) -> [f32; 3] {
     [x.l - y.l, x.a - y.a, x.b - y.b]
@@ -435,6 +440,12 @@ impl GenericCmyk {
 
     /// Separate a media-relative Lab (already gamut-mapped) into CMYK with GCR/UCR and the TAC limit.
     pub fn separate(&self, target: Lab) -> [f32; 4] {
+        self.separate_from(target, None)
+    }
+
+    /// [`Self::separate`]. `source` is the color itself for absolute colorimetry, which compares it
+    /// with the print on its paper, and `None` for the other intents.
+    fn separate_from(&self, target: Lab, source: Option<Lab>) -> [f32; 4] {
         if target.l >= 99.99 && target.a.abs() < 0.01 && target.b.abs() < 0.01 {
             return [0.0; 4];
         }
@@ -462,8 +473,17 @@ impl GenericCmyk {
         if error > IN_GAMUT * IN_GAMUT
             && let Some(blue) = blue.and_then(|blue| blue.with_black(k))
         {
-            let oklab = Self::least_squares(|[c, m, y]| blue.differences(self.to_lab_rel([c, m, y, k])), cmy, 1e-4).0;
-            cmy = blue.mix(cmy, oklab);
+            // An absolute target can be darker than any build of its hue. OKLab weighs lightness more
+            // than CIELAB does, and would add magenta and yellow to a navy to come closer to it, which
+            // grays the navy. So neither ink grows then.
+            let ([most_m, most_y], init) = if source.is_some() { ([cmy[1], cmy[2]], [cmy[0], 1.0, 1.0]) } else { ([1.0; 2], cmy) };
+            let build = |[c, m, y]: [f32; 3]| [c, m * most_m, y * most_y];
+            let differences = |x| {
+                let [c, m, y] = build(x);
+                blue.differences(self.to_lab_rel([c, m, y, k]))
+            };
+            let mixed = blue.mix(cmy, build(Self::least_squares(differences, init, 1e-4).0));
+            cmy = source.map_or(mixed, |source| self.not_farther(source, k, cmy, mixed));
         }
         let sum = cmy.iter().sum::<f32>() + k;
         if sum > self.params.tac {
@@ -471,6 +491,17 @@ impl GenericCmyk {
             cmy = cmy.map(|v| v * s);
         }
         [cmy[0], cmy[1], cmy[2], k].map(|v| if v < 1e-4 { 0.0 } else { v.min(1.0) })
+    }
+
+    /// `mixed`, or a build between it and `cielab` when on the paper it is more than [`FARTHER`] ΔE2000
+    /// farther from `source` than `cielab` is. All have `k` black.
+    fn not_farther(&self, source: Lab, k: f32, cielab: [f32; 3], mixed: [f32; 3]) -> [f32; 3] {
+        let off = |[c, m, y]: [f32; 3]| delta_e2000(self.to_lab_abs([c, m, y, k]), source);
+        let farther = off(mixed) - off(cielab);
+        if farther <= FARTHER {
+            return mixed;
+        }
+        [0, 1, 2].map(|i| cielab[i] + (mixed[i] - cielab[i]) * FARTHER / farther)
     }
 
     fn gbd(&self) -> &Gbd {
@@ -667,7 +698,8 @@ impl GenericCmyk {
 
     /// Convert an absolute Lab to CMYK with `intent`.
     pub fn from_lab(&self, src: Lab, intent: Intent, bpc: bool) -> [f32; 4] {
-        self.separate(self.gamut_map(src, intent, bpc))
+        let target = self.gamut_map(src, intent, bpc);
+        self.separate_from(target, (intent == Intent::AbsoluteColorimetric).then_some(src))
     }
 
     pub fn from_srgb(&self, rgb: [f32; 3], intent: Intent, bpc: bool) -> [f32; 4] {
