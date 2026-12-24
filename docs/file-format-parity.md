@@ -357,7 +357,8 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object.
+  object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
+  same limit; where that art would nest past the depth limit there, the type stays, with a note.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules

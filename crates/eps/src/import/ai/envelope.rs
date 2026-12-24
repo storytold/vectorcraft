@@ -26,7 +26,7 @@
 //! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
 //! does. An envelope whose parts don't read, or that doesn't come out as drawn, keeps its drawn art.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::PathData;
@@ -37,6 +37,7 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LayerColor, Node, NodeId, NodeKind, PatternDef};
 
+use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
 use super::obj::Obj;
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
@@ -49,6 +50,10 @@ pub(crate) const DRAWN: &str = "an envelope VectorCraft couldn't read as a live 
 pub(crate) const TYPE_DRAWN: &str = "type in an envelope comes in as the envelope's drawn art, not as editable type";
 /// The note for warped type that keeps its drawn art, before how many.
 pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
+
+/// The note, with how many, for warped type in opacity masks whose saved look would nest past the
+/// depth limit.
+pub(crate) const WARPED_TYPE_DEEP: &str = "warped text objects nested too deep for the art saved with them stay type, which can draw differently";
 
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
 /// (`typed`), else [`DRAWN`].
@@ -798,7 +803,7 @@ type Retyped = Vec<(NodeId, NodeId)>;
 
 /// The text objects read with a Warp and the envelopes of type, and what the import has left of the
 /// budget for checks ([`drawn_alike`]). Type is laid out after the layers are read, so these wait
-/// for that ([`Self::settle`], [`Self::settle_envelopes`]).
+/// for that ([`Self::settle_with`], [`Self::settle_envelopes`]).
 #[derive(Debug, Default)]
 pub struct WarpedType {
     pub(super) looks: Vec<WarpedLook>,
@@ -1009,44 +1014,82 @@ impl WarpedType {
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
-    /// budget has no check left for) with that look: `made` gives the text object a slot became. A
-    /// frame in `threaded` stays type, since the frames of a thread share one story. A replaced
-    /// object's box goes back into the comparisons with the page (out of `restyled`), and only what
-    /// `doc` shows counts against the share of the budget of each page it is on. Returns how many
-    /// were replaced.
-    pub(crate) fn settle(
+    /// budget has no check left for) with that look: `made` gives the text object a slot became, and
+    /// the object that is all the slot became, that text object or a group of its painted frame and
+    /// it. The look draws the frame too, so it is compared with the group and takes the group's
+    /// place. A text object in `threaded` stays type, since the frames of a thread share one story.
+    /// The look takes the opacity mask of what it replaces. A replaced object's box goes back into the
+    /// comparisons with the page (out of `restyled`), and only what `doc` shows counts against the
+    /// share of the budget of each page it is on. Text objects in the art of opacity masks are settled
+    /// the same way, in the order they were read among the others and within the same budget: those in
+    /// the masks of `doc`'s layers, and those in the masks of the art kept `aside`, which can take its
+    /// place in `doc` again (each with how deep it would be). There a look that would nest past the
+    /// depth limit, which would take the whole mask out, doesn't take the type's place. Returns how
+    /// many were replaced, and how many stay type for the depth limit.
+    pub(crate) fn settle_with(
         self,
         doc: &mut Document,
-        made: impl Fn(NodeId) -> Option<NodeId>,
+        aside: &mut [(usize, &mut Node)],
+        made: impl Fn(NodeId) -> Option<(NodeId, NodeId)>,
         threaded: &BTreeSet<NodeId>,
         restyled: &mut Vec<Rect>,
-    ) -> usize {
+    ) -> (usize, usize) {
         let Self { looks, mut checks, mut spent, pages, .. } = self;
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
-        let mut replaced = 0;
-        for WarpedLook { slot, mut look, left_out } in looks {
-            let Some(id) = made(slot).filter(|id| !threaded.contains(id)) else { continue };
-            let Some(text) = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && warps(&n.appearance)).cloned() else { continue };
+        let looks: Vec<([NodeId; 2], WarpedLook)> = looks
+            .into_iter()
+            .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
+            .collect();
+        // What isn't among the layers' objects is in masks.
+        let on_layers = doc.index_paths(looks.iter().map(|([_, id], _)| *id));
+        let elsewhere: HashSet<NodeId> = looks.iter().map(|([_, id], _)| *id).filter(|id| !on_layers.contains_key(id)).collect();
+        let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
+        let mut looks_in_masks = HashMap::new();
+        let (mut replaced, mut too_deep) = (0, 0);
+        for ([text, id], WarpedLook { mut look, left_out, .. }) in looks {
+            let in_mask = elsewhere.contains(&id);
+            let found = if in_mask {
+                masked.remove(&id)
+            } else {
+                doc.node(id).map(|n| InMask { node: n.clone(), shown: shown_ids.contains(&id), depth: 0 })
+            };
+            let Some(InMask { node: whole, shown: shows, depth }) = found else { continue };
+            let Some(name) = text_in(&whole, text).filter(|n| warps(&n.appearance)).map(|n| n.name.clone()) else { continue };
+            if let Some(mask) = &whole.extras().mask {
+                look.extras_mut().mask = Some(mask.clone());
+            }
             let mut alike = false;
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
                 let shared = Shared { patterns: &doc.patterns, images: &doc.images };
-                let (mut shown, mut plain) = (text.clone(), look.clone());
+                let (mut shown, mut plain) = (whole.clone(), look.clone());
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
-                let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
+                // The mask is on either, so what it covers is compared too.
+                if let Some(e) = shown.extras_if_any().filter(|e| e.mask.is_some()) {
+                    e.mask = None;
+                    plain.extras_mut().mask = None;
+                }
+                let on: &[Rect] = if shows { &pages } else { &[] };
                 alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
             }
-            (look.id, look.name, look.visible, look.locked) = (id, text.name.clone(), text.visible, text.locked);
-            if let Some(wrap) = text.extras().wrap {
+            if in_mask && !fits(&look, depth) {
+                too_deep += 1;
+                continue;
+            }
+            (look.id, look.name, look.visible, look.locked) = (id, name, whole.visible, whole.locked);
+            if let Some(wrap) = whole.extras().wrap {
                 look.extras_mut().wrap = Some(wrap);
             }
-            if let Some(n) = doc.node_mut(id) {
+            if in_mask {
+                looks_in_masks.insert(id, look);
+                replaced += 1;
+            } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
@@ -1054,12 +1097,25 @@ impl WarpedType {
                 }
             }
         }
-        replaced
+        replace_in_masks(&mut doc.layers, aside, looks_in_masks);
+        (replaced, too_deep)
     }
 }
 
 #[cfg(test)]
 impl WarpedType {
+    /// [`Self::settle_with`] with no art kept aside and each slot all one text object: how many were
+    /// replaced.
+    pub(crate) fn settle(
+        self,
+        doc: &mut Document,
+        made: impl Fn(NodeId) -> Option<NodeId>,
+        threaded: &BTreeSet<NodeId>,
+        restyled: &mut Vec<Rect>,
+    ) -> usize {
+        self.settle_with(doc, &mut [], |slot| made(slot).map(|id| (id, id)), threaded, restyled).0
+    }
+
     /// The text objects of `looks` (slot and saved look) with no check left.
     pub(crate) fn unchecked(looks: Vec<(NodeId, Node)>) -> Self {
         Self { looks: looks.into_iter().map(|(slot, look)| WarpedLook { slot, look, left_out: None }).collect(), ..Default::default() }
@@ -1095,6 +1151,14 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
         out.insert(n.id);
         n.children().into_iter().flatten().for_each(|c| collect_shown(c, out));
     }
+}
+
+/// The text object `id` in `n`, itself included.
+fn text_in(n: &Node, id: NodeId) -> Option<&Node> {
+    if n.id == id {
+        return Some(n).filter(|n| matches!(n.kind, NodeKind::Text(_)));
+    }
+    n.children().into_iter().flatten().find_map(|c| text_in(c, id))
 }
 
 /// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes?

@@ -7,6 +7,7 @@ use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
 };
+use crate::import::ai::envelope::WarpedLook;
 use kurbo::Point;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
@@ -686,8 +687,8 @@ impl<'a> Reader<'a> {
     }
 
     /// What a copy of `n` counts toward the objects read: its objects, their points and the text they hold, and what
-    /// [`Self::copy_slots`] copies for its text slots (the points of their frames and their names), all of it in the
-    /// art of its opacity masks too.
+    /// [`Self::copy_slots`] copies for its text slots (the points of their frames, their names and the looks of warped
+    /// type), all of it in the art of its opacity masks too.
     pub(super) fn copy_weight(&self, n: &Node) -> usize {
         let mut weight = n.count_with_masks();
         vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
@@ -700,13 +701,16 @@ impl<'a> Reader<'a> {
             let frame = self.slot_frames.get(&n.id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
             let painted = self.painted_frames.get(&n.id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
             let name = self.slot_names.get(&n.id).map_or(0, String::len);
-            weight = [held, frame, painted, name].into_iter().fold(weight, usize::saturating_add);
+            // A look holds no text slot, so this goes no deeper.
+            let look = self.warped_slots.get(&n.id).and_then(|i| self.warped_type.get(*i)).map_or(0, |w| self.copy_weight(&w.look));
+            weight = [held, frame, painted, name, look].into_iter().fold(weight, usize::saturating_add);
         });
         weight
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
-    /// clipped groups and unread styles that those of `read` have.
+    /// clipped groups, unread styles and looks of warped type that those of `read` have. A look's copy
+    /// has ids of its own too.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
@@ -737,6 +741,16 @@ impl<'a> Reader<'a> {
                 };
                 self.type_left_plain.insert(to, beside);
             }
+        }
+        // In the order they were read, which the import settles them in.
+        let mut warped: Vec<(usize, NodeId)> = ids.iter().filter_map(|(from, to)| Some((*self.warped_slots.get(from)?, *to))).collect();
+        warped.sort_unstable();
+        for (at, slot) in warped {
+            let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
+            let mut look = self.doc.reid(&read);
+            self.reid_masks(&mut look, 0);
+            self.warped_slots.insert(slot, self.warped_type.len());
+            self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
     }
 

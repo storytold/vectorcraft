@@ -703,6 +703,8 @@ struct Reader<'a> {
     defs_only: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
+    /// The place of each of `warped_type`, by its slot's id.
+    warped_slots: HashMap<NodeId, usize>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1042,6 +1044,7 @@ impl<'a> Reader<'a> {
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
             warped_type: Vec::new(),
+            warped_slots: HashMap::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),

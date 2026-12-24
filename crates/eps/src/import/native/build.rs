@@ -754,9 +754,10 @@ pub(super) fn build_weighing(
     // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
-    let bound = [&bound_text, &bound_visible];
+    let kept = [&threaded_frames, &bound_text, &bound_visible];
+    let slots = [&filled, &mask_type.filled];
     let ai::TypedSettled { put_back: typed, retyped, .. } =
-        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+        settle_warped_type(warped_type, &mut doc, &mut envelopes_drawn, slots, kept, &mut restyled, &mut notes)?;
     // A live envelope's type is the text object it took the place of, under an id of its own: a
     // variable bound to that text object binds the type in the envelope instead.
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
@@ -1136,13 +1137,17 @@ fn bound_slots(
         .collect()
 }
 
-/// Warped type stays type where its live warp draws as its look, and where a text variable binds it
-/// (`bound`'s first set, by slot). Elsewhere the look takes its place, and one note says how many did.
-/// `filled` says what each slot became, and the comparisons with the page leave out the boxes in
-/// `restyled`. Fails as [`resolve_text_wrap`] does when the looks give the wrap shapes too many
+/// Warped type stays type where its live warp draws as its look, where a text variable binds it
+/// (`kept`'s second set, by slot), and in the frames of threaded type (its first set). Elsewhere the
+/// look takes its place, and one note says how many did. `filled` says what each slot of the layers
+/// became, then what each slot in the art of the opacity masks did, and the comparisons with the page
+/// leave out the boxes in `restyled`. Type in the masks of `drawn`, the drawn art kept aside for live
+/// envelopes, is settled too. No variable binds type in a mask ([`bind_variables`]), so none keeps it
+/// type; there the depth limit can keep it type, with a note. Fails as [`resolve_text_wrap`] does when
+/// the looks give the wrap shapes too many
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
-/// no visibility variable, `bound`'s second set, and no wrap object); the others keep their drawn
+/// no visibility variable, `kept`'s third set, and no wrap object); the others keep their drawn
 /// art, with a note. A text variable doesn't keep the drawn art: it binds the type in the live
 /// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
 /// among them (in the order they were read) and id, with what takes its place again (its hidden
@@ -1151,18 +1156,26 @@ fn bound_slots(
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
-    filled: &std::collections::HashMap<NodeId, Filled>,
-    threaded: &BTreeSet<NodeId>,
-    bound: [&BTreeSet<NodeId>; 2],
+    drawn: &mut [(NodeId, Node)],
+    filled: [&std::collections::HashMap<NodeId, Filled>; 2],
+    kept: [&BTreeSet<NodeId>; 3],
     restyled: &mut Vec<Rect>,
     notes: &mut Vec<String>,
 ) -> Result<ai::TypedSettled, String> {
-    let [bound_text, bound_visible] = bound;
-    let made_type = |slot| match filled.get(&slot).map(|f| f.text.as_slice()) {
-        Some(&[one]) => Some(one),
+    let [threaded, bound_text, bound_visible] = kept;
+    let [filled, in_masks] = filled;
+    let one_text = |f: &Filled| match f.text.as_slice() {
+        &[one] => Some(one),
         _ => None,
     };
-    let made = |slot| made_type(slot).filter(|_| !bound_text.contains(&slot));
+    let made_type = |slot| filled.get(&slot).and_then(one_text);
+    // The text object a slot became, and the one object that is all of it: a group where the text
+    // object's painted frame is a path of its own ([`place_frame_paint`]).
+    let made = |slot| {
+        let f = in_masks.get(&slot).or_else(|| filled.get(&slot).filter(|_| !bound_text.contains(&slot)))?;
+        let text = one_text(f)?;
+        Some((text, if let &[whole] = f.objects.as_slice() { whole } else { text }))
+    };
     // An envelope's type: the one text object a slot became (hidden, with nothing else), named as
     // the slot (made type is no longer weighed against the page: the envelope draws it). The live
     // envelope's type takes the place of that hidden text object with an id of its own: a text
@@ -1180,11 +1193,21 @@ fn settle_warped_type(
         }
         Some((id, text))
     };
-    let typed = warped.settle_envelopes(doc, type_of);
+    let mut typed = warped.settle_envelopes(doc, type_of);
     if !typed.kept.is_empty() && !notes.iter().any(|n| n == ai::ENVELOPE_TYPE_DRAWN) {
         notes.push(ai::ENVELOPE_TYPE_DRAWN.into());
     }
-    let replaced = warped.settle(doc, made, threaded, restyled);
+    // Art kept aside is as deep as the envelope it can take the place of.
+    let envelopes = drawn.iter().map(|(id, _)| *id).chain(typed.put_back.iter().map(|(_, id, _)| *id));
+    let depths: std::collections::HashMap<NodeId, usize> = doc.index_paths(envelopes).into_iter().map(|(id, at)| (id, at.len())).collect();
+    // One that isn't in the layers itself (in a mask's art, say) counts as an object of a layer.
+    let depth = |id: &NodeId| depths.get(id).copied().unwrap_or(2);
+    let of_type = typed.put_back.iter_mut().flat_map(|(_, id, nodes)| nodes.iter_mut().map(move |n| (*id, n)));
+    let mut aside: Vec<(usize, &mut Node)> = drawn.iter_mut().map(|(id, n)| (*id, n)).chain(of_type).map(|(id, n)| (depth(&id), n)).collect();
+    let (replaced, too_deep) = warped.settle_with(doc, &mut aside, made, threaded, restyled);
+    if too_deep > 0 {
+        notes.push(format!("{}: {too_deep}", ai::WARPED_TYPE_DEEP));
+    }
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
         resolve_text_wrap(doc)?;
@@ -3773,9 +3796,86 @@ mod candidate_tests {
             let warped = ai::WarpedType::unchecked(vec![(id, (*look).clone())]);
             let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
             let mut notes = vec![];
-            let settled = settle_warped_type(warped, &mut doc, &filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes);
+            let slots = [&filled, &std::collections::HashMap::new()];
+            let settled = settle_warped_type(warped, &mut doc, &mut [], slots, [&BTreeSet::new(); 3], &mut vec![], &mut notes);
             assert_eq!(settled.is_ok(), ok, "{texts} text objects");
             assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+        }
+    }
+
+    /// Type under a Warp, and a look for it: a group of one path.
+    fn warped_text_and_look(doc: &mut Document) -> (Node, Node) {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut appearance = vectorcraft_doc::Appearance::default();
+        appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+        text.appearance = appearance.into();
+        let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 50.0)), Default::default());
+        let look = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+        (text, look)
+    }
+
+    /// Where a warped text object's painted frame is a path in a group with it, the look, which draws
+    /// the frame too, takes the place of the group, on a layer and in an opacity mask.
+    #[test]
+    fn a_look_takes_the_place_of_warped_type_and_its_frame() {
+        for in_mask in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (text, look) = warped_text_and_look(&mut doc);
+            let frame = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Default::default());
+            let (slot, whole) = (text.id, doc.alloc_id());
+            let mut group = Node::group(whole, vec![Arc::new(frame), Arc::new(text)]);
+            group.opacity = 0.5;
+            let object = if in_mask {
+                let mut masked = Node::group(doc.alloc_id(), vec![]);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+                masked
+            } else {
+                group
+            };
+            let object = doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            let warped = ai::WarpedType::unchecked(vec![(slot, look.clone())]);
+            let filled = std::collections::HashMap::from([(slot, Filled { text: vec![slot], objects: vec![whole] })]);
+            let none = std::collections::HashMap::new();
+            let slots = if in_mask { [&none, &filled] } else { [&filled, &none] };
+            let mut notes = vec![];
+            settle_warped_type(warped, &mut doc, &mut [], slots, [&BTreeSet::new(); 3], &mut vec![], &mut notes).unwrap();
+            let object = doc.node(object).unwrap();
+            let settled = if in_mask { &*object.extras().mask.as_ref().unwrap().art } else { object };
+            assert_eq!((settled.id, settled.opacity), (whole, look.opacity));
+            assert_eq!(settled.children(), look.children(), "{settled:#?}");
+            assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+        }
+    }
+
+    /// A look that would nest past the depth limit in an opacity mask, which would take the mask out,
+    /// leaves the type there, with a note.
+    #[test]
+    fn a_look_too_deep_for_an_opacity_mask_leaves_the_type() {
+        // The masked object is this deep, the type in its mask one deeper, and the look's path two.
+        for (depth, fits) in [(vectorcraft_doc::MAX_DEPTH - 2, true), (vectorcraft_doc::MAX_DEPTH - 1, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (text, look) = warped_text_and_look(&mut doc);
+            let slot = text.id;
+            let mut object = Node::group(doc.alloc_id(), vec![]);
+            object.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text, true)));
+            let masked = object.id;
+            for _ in 2..depth {
+                object = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+            }
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            let warped = ai::WarpedType::unchecked(vec![(slot, look)]);
+            let filled = std::collections::HashMap::from([(slot, Filled { text: vec![slot], objects: vec![slot] })]);
+            let slots = [&std::collections::HashMap::new(), &filled];
+            let mut notes = vec![];
+            settle_warped_type(warped, &mut doc, &mut [], slots, [&BTreeSet::new(); 3], &mut vec![], &mut notes).unwrap();
+            let note = if fits { ai::WARPED_TYPE_DRAWN } else { ai::WARPED_TYPE_DEEP };
+            assert_eq!(notes, [format!("{note}: 1")]);
+            assert!(crate::is_loss(&notes[0]));
+            doc.limit_depth_noting(&mut notes);
+            let mask = doc.node(masked).unwrap().extras().mask.as_ref().unwrap();
+            assert_eq!(matches!(mask.art.kind, NodeKind::Text(_)), !fits, "{mask:#?}");
+            assert_eq!(notes.len(), 1, "{notes:?}");
         }
     }
 

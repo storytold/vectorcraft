@@ -1,4 +1,5 @@
 use super::containers::close;
+use super::directives::masks_with_text_slot;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
@@ -846,8 +847,12 @@ impl<'a> Reader<'a> {
             self.looks.insert(look.id);
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
+        // The look is on plain lines and the object on `%_` lines. Where all is on `%_` lines, as in an
+        // opacity mask, a group can come before a text object with no look of its own: there only the
+        // `1 () XW` that ends an object with a look says that the group is its look.
         let (mut type_copies, mut drawn_type) = (0, None);
         if after
+            && (!hidden || code == 1.0)
             && let Some(f) = self.frames.last_mut()
             && let [.., look, object] = f.children.as_mut_slice()
             && slot_of(object.name.as_deref()).is_some()
@@ -989,7 +994,7 @@ impl<'a> Reader<'a> {
             }
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
-            // draws type of its own.
+            // draws type of its own, in its opacity masks too.
             if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
                 let mut saved = look.clone();
                 // When the object itself is on `%_` lines, every child of its look is too, so the
@@ -997,8 +1002,10 @@ impl<'a> Reader<'a> {
                 if !hidden {
                     strip(&mut saved, &self.hidden_ids, &self.kept_type);
                 }
-                if type_copies == 0 && !holds_type(&saved) && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
+                let typed = type_copies > 0 || holds_type(&saved) || masks_with_text_slot(&saved, 0);
+                if !typed && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
                     take_attributes(&mut saved, &object);
+                    self.warped_slots.insert(object.id, self.warped_type.len());
                     self.warped_type.push(crate::import::ai::envelope::WarpedLook { slot: object.id, look: saved, left_out });
                 }
             }
