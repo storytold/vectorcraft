@@ -18734,6 +18734,28 @@ fn a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys() {
     assert_eq!(stories, ["0 /StoryIndex ,"], "{text}");
 }
 
+/// A blend of type in a graph written with its records is written as its steps, with the warning: the
+/// reader doesn't wait for its type there. A blend of paths beside it stays live.
+#[test]
+fn a_blend_of_type_in_a_graph_is_written_as_its_steps() {
+    use crate::ai_graph::sample;
+    for typed in [true, false] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let keys = [130.0, 200.0].map(|x| {
+            let word = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 130.0), "Word", style(12.0, Color::BLACK));
+            if typed { type_key(&mut doc, word) } else { key_square(&mut doc, x, 120.0, 10.0, Color::BLACK) }
+        });
+        let blend = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        let graph = Arc::make_mut(&mut doc.layers[0]).children_mut().and_then(|c| c.first_mut()).expect("the graph");
+        Arc::make_mut(graph).children_mut().expect("its members").push(Arc::new(blend));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), typed, "{:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.matches("%_Gs\n").count(), 1, "typed {typed}: {text}");
+        assert_eq!(text.contains("ShapeBlendPathType"), !typed, "{text}");
+    }
+}
+
 /// A blend of area type is written as its steps in a document with a wrap object, which the reader
 /// wraps the type of the steps around; point type, which never wraps, stays live there.
 #[test]
