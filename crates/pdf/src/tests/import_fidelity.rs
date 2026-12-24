@@ -1299,6 +1299,25 @@ fn a_radial_shading_between_circles_apart_paints_its_cone() {
     // The smaller circle is inside the larger one but for its rim: the focal point shows it best.
     let (g, _) = shade("30 50 20 49.1 50 1", "false true");
     assert_eq!(g.gradient.kind, GradientKind::Radial);
+    // Such circles still lie on a cone, which bounds a shading that extends past the larger one:
+    // the tip of theirs is at (40.2, 50). Otherwise the larger circle bounds it, without that tip.
+    let cases: [([bool; 2], Points, Points); 4] = [
+        ([true, true], &[(5.0, 50.0), (20.0, 90.0), (39.0, 50.0), (35.0, 50.0)], &[(45.0, 50.0), (60.0, 50.0), (39.0, 60.0)]),
+        ([true, false], &[(5.0, 50.0), (20.0, 90.0), (35.0, 50.0)], &[(45.0, 50.0), (39.0, 60.0)]),
+        ([false, true], &[(25.0, 50.0), (35.0, 50.0)], &[(40.15, 50.0), (45.0, 50.0), (5.0, 50.0)]),
+        ([false, false], &[(25.0, 50.0), (30.0, 58.0)], &[(35.0, 50.0), (45.0, 50.0), (5.0, 50.0)]),
+    ];
+    for ([past_big, past_small], painted, bare) in cases {
+        for (coords, extend) in [("30 50 10 35.1 50 5", [past_big, past_small]), ("35.1 50 5 30 50 10", [past_small, past_big])] {
+            let (_, clip) = shade(coords, &format!("{} {}", extend[0], extend[1]));
+            for (points, paints) in [(painted, true), (bare, false)] {
+                for &(x, y) in points {
+                    let inside = clip.winding(craft_geom::Point::new(x, y)) % 2 != 0;
+                    assert_eq!(inside, paints, "[{coords}] {extend:?} at ({x}, {y}): {clip:?}");
+                }
+            }
+        }
+    }
 }
 
 /// A shape that a cone shading extended at both ends covers opens as one path, not in a clip
