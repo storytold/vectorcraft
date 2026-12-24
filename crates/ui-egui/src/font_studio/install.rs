@@ -18,7 +18,7 @@ use craft::ui::menu::MenuItem;
 use craft::ui::primitives::IconSpec;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::font_export::{Style, glyph_artboards};
-use vectorcraft_engine::font_install::{Build, Installed, OwnFonts, format_of, lists_are_behind};
+use vectorcraft_engine::font_install::{Build, Compared, Installed, Over, OwnFonts, format_of, lists_are_behind};
 
 use super::{Message, Studio};
 use crate::VectorcraftApp;
@@ -770,9 +770,8 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
             built.and_then(|build| {
                 if job == Job::Compare {
                     let behind = fonts.copies_are_behind(&settings.family);
-                    // Read before the font, so that a font replaced meanwhile has other checksums at the end.
-                    let checksums = fonts.checksums(&settings.family, settings.features.style);
-                    let same = fonts.holds(&build);
+                    // The checksums are those of the font that was compared, so a font replaced meanwhile has others at the end.
+                    let Compared { same, checksums } = fonts.compare(&build);
                     if same {
                         // Whoever installed it, it is this drawing's font.
                         stored = build.fingerprint();
@@ -780,26 +779,26 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
                     return Ok(Done::Compared { same, behind, checksums });
                 }
                 let canceled = || report.canceled();
-                let installed = match (automatic, &last) {
-                    (false, _) => fonts.install(caller, &build, &canceled),
-                    (true, Some(last)) => fonts.update(caller, &build, last, &canceled),
-                    (true, None) => Ok(Installed::Gone),
+                // With the generation of its own write: a command can write the store right after it.
+                let (installed, generation) = match (automatic, &last) {
+                    (false, _) => fonts.put(caller, &build, &canceled, Over::Anything),
+                    (true, Some(last)) => fonts.put(caller, &build, &canceled, Over::Installed(last)),
+                    (true, None) => (Ok(Installed::Gone), fonts.generation()),
                 };
                 let in_store = match &installed {
                     Ok(installed) => matches!(installed, Installed::Changed | Installed::Unchanged),
                     // The copies for other programs can fail after the store has the font.
-                    Err(_) => fonts.holds(&build),
+                    Err(_) => fonts.compare(&build).same,
                 };
                 if in_store {
                     stored = build.fingerprint();
                 }
                 let installed = installed.map_err(Failure::other)?;
-                let generation = fonts.generation();
                 let lists_behind = !automatic && installed == Installed::Unchanged && lists_are_behind(&build);
                 let copies_behind = caller == Caller::Agent && fonts.copies_are_behind(&settings.family);
-                let checksums = fonts.checksums(&settings.family, settings.features.style);
                 // Another process may have replaced the font right after the install.
-                let checksums = fonts.holds(&build).then_some(checksums);
+                let now = fonts.compare(&build);
+                let checksums = now.same.then_some(now.checksums);
                 Ok(Done::Installed { installed, generation, lists_behind, copies_behind, checksums })
             })
         };
@@ -816,7 +815,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
 enum Done {
     Installed {
         installed: Installed,
-        /// The store's generation after the install.
+        /// The store's generation right after the install, before any later write.
         generation: u64,
         /// The font is in the store, and the font lists may lack it ([`lists_are_behind`]).
         lists_behind: bool,
@@ -831,7 +830,7 @@ enum Done {
         same: bool,
         /// Other programs still have an earlier copy.
         behind: bool,
-        /// The [`OwnFonts::checksums`] of the font before it was compared.
+        /// The [`OwnFonts::checksums`] of the font that was compared.
         checksums: Vec<String>,
     },
 }
