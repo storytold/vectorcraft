@@ -844,11 +844,24 @@ fn clear_stroke_marks(n: &mut Node) {
     }
 }
 
+/// The objects of `n` and its opacity masks, with the copies that visible Transform effects on `n` and
+/// on the visible objects in it make of them.
+fn count_with_copies(n: &Node) -> usize {
+    let members = n.children().into_iter().flatten();
+    let own = members.clone().fold(n.count_with_masks(), |nodes, c| nodes.saturating_sub(c.count_with_masks()));
+    let nodes = members.fold(own, |nodes, c| nodes.saturating_add(if c.visible { count_with_copies(c) } else { c.count_with_masks() }));
+    n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").fold(nodes, |nodes, e| {
+        let copies = crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1;
+        nodes.saturating_mul(copies.saturating_add(1))
+    })
+}
+
 /// Add the effects of `row` to `n`, the bent tiles of a pattern fill, in order: Transform and
 /// raster effects act on the tiles together, while other geometry effects reshape the clipping
 /// paths alone. The tiles are paths, so Transform Objects moves them, as it moves other bent art,
-/// and Transform Patterns does not. Pending Transforms are charged to the print limit before they
-/// are evaluated to keep the effect order. `false` when `reserve` refuses.
+/// and Transform Patterns does not. Pending Transforms, and those of the art in the tiles, are charged
+/// to the print limit before they are evaluated to keep the effect order. `false` when `reserve`
+/// refuses.
 fn add_pattern_row_effects(doc: Option<&Document>, n: &mut Node, row: &[Effect], reserve: Option<ReserveArtwork<'_>>) -> bool {
     // Raster effects before a copying Transform can leave a plain group of clip groups.
     fn add_to_clips(n: &mut Node, e: &Effect) {
@@ -872,18 +885,17 @@ fn add_pattern_row_effects(doc: Option<&Document>, n: &mut Node, row: &[Effect],
         if is_geometry(&e.id) && e.id != "distort.transform" {
             // Evaluate pending Transforms before a visible geometry effect reshapes the clips,
             // so a copy's scale does not change the later effect's dimensions.
-            let pending = || n.appearance.effects.iter().filter(|fx| fx.visible && fx.id == "distort.transform");
-            if e.visible && pending().next().is_some() {
-                if let Some(reserve) = reserve {
-                    let nodes = pending().fold(n.count_with_masks(), |nodes, fx| {
-                        let copies = crate::distort::transform_map(Rect::ZERO, &merged_params(&fx.id, &fx.params), 0).1;
-                        nodes.saturating_mul(copies.saturating_add(1))
-                    });
-                    if !reserve(nodes) {
-                        return false;
-                    }
+            if e.visible && n.appearance.effects.iter().any(|fx| fx.visible && fx.id == "distort.transform") {
+                let nodes = count_with_copies(n);
+                if reserve.is_some_and(|reserve| !reserve(nodes)) {
+                    return false;
                 }
                 if let Some(art) = crate::group::evaluate_container(doc, n) {
+                    // Charge what other effects of the art in the tiles add, too.
+                    let more = art.count_with_masks().saturating_sub(nodes);
+                    if more > 0 && reserve.is_some_and(|reserve| !reserve(more)) {
+                        return false;
+                    }
                     *n = art;
                 }
             }
@@ -7893,6 +7905,22 @@ mod row_effect_transfer_tests {
             for (width, expected) in widths.into_iter().zip([104.0, 204.0]) {
                 assert!((width - expected).abs() < 0.5, "{width}, expected {expected}");
             }
+        }
+
+        // The copies that an effect of a tile's own makes are charged before they are made.
+        let mut copying = group.clone();
+        let spread = Effect { id: "distort.transform".into(), params: json!({"copies": 3, "moveH": 40}), visible: true };
+        Arc::make_mut(&mut copying.children_mut().unwrap()[1]).appearance.effects.push(spread);
+        let moved = [Effect { params: json!({"moveH": 5}), ..row[0].clone() }, row[1].clone()];
+        let nodes = group.count_with_masks();
+        for (mut art, copies) in [(group, 0), (copying, 3)] {
+            let charged = Cell::new(0);
+            let reserve = |more: usize| {
+                charged.set(charged.get() + more);
+                charged.get() <= nodes
+            };
+            assert_eq!(add_pattern_row_effects(None, &mut art, &moved, Some(&reserve)), copies == 0);
+            assert_eq!(charged.get(), nodes + copies);
         }
     }
 
