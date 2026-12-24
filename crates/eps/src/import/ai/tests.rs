@@ -14928,8 +14928,17 @@ fn centered_widths_over_a_look_whose_art_is_hidden_for_itself_come_in_live() {
 fn clipping_type_that_was_never_updated_keeps_its_own_state_in_a_hidden_look() {
     // GUARDS: the text object took the place of the group its own state was kept for, and showed.
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
-    for (state, shown) in [("", true), ("1 Xw\n", false)] {
-        let text = never_updated(&format!("{state}0 0.5 0 0 0 Xy\n{}", slot_object(3)));
+    // The type at 50% opacity, and the type in a group, hidden with the group or in it.
+    let (faint, slot) = (format!("0 0.5 0 0 0 Xy\n{}", slot_object(3)), slot_object(3));
+    let grouped = format!("u\n{slot}U\n");
+    for (state, text, shown) in [
+        ("", &faint, true),
+        ("1 Xw\n", &faint, false),
+        ("", &grouped, true),
+        ("1 Xw\n", &grouped, false),
+        ("", &format!("u\n1 Xw\n{slot}U\n"), false),
+    ] {
+        let text = never_updated(&format!("{state}{text}"));
         let own = commented(&format!("{square}f\n"));
         let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\nq\n{RED}{square}f\n{text}Q\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
         let a = art(&r.doc);

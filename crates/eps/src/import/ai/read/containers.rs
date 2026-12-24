@@ -318,6 +318,11 @@ impl<'a> Reader<'a> {
             return None;
         }
         self.ungrouped_hidden.insert(slot.id, groups.iter().copied().chain([slot]).filter(|n| !n.visible).map(|n| n.id).collect());
+        // A state of its own that a group has is the type's, with the states inside that group.
+        let mut inward = groups.iter().copied().chain([slot]);
+        if let Some(own) = inward.find_map(|n| self.own_states.get(&n.id).copied()) {
+            self.own_states.insert(slot.id, own && inward.all(|n| n.visible));
+        }
         let mut slot = slot.clone();
         if self.painted_frames.contains_key(&slot.id) {
             self.ungrouped_looks.insert(slot.id, look_of(&slot));
@@ -673,6 +678,9 @@ impl<'a> Reader<'a> {
         }
         (fill.opacity, fill.blend, fill.isolate, fill.knockout, fill.knockout_shape, fill.visible, fill.locked) =
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape, n.visible, n.locked);
+        if let Some(own) = self.own_states.get(&n.id).copied() {
+            self.own_states.insert(fill.id, own);
+        }
         // The opacity mask's art is a copy with ids of its own, linked to the same swatches.
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
@@ -1722,6 +1730,24 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
             }
             assert_eq!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")), fits, "{label}");
+        }
+    }
+
+    /// A clipping path's fill read apart has the state the path has of its own.
+    #[test]
+    fn a_fill_read_apart_keeps_its_clipping_paths_own_state() {
+        // GUARDS: the fill of a clipping path hidden for itself showed in a hidden object's look.
+        for own in [None, Some(true), Some(false)] {
+            let mut reader = Reader::new(&[]);
+            let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut path = Node::path(reader.doc.alloc_id(), rect, Default::default());
+            path.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+            if let Some(own) = own {
+                reader.own_states.insert(path.id, own);
+            }
+            let fill = reader.fill_apart(&mut path).unwrap();
+            assert_ne!(fill.id, path.id);
+            assert_eq!(reader.own_states.get(&fill.id).copied(), own);
         }
     }
 
