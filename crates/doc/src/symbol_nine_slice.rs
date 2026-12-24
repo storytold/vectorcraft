@@ -706,6 +706,11 @@ impl NineSliceMap {
         let scope = outer.at(n);
         let clip_at = n.clipping_path_index();
         let mut out = n.clone();
+        // The shape of a compound path fits its gradients, as a path's does. Without the children
+        // there is none to fit them to.
+        if matches!(n.kind, NodeKind::Compound { .. }) && !crate::node::keeps_gradient_fit(center) {
+            out.pin_gradients();
+        }
         let kids = out.children_mut().map(std::mem::take).unwrap_or_default();
         let sc = crate::node::Scaling { keep_box_angle: self.keep_box_angle, ..crate::node::Scaling::default() };
         out.transform(center, sc);
@@ -1134,6 +1139,33 @@ mod tests {
                 assert!(matches!(fill.appearance.fill().unwrap().paint, Paint::Gradient(_)), "{case}");
             }
         }
+    }
+
+    /// The gradient of a compound clipping path that a guide crosses stretches as that of a path of
+    /// the same shape does.
+    #[test]
+    fn a_compound_clipping_path_across_the_guides_stretches_its_gradient_as_a_path_does() {
+        let map = markers(Some(SymbolNineSlice::default())).symbol_slice_map("S", Affine::scale_non_uniform(2.0, 1.5)).unwrap();
+        let mut d = markers(Some(SymbolNineSlice::default()));
+        let mut placed_fill = |compound: bool| {
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            let mut mask = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(5.0, 0.0, 60.0, 90.0)), look.clone());
+            if compound {
+                mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(mask)], rule: FillRule::NonZero });
+                mask.appearance = look.into();
+            }
+            mask.set_clipping_path(true);
+            let art = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+            let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+            clip.set_clips(true);
+            let placed = map.place(&clip, &d);
+            let Paint::Gradient(g) = placed.clipping_path().unwrap().appearance.fill().unwrap().paint.clone() else { panic!("a gradient") };
+            g
+        };
+        let (path, compound) = (placed_fill(false), placed_fill(true));
+        assert!(path.is_placed());
+        assert_eq!(compound, path);
     }
 
     /// The guides sit a quarter in by default. At 200 × 150 the corners stay 10 × 10, the center

@@ -196,18 +196,21 @@ fn shape_modes_follow_the_pathfinder_panel() {
     assert_eq!(div.len(), 3);
 }
 
-/// Add takes a clip group's clipping path as its back object, wherever it lies among the members, so
-/// the front object's paint is that of the top clipped member.
+/// Add takes a clipping layer's clipping path as its back object, wherever it lies among the members,
+/// so the front object's paint is that of the top clipped member.
 #[test]
 fn add_takes_a_clipping_path_below_the_members_it_clips() {
     let mut clip = (*sq(3, 2.0, Color::rgb(0.0, 1.0, 0.0))).clone();
     clip.set_clipping_path(true);
     for on_top in [false, true] {
-        let mut g = group_with("pathfinder.add");
-        let at = if on_top { 2 } else { 0 };
-        g.children_mut().unwrap().insert(at, Arc::new(clip.clone()));
-        g.set_clips(true);
-        let add = pathfinder_children(None, &g, None).unwrap();
+        let group = group_with("pathfinder.add");
+        let mut members = group.children().unwrap().to_vec();
+        members.insert(if on_top { 2 } else { 0 }, Arc::new(clip.clone()));
+        let mut layer = Node::layer(NodeId(10), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+        layer.appearance = group.appearance.clone();
+        *layer.children_mut().unwrap() = members;
+        layer.set_clips(true);
+        let add = pathfinder_children(None, &layer, None).unwrap();
         assert_eq!(add.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(2)], "clipping path on top: {on_top}");
     }
 }
