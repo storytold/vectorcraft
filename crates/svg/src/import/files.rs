@@ -853,6 +853,7 @@ impl Files {
         super::convolve_matrices_ok(&xml).ok()?;
         self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
+        super::links::open_circles(&xml, &mut edits);
         self.take_data_urls(&xml, &mut edits);
         let keyed = edits.apply(text);
         self.depth.store(used + height, Ordering::Relaxed);
@@ -1200,6 +1201,17 @@ mod tests {
         };
         assert!(!read("2147483647"));
         assert!(read("1"));
+    }
+
+    /// An SVG image with a gradient that links into a circle of links it isn't part of is read.
+    #[test]
+    fn svg_images_with_links_into_a_circle_are_read() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><linearGradient id="a" href="#b"/><linearGradient id="b" href="#c"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="c" href="#b"/><rect width="4" height="4" fill="url(#a)"/></svg>"##;
+        let files = Files::default();
+        let resolver = files.resolver(1);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+        let Some(ImageKind::SVG(tree)) = kind else { panic!("{:?}", files.left_out()) };
+        assert_eq!(tree.linear_gradients().len(), 1);
     }
 
     /// An SVG file of 2 × 2 showing `hrefs`.

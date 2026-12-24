@@ -1,7 +1,7 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, links, roxmltree,
     symbol_units, vector_effect,
 };
 
@@ -200,6 +200,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///   style sheet has an attribute selector);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
+/// * a link of each circle of gradient, pattern or filter links that usvg would follow without end
+///   is left out ([`links`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
 /// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]).
 ///
@@ -221,7 +223,10 @@ pub(super) fn prepass<'s>(
     let attribute_selectors =
         xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['));
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
-    if !css_transform
+    let mut edits = Edits::default();
+    links::open_circles(xml, &mut edits);
+    if edits.list.is_empty()
+        && !css_transform
         && !not
         && !events
         && !foreign_attrs
@@ -232,7 +237,6 @@ pub(super) fn prepass<'s>(
     {
         return Ok((svg.into(), found));
     }
-    let mut edits = Edits::default();
     let elements = || xml.descendants().filter(|n| n.is_element());
     for a in elements().filter(|n| n.tag_name().name() == "a") {
         if let Some(url) = href(a) {

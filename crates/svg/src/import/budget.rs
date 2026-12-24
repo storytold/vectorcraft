@@ -103,7 +103,7 @@ const RESET_VALUE: u64 = 6;
 /// The longhands a `font` shorthand sets from its own text.
 const FONT_PARTS: u64 = 6;
 
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+pub(super) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The elements usvg reads (`EId` in usvg's `parser/svgtree/names.rs`); it skips the others with
 /// everything inside them.
@@ -176,13 +176,18 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
-/// The id `<use>` `u` refers to, as usvg reads it.
-pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    let link = u
+/// The attribute that holds element `n`'s link, as usvg reads it, with the id it refers to.
+pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<(roxmltree::Attribute<'a, 'i>, &'a str)> {
+    let link = n
         .attributes()
         .find(|a| a.name() == "href" && a.namespace().is_none())
-        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
+        .or_else(|| n.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
+    Some((link, svgtypes::IRI::from_str(link.value()).ok()?.0))
+}
+
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
+    Some(link(u)?.1)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.

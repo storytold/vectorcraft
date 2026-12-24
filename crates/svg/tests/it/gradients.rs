@@ -126,6 +126,38 @@ fn imported_gradients(svg: &str) -> Vec<Gradient> {
     out
 }
 
+/// A file with a gradient, pattern or filter that links into a circle of links it isn't part of opens,
+/// with the stops and content the links lead to.
+#[test]
+fn links_into_a_circle_of_links_end() {
+    let circle = |tag: &str, attrs: &str, content: &str| {
+        format!("<{tag} id='a' href='#b'/><{tag} id='b' href='#c' {attrs}>{content}</{tag}><{tag} id='c' href='#b'/>")
+    };
+    let svg = |defs: &str, paint: &str| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{defs}<rect width='10' height='10' {paint}/></svg>")
+    };
+    // None of them has a `gradientUnits`, which is looked for along the whole circle.
+    for tag in ["linearGradient", "radialGradient"] {
+        let stops = "<stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/>";
+        for id in ["a", "b", "c"] {
+            let read = imported_gradients(&svg(&circle(tag, "", stops), &format!("fill='url(#{id})'")));
+            assert_eq!(read.len(), 1, "{tag} {id}");
+            let offsets: Vec<f32> = read[0].stops.iter().map(|s| s.offset).collect();
+            assert_eq!(offsets, [0.0, 1.0], "{tag} {id}");
+        }
+    }
+    let fill = |svg: &str| {
+        let d = import(svg).unwrap();
+        d.layers[0].children().unwrap()[0].appearance.fill_paint().clone()
+    };
+    let tile = circle("pattern", "width='5' height='5' patternUnits='userSpaceOnUse'", "<rect width='2' height='2' fill='#0f0'/>");
+    let pattern = fill(&svg(&tile, "fill='url(#a)'"));
+    assert!(matches!(pattern, Paint::Pattern { .. }), "{pattern:?}");
+    let blur = circle("filter", "", "<feGaussianBlur stdDeviation='2'/>");
+    let d = import(&svg(&blur, "fill='#0f0' filter='url(#a)'")).unwrap();
+    assert_eq!(d.layers[0].children().unwrap().len(), 1);
+}
+
 /// SVG 1.1 §11.7.1 (https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty):
 /// `color-interpolation="linearRGB"` mixes a gradient's stops in linear light (#5878).
 #[test]
