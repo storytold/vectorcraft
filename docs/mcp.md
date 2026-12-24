@@ -6659,10 +6659,11 @@ The dialog and each control have a `graphics` object
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
 which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`
 returns. What the person does while a handler runs waits for the handler to return, and the controls show the new
-values meanwhile. Repeated clicks on the same button wait as one click, and repeated changes of the same control as
-the last one. Enter outside a field clicks the default button, also with the keyboard focus on a slider or another
-control that Enter does not click. Escape clicks the
-cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
+values meanwhile. Clicks on the same button with no other event between them wait as one click, such changes of the
+same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
+click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
+Enter outside a field clicks the default button, also with the keyboard focus on a slider or another control that
+Enter does not click. Escape clicks the cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
 asks whether to stop the script, and Cancel shows it again with the events it has not given the script yet. When a
 handler takes the run past the growth limit, the question to continue opens over the dialog, and Continue shows the
 dialog again with those events and the text typed in its fields. An event that waits for the script goes to the control
@@ -6696,12 +6697,15 @@ the same controls, handlers and limits:
 - A palette needs a named engine, which keeps its controls and handlers after the run. In a script without
   `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
   `#targetengine` line (see [Script engines](#script-engines)).
-- `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
+- `show()` runs `onShow` and returns `undefined` when `onShow` returns, which waits for any dialog `onShow` opens. It
+  does not wait for the person to use the palette. `hide()` hides the palette, and `show()` shows it again.
   While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
   the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
   A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
   and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
-  run of its engine leave them; a run that a limit or `script.stop` ended can leave it showing them as they were.
+  run of its engine leave them, also a run that `script.stop` ended. A run that a limit ended can leave it showing
+  them as they were, and so can a stopped run whose getters on the controls take more than 5,000,000 instructions
+  (VectorCraft's own limit).
   `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
   closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
   a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).

@@ -1234,6 +1234,68 @@ fn stop_ends_a_handler_that_keeps_opening_dialogs_and_the_palette_goes_on() {
     assert_eq!(click(&mut s, id).expect("the next click runs its handler").unwrap()["log"], json!(["later"]));
 }
 
+/// The palette in the app shows what a handler set before it was stopped at its dialog, at its file
+/// dialog or while it ran.
+#[test]
+fn a_palette_shows_what_a_handler_that_was_ended_had_set() {
+    for wait in ["confirm('Go?')", "File.openDialog('p')", "while (true) {}"] {
+        let mut s = one_doc();
+        let id = asking(&mut s, &format!("{RECTANGLE} b.enabled = false; b.text = 'Working'; {wait}; b.enabled = true;"));
+        let before = art(&s);
+        assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+        assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+        for _ in 0..5 {
+            assert!(s.script_pump().is_none(), "{wait}: the handler has not ended");
+        }
+        assert!(s.script_request_stop());
+        assert!(pump(&mut s).expect("the run ended").is_err());
+        assert_eq!(s.script_report().unwrap()["kind"], "stopped", "{wait}");
+        let button = &s.script_palettes()[0].dialog.nodes[1];
+        assert_eq!((button.enabled, button.text.as_str()), (false, "Working"), "{wait}");
+        assert_eq!(art(&s), before);
+    }
+}
+
+/// Stop reads the palette's controls, whose getters may run for ten slices' instructions at most.
+#[test]
+fn a_getter_that_does_not_return_ends_soon_after_a_stop() {
+    let mut s = one_doc();
+    let id = asking(
+        &mut s,
+        "Object.defineProperty(b, 'text', {get: function () { while (looping) spins++; return 'Go'; }}); looping = true; confirm('Go?');",
+    );
+    run_in_app(&mut s, "#targetengine asks\nvar looping = false, spins = 0;");
+    assert!(click(&mut s, id).is_none());
+    assert!(s.script_request_stop());
+    assert!(pump(&mut s).expect("the run ended").is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
+    let after = run_in_app(&mut s, "#targetengine asks\nlooping = false; vc.log(spins);");
+    let spins = after["log"][0].as_f64().unwrap();
+    assert!((1.0..5_000_000.0).contains(&spins), "the getter went around {spins} times");
+}
+
+/// The engine's heap has room for the handler and its prompt, and not for the longest answer.
+#[test]
+fn a_palette_shows_what_a_handler_set_before_an_answer_that_could_not_reach_it() {
+    use crate::script::{TEST_ENGINE_HEAP, dialogs::MAX_PROMPT_BYTES};
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(8 << 20)));
+    let mut s = one_doc();
+    let id = asking(&mut s, "b.text = 'Working'; prompt('Name', ''); b.text = 'Done';");
+    let fill = "#targetengine asks\nvar head = null, c = 'x';\nwhile (c.length < 4096) c += c;\nfor (var i = 0; ; i++) head = {s: c + i, n: head};";
+    s.execute("script.run", &json!({"source": fill, "name": "fill.js"})).unwrap();
+    let filled = pump(&mut s).expect("the run ended");
+    run_in_app(&mut s, "#targetengine asks\nhead = head.n.n;");
+    let waited = click(&mut s, id).is_none();
+    let answered = s.script_answer(DialogAnswer::Prompt(Some("x".repeat(MAX_PROMPT_BYTES))));
+    let ended = pump(&mut s);
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert!(filled.unwrap_err().to_string().contains("Heap"));
+    assert!(waited && answered);
+    assert!(ended.expect("the run ended").is_err(), "the answer did not fit in the heap");
+    assert_eq!(s.script_report().unwrap()["dialogs"][0]["answer"], "error");
+    assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "Working");
+}
+
 #[test]
 fn events_given_while_a_handler_waits_at_its_dialog_run_after_it_in_order() {
     let mut s = one_doc();

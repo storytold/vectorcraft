@@ -76,8 +76,8 @@ pub(crate) enum Queued {
     /// script had replaced them.
     Change(u64, UiValue, Option<(Vec<String>, u64)>),
     Close,
-    /// Escape or `ui.dialog.cancel` while a handler ran: the click on the cancel button of the
-    /// dialog the run waits at next, or its close box.
+    /// Escape or `ui.dialog.cancel` after other events or while a handler ran: the click on the
+    /// cancel button of the dialog the run waits at when its turn comes, or its close box.
     Cancel,
 }
 
@@ -97,6 +97,9 @@ pub(crate) struct ScriptWindow {
     window: ScriptUiDialog,
     /// The text typed in each edit field that the script has not had yet, by the field's id.
     drafts: BTreeMap<u64, String>,
+    /// The queued texts the script refused, by their field's id, while later events still wait: the
+    /// next click or close that finds the field taking its text again gives it first.
+    refused: BTreeMap<u64, String>,
     /// The events the person gave that the script has not had yet; the script takes one each time
     /// it waits.
     queue: VecDeque<Queued>,
@@ -120,6 +123,7 @@ impl ScriptWindow {
         ScriptWindow {
             window,
             drafts: BTreeMap::new(),
+            refused: BTreeMap::new(),
             queue: VecDeque::new(),
             event: None,
             control: None,
@@ -229,10 +233,29 @@ impl ScriptWindow {
         None
     }
 
+    /// The queued event `event`, after the texts typed before it that the script refused and whose
+    /// fields the dialog `w` takes them in now. A text typed in such a field since stays there.
+    fn with_refused(&mut self, w: &ScriptUiDialog, event: UiEvent) -> Vec<UiEvent> {
+        if let UiEvent::Change(i, _) = &event
+            && let Some(n) = w.nodes.get(*i)
+        {
+            // A later text of the field takes the refused one's place.
+            self.refused.remove(&n.id);
+        }
+        let mut events = vec![event];
+        if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
+            let before = self.refused.clone();
+            // A text that is still refused stays in its field, and the event goes on without it.
+            let _ = commit_texts(w, &mut self.refused, &mut events, &[]);
+            self.drafts.retain(|id, text| self.refused.contains_key(id) || before.get(id) != Some(text));
+        }
+        events
+    }
+
     /// The events the person gave in this pass, after the ones before them: the typed texts the
     /// script would refuse go back in their fields, and a click gives the typed texts first, or
     /// waits while one of them is refused.
-    fn take_events(&mut self, mut events: Vec<UiEvent>) {
+    pub(crate) fn take_events(&mut self, mut events: Vec<UiEvent>) {
         if let Some(e) = self.keep_refused_texts(&mut events) {
             self.status = Some(e);
         }
@@ -247,6 +270,22 @@ impl ScriptWindow {
         for e in &events {
             self.queue(e);
         }
+    }
+
+    /// Escape or the close box while other events wait or a handler runs: the cancel goes last,
+    /// after the texts typed in the fields so far. One right after a cancel that still waits is
+    /// dropped. A typed text the script would refuse is an error, and nothing is queued.
+    fn queue_cancel(&mut self) -> Result<(), String> {
+        let mut events = vec![UiEvent::Close];
+        let w = self.window.clone();
+        self.commit_drafts(&w, &mut events)?;
+        for e in events.iter().filter(|e| matches!(e, UiEvent::Change(..))) {
+            self.queue(e);
+        }
+        if self.queue.back() != Some(&Queued::Cancel) {
+            self.queue.push_back(Queued::Cancel);
+        }
+        Ok(())
     }
 }
 
@@ -963,14 +1002,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
     if with_window(app, |d| d.shown()) != Some(w.shown) || !is_top(app) {
         return;
     }
-    if let Some(event) = with_window(app, |d| d.next_event(&w)).flatten() {
+    if let Some(events) = with_window(app, |d| d.next_event(&w).map(|event| d.with_refused(&w, event))).flatten() {
         // A typed text the script refuses (an earlier handler disabled its field, say) goes back
         // in its field, so the person does not have to type it again.
-        let typed = match &event {
-            UiEvent::Change(i, UiValue::Text(t)) => w.nodes.get(*i).map(|n| (n.id, t.clone())),
+        let typed = match events.first() {
+            Some(UiEvent::Change(i, UiValue::Text(t))) => w.nodes.get(*i).map(|n| (n.id, t.clone())),
             _ => None,
         };
-        match give(app, &w, event) {
+        let checked = events.into_iter().map(|event| check_event(&w, event)).collect::<Result<Vec<_>, _>>();
+        match checked.and_then(|events| give(app, &w, events)) {
             // The event lets the run go on, which the app idles for while it waits: the next frame
             // takes the run's next slice.
             Ok(()) => {
@@ -982,6 +1022,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
                 if let Some((id, text)) = typed {
                     // A text typed in the field since stays.
                     with_window(app, |d| {
+                        d.refused.insert(id, text.clone());
                         d.drafts.entry(id).or_insert(text);
                     });
                 }
@@ -992,32 +1033,23 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
                 }
             }
         }
+        // With no event left after it, a refused text is one still typed in its field.
+        with_window(app, |d| {
+            if d.queue.is_empty() {
+                d.refused.clear();
+            }
+        });
     }
 }
 
-/// Gives the run `event` in the dialog `w` it waits at. Before a click or a close, the script is
-/// given the text still typed in the dialog's fields first, and the click or close waits for its
-/// next wait.
-fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, event: UiEvent) -> Result<(), String> {
-    let mut events = vec![check_event(w, event)?];
-    // When the run does not take the first event, the typed texts stay in their fields.
-    let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
-    if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
-        with_window(app, |d| d.commit_drafts(w, &mut events)).unwrap_or(Ok(()))?;
-    }
-    // The last event is the one given; the typed texts go before it.
-    let texts = events.len().saturating_sub(1);
-    let typed: Vec<u64> = events.iter().take(texts).filter_map(|e| queued(w, e)?.changes()).collect();
+/// Gives the run the first of `events` in the dialog `w` it waits at. The others wait, before the
+/// events already queued, for the run's next waits. The text still typed in a field stays there.
+fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>) -> Result<(), String> {
     let mut events = events.into_iter();
     let Some(first) = events.next() else { return Ok(()) };
-    if let Err(e) = app.session.script_window_answer(first.clone()) {
-        with_window(app, |d| d.drafts = drafts);
-        return Err(e);
-    }
+    app.session.script_window_answer(first.clone())?;
     let later: Vec<Queued> = events.filter_map(|e| queued(w, &e)).collect();
     with_window(app, |d| {
-        // A typed text is newer than the changes of its field that still wait.
-        d.queue.retain(|q| q.changes().is_none_or(|id| !typed.contains(&id)));
         for q in later.into_iter().rev() {
             d.queue.push_front(q);
         }
@@ -1026,20 +1058,31 @@ fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, event: UiEvent) -> Result<
     Ok(())
 }
 
+/// [`give`] for events that start with the texts taken out of the dialog's fields: when the run
+/// does not take the first one, the fields get back `drafts`, the texts they had.
+fn give_or_keep(app: &mut VectorcraftApp, w: &ScriptUiDialog, events: Vec<UiEvent>, drafts: BTreeMap<u64, String>) -> Result<(), String> {
+    let given = give(app, w, events);
+    if given.is_err() {
+        with_window(app, |d| d.drafts = drafts);
+    }
+    given
+}
+
 /// `ui.dialog.confirm`: gives the running script the event in the dialog's fields. The dialog stays
 /// open for the script's next wait; an event it cannot take is an error.
 pub(crate) fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Some(w) = app.session.script_window() else { return Err("no script dialog waits".into()) };
     let event = with_window(app, |d| event_of(&w, d)).ok_or("no script dialog waits")??;
+    let mut events = vec![check_event(&w, event)?];
+    let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
+    // The typed texts go before a click or a close.
+    if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
+        with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
+    }
     if with_window(app, |d| d.queue.is_empty()).unwrap_or(true) {
-        give(app, &w, event)?;
+        give_or_keep(app, &w, events, drafts)?;
     } else {
-        // Events the script has not had yet come first; this one, and the typed texts before a
-        // click or a close, go after them.
-        let mut events = vec![check_event(&w, event)?];
-        if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
-            with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
-        }
+        // Events the script has not had yet come first, and these go after them.
         let later: Vec<Queued> = events.iter().filter_map(|e| queued(&w, e)).collect();
         with_window(app, |d| d.queue.extend(later));
     }
@@ -1050,41 +1093,26 @@ pub(crate) fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Escape or `ui.dialog.cancel`: a click on the cancel button, or the close box when the dialog
 /// has none or it cannot be clicked, after the text still typed in its fields. Events the script
 /// has not had yet go after the ones before them. A typed text the script would refuse is an
-/// error, and the dialog is left as it was. While a handler runs, the cancel waits for the dialog
-/// the run waits at next.
+/// error, and the dialog is left as it was. While a handler runs, the texts and the cancel wait for
+/// the dialog the run waits at next.
 pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
-    let Some(w) = app.session.script_window() else {
-        return with_window(app, |d| d.queue.push_back(Queued::Cancel)).ok_or_else(|| "no script dialog waits".to_string());
+    let waiting = app.session.script_window().filter(|_| with_window(app, |d| d.queue.is_empty()).unwrap_or(true));
+    let Some(w) = waiting else {
+        return with_window(app, ScriptWindow::queue_cancel).unwrap_or_else(|| Err("no script dialog waits".into()));
     };
     let mut events = vec![cancel_event(&w)];
-    // When the run does not take the first event, the typed texts stay in their fields.
     let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
     with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
-    let empty = with_window(app, |d| d.queue.is_empty()).unwrap_or(true);
-    // A cancel after other events goes last, and is a click on the cancel button of the dialog the
-    // run waits at when its turn comes, or its close box.
-    let deferred = !empty || events.len() > 1;
+    // A cancel after typed texts is a click on the cancel button of the dialog the run waits at
+    // when its turn comes, or its close box.
+    let deferred = events.len() > 1;
     if deferred {
         events.pop();
     }
-    let mut events = events.into_iter();
-    let first = if empty { events.next() } else { None };
-    if let Some(first) = &first
-        && let Err(e) = app.session.script_window_answer(first.clone())
-    {
-        with_window(app, |d| d.drafts = drafts);
-        return Err(e);
-    }
-    let mut later: Vec<Queued> = events.filter_map(|e| queued(&w, &e)).collect();
+    give_or_keep(app, &w, events, drafts)?;
     if deferred {
-        later.push(Queued::Cancel);
+        with_window(app, |d| d.queue.push_back(Queued::Cancel));
     }
-    with_window(app, |d| {
-        d.queue.extend(later);
-        if let Some(first) = &first {
-            d.given(&w, first);
-        }
-    });
     Ok(())
 }
 

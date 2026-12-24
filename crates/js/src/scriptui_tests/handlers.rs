@@ -209,6 +209,28 @@ fn a_handler_that_is_notify_itself_ends_at_the_reentry_limit() {
     assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Reentry));
 }
 
+/// Each handler that `notify` starts from another holds the listeners its event has left, whose bytes
+/// count in the heap until the event ends.
+#[test]
+fn the_listeners_waiting_behind_handlers_count_in_the_heap() {
+    const DEEP: usize = 15;
+    const LEFT: usize = 199;
+    let (mut r, _, _) = realm(Vec::new());
+    with_ask(&mut r);
+    r.start(&format!(
+        "var b = new Window('dialog').add('button', undefined, 'Go'); var depth = 0; \
+         b.addEventListener('click', function () {{ if (++depth < {DEEP}) b.notify(); else ask('deep'); }}); \
+         for (var k = 0; k < {LEFT}; k++) b.addEventListener('click', (function (n) {{ return function () {{ return n; }}; }})(k)); b.notify();"
+    ))
+    .unwrap();
+    assert!(go(&mut r).is_none(), "the innermost listener waits");
+    let waiting = r.collect_garbage();
+    r.end();
+    let ended = r.collect_garbage();
+    let lists = DEEP * LEFT * size_of::<(crate::value::Value, f64)>();
+    assert!(waiting - ended >= lists, "{waiting} bytes while they wait, {ended} after: less than {lists}");
+}
+
 /// A palette whose button asks, then throws, with a second click that `update()` can take.
 #[test]
 fn a_throw_after_a_wait_leaves_the_palette_taking_events() {

@@ -15,7 +15,7 @@ use super::{
     number_slot, same, same_items, set_open, set_palettes, set_showing, set_slot, set_taking, shut_palette, slot, still_takes, takes, update_palette,
 };
 use crate::heap::{Class, OBJECT_BYTES, ObjId, Object, PROP_BYTES, key};
-use crate::interp::{Abrupt, Interp, JsResult, Pause, Reply, Task};
+use crate::interp::{Abrupt, HeldBytes, Interp, JsResult, Pause, Reply, Task};
 use crate::value::Value;
 
 /// What comes next in a [`Run`] or a [`Dispatch`]: a call to make, or its end.
@@ -34,6 +34,8 @@ struct Hearing {
     cutoff: f64,
     /// The listeners whose turn has not come, last first, with their registration numbers.
     left: Vec<(Value, f64)>,
+    /// The bytes of `left`, in the heap limit while the listeners wait.
+    _held: HeldBytes,
 }
 
 /// Which part of an event comes next. The containers are counted in [`Dispatch::above`].
@@ -75,6 +77,8 @@ pub(super) struct Dispatch {
     /// The containers that held the element when the event started, innermost first, each with its
     /// last registration then: a listener registered later does not hear the event.
     above: Vec<(ObjId, f64)>,
+    /// The bytes of `above`, in the heap limit while the event goes on.
+    _held: HeldBytes,
     /// The element's last registration when the event started.
     cutoff: f64,
     stage: Stage,
@@ -87,6 +91,8 @@ impl Dispatch {
     /// Starts the event `ty` on `target`, whose property `callback` is its handler.
     pub(super) fn new(i: &mut Interp, target: ObjId, ty: &'static str, callback: &'static str, taker: Taker) -> JsResult<Self> {
         let above = containers_above(i, target)?;
+        let mut held = HeldBytes::new(i);
+        held.add(i, above.len().saturating_mul(size_of::<(ObjId, f64)>()))?;
         let proto = classes(i)?.event_proto;
         i.reserve_heap(OBJECT_BYTES.saturating_add(PROP_BYTES.saturating_mul(10)))?;
         let event = i.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
@@ -102,7 +108,7 @@ impl Dispatch {
             c.dispatching.push(event);
         }
         let stage = Stage::Capture(above.len());
-        Ok(Self { event, target, ty, callback, taker, above, cutoff, stage, hearing: None, handled: false, then: Then::Nothing })
+        Ok(Self { event, target, ty, callback, taker, above, _held: held, cutoff, stage, hearing: None, handled: false, then: Then::Nothing })
     }
 
     /// Starts the click on the control `c` of `kind`: a check box turns over and a radio button
@@ -142,7 +148,9 @@ impl Dispatch {
             return Ok(false);
         }
         left.reverse();
-        self.hearing = Some(Hearing { at, capture, cutoff, left });
+        let mut held = HeldBytes::new(i);
+        held.add(i, left.len().saturating_mul(size_of::<(Value, f64)>()))?;
+        self.hearing = Some(Hearing { at, capture, cutoff, left, _held: held });
         set_open(i, self.event, "currentTarget", Value::Object(at))?;
         set_open(i, self.event, "eventPhase", Value::Number(phase))?;
         Ok(true)
