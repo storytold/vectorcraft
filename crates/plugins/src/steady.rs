@@ -122,10 +122,15 @@ fn changes_asked() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>>
     ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Waits until the thread `id` has asked to make a change, or `finished` says it ended.
+/// Waits until the thread `id` has asked to make a change, or `finished` says it ended. Fails after
+/// two minutes.
 #[cfg(test)]
 pub(crate) fn asked(id: std::thread::ThreadId, finished: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
     while !finished() && !changes_asked().contains(&id) {
+        if start.elapsed().as_secs() >= 120 {
+            panic!("waited two minutes for {id:?} to ask for its change");
+        }
         std::thread::yield_now();
     }
 }

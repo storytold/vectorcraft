@@ -23,9 +23,11 @@ mod edges;
 mod loaded;
 mod paint;
 mod pixelate;
+mod plaster;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
+mod sketch_relief;
 mod texture;
 mod video;
 
@@ -213,7 +215,8 @@ pub enum PixelFx {
     /// Sketch › Chalk & Charcoal: chalk highlights in light areas and charcoal in dark ones;
     /// `chalk` and `charcoal` (0..20) set how much, `pressure` (0..5) the stroke weight.
     ChalkCharcoal { chalk: f64, charcoal: f64, pressure: f64 },
-    /// Sketch › Chrome: polished chrome relief with `detail` (0..10) and `smoothness` (0..10).
+    /// Sketch › Chrome: the tones as a polished surface that mirrors the object, with finer relief
+    /// the higher `detail` (0..10) is, evened by `smoothness` (0..10).
     Chrome { detail: f64, smoothness: f64 },
     /// Sketch › Conté Crayon: dark areas in a black crayon, light areas in a white one, on mid-grey
     /// paper; `foreground` and `background` (0..20) set how far each crayon reaches into the
@@ -226,7 +229,8 @@ pub enum PixelFx {
     /// Sketch › Halftone Pattern: black ink on white paper through a `kind` screen of cells `size`
     /// (1..12) apart, its edges as hard as `contrast` (0..50) says.
     HalftonePattern { size: f64, contrast: f64, kind: HalftonePattern },
-    /// Sketch › Note Paper: embossed tones on fibrous paper (`balance`, `graininess`, `relief`).
+    /// Sketch › Note Paper: two grays of grainy paper, split at `balance` (0..50), roughened by
+    /// `graininess` (0..10) and embossed as strongly as `relief` (0..50) says.
     NotePaper { balance: f64, graininess: f64, relief: f64 },
     /// Sketch › Bas Relief: low relief lit from `light`, keeping the finer features as `detail`
     /// (1..15) says and rounded by `smoothness` (1..15).
@@ -240,16 +244,14 @@ pub enum PixelFx {
     /// Sketch › Stamp: solid black and white, printing black as much as `balance` (0..50) says,
     /// its shapes rounded by `smoothness` (1..50).
     Stamp { balance: f64, smoothness: f64 },
-    /// Sketch › Plaster: relief plaster lit from `light`; dark areas raised, light recessed;
-    /// `imageBalance` (1..50) shifts more of the image lower at higher values; `smoothness` (1..15)
-    /// softens the relief.
+    /// Sketch › Plaster: gray plaster lit from `light`, with tones below `image_balance` (1..50)
+    /// standing up as black shapes, simplified by `smoothness` (1..15).
     Plaster { image_balance: f64, smoothness: f64, light: Light },
     /// Sketch › Reticulation: black ink on white paper through a high-contrast film-grain screen;
     /// `density` (0..50), `foreground` and `background` (0..50) pull tones before the grain.
     Reticulation { density: f64, foreground: f64, background: f64 },
-    /// Sketch › Torn Edges: high-contrast black and white with ragged edges; `image_balance`
-    /// (0..50) shifts ink versus paper, `smoothness` (0..15) softens tones and fraying, `contrast`
-    /// (0..20) hardens the split.
+    /// Sketch › Torn Edges: black and white with ragged edges, split at `image_balance` (0..50);
+    /// `smoothness` (0..15) narrows the ragged edges and `contrast` (0..20) hardens them.
     TornEdges { image_balance: f64, smoothness: f64, contrast: f64 },
     /// Sketch › Water Paper: colours flow on damp fibrous paper; `fiber_length` (3..50) sets the
     /// fibers and daubs, `brightness` and `contrast` (0..100) adjust the wash. Ranges and defaults
@@ -263,22 +265,22 @@ pub enum PixelFx {
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
     /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
     Crystallize { cell: f64 },
-    /// Pixelate › Mezzotint: every colour channel fully on or off against a random pattern.
+    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern.
     Mezzotint { kind: Mezzotint },
-    /// Pixelate › Pointillize: random dots about `cell` across of the object's colours on a white
-    /// canvas.
+    /// Pixelate › Pointillize: closely packed random dots `cell` across of the object's colours,
+    /// each a little off, on a white canvas.
     Pointillize { cell: f64 },
-    /// Texture › Craquelure: cracked relief plaster, plates about `spacing` apart, cracks as deep
-    /// as `depth` (0..10), lit as brightly as `brightness` (0..10).
+    /// Texture › Craquelure: relief plaster lit from the top, cracks about `spacing` apart, as deep
+    /// as `depth` (0..10) and as light as `brightness` (0..10).
     Craquelure { spacing: f64, depth: f64, brightness: f64 },
     /// Texture › Grain: noise of `kind` as strong as `intensity` (0..100), the image's contrast
     /// set by `contrast` (0..100, 50 leaves it).
     Grain { intensity: f64, contrast: f64, kind: Grain },
-    /// Texture › Mosaic Tiles: irregular tiles about `tile` across with sunken grout `grout` / 2
-    /// wide (1..15), lightened by `lighten` (0..10).
+    /// Texture › Mosaic Tiles: rough square tiles `tile` across with sunken grout `grout` wide
+    /// (1..15), lightened by `lighten` (0..10), in relief lit from the top.
     MosaicTiles { tile: f64, grout: f64, lighten: f64 },
-    /// Texture › Patchwork: squares `square` across of the colour around their centres, raised by
-    /// up to `relief` (0..25).
+    /// Texture › Patchwork: squares `square` + 5 points across of the brightened colour around their
+    /// centres, lit from the top as strongly as `relief` (0..25).
     Patchwork { square: f64, relief: f64 },
     /// Texture › Stained Glass: panes about `cell` across leaded `border` / 2 wide (1..20) in
     /// black, lit at the centre by `light` (0..10).
@@ -504,7 +506,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             charcoal: num(p, "charcoalArea", 6.0).clamp(0.0, 20.0),
             pressure: num(p, "strokePressure", 2.0).clamp(0.0, 5.0),
         },
-        "sketch.chrome" => PixelFx::Chrome { detail: num(p, "detail", 4.0).clamp(0.0, 10.0), smoothness: num(p, "smoothness", 4.0).clamp(0.0, 10.0) },
+        "sketch.chrome" => PixelFx::Chrome { detail: num(p, "detail", 4.0).clamp(0.0, 10.0), smoothness: num(p, "smoothness", 7.0).clamp(0.0, 10.0) },
         "sketch.conteCrayon" => PixelFx::ConteCrayon {
             foreground: num(p, "foregroundLevel", 12.0).clamp(0.0, 20.0),
             background: num(p, "backgroundLevel", 10.0).clamp(0.0, 20.0),
@@ -526,8 +528,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "sketch.notePaper" => PixelFx::NotePaper {
             balance: num(p, "imageBalance", 25.0).clamp(0.0, 50.0),
-            graininess: num(p, "graininess", 0.0).clamp(0.0, 10.0),
-            relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
+            graininess: num(p, "graininess", 10.0).clamp(0.0, 10.0),
+            relief: num(p, "relief", 11.0).clamp(0.0, 50.0),
         },
         "sketch.basRelief" => PixelFx::BasRelief {
             detail: num(p, "detail", 13.0).clamp(1.0, 15.0),
@@ -547,7 +549,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         }
         "sketch.plaster" => PixelFx::Plaster {
             image_balance: num(p, "imageBalance", 20.0).clamp(1.0, 50.0),
-            smoothness: num(p, "smoothness", 8.0).clamp(1.0, 15.0),
+            smoothness: num(p, "smoothness", 2.0).clamp(1.0, 15.0),
             light: Light::parse(text(p, "lightDirection", "top")),
         },
         "sketch.reticulation" => PixelFx::Reticulation {
@@ -587,13 +589,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             contrast: num(p, "contrast", 50.0).clamp(0.0, 100.0),
             kind: Grain::parse(text(p, "grainType", "regular")),
         },
-        "texture.mosaicTiles" => PixelFx::MosaicTiles {
-            tile: num(p, "tileSize", 12.0).clamp(2.0, 100.0),
-            grout: num(p, "groutWidth", 3.0).clamp(1.0, 15.0),
-            lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
-        },
+        "texture.mosaicTiles" => {
+            PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
+        }
         "texture.patchwork" => {
-            PixelFx::Patchwork { square: num(p, "squareSize", 4.0).clamp(0.0, 10.0), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
+            let sizes = plaster::PATCH_SIZES;
+            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(*sizes.start(), *sizes.end()), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),
@@ -681,13 +682,13 @@ impl PixelFx {
             | PixelFx::Craquelure { .. }
             | PixelFx::Grain { .. }
             | PixelFx::MosaicTiles { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::Pointillize { .. }
             | PixelFx::Texturizer { .. }
             | PixelFx::DeInterlace { .. }
             | PixelFx::NtscColors => 0.0,
-            // A crystal's, dot's or pane's point inside the object reaches out by up to its cell.
-            PixelFx::Crystallize { cell } | PixelFx::Pointillize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
-            // A square whose centre is on the object is drawn whole.
-            PixelFx::Patchwork { square, .. } => square.max(1.0),
+            // A crystal's or pane's point inside the object reaches out by up to its cell.
+            PixelFx::Crystallize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
@@ -722,7 +723,6 @@ impl PixelFx {
             PixelFx::Glass { distortion, .. } => Some(distort::glass_shift(distortion)),
             PixelFx::OceanRipple { size, magnitude } => Some(distort::ripple_shift(size, magnitude)),
             PixelFx::UnsharpMask { radius, .. } => Some(3.0 * radius),
-            PixelFx::BasRelief { detail, smoothness, .. } => Some(sketch_ink::relief_reach(detail, smoothness)),
             PixelFx::Charcoal { thickness, detail, .. } => Some(sketch_ink::charcoal_reach(thickness, detail)),
             PixelFx::Photocopy { detail, .. } => Some(sketch_ink::copy_reach(detail)),
             PixelFx::Stamp { smoothness, .. } => Some(sketch_ink::stamp_reach(smoothness)),
@@ -734,23 +734,23 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => Some(1.5 * cell),
             PixelFx::ColoredPencil { width, .. } => Some(artistic::colored_pencil_reach(width)),
             PixelFx::ChalkCharcoal { .. } => Some(sketch::CHALK_CHARCOAL_REACH),
-            PixelFx::Chrome { smoothness, .. } => Some(sketch::chrome_reach(smoothness)),
             PixelFx::ConteCrayon { .. } => Some(sketch::CONTE_REACH),
-            PixelFx::FilmGrain { .. }
-            | PixelFx::Mezzotint { .. }
-            | PixelFx::HalftonePattern { .. }
-            | PixelFx::NotePaper { .. }
-            | PixelFx::Reticulation { .. } => Some(0.0),
+            PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } | PixelFx::HalftonePattern { .. } | PixelFx::Reticulation { .. } => Some(0.0),
             PixelFx::Fresco { brush_size, brush_detail, .. } => Some(artistic::fresco_reach(brush_size, brush_detail)),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
-            PixelFx::Plaster { smoothness, .. } => Some(sketch::plaster_reach(smoothness)),
             PixelFx::PaintDaubs { size, .. } => Some(artistic::paint_daub_radius(size) + size * 0.15),
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and the peak-normalized edges of Torn Edges and Glowing Edges come
-            // from the whole object.
-            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } | PixelFx::GlowingEdges { .. } => None,
+            // Cutout's palette and the peak-normalized edges of Glowing Edges come from the whole
+            // object. The five filters of `sketch_relief` measure where the object ends.
+            PixelFx::Cutout { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::BasRelief { .. }
+            | PixelFx::Chrome { .. }
+            | PixelFx::NotePaper { .. }
+            | PixelFx::Plaster { .. }
+            | PixelFx::TornEdges { .. } => None,
             // The softened tones around the pixel.
             PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
             PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),
@@ -758,12 +758,14 @@ impl PixelFx {
             PixelFx::PosterEdges { thickness, .. } => Some(3.0 * (0.3 + 0.25 * thickness) + 1.0),
             PixelFx::Underpainting { brush_size, .. } => Some(3.0 * (0.1 * brush_size.max(0.25)) + 1.0),
             // The dots' points, and the softened colour around them.
-            PixelFx::Pointillize { cell } => Some(2.5 * cell),
-            // The softened tones around the pixel.
-            PixelFx::Craquelure { spacing, .. } => Some(3.0 * texture::CONTOUR_SOFTNESS * spacing),
-            PixelFx::Grain { .. } | PixelFx::MosaicTiles { .. } | PixelFx::Texturizer { .. } => Some(0.0),
-            // The square's or pane's point, and the softened colour around it.
-            PixelFx::Patchwork { square, .. } => Some(2.0 * square.max(1.0)),
+            PixelFx::Pointillize { cell } => Some(pixelate::pointillize_reach(cell)),
+            // The softened tones around the pixel, and the slope of the surface there.
+            PixelFx::Craquelure { spacing, .. } => Some(plaster::craquelure_reach(spacing)),
+            PixelFx::MosaicTiles { .. } => Some(plaster::RELIEF_REACH),
+            PixelFx::Grain { .. } | PixelFx::Texturizer { .. } => Some(0.0),
+            // The centres of the squares above and below, and the softened colour around them.
+            PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
+            // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines above and below.
             PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
@@ -831,30 +833,32 @@ impl PixelFx {
             PixelFx::OceanRipple { size, magnitude } => distort::ocean_ripple(px, w, h, space, size, magnitude),
             PixelFx::UnsharpMask { amount, radius, threshold } => sharpen::unsharp(px, w, h, amount, to_px(radius), threshold),
             PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => sketch::chalk_charcoal(px, w, h, space, chalk, charcoal, pressure),
-            PixelFx::Chrome { detail, smoothness } => sketch::chrome(px, w, h, space, detail, smoothness),
+            PixelFx::Chrome { detail, smoothness } => sketch_relief::chrome(px, w, h, space, detail, smoothness),
             PixelFx::ConteCrayon { foreground, background, ref texture, scaling, relief, light, invert } => {
                 sketch::conte_crayon(px, w, h, space, foreground, background, texture, scaling, relief, light, invert)
             }
             PixelFx::GraphicPen { length, balance, direction } => brushstrokes::graphic_pen(px, w, h, space, length, balance, direction),
             PixelFx::HalftonePattern { size, contrast, kind } => sketch::halftone_pattern(px, w, h, space, size, contrast, kind),
-            PixelFx::NotePaper { balance, graininess, relief } => sketch::note_paper(px, w, h, space, balance, graininess, relief),
-            PixelFx::BasRelief { detail, smoothness, light } => sketch_ink::bas_relief(px, w, h, space, detail, smoothness, light),
+            PixelFx::NotePaper { balance, graininess, relief } => sketch_relief::note_paper(px, w, h, space, balance, graininess, relief),
+            PixelFx::BasRelief { detail, smoothness, light } => sketch_relief::bas_relief(px, w, h, space, detail, smoothness, light),
             PixelFx::Charcoal { thickness, detail, balance } => sketch_ink::charcoal(px, w, h, space, thickness, detail, balance),
             PixelFx::Photocopy { detail, darkness } => sketch_ink::photocopy(px, w, h, space, detail, darkness),
             PixelFx::Stamp { balance, smoothness } => sketch_ink::stamp(px, w, h, space, balance, smoothness),
-            PixelFx::Plaster { image_balance, smoothness, light } => sketch::plaster(px, w, h, space, image_balance, smoothness, light),
+            PixelFx::Plaster { image_balance, smoothness, light } => sketch_relief::plaster(px, w, h, space, image_balance, smoothness, light),
             PixelFx::Reticulation { density, foreground, background } => sketch::reticulation(px, w, h, space, density, foreground, background),
-            PixelFx::TornEdges { image_balance, smoothness, contrast } => sketch::torn_edges(px, w, h, space, image_balance, smoothness, contrast),
+            PixelFx::TornEdges { image_balance, smoothness, contrast } => {
+                sketch_relief::torn_edges(px, w, h, space, image_balance, smoothness, contrast)
+            }
             PixelFx::WaterPaper { fiber_length, brightness, contrast } => sketch::water_paper(px, w, h, space, fiber_length, brightness, contrast),
             PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, to_px(width), brightness, to_px(smoothness)),
             PixelFx::ColorHalftone { max_radius, angles } => pixelate::color_halftone(px, w, h, space, max_radius, angles),
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
             PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
             PixelFx::Pointillize { cell } => pixelate::pointillize(px, w, h, space, cell),
-            PixelFx::Craquelure { spacing, depth, brightness } => texture::craquelure(px, w, h, space, spacing, depth, brightness),
+            PixelFx::Craquelure { spacing, depth, brightness } => plaster::craquelure(px, w, h, space, spacing, depth, brightness),
             PixelFx::Grain { intensity, contrast, kind } => texture::grain(px, w, h, space, intensity, contrast, kind),
-            PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
-            PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
+            PixelFx::MosaicTiles { tile, grout, lighten } => plaster::mosaic_tiles(px, w, h, space, tile, grout, lighten),
+            PixelFx::Patchwork { square, relief } => plaster::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
@@ -882,6 +886,82 @@ const TIE: f64 = 1e-9;
 
 /// The intrinsic texture frame kept when geometry effects are expanded.
 const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// The sizes that scaling an object with its effects took past their ranges, by parameter: it tells
+/// them from sizes out of range that someone typed ([`ScaledSize::drawn`]).
+const SCALED: &str = "_scaled";
+
+/// A size that scaling an object with its effects can take past the range the effect documents.
+struct ScaledSize {
+    key: &'static str,
+    default: f64,
+    range: (f64, f64),
+    /// How much longer than the size what it draws is. The whole of it scales.
+    extra: f64,
+}
+
+const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0 };
+const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0 };
+const SQUARE_SIZE: ScaledSize = ScaledSize { key: "squareSize", default: 4.0, range: (0.0, 10.0), extra: plaster::PATCH_EXTRA };
+
+fn scaled_sizes(id: &str) -> &'static [ScaledSize] {
+    match id {
+        "texture.mosaicTiles" => &[TILE_SIZE, GROUT_WIDTH],
+        "texture.patchwork" => &[SQUARE_SIZE],
+        _ => &[],
+    }
+}
+
+impl ScaledSize {
+    fn scale(&self, v: f64, s: f64) -> f64 {
+        (v + self.extra) * s - self.extra
+    }
+
+    /// The size that parameters `p` draw: the one they give, held to the range, or to the size that
+    /// scaling reached where that lies further out (at most a thousand times either way).
+    fn drawn(&self, p: &Value) -> f64 {
+        let (lo, hi) = self.range;
+        let reached = p.get(SCALED).and_then(|m| m.get(self.key)).and_then(Value::as_f64);
+        let (from, to) = reached.map_or((lo, hi), |v| {
+            let v = v.clamp(self.scale(lo, 1e-3), self.scale(hi, 1e3));
+            (lo.min(v), hi.max(v))
+        });
+        num(p, self.key, self.default).clamp(from, to)
+    }
+}
+
+/// Distance `v` of parameter `key` of effect `id`, scaled by `s`.
+pub(crate) fn scale_length(id: &str, key: &str, v: f64, s: f64) -> f64 {
+    scaled_sizes(id).iter().find(|size| size.key == key).map_or(v * s, |size| size.scale(v, s))
+}
+
+/// Keep in `p`, the parameters of effect `id` scaled by `s`, how far past their ranges this took
+/// the sizes that the parameters `before` drew.
+pub(crate) fn keep_scaled(id: &str, before: &Value, p: &mut Value, s: f64) {
+    let sizes = scaled_sizes(id);
+    let Some(p) = p.as_object_mut().filter(|_| !sizes.is_empty()) else { return };
+    let mut past = serde_json::Map::new();
+    for size in sizes {
+        let (v, (lo, hi)) = (size.scale(size.drawn(before), s), size.range);
+        // Scaled back to an end of the range but for rounding, a size is in range.
+        if v.is_finite() && !(lo - 1e-9..=hi + 1e-9).contains(&v) {
+            past.insert(size.key.into(), serde_json::json!(v));
+        }
+    }
+    if past.is_empty() {
+        p.remove(SCALED);
+    } else {
+        p.insert(SCALED.into(), Value::Object(past));
+    }
+}
+
+/// Can `v` be the `_scaled` of effect `id`: an object of numbers for the sizes that the effect
+/// draws past their ranges once they are scaled? `None` for an effect without such sizes.
+pub fn valid_scaled(id: &str, v: &Value) -> Option<bool> {
+    let sizes = scaled_sizes(id);
+    let valid = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| v.is_number() && sizes.iter().any(|size| size.key == k));
+    (!sizes.is_empty()).then(|| v.as_object().is_some_and(valid))
+}
 
 /// Read a stored texture frame: four finite linear coefficients with a finite inverse.
 /// Rendering and command validation use the same rule for saved effect parameters.
@@ -1347,6 +1427,10 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_plaster;
+#[cfg(test)]
+mod tests_relief;
 #[cfg(test)]
 mod tests_sketch;
 

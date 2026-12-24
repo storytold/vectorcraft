@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
@@ -120,7 +120,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let files = enc.named(doc, path);
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
     }
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
+    let lossy = lossy.as_ref().map(|source| (source, "document.export"));
+    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -247,9 +248,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 
 /// Which hidden objects the exported artwork can contain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HiddenArtwork {
+pub(crate) enum HiddenArtwork {
+    /// Hidden objects are left out.
     Omitted,
+    /// PDF writes hidden layers and leaves out other hidden objects.
     PdfLayers,
+    /// Every hidden object is written.
     Included,
 }
 
@@ -315,6 +319,91 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
     rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
     Some(rest)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, when the
+/// artwork of `doc` over `regions`, with only the symbols and patterns that artwork uses, may hold a
+/// live halftone that leaves them there. With none, the count goes back to `before`, so a caller that
+/// reads it later gives no warning either. An empty region list checks the whole document.
+pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::Rect], hidden_layers: bool, before: u64) -> Option<&'static str> {
+    use vectorcraft_render::addons::halftone::{art, restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, has_halftone};
+
+    // `as_drawn` is the document when `n` is drawn as it is stored, so that its halftone can be made
+    // again: symbols, tiles, the members of live objects and art under another effect are placed or
+    // changed first.
+    fn may_leave_strokes(
+        n: &Node,
+        as_drawn: Option<&Document>,
+        brushed: &dyn Fn(&AppearanceItem) -> bool,
+        hidden_layers: bool,
+        live_member: bool,
+    ) -> bool {
+        if !n.visible && !live_member && !(hidden_layers && matches!(n.kind, NodeKind::Layer { .. })) {
+            return false;
+        }
+        // Placed documents, inline graphics and type frames can bring in a halftone that is not
+        // looked for here.
+        let brings_art = match &n.kind {
+            NodeKind::PlacedDocument(_) => true,
+            NodeKind::Text(t) => t.type_path_appearance().is_some() || t.runs.iter().any(|r| r.inline.is_some()),
+            _ => false,
+        };
+        let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+        let changed = effects.filter(|e| e.visible).any(|e| e.id != HALFTONE);
+        let as_drawn = as_drawn.filter(|_| !changed);
+        let leaves_strokes = || match as_drawn {
+            Some(doc) if !matches!(n.kind, NodeKind::Text(_)) => {
+                let count = uncut_strokes();
+                let _ = art(doc, n);
+                uncut_strokes() != count
+            }
+            _ => true,
+        };
+        if brings_art || n.appearance.items.iter().any(brushed) || has_halftone(n) && leaves_strokes() {
+            return true;
+        }
+        let live = vectorcraft_doc::live::is_live(n);
+        let as_drawn = as_drawn.filter(|_| !live);
+        let within = |m: &Node| may_leave_strokes(m, as_drawn, brushed, hidden_layers, live);
+        n.children().is_some_and(|ch| ch.iter().any(|c| within(c))) || n.extras().mask.as_ref().is_some_and(|m| within(&m.art))
+    }
+
+    let warning = crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    let hidden = if hidden_layers { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    let tiles = artwork.patterns.iter().flat_map(|p| &p.art);
+    let mut placed = artwork.symbols.iter().map(|s| &s.art).chain(tiles);
+    // Whether a stroke's brush has art with a halftone, or with art of its own that can have one.
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let known = std::cell::RefCell::new(std::collections::HashMap::new());
+    let brushed = |item: &AppearanceItem| {
+        let AppearanceItem::Stroke(stroke) = item else { return false };
+        let Some(brush) = brushes.stroke(doc, stroke).filter(|_| stroke.visible) else { return false };
+        let nested = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        // The lookup keeps each brush, so its address stands for it.
+        let key = Arc::as_ptr(&brush);
+        if let Some(held) = known.borrow().get(&key) {
+            return *held;
+        }
+        let mut held = false;
+        for part in brush.art() {
+            part.walk(&mut |n| {
+                let brings_art = matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::Text(_));
+                held |= brings_art || has_halftone(n) || n.extras().mask.is_some() || n.appearance.items.iter().any(nested);
+            });
+        }
+        known.borrow_mut().insert(key, held);
+        held
+    };
+    let written = placed.any(|n| may_leave_strokes(n, None, &brushed, hidden_layers, false))
+        || without_lobe_fallback(|| artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), &brushed, hidden_layers, false)));
+    if !written {
+        restore_uncut_strokes(before);
+    }
+    written.then_some(warning)
 }
 
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
