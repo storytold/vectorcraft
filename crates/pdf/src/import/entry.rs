@@ -518,9 +518,7 @@ fn read_opened(
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
-        if opts.text_as == crate::TextAs::Text {
-            b.type3_sizes.measure(&mut scan, &b.fonts, pdf.xref(), &settings);
-        }
+        b.measure_type3(&mut scan, pdf.xref(), &settings);
         let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);

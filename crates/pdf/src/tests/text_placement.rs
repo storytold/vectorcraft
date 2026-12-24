@@ -497,6 +497,10 @@ enum Drawn {
     Form,
     /// As a 64 × 64 bitmap, blank around the letter.
     Bitmap,
+    /// With a margin of half an em all around, as a blurred shadow has.
+    Halo,
+    /// Hung from the baseline, as TeX's extension font draws its radicals.
+    Hung,
 }
 
 /// A 300 × 200 pt page drawing `content` with `/T`, a Type 3 font with a ToUnicode map whose `a` and
@@ -515,6 +519,8 @@ fn type3_letters(drawn: Drawn, scale: f64, units: f64, content: &str) -> Vec<u8>
             Drawn::Path => up.clone(),
             Drawn::YDown => format!("{x0} {} {} {} re f", -y1, x1 - x0, y1 - y0),
             Drawn::Form => format!("/{c} Do"),
+            Drawn::Hung => format!("{x0} {} {} {} re f", y0 - y1, x1 - x0, y1 - y0),
+            Drawn::Halo => format!("{} {} {} {} re f", x0 - units * 0.5, y0 - units * 0.5, x1 - x0 + units, y1 - y0 + units),
             Drawn::Bitmap => {
                 // Its top row is 48 units above the baseline; a 0 paints.
                 let mut data = String::new();
@@ -592,6 +598,24 @@ fn type3_type_is_as_large_as_its_font_draws_it() {
                 assert!((size - want).abs() < 1e-6, "{case}: a font whose em is the text space unit keeps its size, not {size}");
             }
         }
+    }
+}
+
+/// Type 3 glyphs drawn larger than their text's size on purpose keep it: letters with a blurred
+/// shadow, which advance as the plain ones do, and brackets and radicals of a mathematical font.
+#[test]
+fn type3_shadows_and_tall_brackets_keep_the_size_of_their_text() {
+    let content = "BT /T 20 Tf 20 50 Td (ab) Tj ET";
+    let shadow = type3_letters(Drawn::Halo, 0.001, 1000.0, content);
+    let radicals = type3_letters(Drawn::Hung, 0.003, 1000.0, content);
+    let letters = type3_letters(Drawn::Path, 0.003, 1000.0, content);
+    let brackets = String::from_utf8(letters.clone()).unwrap().replace("<0061>", "<0028>").replace("<0062>", "<0029>").into_bytes();
+    let sizes = |bytes: &[u8]| texts(&open_as(bytes, TextAs::Text)).iter().map(|t| t.runs[0].style.size.round()).collect::<Vec<_>>();
+    assert_eq!(sizes(&letters), [60.0], "letters three times as large");
+    assert_eq!(sizes(&shadow), [20.0], "a shadow");
+    for (name, bytes) in [("brackets", &brackets), ("radicals", &radicals)] {
+        let sizes = sizes(bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|s| *s == 20.0), "{name}: {sizes:?}");
     }
 }
 
