@@ -594,8 +594,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
         }
         "texture.patchwork" => {
-            let sizes = plaster::PATCH_SIZES;
-            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(*sizes.start(), *sizes.end()), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
+            let (least, most) = SQUARE_SIZE.limits;
+            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(least, most), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),
@@ -905,11 +905,20 @@ struct ScaledSize {
     range: (f64, f64),
     /// How much longer than the size what it draws is. The whole of it scales.
     extra: f64,
+    /// The least and the greatest size painted, however far scaling reached.
+    limits: (f64, f64),
 }
 
-const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0 };
-const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0 };
-const SQUARE_SIZE: ScaledSize = ScaledSize { key: "squareSize", default: 4.0, range: (0.0, 10.0), extra: plaster::PATCH_EXTRA };
+const UNLIMITED: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0, limits: UNLIMITED };
+const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0, limits: UNLIMITED };
+const SQUARE_SIZE: ScaledSize = ScaledSize {
+    key: "squareSize",
+    default: 4.0,
+    range: (0.0, 10.0),
+    extra: plaster::PATCH_EXTRA,
+    limits: (*plaster::PATCH_SIZES.start(), *plaster::PATCH_SIZES.end()),
+};
 
 fn scaled_sizes(id: &str) -> &'static [ScaledSize] {
     match id {
@@ -924,17 +933,31 @@ impl ScaledSize {
         (v + self.extra) * s - self.extra
     }
 
-    /// The size that parameters `p` draw: the one they give, held to the range, or to the size that
-    /// scaling reached where that lies further out (at most a thousand times either way).
-    fn drawn(&self, p: &Value) -> f64 {
+    /// The least and the greatest size that parameters `p` take: the range's ends, or the size that scaling reached
+    /// where that lies further out (at most a thousand times either way).
+    fn reach(&self, p: &Value) -> (f64, f64) {
         let (lo, hi) = self.range;
         let reached = p.get(SCALED).and_then(|m| m.get(self.key)).and_then(Value::as_f64);
-        let (from, to) = reached.map_or((lo, hi), |v| {
+        reached.map_or((lo, hi), |v| {
             let v = v.clamp(self.scale(lo, 1e-3), self.scale(hi, 1e3));
             (lo.min(v), hi.max(v))
-        });
+        })
+    }
+
+    /// The size that parameters `p` draw: the one they give, held to their [`reach`](Self::reach).
+    fn drawn(&self, p: &Value) -> f64 {
+        let (from, to) = self.reach(p);
         num(p, self.key, self.default).clamp(from, to)
     }
+}
+
+/// The range in points that effect `id` with parameters `params` draws its distance `key` within: the documented one
+/// ([`crate::length_range`]), widened to the size that scaling the object with its effects reached. `None` for a
+/// distance documented without a range.
+pub fn drawn_length_range(id: &str, key: &str, params: &Value) -> Option<std::ops::RangeInclusive<f64>> {
+    let Some(size) = scaled_sizes(id).iter().find(|size| size.key == key) else { return crate::length_range(id, key) };
+    let ((from, to), (least, most)) = (size.reach(params), size.limits);
+    Some(from.max(least)..=to.min(most))
 }
 
 /// Distance `v` of parameter `key` of effect `id`, scaled by `s`.

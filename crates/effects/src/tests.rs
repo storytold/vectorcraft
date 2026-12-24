@@ -2524,6 +2524,10 @@ fn a_repeat_of_a_symbol_whose_art_is_a_repeat_shares_the_instance_budget() {
 #[test]
 fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("stylize.glowingEdges", "edgeWidth"), Some(1.0..=14.0));
+    // The width of a painted stroke is a distance too.
+    assert_eq!(length_range("artistic.coloredPencil", "pencilWidth"), Some(1.0..=24.0));
+    assert_eq!(length_range("artistic.paintDaubs", "brushSize"), Some(1.0..=50.0));
+    assert_eq!(length_range("artistic.paletteKnife", "strokeSize"), Some(1.0..=50.0));
     // A distance documented without a range, and unknown effects and parameters, have none.
     assert_eq!(length_range("path.offsetPath", "offset"), None);
     assert_eq!(length_range("stylize.glowingEdges", "edgeBrightness"), None);
@@ -2544,6 +2548,21 @@ fn a_number_parameters_range_comes_from_its_documentation() {
     assert_eq!(number_range("blur.gaussian", "radius"), None);
     assert_eq!(number_range("blur.radial", "method"), None);
     assert_eq!(number_range("no.such", "amount"), None);
+}
+
+/// Smart Blur's Threshold is documented in levels, and the effect draws one past an end as that end.
+#[test]
+fn a_level_parameters_range_comes_from_its_documentation() {
+    assert_eq!(level_range("blur.smart", "threshold"), Some(0.1..=100.0));
+    for (past, end) in [(0.0, 0.1), (250.0, 100.0)] {
+        let drawn = |threshold: f64| crate::pixel::parse("blur.smart", &json!({"threshold": threshold}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, plain numbers, and unknown effects and parameters have none.
+    assert_eq!(level_range("blur.smart", "radius"), None);
+    assert_eq!(level_range("blur.radial", "amount"), None);
+    assert_eq!(level_range("blur.smart", "amount"), None);
+    assert_eq!(level_range("no.such", "threshold"), None);
 }
 
 /// The effects that draw a texture surface have the range they keep its scaling and relief within.

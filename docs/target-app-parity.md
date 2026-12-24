@@ -452,7 +452,7 @@ Performance changes count as improvements to existing workflows.
 |---|---|---|
 | Selection, transform and align | Group expansion batches path lookups ([#13264](https://github.com/storytold/vectorcraft/pull/13264)); blends and envelopes are selected by their painted artwork ([#13099](https://github.com/storytold/vectorcraft/pull/13099)) | No missing feature is known |
 | Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)); Curvature hover preview cleanup ([#13297](https://github.com/storytold/vectorcraft/pull/13297)) | No missing feature is known |
-| Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Shape Builder Custom gap lengths above 72 pt |
+| Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | No missing feature is known |
 | Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG, Eyedropper drag to the desktop |
 | Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | Bristle brush: the warning above 30 strokes, and number keys for paint opacity |
 | Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | Raster effects in Use Preview Bounds for repeat, blend and envelope source art and area type frames |
@@ -462,7 +462,7 @@ Performance changes count as improvements to existing workflows.
 | Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance; proposals for photo presets and Paths/Corners control behavior are open ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) | Mockup panel, preview of an untraced image in the web app |
 | Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for gradients and patterns |
 | 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Ray tracing, Substance materials and a material library, gradients and patterns in Rendered mode, paint and materials in 3D export, overlapping solids in the shaded view |
-| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Comparison of the filters' look with the documented effects, Scaling and Relief sliders in the Texture controls |
+| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Comparison of the filters' look with the documented effects |
 | Layers, artboards and document setup | Artboard Guide Label color ([#13454](https://github.com/storytold/vectorcraft/pull/13454)); Locate Object scrolls to an offscreen layer ([#13273](https://github.com/storytold/vectorcraft/issues/13273)) | No missing feature is known |
 | View and navigation | Menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)); infinite canvas tile caching ([#13124](https://github.com/storytold/vectorcraft/pull/13124)) | Floating document windows outside the main window on Wayland and the web, scroll bars over the fixed canvas |
 | File formats | Existing AI, EPS and PDF exchange workflows; mirrored type import and live symbol type save ([#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) | `.ai` save and `.ai`/EPS open of more live constructs, the rest of FreeHand, PDF text over several lines, older `.ai` versions, Word lists and pictures, Multichannel PSD |
@@ -706,7 +706,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the Shape Builder's Custom gap length is capped at 72 pt
+- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
 
 <a id="parity-area-path-operations-pathfinder-shape-builder-live-paint-basis"></a>
 
@@ -718,7 +718,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Shape Builder Gap Detection shares Live Paint’s spatial gap finder and temporary merge bridges (#2526);
 
-- Custom is capped at 72 pt in the existing options dialog;
+- Custom takes up to 72 pt, VectorCraft's own limit; the [options page](https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/draw-shapes/shape-builder-tool-options.html) names none;
 
 - compound attributes regression-tested (#1197);
 
@@ -1055,9 +1055,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the look of 40 of the 57 filters is being reworked;
-
-- the Texture controls have number fields where the documentation describes Scaling and Relief sliders
+- the look of 40 of the 57 filters is being reworked
 
 <a id="parity-area-raster-effects-effect-gallery-basis"></a>
 

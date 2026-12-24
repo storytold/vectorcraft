@@ -58,6 +58,12 @@ pub fn raster_px_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f
     documented_range(id, key, "px")
 }
 
+/// The range of parameter `key` of effect `id` when it is a difference between color levels
+/// (`{threshold: levels 0.1..100 (25; …), …}`); `None` for other parameters.
+pub fn level_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    documented_range(id, key, "levels")
+}
+
 /// The range of number parameter `key` of effect `id` when its parameter documentation gives one with no unit
 /// (`{amount: 1..100 (10; …), …}`); `None` otherwise.
 pub fn number_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -429,7 +435,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.coloredPencil",
             "Colored Pencil…",
             ARTISTIC,
-            "{pencilWidth: 1..24 (5; stroke spacing in document units), strokePressure: 0..15 (5; how heavily the strokes darken), paperBrightness: 0..50 (25; lifts lighter areas toward the paper)} redraws the object in coloured pencil strokes along its edges, keeping its hues and coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{pencilWidth: pt 1..24 (5; stroke spacing), strokePressure: 0..15 (5; how heavily the strokes darken), paperBrightness: 0..50 (25; lifts lighter areas toward the paper)} redraws the object in coloured pencil strokes along its edges, keeping its hues and coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"pencilWidth": 5.0, "strokePressure": 5.0, "paperBrightness": 25.0}),
         ),
         r(
@@ -471,14 +477,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.paintDaubs",
             "Paint Daubs…",
             ARTISTIC,
-            "{brushSize: 1..50 (8; width of the dabs in document units), sharpness: 0..40 (7; sharpens the dabs' borders), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\"; light or dark bristle marks, wider dabs, or bright specks on light areas)} repaints the object in thick dabs in which lighter paint covers darker, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: pt 1..50 (8; width of the dabs), sharpness: 0..40 (7; sharpens the dabs' borders), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\"; light or dark bristle marks, wider dabs, or bright specks on light areas)} repaints the object in thick dabs in which lighter paint covers darker, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "simple"}),
         ),
         r(
             "artistic.paletteKnife",
             "Palette Knife…",
             ARTISTIC,
-            "{strokeSize: 1..50 (25; width of the patches in document units), strokeDetail: 1..3 (3; whole numbers; less detail rounds the patches' outlines), softness: 0..10 (0; blurs the patches)} lays the object's colours on in broad flat patches, each of the commonest tone around it, and blends their hues, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{strokeSize: pt 1..50 (25; width of the patches), strokeDetail: 1..3 (3; whole numbers; less detail rounds the patches' outlines), softness: 0..10 (0; blurs the patches)} lays the object's colours on in broad flat patches, each of the commonest tone around it, and blends their hues, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"strokeSize": 25.0, "strokeDetail": 3.0, "softness": 0.0}),
         ),
         r(
