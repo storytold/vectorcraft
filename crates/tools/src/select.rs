@@ -369,6 +369,15 @@ pub(crate) struct MoveSnap {
     /// › Snap Moved Objects by Nearest Point and Snap Moved Objects Tangent to Paths did not apply as
     /// the move began.
     moved: Option<MovedArt>,
+    /// The state all of this was gathered from ([`gathered_from`]); None for [`Self::grid_only`].
+    gathered_from: Option<(u64, bool)>,
+}
+
+/// What the art a move snaps by and to is gathered from: the revision its previews start from
+/// ([`ToolContext::interaction_base`]; before the first of them, the document's), and whether Outline
+/// view shows what clipping masks hide.
+fn gathered_from(cx: &ToolContext) -> (u64, bool) {
+    (cx.interaction_base.map_or(cx.revision.1, |(_, revision)| revision), cx.outline)
 }
 
 /// What the point a selection was grabbed by sits on once the move is in line ([`MoveSnap::line_up`]).
@@ -434,13 +443,38 @@ impl MoveSnap {
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             grip,
             moved: lands.then(|| MovedArt::of(cx, moves_touch(cx))),
+            gathered_from: Some(gathered_from(cx)),
+        }
+    }
+
+    /// Gather again when a command run during the move changed the document or the selection its previews
+    /// start from, such as one that deletes, hides or locks an object, and when Outline view was turned
+    /// on or off.
+    fn refresh(&mut self, cx: &ToolContext) {
+        if self.gathered_from.is_none_or(|from| from == gathered_from(cx)) {
+            return;
+        }
+        if let (Some(doc), Some((selection, _))) = (cx.interaction_doc, cx.interaction_base) {
+            // The measurements kept for `cx` are those of the preview on show.
+            *self = Self::gather(&ToolContext { doc, selection, preview_memo: None, ..*cx }, self.grip);
         }
     }
 
     /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds`: the grid lands an
     /// edge of the box on a gridline, and pixels put its top-left on whole pixels.
     pub(crate) fn grid_only(bounds: Option<Rect>) -> Self {
-        Self { bounds, edges: None, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, grip: Grip::Point, moved: None }
+        Self {
+            bounds,
+            edges: None,
+            targets: None,
+            points: None,
+            copy_targets: None,
+            copy_points: None,
+            rulers: None,
+            grip: Grip::Point,
+            moved: None,
+            gathered_from: None,
+        }
     }
 
     /// The moved art and how it lands on other art: by its nearest anchor or edge when it was grabbed
@@ -584,6 +618,7 @@ impl MoveSnap {
     /// ([`Self::land_art`]). With Smart Guides › Snap to Last Location, a move within Snapping
     /// Tolerance of where it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
+        self.refresh(cx);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
         let smart = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
@@ -653,6 +688,7 @@ impl MoveSnap {
         if !len.is_finite() || len <= 1e-9 {
             return (d, vec![]);
         }
+        self.refresh(cx);
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };

@@ -535,6 +535,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // edits along:
     let swatch_edits = crate::swatch_state::changes(&it.doc, &base, None);
     it.doc = base;
+    // What was gathered from the base, such as the snap targets of a drag, is gathered again.
+    it.revision = st.revision + 1;
     st.history.join_swatch_edits(swatch_edits);
     // The same snapshot while it's unchanged: a canceled interaction is known by it.
     if *it.selection != base_selection {

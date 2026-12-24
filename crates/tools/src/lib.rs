@@ -1037,6 +1037,7 @@ pub(crate) mod testutil {
             precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 
