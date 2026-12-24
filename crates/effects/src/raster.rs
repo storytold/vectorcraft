@@ -1475,6 +1475,24 @@ pub(crate) fn pin_list(effects: &mut [Effect]) {
     }
 }
 
+/// The effects of `effects`, those of the object `seed` names, from `end` ([`placed_image_end`])
+/// on. Each Transform effect among them stores the raster effects listed before it ([`pin_list`]) as
+/// they are on the art in the image, before the Transform effects that place the image: it applies to
+/// that art. They stay as they are when the image has several places or is flattened.
+pub(crate) fn pinned_in_image(effects: &[Effect], end: usize, seed: u64) -> Vec<Effect> {
+    let mut later = effects.to_vec();
+    pin_list(&mut later);
+    later.drain(..end.min(effects.len()));
+    let run = last_image_run(effects, seed).map(|run| run.at).unwrap_or_default();
+    let run: Vec<Effect> = run.into_iter().filter_map(|i| effects.get(i).cloned()).collect();
+    if let Some(a) = contents_step(&run, seed)
+        && a.determinant().abs() > 1e-12
+    {
+        follow_stored(&mut later, a.inverse(), Affine::IDENTITY, seed);
+    }
+    later
+}
+
 /// [`follow_contents`] for the raster effects stored on the Transform effects of `effects`
 /// ([`RASTER_BEFORE`]), those of the object `seed` names: each list follows as it would if it were
 /// still listed there.

@@ -1129,24 +1129,40 @@ fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
 }
 
 /// A Transform effect with Transform Objects off, listed after a shadow around a placed image, goes
-/// into the group's member without the shadow and keeps the reference point the shadow gives it.
+/// into the group's member without the shadow and keeps the reference point the shadow gives it: that
+/// of the shadow before the image is scaled, as the member's art is not scaled yet. So it does for
+/// the art in an image that is placed inside another one.
 #[test]
 fn a_transform_of_the_art_after_a_shadow_keeps_its_reference_point_in_the_group() {
-    let effects = vec![
-        fx(crate::RASTERIZE, json!({})),
-        transform(json!({"moveH": 30})),
-        shadow(10.0, 0.0, 0.0),
-        transform(json!({"objects": false, "patterns": true, "scaleH": 200, "scaleV": 200})),
-    ];
-    let group = crate::placed_image_group(&square(7, effects.clone())).unwrap();
-    assert_eq!(group.appearance.effects, effects[2..3].to_vec());
-    let [placed] = &group.children().unwrap()[..] else { panic!("one member") };
-    let [rasterize, moved, last] = &placed.appearance.effects[..] else { panic!("three effects") };
-    assert_eq!([rasterize, moved], [&effects[0], &effects[1]]);
-    let b = Rect::new(10.0, 10.0, 30.0, 40.0);
-    let reference = |list: &[Effect], e: &Effect| crate::raster::reference_box(b, &crate::raster::geometry_params(list, e, None, 7), 7);
-    assert_eq!(reference(&effects, &effects[3]), Rect::new(10.0, 10.0, 40.0, 40.0));
-    assert_eq!(reference(&placed.appearance.effects, last), Rect::new(10.0, 10.0, 40.0, 40.0));
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let moved = || transform(json!({"moveH": 30}));
+    let doubled = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let shadow = || shadow(10.0, 0.0, 0.0);
+    let patterns = transform(json!({"objects": false, "patterns": true, "scaleH": 200, "scaleV": 200}));
+    let nested = vec![rasterize(), moved(), shadow(), rasterize(), doubled(), shadow()];
+    let nested_twice = vec![rasterize(), doubled(), shadow(), rasterize(), doubled(), shadow()];
+    // How far the shadows reach past the art to the right: on the page, 10 pt from each one and
+    // twice as much where the image is scaled after it.
+    for (before, levels, room) in
+        [(vec![rasterize(), moved(), shadow()], 1, 10.0), (vec![rasterize(), doubled(), shadow()], 1, 5.0), (nested, 2, 15.0), (nested_twice, 2, 7.5)]
+    {
+        let mut n = square(7, [before.clone(), vec![patterns.clone()]].concat());
+        for level in 1..=levels {
+            let group = crate::placed_image_group(&n).unwrap();
+            assert!(group.appearance.effects.iter().all(|e| e.id != "distort.transform"), "{before:?}");
+            n = (*group.children().unwrap()[0]).clone();
+            if level < levels {
+                let at = crate::rasterize_stage(&n.appearance.effects, 7).unwrap();
+                n.appearance.effects = crate::staged_effects(&n.appearance.effects, &at, 7);
+            }
+        }
+        let list = &n.appearance.effects;
+        let last = list.last().unwrap();
+        assert_eq!(last.params["patterns"], true, "{before:?}");
+        let b = Rect::new(10.0, 10.0, 30.0, 40.0);
+        let reference = crate::raster::reference_box(b, &crate::raster::geometry_params(list, last, None, 7), 7);
+        assert!(rects_near(&[reference], &[Rect::new(10.0, 10.0, 30.0 + room, 40.0)]), "{before:?}: {reference:?}");
+    }
 }
 
 /// Raster effects after a Transform effect with Random on paint around the image too, which moves by

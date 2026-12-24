@@ -3299,12 +3299,11 @@ pub fn placed_image_group(n: &Node) -> Option<Node> {
         return None;
     }
     let effects = crate::raster::within_image_limits(&n.appearance.effects, n.id.0);
+    let (placed, _) = effects.split_at(end);
     // Transform effects that go into the member keep the reference point that the raster effects
     // before them give them.
-    let mut pinned = effects.clone();
-    crate::raster::pin_list(&mut pinned);
-    let (placed, _) = effects.split_at(end);
-    let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = pinned.into_iter().skip(end).filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
+    let later = crate::raster::pinned_in_image(&effects, end, n.id.0);
+    let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = later.into_iter().filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);

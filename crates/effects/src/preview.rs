@@ -41,6 +41,7 @@
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1480,7 +1481,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
         let ppi = self.symbols.document().raster_ppi();
         let white = |n: &Node| {
-            crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
+            // The raster effects in the image follow only the Transform effects that ran.
+            let mut ran = Cow::Borrowed(&n.appearance.effects);
+            if ran.iter().any(|e| e.visible && e.id == "distort.transform")
+                && let Some((path, _)) = leaf_geometry(n)
+            {
+                let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
+                let (_, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+                if carry.skipped() {
+                    carry.hide_skipped(ran.to_mut());
+                }
+            }
+            crate::white_image_outline(&ran, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
@@ -2061,6 +2073,39 @@ mod tests {
             let moved = n as f64;
             assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(moved, 0.0, moved + 55.0, 55.0)), "{n}: {bounds:?}");
         }
+    }
+
+    /// A shadow in an image on white does not follow a Transform effect that the geometry pass left
+    /// out, so the box of the image has room for the shadow where it is drawn.
+    #[test]
+    fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
+        use craft_geom::{Anchor, SubPath};
+        use serde_json::json;
+        use vectorcraft_doc::Effect;
+        use vectorcraft_doc::color::Color;
+
+        let anchors = (0..=30_000).map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let art = PathData::single(SubPath::new(anchors.collect(), true));
+        let b = art.bounds().unwrap();
+        let mut doc = Document::new(400.0, 300.0);
+        let mut n = Node::path(doc.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = [
+            ("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})),
+            ("distort.transform", json!({"scaleH": 100000, "scaleV": 100000})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 5})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        let symbols = doc.symbol_boxes();
+        let outline = Drawn::new(&symbols).image_outline(&n).unwrap();
+        // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
+        let right = outline.bounding_box().x1 - b.x1;
+        assert!((14.0..=20.0).contains(&right), "{right}");
     }
 
     /// What measuring took.

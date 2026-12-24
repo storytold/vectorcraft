@@ -165,8 +165,10 @@ type Outline = (BezPath, FillRule);
 /// The outline [`image_outline`] places and its places, those of the images around it included.
 fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
+    // The raster effects in the image follow only the Transform effects that ran.
     let white = |n: &Node| {
-        effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc), n.id.0)
+        let ran = self::ran(doc, n);
+        effects::white_image_outline(&ran.appearance.effects, drawn_bounds_ran(symbols, n, Some(&ran)), doc_raster_ppi(doc), n.id.0)
             .map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {

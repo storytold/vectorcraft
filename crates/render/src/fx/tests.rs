@@ -3186,6 +3186,41 @@ fn the_clipping_mask_after_a_rasterize_on_white_is_the_box_of_the_image() {
     }
 }
 
+/// A shadow in the image of a Rasterize effect on white does not follow a Transform effect that the
+/// geometry pass left out, so the box of the image that later effects clip to has room for the shadow
+/// where it is drawn.
+#[test]
+fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
+    use craft_geom::{Anchor, PathData, Shape, SubPath};
+    let anchors = (0..=30_000).map(|i| {
+        let x = 2.0 * f64::from(i);
+        Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+    });
+    let art = PathData::single(SubPath::new(anchors.collect(), true));
+    let b = art.bounds().unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects = [
+        ("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})),
+        ("distort.transform", json!({"scaleH": 100000, "scaleV": 100000})),
+        ("rasterize", json!({"background": "white", "useDocumentResolution": false, "resolution": 72})),
+        ("distort.transform", json!({"moveH": 5})),
+        ("stylize.feather", json!({"radius": 2})),
+    ]
+    .into_iter()
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+    let symbols = d.symbol_boxes();
+    let (feathered, _) = super::bounds::image_outline(&symbols, &path).unwrap();
+    let (mask, _) = super::bounds::drawn_outline(&symbols, &path).unwrap();
+    for (name, outline) in [("feather", feathered), ("mask", mask)] {
+        // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
+        let right = outline.bounding_box().x1 - b.x1;
+        assert!((14.0..=20.0).contains(&right), "{name}: {right}");
+    }
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.
