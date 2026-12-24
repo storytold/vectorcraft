@@ -34,6 +34,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
 use craft::ui::runtime::env::{Env, PaneEdge, ShellCx};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::chrome_state;
@@ -77,6 +78,8 @@ pub(crate) struct Runtime {
     space: Option<FloatSpace<String>>,
     /// A panel a command showed: its floating window comes forward on the next frame.
     raise: Option<String>,
+    /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
+    release_keys: bool,
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
     /// change to the layout applies ([`reveal_now`]).
     reveal: Option<String>,
@@ -2102,6 +2105,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
     let ctx = ui.ctx().clone();
+    if std::mem::take(&mut app.dock_rt.release_keys) {
+        focus::release_keyboard(&ctx);
+    }
     let raise = app.dock_rt.raise.take();
     // A tab let go outside the window floats in the pass after its session ended.
     let drag_now = dock_drag(&ctx);
@@ -2152,7 +2158,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .floating_rounded_body(true)
         .tab_look(PanelTabLook::Block)
         .column_cards(ColumnCards::Stepped)
-        .flush_docks(true);
+        .flush_docks(true)
+        // A select or list that took the focus would read the letters of the tool shortcuts.
+        .flyout_pointer_keeps_focus(true);
     // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
     // does every other icon button that is on.
     if theme::high_contrast(&app.session.prefs) {
@@ -2189,6 +2197,26 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     drop(before);
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
+        // A click on an icon gives the keys back to the canvas or the type being edited. A focused icon would take
+        // Space and the arrows. A tab in the flyout keeps the focus its click gave it.
+        let last_button = |event: &egui::Event| match event {
+            egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+            _ => None,
+        };
+        // A press after the click moves the focus itself.
+        if flyout.is_some()
+            && flyout != flyout_before
+            && let Some((at, false)) = ctx.input(|i| i.events.iter().rev().find_map(last_button))
+            && !ctx.layer_id_at(at).is_some_and(|layer| app.dock_rt.panel_layers.contains(&layer.id))
+        {
+            // A press of this pass focuses the icon only as the pass ends.
+            app.dock_rt.release_keys = ctx.input(|i| i.pointer.any_pressed());
+            if app.dock_rt.release_keys {
+                ctx.request_repaint();
+            } else {
+                focus::release_keyboard(&ctx);
+            }
+        }
         app.ui.open_panel = flyout;
     }
     if output.error.is_some() {
