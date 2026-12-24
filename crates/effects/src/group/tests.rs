@@ -2262,6 +2262,37 @@ fn a_blends_effect_runs_before_those_of_its_instance_steps_as_of_its_path_steps(
     }
 }
 
+/// A Pathfinder effect on a symbol instance does nothing, also beside an offset when the instance is in
+/// a group with an effect in a symbol or a repeat: the two overlapping squares of its symbol take part
+/// as two shapes, in the same places as without it.
+#[test]
+fn the_pathfinder_effect_of_an_instance_does_not_combine_its_art() {
+    use vectorcraft_doc::RepeatSpec;
+    let square = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    let boxes = |unite: bool, member: &dyn Fn(Node) -> Node| {
+        let mut instance = with_effect(instance_of(7, "s"), offset_10());
+        if unite {
+            instance = with_effect(instance, effect("pathfinder.add", serde_json::json!({})));
+        }
+        let halved = with_effect(Node::group(NodeId(23), vec![Arc::new(instance)]), scaled(50.0));
+        let doc = doc_with_symbols(vec![
+            ("s", Node::group(NodeId(20), vec![square(24, 100.0), square(25, 150.0)])),
+            ("outer", Node::group(NodeId(21), vec![Arc::new(halved.clone())])),
+        ]);
+        leaf_boxes(&doc, &member(halved))
+    };
+    let repeat = |g: Node| Node::new(NodeId(12), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(g)], 200.0, 200.0)));
+    let members: [(&str, &dyn Fn(Node) -> Node); 2] = [("symbol", &|_| instance_of(6, "outer")), ("repeat", &repeat)];
+    for (what, member) in members {
+        let (want, got) = (boxes(false, member), boxes(true, member));
+        assert!(want.len() >= 2 && want.len() % 2 == 0, "{what}: {} shapes", want.len());
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (a, b) in got.into_iter().zip(want) {
+            assert!(near(a, b) && (b.width() - 60.0).abs() < 1e-6, "{what}: {a:?}, not {b:?}");
+        }
+    }
+}
+
 /// A symbol instance in a compound shape inside a symbol keeps its shape mode there, with an effect of
 /// its own or without: the front square, over the right half of a 10 pt square, cuts that half away.
 #[test]

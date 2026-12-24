@@ -2120,7 +2120,7 @@ fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, 
                     crate::group::transparency_onto_members(&mut art);
                 }
                 if matches!(effects, InstanceEffects::Carry) && !geometry_effects(c).is_empty() {
-                    art.appearance.effects = c.appearance.effects.clone();
+                    art.appearance.effects = crate::group::effects_for_art(c);
                 }
                 *c = Arc::new(art);
             }

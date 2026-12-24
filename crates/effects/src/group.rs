@@ -371,8 +371,9 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// draws it. Type and symbol instances inside the art are given as their art by `hook` (without
 /// one, type is outlined and symbol instances stay as they are);
 /// [`outline_object`](crate::outline_object) gives a symbol instance its symbol's art. The art
-/// keeps the effects of `n` other than its geometry effects, and the groups inside it pass their
-/// opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
+/// keeps the effects of `n` other than its geometry effects and, for a symbol instance, its visible
+/// Pathfinder effects ([`effects_for_art`]). The groups inside it pass their opacity and blend mode
+/// to the objects they hold. `None` when `n` is none of these, for images,
 /// for symbol instances without geometry effects, and for one without art from `hook`. A
 /// live-effect plug-in that paints its pieces makes a path, and each path of a group's or symbol's
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
@@ -447,7 +448,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 carry.apply(&mut art.appearance);
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
-            art.appearance.effects = n.appearance.effects.clone();
+            art.appearance.effects = effects_for_art(n);
             without_geometry_effects(&mut art);
             Some(art)
         }
@@ -457,6 +458,12 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         }
         _ => None,
     }
+}
+
+/// The effects of symbol instance `n` for the group of its art: all but its visible Pathfinder effects,
+/// which do nothing on an instance and would combine the members of the group.
+pub(crate) fn effects_for_art(n: &Node) -> Vec<vectorcraft_doc::Effect> {
+    n.appearance.effects.iter().filter(|e| !(e.visible && is_pathfinder(&e.id))).cloned().collect()
 }
 
 /// `src`, a path, compound path or compound shape's area, as one path reshaped by the visible
