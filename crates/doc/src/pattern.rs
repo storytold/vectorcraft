@@ -554,24 +554,32 @@ impl StandInSearch<'_> {
         };
         let reaches = clip.is_none_or(|c| {
             let in_clip = |b: Rect| b.x0 < c.x1 && c.x0 < b.x1 && b.y0 < c.y1 && c.y0 < b.y1;
-            n.visual_bounds().is_none_or(in_clip)
+            !Self::boxed(n) || n.visual_bounds().is_none_or(in_clip)
         });
         let (below, above) = n.appearance.split_contents();
-        self.rows(n, below, drawn, reaches)
-            .or_else(|| if drawn { self.contents(n, clip, reaches) } else { None })
-            .or_else(|| self.rows(n, above, drawn, reaches))
+        self.rows(n, below, drawn && reaches).or_else(|| self.contents(n, clip, reaches)).or_else(|| self.rows(n, above, drawn && reaches))
     }
 
-    /// The first color the fills and strokes `items` of `n` show, where `n` has a shape to paint
-    /// (`drawn`) and it reaches the clips around it.
-    fn rows(&mut self, n: &Node, items: &[AppearanceItem], drawn: bool, reaches: bool) -> Option<StandIn> {
+    /// Whether the boxes of `n` hold all that it draws. Those of type, symbols and live art are
+    /// estimates, and effects and brushes draw past them.
+    fn boxed(n: &Node) -> bool {
+        let plain = |i: &AppearanceItem| i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let kind = matches!(
+            n.kind,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Group { .. } | NodeKind::Layer { .. }
+        );
+        kind && n.appearance.effects.is_empty() && n.appearance.items.iter().all(plain) && n.children().into_iter().flatten().all(|c| Self::boxed(c))
+    }
+
+    /// The first color the fills and strokes `items` of `n` show, where `n` has a shape to paint that
+    /// can reach the clips around it (`drawn`).
+    fn rows(&mut self, n: &Node, items: &[AppearanceItem], drawn: bool) -> Option<StandIn> {
         // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
         let image = matches!(n.kind, NodeKind::Image(_));
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
                 && drawn
-                && (reaches || !i.effects().is_empty())
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
@@ -605,8 +613,9 @@ impl StandInSearch<'_> {
     /// The first color the contents of `n` show, between its rows.
     fn contents(&mut self, n: &Node, clip: Option<Rect>, reaches: bool) -> Option<StandIn> {
         match &n.kind {
-            // A compound path's members are drawn with its own paints.
+            // The members of a compound path or shape are drawn with its own paints.
             NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
+            NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
                 let (path, clipped) = children.split_first()?;
                 let paint = path.clip_paint();
@@ -617,7 +626,7 @@ impl StandInSearch<'_> {
                 if !path.has_clip_shapes() {
                     return None;
                 }
-                let area = match (path.clip_shapes_box(&|n| n.geometric_bounds()), clip) {
+                let area = match (path.clip_shapes_box(&|n| n.geometric_bounds()).filter(|_| Self::boxed(path)), clip) {
                     (Some(b), Some(c)) => Some(b.intersect(c)),
                     (b, c) => b.or(c),
                 };
@@ -5622,6 +5631,45 @@ mod tests {
         assert_eq!(stand_in(vec![masked.clone()]), None, "the mask decides what shows");
         masked.extras_mut().mask.as_mut().unwrap().disabled = true;
         assert_eq!(stand_in(vec![masked]), Some(red));
+    }
+
+    /// Art outside the box of a clip counts where the box, or that of the art, is not all that is
+    /// drawn: an effect moves the clipping path, or live art is measured only roughly.
+    #[test]
+    fn the_stand_in_paint_keeps_art_whose_place_in_a_clip_is_not_known() {
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let square = |x: f64, fill: &Paint| {
+            let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Node::path(NodeId(1), shape, Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let stand_in = |frame: &Node, inside: Node| {
+            let clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(frame.clone()), Arc::new(inside)], clip: true });
+            PatternDef::new("p", vec![Arc::new(clip)]).stand_in_paint(false, &|_| false).map(|found| found.paint)
+        };
+        let frame = square(0.0, &Paint::None);
+        assert_eq!(stand_in(&frame, square(50.0, &red)), Some(Paint::None), "outside the clip");
+        let mut moved = frame.clone();
+        let shift = crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 50.0}), visible: true };
+        moved.appearance.effects.push(shift);
+        assert_eq!(stand_in(&moved, square(50.0, &red)), Some(red.clone()), "the effect moves the clip over the square");
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((50.0, 0.0)) });
+        let live = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(symbol)] });
+        assert_eq!(stand_in(&frame, live), None, "the size of the symbol is not known");
+    }
+
+    /// A compound shape is painted with its own fills and strokes, not with those of the shapes in it.
+    #[test]
+    fn the_stand_in_paint_of_a_compound_shape_is_its_own() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let look = |fill: &Paint| Appearance::basic(fill.clone(), Paint::None, 0.0);
+        let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(&red));
+        let mut shape = Node::group(NodeId(2), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        for (own, want) in [(&blue, &blue), (&Paint::None, &Paint::None)] {
+            shape.appearance = look(own).into();
+            let found = PatternDef::new("p", vec![Arc::new(shape.clone())]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(&found.paint, want);
+        }
     }
 
     /// The fills and strokes of a group are found where they are painted: below or above its contents.
