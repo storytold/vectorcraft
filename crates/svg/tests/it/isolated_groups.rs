@@ -89,8 +89,18 @@ fn an_svg_image_is_isolated() {
     }
     let selected = format!(r#"<style>g:first-child, g[id]{{display:none}}</style><g opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
     assert!(mixes(&image(&svg(&selected))), "nothing is written that a selector matches");
-    let hidden = format!(r#"<style>path{{display:none}}</style><g opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
-    assert!(mixes(&hidden) && mixes(&image(&svg(&hidden))), "no rule reaches what is written");
+    // Rules that would hide what is written, or undo it.
+    for (rules, style) in [
+        ("path{display:none}", ""),
+        ("path{display:none!important}", ""),
+        ("path{transform:scale(0)!important}clipPath{clip-path:url(#none)!important}svg{visibility:visible}", ""),
+        ("g{clip-path:none!important}", ""),
+        ("", "clip-path:none!important"),
+        ("g{clip-path:none!important}", "fill:red;clip-path:none!important"),
+    ] {
+        let ruled = format!(r#"<style>{rules}</style><g opacity=".999" style="{style}" data-vc-blend-through="true">{CYAN}</g>"#);
+        assert!(mixes(&ruled) && mixes(&image(&svg(&ruled))), "{rules} {style}");
+    }
     // Attributes of an element around the image stay there.
     let rect = r#"<rect width="9" height="9" p:pen="2" xmlns:p="urn:plotter"/>"#;
     let marked = format!(r#"<g opacity=".5" data-vc-blend-through="true">{CYAN}{CYAN}</g>"#);

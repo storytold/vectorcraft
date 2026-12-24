@@ -317,7 +317,7 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && (!edits.ids.is_empty() || found.mixing.contains(UNCLIPPED)) {
+    if attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
@@ -330,6 +330,17 @@ pub(super) fn prepass<'s>(
 /// Do the style sheets have an attribute selector, which what is written here may match?
 fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
     xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
+}
+
+/// Do style rules have to go in the elements' `style` attributes ([`id_styles::preserve_matches`]) for
+/// what [`mixing`] writes, `ids` what it gave? With an attribute selector, one may match differently.
+/// With an `!important`, one may win over it, in a `style` too: of two, usvg takes the first.
+fn rules_reach_marks(xml: &roxmltree::Document, ids: &HashSet<String>) -> bool {
+    let is_important = |n: XNode| {
+        let sheet = n.is_text() && n.parent().is_some_and(|p| p.tag_name().name() == "style");
+        sheet && n.text().is_some_and(|css| css.contains("important")) || css::style(n).is_some_and(|css| css.contains("important"))
+    };
+    ids.contains(UNCLIPPED) && (has_attribute_selectors(xml) || xml.descendants().any(is_important))
 }
 
 /// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
@@ -358,9 +369,10 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
         // In the root's namespace, by its prefix.
         let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
         let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
-        // Its own `style`, over any rule that matches it.
-        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"display:inline;clip-path:none\"/>");
-        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"clip-path:none\">{path}</{q}clipPath>"));
+        // Over the rules that match them: usvg leaves out a group whose clip path has nothing to show.
+        let own = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{own}\"/>");
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{own}\">{path}</{q}clipPath>"));
     }
     ids
 }
@@ -372,7 +384,7 @@ pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut 
         return Some(HashSet::new());
     }
     let ids = mixing(svg, xml, edits);
-    if !edits.styles.is_empty() && has_attribute_selectors(xml) {
+    if rules_reach_marks(xml, &ids) {
         id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
     }
     Some(ids)
