@@ -138,19 +138,25 @@ fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
 
 /// Fix the effects `id` of `n`'s subtree, its type paths' own fills and strokes, its Repeaters'
 /// stored boundary effects, its opacity masks and its Shaper edits (copying only what changes).
+/// A Color Halftone on a type path or in a Repeater's stored list keeps its radius: both hold it in
+/// pixels in every document version, also in the version 2 documents that VectorCraft 0.26 and
+/// 0.27 save for older apps.
 fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     let n = Arc::make_mut(n);
     if has_effect(&n.appearance, id) {
         appearance(&mut n.appearance, id, fix);
     }
-    if let NodeKind::Text(t) = &mut n.kind
+    let own_lists = id != HALFTONE;
+    if own_lists
+        && let NodeKind::Text(t) = &mut n.kind
         && t.type_path_paint.as_deref().is_some_and(|a| has_effect(a, id))
         && let Some(a) = t.type_path_paint.as_deref_mut()
     {
         appearance(a, id, fix);
     }
     // A Repeater keeps its boundary's effects apart from the boundary's own.
-    if let NodeKind::Repeat(r) = &mut n.kind
+    if own_lists
+        && let NodeKind::Repeat(r) = &mut n.kind
         && let RepeatKind::Repeater(grid) = &mut r.kind
         && let Some(b) = grid.boundary_distortion.as_deref_mut()
     {
@@ -284,6 +290,47 @@ mod tests {
         d.halftone_radii_to_points();
         let (face, brush) = radii(&d);
         assert!((face - 8.0).abs() < 1e-9 && (brush - 8.0).abs() < 1e-9, "back in points: {face}, {brush}");
+    }
+
+    /// A type path's own effects and a Repeater's stored boundary effects hold the radius in pixels
+    /// in documents of every version, while the object's own effect is converted.
+    #[test]
+    fn type_paths_and_stored_boundary_effects_keep_their_radii() {
+        let mut look = Appearance::default_art();
+        look.effects = vec![halftone(Some(30.0))];
+        let square = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut text = crate::TextObject::point(craft_geom::Point::new(10.0, 10.0), "Hi", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: square() };
+        text.type_path_paint = Some(Box::new(look.clone()));
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 300.0;
+        let [type_id, repeat_id, tile, boundary] = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let mut area = Node::new(type_id, NodeKind::Text(Box::new(text)));
+        area.appearance = look.into();
+        let plain = |id| Arc::new(Node::path(id, square(), Appearance::default_art()));
+        let mut spec = crate::RepeatSpec::repeater(vec![plain(tile)], plain(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        let effects = vec![halftone(Some(30.0))];
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects }));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, area).unwrap();
+        d.insert(Some(l), 0, Node::new(repeat_id, NodeKind::Repeat(spec))).unwrap();
+        let radii = |d: &Document| {
+            let area = d.node(type_id).unwrap();
+            let NodeKind::Text(t) = &area.kind else { panic!("the type") };
+            let NodeKind::Repeat(r) = &d.node(repeat_id).unwrap().kind else { panic!("the Repeater") };
+            let RepeatKind::Repeater(grid) = &r.kind else { panic!("a Repeater") };
+            let stored = grid.boundary_distortion.as_ref().unwrap();
+            [radius(&area.appearance.effects[0]), radius(&t.type_path_paint.as_ref().unwrap().effects[0]), radius(&stored.effects[0])]
+        };
+        d.halftone_radii_to_points();
+        let [own, frame, stored] = radii(&d);
+        assert!((own - 7.2).abs() < 1e-9, "30 px at 300 ppi is 7.2 pt: {own}");
+        assert_eq!([frame, stored], [30.0, 30.0], "saved for an older app");
+        d.migrate_halftone_radii();
+        let [own, frame, stored] = radii(&d);
+        assert!((own - 30.0).abs() < 1e-9, "in pixels again: {own}");
+        assert_eq!([frame, stored], [30.0, 30.0], "opened here");
     }
 
     #[test]
