@@ -623,12 +623,8 @@ fn clip_paths_intersect_cut_and_leave_out_what_they_share() {
     let clip = |l: i32, r: i32, mode: i32| [(59, vec![]), (43, le(&[l, 1000, r, 2000])), (60, vec![]), (67, le(&[mode]))];
     let mm = 72.0 / 25.4;
     // Whether 5, 15, 25 and 40 mm across are drawn.
-    let cases = [
-        (1, [false, true, false, false]),
-        (3, [true, false, true, false]),
-        (4, [true, false, false, false]),
-        (5, [false, true, true, false]),
-    ];
+    let cases =
+        [(1, [false, true, false, false]), (3, [true, false, true, false]), (4, [true, false, false, false]), (5, [false, true, true, false])];
     for (mode, want) in cases {
         let mut records = [clip(0, 2000, 5), clip(1000, 3000, mode)].concat();
         records.push((43, le(&[0, 0, 5000, 3000])));
