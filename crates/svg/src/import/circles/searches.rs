@@ -236,6 +236,11 @@ impl<'a, 'i> Held<'a, 'i> {
         [false, true].into_iter().find_map(|in_text| self.index.get(&(n.id(), in_text))).copied()
     }
 
+    /// Is `n` one of the elements?
+    pub(super) fn holds(&self, n: XNode) -> bool {
+        self.at(n).is_some()
+    }
+
     /// The largest product of the factors `by`, one for each element, along elements that hold one
     /// another.
     pub(super) fn largest_product(&self, by: &[f64]) -> f64 {
