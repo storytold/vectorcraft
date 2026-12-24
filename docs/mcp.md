@@ -11249,7 +11249,9 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-An outline failure in art that the clipping paths around it hide completely does not stop the command.
+An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
+is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
+itself hides the art, as in a corner of the box around a circle.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -11261,8 +11263,9 @@ and repeats make too many objects". The symbol art in the opacity masks
 of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
 effects and the objects that effects such as Transform add to the masks. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound path or in a group
-with effects (for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output
-that flattens transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
+with effects (for the clipping path of a clip group, an effect that changes shapes). Nor does the mask of an object that a
+clipping path around it hides by its bounding box, as for an outline failure. In EPS, PDF and print output that flattens
+transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
 effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
 file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
 the file. In a blend, envelope or repeat of the file, the masks of the copies and steps in the exported area count, or
@@ -23625,7 +23628,9 @@ Distort Pattern Fills bends a pattern fill of the path: Expand then gives the br
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
 the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
 such an effect makes the type clip to the outline of its strokes (those of its characters and those added to the type
-object), or of a 1 pt stroke when it has no stroke or is scaled unevenly.
+object), or of a 1 pt stroke when it has no stroke or is scaled unevenly. In the envelope the
+effect outlines each character's fill by that character's own stroke, or a 1 pt stroke when the character has none, so
+the fill does not reach the edge of an area that a wider stroke of the type object gives.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
