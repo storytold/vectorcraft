@@ -548,8 +548,9 @@ impl Interp<'_> {
     /// filter decompresses, it is run alone; when it can't hold what it decompresses, it measures
     /// its data instead. Unfiltered data is read past by its `n` bytes. A failure that read
     /// nothing leaves the data where it was; one after a filter read its data leaves the file
-    /// past it, with nothing more to read. An error in a data procedure, or its `stop`, `exit` or
-    /// `quit`, is the image's, as it is when the data is read.
+    /// past it, with nothing more to read. An error in a data procedure, its `stop`, `exit` or
+    /// `quit`, or a limit it reaches other than the size of decoded data, is the image's, as it is
+    /// when the data is read.
     fn skip_data(&mut self, sources: &[Source], n: usize) -> Res {
         // The files first: the image decodes their filters before it calls a procedure.
         for src in sources {
@@ -566,8 +567,9 @@ impl Interp<'_> {
             for (p, left) in &mut procs {
                 *left = match self.call(p.clone()).and_then(|()| self.pop_str()).map(|s| s.len()) {
                     // What the procedure reads is too large to hold: the import goes on without
-                    // the image, as for a file's data.
-                    Ok(0) | Err(PsError::Limit(_)) => 0,
+                    // the image, as for a file's data. Any other limit (nesting, memory,
+                    // operations) ends the program.
+                    Ok(0) | Err(PsError::Limit("decoded data is too large")) => 0,
                     Ok(len) => left.saturating_sub(len),
                     Err(e) => return Err(e),
                 };

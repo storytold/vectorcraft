@@ -893,7 +893,8 @@ fn interleaved_data_that_fails_to_read_in_a_loop_runs_out_of_the_budget() {
 
 /// What the data procedure of an image left out does is the program's, as when the image is read:
 /// an error or `stop` in it is caught by the `stopped` around the image, and its `quit` ends the
-/// program. One that reads more than the reader holds only ends the skipping.
+/// program, as does one that calls itself without end. One that reads more than the reader holds
+/// only ends the skipping.
 #[test]
 fn a_data_procedure_that_stops_or_quits_while_an_image_is_left_out_does_so_for_the_program() {
     const LIMIT: usize = 1 << 20;
@@ -924,6 +925,11 @@ fn a_data_procedure_that_stops_or_quits_while_an_image_is_left_out_does_so_for_t
     for (what, image) in images("{ quit }") {
         let r = read(&format!("0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
         assert_blue_square_alone(&r, &format!("{what}, quit"));
+    }
+    for (what, image) in images("{ p }") {
+        let r = read(&format!("/p {{ p }} def 0 0 1 setrgbcolor 10 10 80 80 rectfill {image} 1 0 0 setrgbcolor 0 0 5 5 rectfill"));
+        assert!(r.warnings.iter().any(|w| w.contains("procedures nest too deeply")), "{what}, endless calls: {:?}", r.warnings);
+        assert_blue_square_alone(&r, &format!("{what}, endless calls"));
     }
     // The file the procedure reads decodes to twice what the reader holds.
     let packed = crate::ps::ascii85(&crate::ps::deflate(&vec![0u8; 2 * LIMIT]));
