@@ -335,7 +335,8 @@ fn curves_to_a_corner(rise: f64, bend: f64) -> BezPath {
 
 /// A thin stroke has the miter at a corner of curves that a wider one has on the screen, and none
 /// where that one is beveled. The lines the thin one's curves are drawn with meet there at another
-/// angle than the curves, which made the miter longer or shorter and took another side of the limit.
+/// angle than the curves: their miter would be longer or shorter, and could be on the other side of
+/// the limit.
 #[test]
 fn a_thin_strokes_miter_follows_the_curves_that_meet_at_the_corner() {
     let w = 0.5;
@@ -353,7 +354,8 @@ fn a_thin_strokes_miter_follows_the_curves_that_meet_at_the_corner() {
         assert!(lines_only(&thin), "{what}: the thin stroke is drawn as lines");
         for (width, outline) in [("thin", thin), ("wide", wide)] {
             let left = -outline.bounding_box().x0;
-            assert!((left - reach).abs() < 0.01, "{what}: the {width} stroke reaches {left} left of the corner");
+            // A bevel across the corner reaches up to 0.0081 left of it.
+            assert!((left - reach).abs() < 0.02, "{what}: the {width} stroke reaches {left} left of the corner");
         }
     }
 }

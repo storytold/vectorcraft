@@ -412,9 +412,9 @@ fn curved_corner(d: &mut Document, rise: f64, width: f64) -> Node {
 }
 
 /// At a corner of curves a thin stroke draws no more than its measured box holds. The lines its
-/// curves are drawn with meet there at a sharper angle than the curves, and would have a miter 31
-/// pixels long where the curves touch and 20 where theirs is 12.5. A view that shows only the page
-/// left of the corner draws what the whole page has there, and moving the object leaves nothing
+/// curves are drawn with meet there at another angle than the curves, and a 0.5 pt stroke would have a
+/// miter 20 pixels long where the curves touch and 33 where theirs is 12.5. A view that shows only the
+/// page left of the corner draws what the whole page has there, and moving the object leaves nothing
 /// behind. At 400% the 0.5 pt stroke is wider than a pixel.
 #[test]
 fn the_miter_at_a_corner_of_thin_curves_is_drawn_no_longer_than_its_box() {
