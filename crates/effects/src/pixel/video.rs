@@ -43,6 +43,53 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         let others = [0.0, -beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle)));
         first.into_iter().chain(others).find(|(_, held)| *held == k).or(first.filter(|_| skips)).map(|(v, _)| v)
     };
+    // The parts of the picture `nearest` looks in, by the first and last pixel centres and where
+    // those at the corners lie across the lines: inside the empty pixels that can surround the art
+    // and the soft pixels at its edge, then the whole picture.
+    let parts = [3.5, 0.5].map(|first| {
+        let (last_x, last_y) = (w as f64 - first, h as f64 - first);
+        let corners = [(first, first), (last_x, first), (first, last_y), (last_x, last_y)].map(|(x, y)| (space.to_doc * Point::new(x, y)).y);
+        let (top, bottom) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(*y), hi.max(*y)));
+        (first, last_x, last_y, top, bottom)
+    });
+    let [along_x, along_y, ..] = to_px.as_coeffs();
+    // The pixel of line `k` nearest to `q` along the line, covered at least as much as `alpha` and at
+    // most two lines from `q` ([`PixelFx::reach`](super::PixelFx::reach)): near a corner of the
+    // picture, a line can lie in the picture only to the side of `q`. It is looked for at the middle
+    // of the line, or as near to it as the picture reaches.
+    let nearest = |q: Point, k: f64, alpha: u8| {
+        parts.iter().find_map(|&(first, last_x, last_y, top, bottom)| {
+            let y = ((k + 0.5) * line).min(bottom).max(top);
+            let p = to_px * Point::new(q.x, y);
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for (p, along, last) in [(p.x, along_x, last_x), (p.y, along_y, last_y)] {
+                if along.abs() * space.px < 1e-9 {
+                    // The line runs along this side of the picture.
+                    if !(p >= first - 0.5 && p < last + 0.5) {
+                        return None;
+                    }
+                    continue;
+                }
+                let (a, b) = ((first - p) / along, (last - p) / along);
+                (lo, hi) = (lo.max(a.min(b)), hi.min(a.max(b)));
+            }
+            // At a corner the two ends meet, up to rounding errors.
+            if last_x < first || last_y < first || lo > hi + 1e-6 * space.px {
+                return None;
+            }
+            let dx = 0.0f64.min(hi).max(lo);
+            [0.0, -0.5, 0.5, -1.0, 1.0].into_iter().find_map(|step| {
+                let dx = dx + step * space.px;
+                let near = dx.hypot(y - q.y) <= 2.0 * line;
+                at(Point::new(q.x + dx, y)).filter(|(v, held)| near && *held == k && v[3] >= alpha).map(|(v, _)| v)
+            })
+        })
+    };
+    // `v` covering no more of its pixel than `alpha`, so the soft pixels at the edge of the art stay.
+    let covering = |v: [u8; 4], alpha: u8| {
+        let (from, to) = (u16::from(v[3]), u16::from(alpha));
+        if from > to { v.map(|c| ((u16::from(c) * to + from / 2) / from) as u8) } else { v }
+    };
     for (i, out) in px.iter_mut().enumerate().take(w.saturating_mul(h)) {
         let q = space.to_doc * Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
         let k = line_at(q.y);
@@ -50,13 +97,18 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         if !k.is_finite() || ((k as i64).rem_euclid(2) == 1) != even {
             continue;
         }
-        let (above, below) = (sample(Point::new(q.x, q.y - line), k - 1.0), sample(Point::new(q.x, q.y + line), k + 1.0));
+        let (mut above, mut below) = (sample(Point::new(q.x, q.y - line), k - 1.0), sample(Point::new(q.x, q.y + line), k + 1.0));
+        // Nothing is painted where the picture is empty.
+        let corner = above.is_none() && below.is_none() && out[3] > 0;
+        if corner {
+            (above, below) = (nearest(q, k - 1.0, out[3]), nearest(q, k + 1.0, out[3]));
+        }
         let made = match (interpolate, above, below) {
             (true, Some(a), Some(b)) => Some([0, 1, 2, 3].map(|c| (u16::from(a[c]) + u16::from(b[c])).div_ceil(2) as u8)),
             (_, a, b) => a.or(b),
         };
         if let Some(v) = made {
-            *out = v;
+            *out = if corner { covering(v, out[3]) } else { v };
         }
     }
 }

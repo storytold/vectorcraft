@@ -1924,6 +1924,81 @@ fn turned_deinterlace_lines_across_a_corner_come_from_the_other_field() {
     }
 }
 
+/// Where pixels are smaller than a line, a line taken out across a corner is made again from the
+/// lines beside it too, although they lie in the picture only some way along from its pixels, or
+/// with their middles outside it.
+#[test]
+fn finely_sampled_deinterlace_lines_across_a_corner_come_from_the_other_field() {
+    let w = 40;
+    // The size of a pixel, the turn and the object's centre.
+    for (px, degrees, center) in [
+        (0.25, 60f64, Point::new(5.0, 5.0)),
+        (0.25, 30.0, Point::new(3.77, 6.12)),
+        (0.1, 40.0, Point::new(5.0, 5.0)),
+        // The picture is 1.2 lines across.
+        (0.03, 44.0, Point::new(3.77, 6.12)),
+    ] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // Odd lines (even `line`) are dark, even ones light.
+        let line =
+            |x: usize, y: usize| (((y as f64 + 0.5) * px - center.y) * cos - ((x as f64 + 0.5) * px - center.x) * sin + center.y).floor() as i64;
+        let src = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+        assert_eq!(at(&src, w, 0, 0), grey(40), "{px}, {degrees}");
+        let s = PixelSpace { to_doc: Affine::scale(px), px, center, line: 1.0, ..space(w, w) };
+        for create in ["duplication", "interpolation"] {
+            let mut d = src.clone();
+            fx("video.deinterlace", json!({"create": create, "_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+            for y in 0..w {
+                for x in 0..w {
+                    assert_eq!(at(&d, w, x, y), grey(200), "{px}, {degrees}, {create}: ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+/// At a corner between two kept lines, Duplication copies the one above and Interpolation takes
+/// their average. Empty pixels around the art are neither copied into it nor painted, and a soft
+/// pixel at its edge keeps its coverage.
+#[test]
+fn finely_sampled_deinterlace_corners_follow_create_and_keep_the_arts_edge() {
+    let w = 40;
+    let (px, center) = (0.1, Point::new(5.0, 5.0));
+    let (sin, cos) = 40f64.to_radians().sin_cos();
+    // The corner's line is taken out, the one above it is 200 and the one below it 100.
+    let shade = |x: usize, y: usize| {
+        let line = (((y as f64 + 0.5) * px - center.y) * cos - ((x as f64 + 0.5) * px - center.x) * sin + center.y).floor() as i64;
+        match line.rem_euclid(4) {
+            1 => grey(100),
+            3 => grey(200),
+            _ => grey(40),
+        }
+    };
+    let s = PixelSpace { to_doc: Affine::scale(px), px, center, line: 1.0, ..space(w, w) };
+    let run = |create: &str, src: &[u8]| {
+        let mut d = src.to_vec();
+        fx("video.deinterlace", json!({"create": create, "_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+        d
+    };
+    let full = image(w, w, shade);
+    assert_eq!(at(&full, w, 0, 0), grey(40));
+    // The art inside a border of two empty pixels, with a soft pixel at its corner.
+    let inside = 2..w - 2;
+    let bordered = image(w, w, |x, y| match (x, y) {
+        (2, 2) => [10, 10, 10, 64],
+        _ if inside.contains(&x) && inside.contains(&y) => shade(x, y),
+        _ => [0; 4],
+    });
+    assert_eq!(at(&bordered, w, 3, 3), grey(40));
+    for (create, made, soft) in [("duplication", grey(200), [50, 50, 50, 64]), ("interpolation", grey(150), [38, 38, 38, 64])] {
+        assert_eq!(at(&run(create, &full), w, 0, 0), made, "{create}: art up to the edge");
+        let d = run(create, &bordered);
+        assert_eq!(at(&d, w, 3, 3), made, "{create}: near the corner of the art");
+        assert_eq!(at(&d, w, 2, 2), soft, "{create}: the soft corner");
+        assert_eq!(at(&d, w, 0, 0), [0; 4], "{create}: the empty corner");
+    }
+}
+
 /// Pixel rows centred on the edges of lines each lie in one line, whatever their rounding errors, so
 /// every line taken out is a copy of the one above it.
 #[test]
