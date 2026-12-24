@@ -43,11 +43,13 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{blend_expand, blend_steps, blend_steps_made, member_pairs_of};
+use vectorcraft_doc::blend::{Spine, blend_expand, blend_steps, blend_steps_made, depends_on_start, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, expanded_group_with_children};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer, TextKind,
+    TextObject,
 };
+use vectorcraft_effects::has_geometry;
 
 /// The plugin that writes blends.
 pub(crate) const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
@@ -350,9 +352,9 @@ impl TypedBlends {
     /// slots hold their type: `part_of` gives the one object that a part of a blend became (a part
     /// that isn't a text slot is itself), if it is one. The live blend takes the place of the drawn
     /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
-    /// steps hold threaded type, its steps an object bound to a variable, or area type wraps around
-    /// it ([`wrapped_around`]). The blend's own art leaves the document either way. Returns how many
-    /// kept their drawn steps.
+    /// steps hold threaded type, its steps an object bound to a variable or held by an Asset Export
+    /// asset, or area type wraps around it ([`wrapped_around`]). The blend's own art leaves the document
+    /// either way. Returns how many kept their drawn steps.
     pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
         let Self { blends, mut budget } = self;
         if blends.is_empty() {
@@ -366,6 +368,7 @@ impl TypedBlends {
         }
         doc.drop_lookup_cache();
         let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+        let exported: HashSet<NodeId> = doc.assets.iter().flat_map(|a| &a.nodes).copied().collect();
         let steps_of: HashSet<NodeId> = blends.iter().map(|b| b.drawn).collect();
         let wrapped = wrapped_around(doc, &|n| steps_of.contains(&n.id));
         // The ids of the blends' own art that is no part of a live blend.
@@ -377,7 +380,7 @@ impl TypedBlends {
             let live = own.as_deref().zip(doc.node(drawn)).and_then(|(own, steps)| {
                 if wrapped.contains(&drawn)
                     || any_in(own, &|id| threaded.contains(&id))
-                    || any_in(steps, &|id| threaded.contains(&id) || doc.variables.bindings.contains_key(&id))
+                    || any_in(steps, &|id| threaded.contains(&id) || exported.contains(&id) || doc.variables.bindings.contains_key(&id))
                 {
                     return None;
                 }
@@ -509,7 +512,23 @@ fn text_work(t: &TextObject) -> usize {
     parts.into_iter().fold(OBJECT_WORK, usize::saturating_add)
 }
 
-/// The work of `n` without its members: its anchors, its type and its opacity mask.
+/// The most points or stops that a step's stroke or fill holds for each one its two key objects' have
+/// ([`look_work`]): the steps between two width profiles or gradients take samples between their points.
+const LOOK_SAMPLES: usize = 32;
+
+/// The work of the lists that the fills and strokes of `n` hold, which each step keeps its own of: one
+/// for each point of a width profile and each stop of a gradient.
+fn look_work(n: &Node) -> usize {
+    let stops = |i: &AppearanceItem| if let Paint::Gradient(g) = i.paint() { g.gradient.stops.len() } else { 0 };
+    let points = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => s.profile.as_ref().map_or(0, |p| p.points.len()),
+        AppearanceItem::Fill(_) => 0,
+    };
+    n.appearance.items.iter().map(|i| stops(i).saturating_add(points(i))).fold(0, usize::saturating_add)
+}
+
+/// The work of `n` without its members: its anchors, its type, the lists of its fills and strokes
+/// ([`look_work`]) and its opacity mask.
 fn own_work(n: &Node) -> usize {
     let own = match &n.kind {
         NodeKind::Path { path, .. } => MEMBER_WORK.saturating_add(path_work(path)),
@@ -517,7 +536,7 @@ fn own_work(n: &Node) -> usize {
         NodeKind::Text(t) => text_work(t),
         _ => MEMBER_WORK,
     };
-    own.saturating_add(n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art)))
+    own.saturating_add(look_work(n)).saturating_add(n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art)))
 }
 
 /// The work of laying out `n` once: its own and that of everything in it.
@@ -530,8 +549,10 @@ fn object_work(n: &Node) -> usize {
 /// The most work a step between key objects `a` and `b` takes: that of the members it draws, which
 /// [`member_pairs_of`] pairs (a member paired with several is drawn once for each), a member that
 /// doesn't pair further being the heavier of its two. For each run of a step between two text
-/// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]).
+/// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]). The points and stops of
+/// the fills and strokes of both count as many times as a step can sample them ([`LOOK_SAMPLES`]).
 fn step_work(a: &Node, b: &Node) -> usize {
+    let looks = look_work(a).saturating_add(look_work(b)).saturating_mul(LOOK_SAMPLES);
     let Some(pairs) = member_pairs_of(a, b) else {
         let runs = match (&a.kind, &b.kind) {
             (NodeKind::Text(a), NodeKind::Text(b)) => {
@@ -540,9 +561,9 @@ fn step_work(a: &Node, b: &Node) -> usize {
             }
             _ => 0,
         };
-        return object_work(a).max(object_work(b)).saturating_add(runs);
+        return object_work(a).max(object_work(b)).saturating_add(runs).saturating_add(looks);
     };
-    let group = own_work(a).max(own_work(b));
+    let group = own_work(a).max(own_work(b)).saturating_add(looks);
     pairs
         .into_iter()
         .map(|pair| match pair {
@@ -1172,10 +1193,43 @@ fn area_rule(n: &Node) -> Option<FillRule> {
 /// projecting one? Dashes, a width profile, a brush or an alignment that can leave the dot out aren't
 /// looked at: the steps are then kept as drawn.
 fn draws_dots(n: &Node) -> bool {
-    n.appearance.items.iter().any(|i| match i {
-        AppearanceItem::Stroke(s) => s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 && s.cap != LineCap::Butt,
-        AppearanceItem::Fill(_) => false,
-    })
+    n.appearance.items.iter().any(|i| drawn_stroke(i).is_some_and(|s| s.cap != LineCap::Butt))
+}
+
+/// The stroke that `i` is, when it draws anything.
+fn drawn_stroke(i: &AppearanceItem) -> Option<&StrokeLayer> {
+    match i {
+        AppearanceItem::Stroke(s) => (s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0).then_some(s),
+        AppearanceItem::Fill(_) => None,
+    }
+}
+
+/// Does `n` draw a path differently where it starts elsewhere, runs the other way or has its subpaths
+/// in another order: does it have a stroke that [`depends_on_start`], or an effect that reshapes paths,
+/// its own or a fill's?
+fn draws_from_start(n: &Node) -> bool {
+    has_geometry(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| match i {
+            AppearanceItem::Fill(f) => f.visible && has_geometry(&f.effects),
+            AppearanceItem::Stroke(_) => drawn_stroke(i).is_some_and(depends_on_start),
+        })
+}
+
+/// What the strokes and effects of an object, and of the groups round it, draw of a path besides its
+/// outline.
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    /// Its subpaths of no extent ([`draws_dots`]).
+    dots: bool,
+    /// Where its subpaths start and which way and in which order they run ([`draws_from_start`]).
+    starts: bool,
+}
+
+impl Marks {
+    /// These, with what `n` draws.
+    fn with(self, n: &Node) -> Self {
+        Self { dots: self.dots || draws_dots(n), starts: self.starts || draws_from_start(n) }
+    }
 }
 
 /// The most pairs of anchors that the comparisons of subpaths drawn from other anchors
@@ -1190,15 +1244,18 @@ fn max_anchor_pairs(steps: usize) -> usize {
 /// filled or clipped by one rule ([`area_rule`]) where the rule can tell? It can't for one convex
 /// subpath ([`is_convex`]). Every anchor is compared, however many there are. Subpaths of no extent
 /// don't count where one of the two has more subpaths than the other, except those that a stroke draws
-/// as dots (with `dots`, [`draws_dots`]). `pairs` is how many more pairs of anchors the check may go through.
-fn same_shape(a: &Node, b: &Node, dots: bool, pairs: &Cell<usize>) -> bool {
+/// as dots. Where `marks` depend on where the subpaths start, there are as many in the same order,
+/// each run from the same place in the same direction. `pairs` is how many more pairs of anchors the
+/// check may go through.
+fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
+    let Marks { dots, starts } = marks;
     let rule = area_rule(a);
     let [mut s, mut t] = [a, b].map(|n| {
         let mut subpaths = vec![];
         subpaths_in(n, &mut subpaths);
         subpaths
     });
-    if s.len() != t.len() {
+    if s.len() != t.len() && !starts {
         let counts = |s: &&SubPath| {
             let first = s.anchors.first().map(|a| a.p);
             // A lone anchor of an open subpath draws nothing under any cap.
@@ -1219,12 +1276,12 @@ fn same_shape(a: &Node, b: &Node, dots: bool, pairs: &Cell<usize>) -> bool {
     // The subpath in the same place of the order is tried first; each other one counts as a pair, and
     // as one more for each anchor that comparing them segment by segment can go through.
     s.iter().enumerate().all(|(i, s)| {
-        let others = (0..t.len()).filter(|j| *j != i);
+        let others = (0..t.len()).filter(|j| *j != i && !starts);
         let found = std::iter::once(i).chain(others).find(|&j| {
             if (j != i && !spend(pairs, 1)) || used.get(j).copied().unwrap_or(true) {
                 return false;
             }
-            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, pairs))
+            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, starts, pairs))
         });
         let Some(j) = found else { return false };
         if let Some(used) = used.get_mut(j) {
@@ -1263,9 +1320,10 @@ fn is_convex(s: &SubPath) -> bool {
     one_way && (turns.iter().sum::<f64>().abs() - std::f64::consts::TAU).abs() < 0.1
 }
 
-/// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`], in either direction: segment by
-/// segment, or, where their anchors differ, by their outline ([`same_outline`]) within `pairs`?
-fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+/// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`]: segment by segment, or, where
+/// their anchors differ, by their outline ([`same_outline`]) within `pairs`? They may run in either
+/// direction and start at any anchor, but with `starts` they run alike ([`same_run`]).
+fn same_subpath(a: &SubPath, b: &SubPath, starts: bool, pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
     let first = |s: &SubPath| s.anchors.first().map(|a| a.p);
     let alike = a.closed == b.closed
@@ -1277,7 +1335,55 @@ fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
         });
     alike
         || (spend(pairs, a.anchors.len().saturating_mul(b.anchors.len()))
-            && same_outline(&[(Fill::None, a.clone())], &[(Fill::None, b.clone())], 2.0 * PLACE_TOLERANCE))
+            && same_outline(&[(Fill::None, a.clone())], &[(Fill::None, b.clone())], 2.0 * PLACE_TOLERANCE)
+            && (!starts || same_run(a, b, pairs)))
+}
+
+/// Do two subpaths, both closed or both open, start in the same place and run the same way: are they as
+/// long, and in the same place, within twice [`PLACE_TOLERANCE`], everywhere the same length along them?
+/// How many anchors a straight or curved stretch has doesn't count. Each point they are flattened to
+/// takes one from `pairs`.
+fn same_run(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+    let tolerance = 2.0 * PLACE_TOLERANCE;
+    let [x, y] = [a, b].map(|s| Spine::new(&PathData::single(s.clone())));
+    let (Some(x), Some(y)) = (&x, &y) else { return a.closed == b.closed && x.is_none() && y.is_none() };
+    let [along_x, along_y] = [x, y].map(|s| s.flattened().collect::<Vec<_>>());
+    // Between the points of both lines how far apart they are is at most what it is at one of them.
+    let follows = |line: &[(f64, Point)], other: &[(f64, Point)]| {
+        let mut at = 0;
+        line.iter().all(|&(s, p)| {
+            while other.get(at + 1).is_some_and(|next| next.0 < s) {
+                at += 1;
+            }
+            let Some(&(from, q)) = other.get(at) else { return false };
+            let there = other.get(at + 1).map_or(q, |&(to, r)| q.lerp(r, ((s - from) / (to - from).max(1e-12)).clamp(0.0, 1.0)));
+            p.distance(there) <= tolerance
+        })
+    };
+    a.closed == b.closed
+        && (x.length() - y.length()).abs() <= tolerance
+        && spend(pairs, along_x.len().saturating_add(along_y.len()))
+        && follows(&along_x, &along_y)
+        && follows(&along_y, &along_x)
+}
+
+/// Do two objects of one kind that show something else, images or symbol instances, show the same, turned
+/// and scaled alike? Other objects do.
+fn same_shown(a: &Node, b: &Node) -> bool {
+    let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
+    match (&a.kind, &b.kind) {
+        (NodeKind::Image(x), NodeKind::Image(y)) => {
+            let (w, h) = (f64::from(x.width), f64::from(x.height));
+            // An image's key names its pixels, and a linked one's its file too.
+            x.key == y.key
+                && (x.width, x.height) == (y.width, y.height)
+                && [Point::ZERO, Point::new(w, 0.0), Point::new(0.0, h)].into_iter().all(|p| near(x.xf * p, y.xf * p))
+        }
+        (NodeKind::SymbolInstance { symbol: s, xf: x }, NodeKind::SymbolInstance { symbol: t, xf: y }) => {
+            s == t && x.as_coeffs().iter().zip(y.as_coeffs()).take(4).all(|(x, y)| (x - y).abs() <= TURN_TOLERANCE)
+        }
+        _ => true,
+    }
 }
 
 /// Do two objects change how what is in them draws alike: with the same transparency and effects and,
@@ -1303,8 +1409,9 @@ fn same_state(a: &Node, b: &Node) -> bool {
 }
 
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
-/// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, and
-/// paths of one outline ([`same_shape`], within `pairs`)? What type says and how it is set is compared
+/// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, paths
+/// of one outline ([`same_shape`], within `pairs`), and images and symbol instances that show the same
+/// ([`same_shown`])? What type says and how it is set is compared
 /// by [`same_type`].
 fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
@@ -1314,13 +1421,14 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     };
     // A path of several subpaths is read back as a compound path.
     let kind = |a: &Node, b: &Node| (is_shape(a) && is_shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
-    // Whether a stroke of each object that is open, or of one round it, draws dots: a group's strokes
-    // go along the paths in it.
-    let mut open: Vec<bool> = vec![];
+    // What the strokes and effects of each object that is open, and of those round it, draw of a path: a
+    // group's go along the paths in it.
+    let mut open: Vec<Marks> = vec![];
+    let round = |open: &[Marks]| open.last().copied().unwrap_or_default();
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
             (Part::Open(x), Part::Open(y)) => {
-                open.push(open.last().is_some_and(|dots| *dots) || draws_dots(x));
+                open.push(round(&open).with(x));
                 same_state(x, y)
             }
             (Part::Shut, Part::Shut) => {
@@ -1332,7 +1440,8 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
                     && place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
-                    && (!is_shape(x) || same_shape(x, y, draws_dots(x) || open.last().is_some_and(|dots| *dots), pairs))
+                    && same_shown(x, y)
+                    && (!is_shape(x) || same_shape(x, y, round(&open).with(x), pairs))
             }
             _ => false,
         })
@@ -2485,6 +2594,140 @@ mod tests {
         }
     }
 
+    /// In a blend with type, a step whose subpaths start at other anchors, run the other way or are in
+    /// another order isn't the step laid out where a stroke or effect draws the difference, on the path or
+    /// on a group round it. More anchors along the same lines make no difference.
+    #[test]
+    fn where_subpaths_start_counts_where_a_stroke_draws_it() {
+        type Change = fn(&mut vectorcraft_doc::Appearance);
+        fn stroke(look: &mut vectorcraft_doc::Appearance) -> &mut StrokeLayer {
+            look.stroke_mut().expect("a stroke")
+        }
+        fn dashes(pattern: &[f64]) -> Option<Dash> {
+            Some(Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners: false })
+        }
+        fn effect(id: &str) -> vectorcraft_doc::Effect {
+            vectorcraft_doc::Effect { id: id.into(), params: Default::default(), visible: true }
+        }
+        // A square and a line in it, stroked themselves or by a group.
+        let step = |change: Change, grouped: bool, compound: bool, square: &[(f64, f64)], line: &[(f64, f64)], swapped: bool| {
+            let at = |points: &[(f64, f64)]| points.iter().map(|(x, y)| Point::new(1_000.0 + x, 50.0 + y)).collect::<Vec<_>>();
+            let mut subpaths = vec![SubPath::polyline(&at(square), true), SubPath::polyline(&at(line), false)];
+            if swapped {
+                subpaths.reverse();
+            }
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            change(&mut look);
+            let own = if grouped { Default::default() } else { look.clone() };
+            let art = if compound {
+                let member = |(id, s)| Arc::new(Node::path(NodeId(id), PathData::single(s), Default::default()));
+                let children = (102..).zip(subpaths).map(member).collect();
+                let mut n = Node::new(NodeId(101), NodeKind::Compound { children, rule: FillRule::NonZero });
+                n.appearance = own.into();
+                n
+            } else {
+                Node::path(NodeId(101), PathData::new(subpaths), own)
+            };
+            if !grouped {
+                return [art];
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(art)]);
+            group.appearance = look.into();
+            [group]
+        };
+        let looks: [(&str, bool, Change); 9] = [
+            ("a plain stroke", false, |_| {}),
+            ("dashes", true, |l| stroke(l).dash = dashes(&[7.0, 3.0])),
+            ("dashes of no length", false, |l| stroke(l).dash = dashes(&[0.0])),
+            ("hidden dashes", false, |l| {
+                let s = stroke(l);
+                (s.dash, s.visible) = (dashes(&[7.0, 3.0]), false);
+            }),
+            ("a width profile", true, |l| {
+                stroke(l).profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.5, 0.5)] });
+            }),
+            ("an arrowhead", true, |l| stroke(l).end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle)),
+            ("a shadow", false, |l| l.effects.push(effect("stylize.dropShadow"))),
+            ("a rough outline", true, |l| l.effects.push(effect("distort.roughen"))),
+            ("a rough fill", true, |l| l.fill_mut().expect("a fill").effects.push(effect("distort.roughen"))),
+        ];
+        let square = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
+        let line = [(-10.0, 0.0), (10.0, 0.0)];
+        let (mut turned, mut reversed) = (square, square);
+        turned.rotate_left(1);
+        reversed.reverse();
+        // The other way from the same corner.
+        reversed.rotate_right(1);
+        assert_eq!(reversed[0], square[0]);
+        let more_square = [(-20.0, -20.0), (5.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
+        let more_line = [(-10.0, 0.0), (-4.0, 0.0), (10.0, 0.0)];
+        let other_line = [(10.0, 0.0), (-10.0, 0.0)];
+        for (what, differs, change) in looks {
+            for (grouped, compound) in [(false, false), (false, true), (true, false), (true, true)] {
+                let laid = step(change, grouped, compound, &square, &line, false);
+                for (how, alike, drawn) in [
+                    ("as laid out", true, (&square[..], &line[..], false)),
+                    ("with more anchors", true, (&more_square[..], &more_line[..], false)),
+                    ("from another corner", !differs, (&turned[..], &line[..], false)),
+                    ("with the square the other way", !differs, (&reversed[..], &line[..], false)),
+                    ("with the line the other way", !differs, (&square[..], &other_line[..], false)),
+                    ("in the other order", !differs, (&square[..], &line[..], true)),
+                ] {
+                    let drawn = step(change, grouped, compound, drawn.0, drawn.1, drawn.2);
+                    assert_eq!(drawn_alike(&laid, &drawn), alike, "{what} {how}, grouped {grouped}, compound {compound}");
+                }
+            }
+        }
+    }
+
+    /// A loop of one segment that ends where it starts doesn't run as the same loop drawn the other way,
+    /// which it meets at its ends and its tip. Split in two it runs as it did, and each point compared
+    /// takes one from the pairs, past which nothing runs alike.
+    #[test]
+    fn a_loop_of_one_segment_runs_one_way() {
+        let (start, out, back) = (Point::new(0.0, 0.0), Point::new(-40.0, 60.0), Point::new(40.0, 60.0));
+        let handled = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { h_in, h_out, ..craft_geom::Anchor::corner(p) };
+        let one = |out: Point, back: Point| SubPath::new(vec![handled(start, start, out), handled(start, back, start)], false);
+        let (loop_, other_way) = (one(out, back), one(back, out));
+        // The halves of the curve at its middle.
+        let halves = loop_.segment(0);
+        let (first, second) = (halves.subsegment(0.0..0.5), halves.subsegment(0.5..1.0));
+        let split =
+            SubPath::new(vec![handled(start, start, first.p1), handled(first.p3, first.p2, second.p1), handled(start, second.p2, start)], false);
+        let plenty = || Cell::new(10_000);
+        assert!(same_run(&loop_, &loop_, &plenty()));
+        assert!(same_run(&loop_, &split, &plenty()));
+        assert!(!same_run(&loop_, &other_way, &plenty()));
+        assert!(!same_subpath(&loop_, &other_way, true, &plenty()));
+        assert!(same_subpath(&loop_, &other_way, false, &plenty()));
+        let left = plenty();
+        assert!(same_run(&loop_, &split, &left));
+        let points = plenty().get() - left.get();
+        assert!(points > 4, "{points}");
+        assert!(!same_run(&loop_, &split, &Cell::new(points - 1)));
+    }
+
+    /// In a blend with type, a step that shows another image, or the image turned round in its place,
+    /// isn't the step laid out; nor is a symbol instance of another symbol or turned round.
+    #[test]
+    fn steps_of_a_blend_with_type_show_the_same_images_and_symbols() {
+        let place = kurbo::Affine::translate((1_000.0, 50.0));
+        let round = place * kurbo::Affine::new([-1.0, 0.0, 0.0, -1.0, 20.0, 10.0]);
+        let near = kurbo::Affine::translate((0.2, 0.0)) * place;
+        let image = |key: &str, xf: kurbo::Affine| {
+            let shown =
+                vectorcraft_doc::ImageObject { key: key.into(), width: 20, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(NodeId(100), NodeKind::Image(Box::new(shown)))
+        };
+        let symbol = |name: &str, xf: kurbo::Affine| Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: name.into(), xf });
+        for (what, alike, name, xf) in
+            [("as laid out", true, "a", place), ("close by", true, "a", near), ("another", false, "b", place), ("turned round", false, "a", round)]
+        {
+            assert_eq!(drawn_alike(&[image("a", place)], &[image(name, xf)]), alike, "an image, {what}");
+            assert_eq!(same_shown(&symbol("a", place), &symbol(name, xf)), alike, "a symbol, {what}");
+        }
+    }
+
     /// Comparing a subpath segment by segment with one in another place of the order counts each
     /// anchor it can go through; with the one in its own place it counts nothing.
     #[test]
@@ -2596,6 +2839,55 @@ mod tests {
         assert_eq!((budget, blend_work(), TYPE_MEASURED.get()), (2_200, before.0, before.1), "nothing is laid out or measured");
     }
 
+    /// The points of a width profile and the stops of a gradient count in every step of a blend with
+    /// type, before any is laid out, and as at least as many as a step holds: two groups of a word drawn
+    /// as five squares count as 13 objects, and with a stroke profile of 1,000 points on one group as
+    /// 213.
+    #[test]
+    fn width_profiles_and_gradient_stops_count_before_they_are_laid_out() {
+        let stroked = |points: usize| {
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            let at = |i: usize| i as f64 / points as f64;
+            let profile = vectorcraft_doc::WidthProfile { points: (0..points).map(|i| (at(i), 0.5, at(i))).collect() };
+            look.stroke_mut().expect("a stroke").profile = Some(profile).filter(|p| !p.points.is_empty());
+            look
+        };
+        let filled = |stops: usize| {
+            let stop = |i: usize| vectorcraft_color::GradientStop::new(i as f32 / stops as f32, Color::rgb(0.1, 0.2, 0.3));
+            let gradient = vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, (0..stops).map(stop).collect());
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(gradient)));
+            look.fill_mut().expect("a fill").paint = paint;
+            look
+        };
+        let key = |id: u64, look: vectorcraft_doc::Appearance| {
+            let mut n = Node::group(NodeId(id), vec![words(id * 100, "Word")]);
+            n.appearance = look.into();
+            Arc::new(n)
+        };
+        let looks = [(stroked(1), stroked(0)), (stroked(3), stroked(40)), (stroked(1_000), stroked(0)), (filled(2), filled(9))];
+        for (i, (a, b)) in looks.into_iter().enumerate() {
+            let (a, b) = (key(1, a), key(2, b));
+            let counted = step_work(&a, &b);
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
+            for (j, n) in blend_expand(&[a, b], &spec).iter().enumerate() {
+                assert!(object_work(n) <= counted, "pair {i}, object {j}: {} of {counted}", object_work(n));
+            }
+        }
+        let (mut edit, drawn, mut roles) = two_keys();
+        roles.remove(&NodeId(3));
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let steps = drawn.children().cloned().unwrap_or_default();
+        for (points, cost) in [(0, 13), (1_000, 213)] {
+            let keys = vec![key(1, stroked(points)), key(2, stroked(0))];
+            assert_eq!(blend_cost(&keys, &steps, cost), Some(cost), "{points} points");
+            edit.kind = NodeKind::Group { children: keys, clip: false };
+            let (mut budget, before) = (cost - 1, blend_work());
+            assert!(live_blend(&edit, &drawn, &record, &roles, &mut budget).is_none());
+            assert_eq!((budget, blend_work()), (cost - 1, before), "{points} points: nothing is laid out");
+        }
+    }
+
     /// An object of a blend without type counts as one however many anchors it has, twice.
     #[test]
     fn a_blend_of_paths_counts_its_objects_alone() {
@@ -2703,6 +2995,29 @@ mod tests {
                 assert!(doc.node(NodeId(10)).is_none(), "{what}");
                 assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{what}");
             }
+        }
+    }
+
+    /// A waiting blend with a drawn step that an Asset Export asset holds keeps its drawn steps, so that
+    /// the asset keeps its object. An asset that holds the whole blend or an object elsewhere doesn't.
+    #[test]
+    fn a_waiting_blend_with_a_step_in_an_asset_keeps_its_steps() {
+        for (held, live) in [(NodeId(22), false), (NodeId(11), true), (NodeId(30), true)] {
+            let (edit, drawn, roles) = two_type_keys("Word");
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            let other = Node::path(NodeId(30), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            for n in [edit, drawn, other] {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            assert!(doc.node(held).is_some(), "{held:?}");
+            doc.assets.push(vectorcraft_doc::ExportAsset { id: 50, name: "Asset 1".into(), nodes: vec![held], format_3d: None });
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
+            assert_eq!(TypedBlends { blends: vec![waiting], budget: 1000 }.settle(&mut doc, Some), usize::from(!live), "{held:?}");
+            assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{held:?}");
+            doc.prune_assets();
+            assert_eq!(doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![held]]);
         }
     }
 

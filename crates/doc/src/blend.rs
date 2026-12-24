@@ -1472,8 +1472,10 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
     item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
 }
 
-/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way.
-fn depends_on_start(s: &StrokeLayer) -> bool {
+/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way:
+/// it is dashed, or has a width profile, a brush, a gradient laid on its path, an arrowhead, pen
+/// data or an effect.
+pub fn depends_on_start(s: &StrokeLayer) -> bool {
     s.dash.as_ref().is_some_and(Dash::is_dashed)
         || s.profile.is_some()
         || s.brush.is_some()
@@ -6267,6 +6269,11 @@ impl Spine {
     /// Arc length at anchor `i`.
     pub fn anchor_length(&self, i: usize) -> Option<f64> {
         self.anchors.get(i).copied()
+    }
+    /// The points of the polyline the spine is flattened to, at least two, each with the arc length
+    /// there.
+    pub fn flattened(&self) -> impl Iterator<Item = (f64, Point)> + '_ {
+        self.cum.iter().copied().zip(self.pts.iter().copied())
     }
     /// Arc length of the point of the spine nearest `p`. An open spine's end segments run on past
     /// its ends as lines, so the result is below 0 before the start and above [`Spine::length`]
