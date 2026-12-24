@@ -885,7 +885,8 @@ fn survive(what: &str, import: impl FnOnce() -> Option<Document>) -> Result<(), 
             let _ = vectorcraft_format::save_file(&d);
         }
     });
-    r.map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))
+    prop_assert!(r.is_ok(), "{what}: panicked: {}", r.err().unwrap_or_default());
+    Ok(())
 }
 
 fn rich_doc() -> Document {
@@ -1390,6 +1391,7 @@ proptest! {
     /// without a panic from hostile font dictionaries, `ToUnicode` maps of any text, and forms that
     /// draw themselves.
     #[test]
+    // test-lint: allow only-weak fuzz test; is_ok on catch_quiet's result is the check that reading the widths did not panic
     fn pdf_font_widths_never_panic(
         fonts in prop::collection::vec(arb_width_font(), 1..4),
         cmap in prop::collection::vec(prop::sample::select(vec![
@@ -1834,9 +1836,9 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
-/// document, moved into its first group and next to its kind's last item, a colour and the
-/// selection added into that group next to the first ones, the group moved and deleted and the
-/// library exported (#926).
+/// document, moved into its first group and next to its kind's last item, two color themes added
+/// to the swatches, a colour and the selection added into that group next to the first ones, the
+/// group moved and deleted and the library exported (#926).
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1845,6 +1847,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         for (list, kind, key) in [
             ("graphics", "graphic", "id"),
             ("colors", "fillColor", "name"),
+            ("colorThemes", "colorTheme", "name"),
             ("gradients", "fillGradient", "name"),
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
@@ -1860,6 +1863,9 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
                     let _ = no_panic(s.execute("library.moveItem", &json!({"library": lib, "kind": kind, "item": item[key], side: last})));
                 }
             }
+        }
+        for theme in got["colorThemes"].as_array().into_iter().flatten().take(2) {
+            let _ = no_panic(s.execute("library.addToSwatches", &json!({"library": lib, "item": theme["name"]})));
         }
         // Added where the panel drops it: into the first group, next to the first colour and graphic.
         let group = &got["groups"][0]["name"];
@@ -1877,7 +1883,8 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
-/// colour, a pattern, its type's character and paragraph styles and a group, exported, made once.
+/// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
+/// styles and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1886,6 +1893,9 @@ fn saved_library() -> String {
         let first = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
         let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [first]})).unwrap()["id"].clone();
         s.execute("library.add", &json!({"kind": "fillColor", "color": "#336699"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Fuzz ink", "color": "#cc3300", "spot": true})).unwrap();
+        s.execute("swatch.newGroup", &json!({"name": "Theme", "colors": ["#336699", {"swatch": "Fuzz ink", "tint": 40}]})).unwrap();
+        s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Theme"})).unwrap();
         s.execute("library.add", &json!({"kind": "fillGradient", "ids": [first]})).unwrap();
         s.execute("select.set", &json!({"ids": [first]})).unwrap();
         s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 200, "height": 150})).unwrap();
@@ -2169,6 +2179,7 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_garbage_never_panics(s in ".{0,300}", head in prop::sample::select(vec![
         "",
         "<variableSets>",
@@ -2180,6 +2191,7 @@ proptest! {
     }
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
         variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
     }
@@ -2187,6 +2199,7 @@ proptest! {
     /// The library cut short and with characters replaced, then with `nest` elements nested in one
     /// another inside its `svg` element.
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn mutated_variable_libraries_never_panic(
         cut in 0usize..1_200,
         edits in prop::collection::vec((0usize..1_200, prop::sample::select(vec!['<', '>', '"', '/', '=', '&', ';', '!', '[', ']', 'p', 'x', ' '])), 0..10),
@@ -3157,9 +3170,40 @@ proptest! {
             let mut s = vectorcraft_engine::Session::new();
             let params = json!({"name": "a.heic", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
             let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
             let _ = no_panic(s.execute("file.place", &params));
         });
         prop_assert!(result.is_ok(), "a.heic: panicked: {:?}", result.err());
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Mutated AVIF boxes and AV1 data must return errors rather than unwind.
+    #[test]
+    fn mutated_avif_files_do_not_panic(which in 0usize..4, cut in 0usize..700, edits in prop::collection::vec((0usize..700, any::<u8>()), 0..8)) {
+        let mut bytes = match which {
+            0 => include_bytes!("fixtures/avif/quadrants.avif").to_vec(),
+            1 => include_bytes!("fixtures/avif/quadrants-alpha.avif").to_vec(),
+            2 => include_bytes!("fixtures/avif/quadrants-grid.avif").to_vec(),
+            // Its EXIF item and `irot` are read for the resolution.
+            _ => include_bytes!("fixtures/avif/wide-rotated-300x150.avif").to_vec(),
+        };
+        for (at, byte) in edits {
+            if let Some(slot) = bytes.get_mut(at) { *slot = byte; }
+        }
+        bytes.truncate(cut);
+        let result = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            let params = json!({"name": "a.avif", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("document.open", &params));
+            // A document to place in, also when the open failed.
+            no_panic(s.execute("file.new", &json!({"width": 100, "height": 100}))).unwrap();
+            let _ = no_panic(s.execute("file.place", &params));
+        });
+        prop_assert!(result.is_ok(), "a.avif: panicked: {:?}", result.err());
     }
 }
 

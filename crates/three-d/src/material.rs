@@ -344,7 +344,7 @@ mod tests {
         assert!(calls > 0 && calls <= faces.len() * 5, "{calls} for {} faces", faces.len());
         let unshaded =
             crate::revolve(&square(), Rect::new(0.0, 0.0, 40.0, 80.0), Revolve { material, shade: false, ..Revolve::default() }).unwrap_or_default();
-        assert!(unshaded.iter().all(|f| f.highlight.is_none()));
+        assert!(!unshaded.is_empty() && unshaded.iter().all(|f| f.highlight.is_none()));
     }
 
     /// Mapped graphics follow each smooth material face's RGB lighting under a white light,
@@ -382,10 +382,12 @@ mod tests {
         let b = Rect::new(0.0, 0.0, 40.0, 80.0);
         let faces = |material| crate::revolve(&square(), b, Revolve { material, ..Revolve::default() }).unwrap_or_default();
         let base = faces(Material::DEFAULT);
+        assert!(!base.is_empty(), "Revolve gives no faces");
         for (r, m) in [(0.99, 0.0), (1.0, 0.01)] {
             let Some(material) = Material::new(r, m) else { panic!("material") };
             let near = faces(material);
             assert_eq!(near.len(), base.len());
+            assert!(near.iter().any(|f| f.highlight.is_some()), "{r} {m}: no face has a highlight");
             let brightness = base.iter().zip(&near).map(|(a, b)| (a.brightness - b.brightness).abs()).fold(0.0, f64::max);
             let highlight = near.iter().filter_map(|f| f.highlight).map(|h| h.flat.iter().copied().fold(0.0, f64::max)).fold(0.0, f64::max);
             println!("roughness {r} metallic {m}: brightness changes by at most {brightness:.4}, highlight at most {highlight:.4}");

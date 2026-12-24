@@ -1129,6 +1129,7 @@ mod tests {
         assert!(retry_after().is_none());
     }
 
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(windows)]
     #[test]
     fn windows_identity_probes_have_a_separate_limit() {

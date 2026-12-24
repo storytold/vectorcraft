@@ -5,13 +5,16 @@ use vectorcraft_doc::Effect;
 use super::*;
 
 mod clipfx;
+mod envelopefx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
 mod transformfx;
+mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
@@ -467,12 +470,17 @@ fn projected_type_for_warp() -> Node {
 /// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
 #[test]
 fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
-    let mut type_node = projected_type_for_warp();
-    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
-    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
-    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+    // With a shadow before the Transform effect, each copy carries it.
+    for before in [vec![], vec![fx("stylize.dropShadow", json!({}))]] {
+        let shadows = before.len();
+        let mut type_node = projected_type_for_warp();
+        let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+        type_node.appearance.effects = before;
+        type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "{shadows} shadows: the copies alone fit");
+        type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "{shadows} shadows: the mesh pieces do not fit");
+    }
 }
 
 /// A Warp refused because a supplied image has a linked mask is incomplete too.
@@ -1778,6 +1786,7 @@ fn zigzag_on_a_circle_is_regular() {
         assert!(close(turn, turn.round(), 0.02), "point {i} at {turn} sixteenths");
         radii.push(q.to_vec2().hypot().round());
     }
+    // test-lint: allow all-unguarded radii holds one for each of the 16 points asserted above
     assert!(radii.iter().all(|r| *r == 60.0 || *r == 40.0) && (0..16).all(|i| radii[i] != radii[(i + 1) % 16]), "{radii:?}");
 }
 
@@ -2250,8 +2259,8 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
-    assert_eq!(outset(&[], craft_geom::Rect::ZERO), 0.0);
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
 }
 
 #[test]
@@ -2523,6 +2532,22 @@ fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("no.such", "edgeWidth"), None);
 }
 
+/// A number documented with a range and no unit has that range, and Radial Blur draws an amount past an end as that end.
+#[test]
+fn a_number_parameters_range_comes_from_its_documentation() {
+    assert_eq!(number_range("blur.radial", "amount"), Some(1.0..=100.0));
+    for (past, end) in [(0.0, 1.0), (250.0, 100.0)] {
+        let drawn = |amount: f64| crate::pixel::parse("blur.radial", &json!({"amount": amount}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, raster pixels, numbers without a range, and unknown effects and parameters have none.
+    assert_eq!(number_range("stylize.glowingEdges", "edgeWidth"), None);
+    assert_eq!(number_range("pixelate.colorHalftone", "maxRadius"), None);
+    assert_eq!(number_range("blur.gaussian", "radius"), None);
+    assert_eq!(number_range("blur.radial", "method"), None);
+    assert_eq!(number_range("no.such", "amount"), None);
+}
+
 /// The effects that draw a texture surface have the range they keep its scaling and relief within.
 #[test]
 fn a_texture_surfaces_scaling_and_relief_have_a_range() {
@@ -2642,4 +2667,61 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert_eq!(charged.get(), 200);
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
+
+/// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
+/// it stops at the first refusal, as the mask's art itself and in a group in it.
+#[test]
+fn projecting_a_linked_mask_charges_a_repeat_with_effects_while_it_is_made() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    // The calls that charge objects, as (count, accepted), when `allowed` objects fit.
+    let charges = |effects: bool, grouped: bool, allowed: usize| {
+        let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        let kind = vectorcraft_doc::RepeatKind::Grid {
+            h_spacing: 2.0,
+            v_spacing: 2.0,
+            rows: 10,
+            cols: 10,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let mut mask = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+        if effects {
+            mask.appearance.effects.push(fx("path.offsetPath", json!({ "offset": 0.25 })));
+        }
+        if grouped {
+            mask = Node::group(NodeId(5), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+        let (left, calls) = (std::cell::Cell::new(allowed), std::cell::RefCell::new(vec![]));
+        let reserve = |nodes: usize| {
+            let rest = left.get().checked_sub(nodes);
+            if nodes > 0 {
+                calls.borrow_mut().push((nodes, rest.is_some()));
+            }
+            left.set(rest.unwrap_or(left.get()));
+            rest.is_some()
+        };
+        let complete = project_leaves_reserving(&mut art, &h, None, &reserve);
+        (complete, calls.into_inner())
+    };
+    for grouped in [false, true] {
+        let (complete, plain) = charges(false, grouped, 250);
+        assert!(complete, "in a group: {grouped}");
+        let total: usize = plain.iter().map(|(nodes, _)| nodes).sum();
+        assert_eq!(charges(true, grouped, 250), (true, plain), "in a group: {grouped}");
+        // One object too few: the call that refuses is the one the Repeat makes, not a charge for
+        // all of its finished art.
+        let short = charges(false, grouped, total - 1);
+        assert!(!short.0, "in a group: {grouped}");
+        assert_eq!(charges(true, grouped, total - 1), short, "in a group: {grouped}");
+        assert_eq!(short.1.iter().filter(|(_, accepted)| !accepted).count(), 1, "in a group: {grouped}");
+    }
 }

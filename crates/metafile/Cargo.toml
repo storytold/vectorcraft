@@ -23,4 +23,4 @@ craft-image-codecs = { workspace = true }
 
 [dev-dependencies]
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine).
-vectorcraft-text = { workspace = true, features = ["bundled-fonts"] }
+vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }

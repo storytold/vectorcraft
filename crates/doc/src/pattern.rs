@@ -1761,6 +1761,13 @@ where
         .reduce(|a, b| a.union(b))
 }
 
+/// Whether `a` maps the page axes to page axes, swapped ones included.
+pub(crate) fn keeps_axes(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    let least = 1e-9 * a.hypot(b).max(c.hypot(d));
+    (b.abs() <= least && c.abs() <= least) || (a.abs() <= least && d.abs() <= least)
+}
+
 /// The least and the most that `transforms` scale art, by area.
 fn scale_range(transforms: &[Affine]) -> (f64, f64) {
     let scales = transforms.iter().map(|m| m.determinant().abs().sqrt());
@@ -2051,6 +2058,28 @@ impl RepeatSpec {
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let symbols = doc.map(Document::symbol_boxes);
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
+    }
+
+    /// Whether copies can lie at another angle than the sources, other than a mirror image across a
+    /// page axis or a diagonal.
+    pub(crate) fn turns_copies(&self) -> bool {
+        match &self.kind {
+            RepeatKind::Grid { .. } => false,
+            RepeatKind::Mirror { angle, .. } => !keeps_axes(reflect_about(Point::ZERO, *angle)),
+            RepeatKind::Radial { .. } => true,
+            // As [`Placing::of_copies`] places them.
+            RepeatKind::Repeater(grid) if grid.geometry != RepeaterGeometry::Grid => turns_copies(grid) || grid.path_options.rotate_by_path,
+            RepeatKind::Repeater(grid) => {
+                let f = &grid.flips;
+                let flips = f.rows_horizontal || f.columns_horizontal || f.rows_vertical || f.columns_vertical;
+                turns_copies(grid) || (flips && !keeps_axes(Affine::rotate(grid.angle.to_radians())))
+            }
+        }
+    }
+
+    /// How far the paint of the sources reaches past the copies in the frame `to_frame`.
+    fn paint_outset(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine) -> f64 {
+        crate::live::max_outset_turned(self.repeated(), Some(symbols), self.turns_copies() || !keeps_axes(to_frame))
     }
 
     /// The farthest paint that reaches `reach[i]` past the `i`th source ([`Self::repeated`]) can
@@ -2604,7 +2633,7 @@ impl RepeatSpec {
     /// clipped Repeater's clip group, or the group that carries the boundary's distortion effects.
     /// Drawing gives that group the Repeater's id too, so Random in a Transform effect takes the
     /// same seed live and expanded.
-    pub(crate) fn expands_to_one_group(&self) -> bool {
+    pub fn expands_to_one_group(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped) || self.distorted()
     }
     /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
@@ -2667,7 +2696,7 @@ impl RepeatSpec {
     /// [`Self::interrupted_repeater_bounds`]. Symbol boxes that do not measure exact geometry
     /// measure the fitted boxes.
     fn template_bounds_in_frame(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine, visual: bool) -> Option<Rect> {
-        let pad = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+        let pad = || if visual { self.paint_outset(symbols, to_frame) } else { 0.0 };
         if !symbols.measures_exact_geometry() {
             return self.template_bounds(symbols, to_frame, pad());
         }
@@ -2883,7 +2912,7 @@ impl RepeatSpec {
         let count = NestedCount::with_charge(Some(symbols.document()), symbols.measures_exact_geometry().then_some(&charge))
             .with_template_symbols(Some(&layout));
         let (source, interrupted) = self.budget_source_bounds(count.geometry());
-        let outset = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+        let outset = || if visual { self.paint_outset(symbols, to_frame) } else { 0.0 };
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
         let estimate = |instances: &[RepeatInstance], choices: Option<&SourceChoices<'_>>| {
             let transforms: Vec<Affine> = instances.iter().map(|instance| instance.transform).collect();
@@ -5245,7 +5274,7 @@ mod tests {
         let n = def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0));
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
-        assert!(n.iter().all(|n| n.id == NodeId(0)));
+        assert!(!n.is_empty() && n.iter().all(|n| n.id == NodeId(0)));
     }
 
     #[test]

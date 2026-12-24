@@ -6261,6 +6261,61 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
 }
 
+/// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
+/// are in the font's own encoding (#9375): GBK for SimSun and its kin, Big5 for MingLiU and its kin,
+/// with `TE`'s encoding left out and `\r` still ending a paragraph. Re-encoded by its `TZ`'s pairs, the font
+/// decodes byte by byte, as does a font that isn't Chinese.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["[128/Adieresis\nTE\n".to_string(), plain("SimSun"), plain("MicrosoftYaHei"), plain("DFKaiShu-SB-Estd-BF"), plain("PMingLiU")]
+        .concat()
+        + "%AI3_BeginEncoding: _SimHei SimHei\n[ 214/Udieresis\n/_SimHei/SimHei 0 0 1 TZ\n%AI3_EndEncoding TrueType\n";
+    // 中文 is D6D0 CEC4 in GBK, A4A4 A4E5 in Big5.
+    assert_eq!(legacy_chars(&setup, &["_SimSun", "_MicrosoftYaHei"], "\\326\\320\\316\\304PET"), ["中文PET", "中文PET"]);
+    assert_eq!(legacy_chars(&setup, &["_DFKaiShu-SB-Estd-BF", "_PMingLiU"], "\\244\\244\\244\\345"), ["中文", "中文"]);
+    // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
+    assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
+    let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    assert_eq!(texts.iter().map(|t| (t.plain_text(), t.paragraph_count())).collect::<Vec<_>>(), [("中\n文".to_string(), 2)]);
+}
+
+/// The Traditional face of a family with a Simplified one is in Big5, and a font whose name only
+/// starts like a Chinese one decodes byte by byte. In a plain Chinese font, a string with bytes that
+/// aren't valid in its encoding keeps its two-byte characters, and decodes byte by byte when it has
+/// none. The euro sign that GBK has at the single byte 0x80 is not one of them.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_keeps_strings_its_encoding_does_not_cover() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["STSongti-SC-Regular", "STSongti-TC-Regular", "DFKaiSho-W5", "SimSun"].map(plain).concat();
+    assert_eq!(legacy_chars(&setup, &["_STSongti-SC-Regular"], "\\326\\320\\316\\304"), ["中文"]);
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular", "_DFKaiSho-W5"], "\\244\\244\\244\\345"), ["中文", "¤¤¤å"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 1"), ["café 1"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 1"), ["中\u{FFFD} 1"]);
+    // € is 80 or A2E3 in GBK, and only A3E1 in Big5, where 80 isn't valid.
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular"], "\\243\\341 \\200"), ["€ \u{FFFD}"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 \\200"), ["café €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320 \\200"), ["中 €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 \\200"), ["中\u{FFFD} €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\242\\343\\351 \\200"), ["€\u{FFFD} €"]);
+}
+
+/// Strings in a font with a Chinese name decode byte by byte unless its `TZ` leaves them in the
+/// font's own encoding: with `useDefault` 1, or with no `TZ`, they are in `TE`'s, and a face for
+/// characters outside GBK and Big5, or a name that ends in a CMap that isn't read, has another
+/// encoding. A plain Chinese font set after one of these still decodes by its own.
+#[test]
+fn legacy_type_in_a_chinese_font_without_its_own_encoding_decodes_byte_by_byte() {
+    let declared = |f: &str, te: u8| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 {te} TZ\n%AI3_EndEncoding AdobeType\n");
+    let own = ["SimSun-ExtB", "SimSun-ExtG,Bold", "SimSun-Identity-H", "SimSun-Identity-V", "SimSun"];
+    let setup = declared("SimHei", 1) + &own.map(|f| declared(f, 0)).concat();
+    let fonts = ["_SimHei", "_KaiTi", "_SimSun-ExtB", "_SimSun-ExtG,Bold", "_SimSun-Identity-H", "_SimSun-Identity-V", "_SimSun"];
+    let got = legacy_chars(&setup, &fonts, "\\326\\320\\316\\304");
+    assert_eq!(got, ["ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "中文"]);
+}
+
 /// A font whose `TZ` gives encoding pairs is not a composite font, even when its name ends in a
 /// CMap name: its strings decode byte by byte, and the font keeps its whole name. A `TZ` without
 /// encoding pairs only names a composite font.
@@ -8726,6 +8781,7 @@ fn the_editing_data_limit_follows_installed_memory() {
 #[test]
 fn editing_data_past_512_mib_is_read_where_memory_allows() {
     if max_data() < 601 << 20 {
+        eprintln!("skipped: 600 MiB of editing data is past the limit for this machine's memory");
         return;
     }
     let mut body = stream(&format!("{}{}", layer(&rect_path(0.0, 0.0, 10.0, 10.0)), layer(&rect_path(20.0, 20.0, 30.0, 30.0)))).into_bytes();
@@ -11467,6 +11523,7 @@ fn a_mesh_envelope_bent_halfway_round_opens_the_same_way_wherever_it_is() {
             let EnvelopeKind::Mesh { rows, cols, points: got, .. } = live_envelope(&a[0]).1 else { panic!("at {cx}: {a:#?}") };
             assert_eq!((*rows, *cols), (4, 1), "at {cx}");
             let EnvelopeKind::Mesh { points: want, .. } = &want else { panic!("{want:?}") };
+            assert_eq!(got.len(), 10, "at {cx}");
             assert!(got.iter().zip(want).all(|(p, q)| (*p - *q).hypot() < 1e-6), "at {cx}: {got:?}");
         }
     }
@@ -12753,11 +12810,13 @@ fn canvas_wide_guide_paths_are_ruler_guides_of_their_layer() {
     assert_eq!(kids.len(), 2, "the square and the sublayer");
     assert!(matches!(kids[0].kind, NodeKind::Path { guide: false, .. }));
     let sub = &kids[1];
+    assert_eq!(sub.children().unwrap().len(), 1);
     assert!(sub.children().unwrap().iter().all(|c| c.is_ruler_guide()));
     let at = |vertical, pos, layer| Guide { layer: Some(layer), ..Guide::new(vertical, pos) };
     let want = [at(false, 60.0, top.id), at(true, 25.0, top.id), at(false, 10.0, sub.id)];
     assert_eq!(guide_lines(&doc), want);
     // The guides sit above the layers' art.
+    assert_eq!(top.children().unwrap().len(), 4);
     assert!(top.children().unwrap()[2..].iter().all(|c| c.is_ruler_guide()));
 }
 
@@ -13386,6 +13445,7 @@ fn wrap_dictionary_bad_offset() {
     let r = read_ok(&layer(&body));
     let offsets: Vec<Option<f64>> = art(&r.doc).iter().map(|n| wrap_of(n).map(|w| w.offset)).collect();
     assert_eq!(offsets, [Some(6.0), Some(1000.0), Some(6.0), Some(1000.0), Some(-1000.0), None]);
+    // test-lint: allow all-unguarded the offsets asserted above are those of the 6 objects
     assert!(art(&r.doc).iter().take(5).all(|n| wrap_of(n).is_some_and(|w| w.invert)));
 }
 
@@ -13726,8 +13786,8 @@ fn the_brush_managers_order_gives_each_brushs_kind_in_order() {
     assert_eq!(brush::parse_brush_manager(" Some Other Plugin/ Thing/"), None);
 }
 
-/// A file's brushes replace the default ones, in the manager's order, with their values. A pattern
-/// brush is left out (which slot holds which tile isn't known), with a note.
+/// A file's brushes replace the default ones, in the manager's order, with their values. A Pattern
+/// brush whose corner slots differ is left out (which is the outer corner's isn't known), with a note.
 #[test]
 fn a_files_brushes_come_in_with_their_values_in_the_panels_order() {
     let r = read_ok(&format!("{}{}", five_brushes(), layer(&(rect_path(0.0, 0.0, 10.0, 10.0) + "f\n"))));
@@ -13759,10 +13819,11 @@ fn a_files_brushes_come_in_with_their_values_in_the_panels_order() {
 #[test]
 fn a_pattern_brushs_five_slots_are_kept() {
     let d = brush::parse_tool_object(brush::Tool::Pattern, "Fence", FENCE).unwrap();
-    let brush::DraftKind::Pattern { tiles, scale } = d.kind else { panic!("{d:?}") };
+    let brush::DraftKind::Pattern { tiles, scale, colorization, .. } = d.kind else { panic!("{d:?}") };
     let s = |n: &str| Some(n.to_string());
     assert_eq!(tiles, [s("Tile one"), s("Tile two"), s("Tile three"), None, s("Tile five")]);
     assert!((scale - 80.0).abs() < 1e-9);
+    assert_eq!(colorization, vectorcraft_brush::Colorization::Tints, "its code");
     let d = brush::parse_tool_object(brush::Tool::Scatter, "Spray", SPRAY).unwrap();
     assert!(matches!(d.kind, brush::DraftKind::Scatter { ref art, .. } if art == "Dot art"), "{d:?}");
     let d = brush::parse_tool_object(brush::Tool::Art, "Ribbon", RIBBON).unwrap();
@@ -13797,16 +13858,157 @@ fn an_older_art_brush_comes_in_with_its_art() {
     assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (1)")), "{:?}", r.warnings);
 }
 
+/// The width and height of a brush's tile.
+fn tile_size(n: &vectorcraft_doc::Node) -> (f64, f64) {
+    n.geometric_bounds().map(|b| (b.width(), b.height())).unwrap()
+}
+
+/// The Pattern brush named `name` in `lib`.
+fn pattern_named<'a>(lib: &'a [vectorcraft_brush::Brush], name: &str) -> &'a vectorcraft_brush::PatternBrush {
+    match brush_named(lib, name) {
+        vectorcraft_brush::BrushKind::Pattern(p) => p,
+        other => panic!("{name} is no Pattern brush: {other:?}"),
+    }
+}
+
+/// A Pattern brush comes in with its side tile from the first slot, the art its second and third
+/// slots both name at both kinds of corner, its end tile from the fourth slot and its start tile from
+/// the fifth, at its scale and in Tints when its code says so. One whose corner slots differ, that
+/// names no side tile or that names a tile the file doesn't hold is left out with a note.
+#[test]
+fn a_pattern_brush_whose_tiles_are_known_comes_in() {
+    let objects = [
+        plugin_object(PATTERN_BRUSH, "Rail", "2 / Post art/ Knot art/ Knot art/ Tail art/ Head art/ 0 0/ 0 1 /  1 1 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Plain", "1 / Post art/ / / / / 0 1 /  1 0 2 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Pointer", "1 / Post art/ / / Tail art/ / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Mixed", "1 / Post art/ Knot art/ Head art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "One corner", "1 / Post art/ / Knot art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "No side", "1 / / Knot art/ Knot art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Lost end", "1 / Post art/ / / Nowhere/ / 0 1 /  1 0 1 0 1 0 0 0"),
+    ]
+    .concat();
+    let art: String = [("Post art", 4.0), ("Knot art", 6.0), ("Tail art", 8.0), ("Head art", 10.0)].iter().map(|(n, s)| brush_art(n, *s)).collect();
+    let r = read_ok(&format!("{art}{objects}{}", layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    assert_eq!(lib.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Rail", "Plain", "Pointer"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (4)")), "{:?}", r.warnings);
+    let sizes = |p: &vectorcraft_brush::PatternBrush| {
+        [Some(&p.side), p.outer_corner.as_ref(), p.inner_corner.as_ref(), p.start.as_ref(), p.end.as_ref()].map(|n| n.map(|n| tile_size(n).0))
+    };
+    let rail = pattern_named(&lib, "Rail");
+    assert_eq!(sizes(rail), [Some(4.0), Some(6.0), Some(6.0), Some(10.0), Some(8.0)], "the side, both corners, the start and the end");
+    assert!((rail.scale - 50.0).abs() < 1e-9);
+    assert_eq!(rail.colorization, vectorcraft_brush::Colorization::Tints, "its code");
+    let plain = pattern_named(&lib, "Plain");
+    assert_eq!(sizes(plain), [Some(4.0), None, None, None, None]);
+    assert!((plain.scale - 200.0).abs() < 1e-9);
+    assert_eq!(plain.colorization, vectorcraft_brush::Colorization::None, "the art keeps its colors");
+    assert_eq!(sizes(pattern_named(&lib, "Pointer")), [Some(4.0), None, None, None, Some(8.0)], "an end tile and no start tile");
+}
+
+/// Each tile of a Pattern brush comes in turned over from its section, as an Art brush's art does:
+/// the side of the section with y up is drawn on the right of the path. The art is 40 by 8, a wide
+/// block with a narrow one 10 long above it (y up).
+#[test]
+fn a_pattern_brushs_tiles_come_in_turned_over() {
+    let params = "1 / Lopsided art/ Lopsided art/ Lopsided art/ Lopsided art/ Lopsided art/ 0 1 /  1 0 1 0 1 0 0 0";
+    let r = read_ok(&format!("{}{}{}", lopsided_art("Lopsided art"), plugin_object(PATTERN_BRUSH, "Rail", params), layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let rail = pattern_named(&lib, "Rail");
+    let tiles = [
+        ("side", Some(&rail.side)),
+        ("outer corner", rail.outer_corner.as_ref()),
+        ("inner corner", rail.inner_corner.as_ref()),
+        ("start", rail.start.as_ref()),
+        ("end", rail.end.as_ref()),
+    ];
+    for (which, tile) in tiles {
+        let mut blocks = vec![];
+        tile.unwrap().walk(&mut |n| blocks.extend(n.path_data().is_some().then(|| n.geometric_bounds()).flatten()));
+        blocks.sort_by(|a, b| a.width().total_cmp(&b.width()));
+        let [narrow, wide] = blocks.as_slice() else { panic!("{which}: {blocks:?}") };
+        assert!(narrow.center().y > wide.center().y, "{which}: the narrow block is below the wide one: {blocks:?}");
+    }
+    // Three tiles along a line 120 long: the start tile, a side tile and the end tile.
+    let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    let line = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)), kurbo::PathEl::LineTo(Point::new(120.0, 0.0))]);
+    let pieces = vectorcraft_brush::stroke_pieces(&r.doc, &lib[0], &line, &stroke);
+    let filled = |x: f64, y: f64| {
+        pieces.iter().any(|n| {
+            let mut hit = false;
+            n.walk(&mut |c| hit |= c.path_data().is_some_and(|p| kurbo::Shape::winding(&p.to_bezpath(), Point::new(x, y)) != 0));
+            hit
+        })
+    };
+    for start in [0.0, 40.0, 80.0] {
+        assert!(filled(start + 30.0, -2.0) && !filled(start + 30.0, 2.0), "the wide block of the tile at {start} is above the line");
+        assert!(filled(start + 5.0, 2.0), "its narrow block is below the line, at its start");
+    }
+}
+
+/// Every tile of a Pattern brush repeats at its frame, turned over with it, where the art reaches past
+/// the frame. A frame at the art's bounds isn't kept, and the tile repeats at those bounds.
+#[test]
+fn a_pattern_brushs_tiles_repeat_at_their_frames() {
+    let params = |art: &str| format!("1 / {art}/ {art}/ {art}/ {art}/ {art}/ 0 1 /  1 0 1 0 1 0 0 0");
+    // The art is a square from 0 to 4, and the frame lies 1 to the right of it and (y up) 1 above it.
+    let art = [framed_art("Shifted", (1.0, 5.0), "n", ""), framed_art("Exact", (0.0, 4.0), "n", "")].concat();
+    let objects = [plugin_object(PATTERN_BRUSH, "Rail", &params("Shifted")), plugin_object(PATTERN_BRUSH, "Plain", &params("Exact"))].concat();
+    let r = read_ok(&format!("{art}{objects}{}", layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let rail = pattern_named(&lib, "Rail");
+    // The frame isn't part of the art.
+    let square = rail.side.geometric_bounds().unwrap();
+    assert_eq!((square.width(), square.height()), (4.0, 4.0));
+    let frames = |p: &vectorcraft_brush::PatternBrush| [p.side_frame, p.outer_corner_frame, p.inner_corner_frame, p.start_frame, p.end_frame];
+    assert_eq!(frames(rail), [Some(square + kurbo::Vec2::new(1.0, 1.0)); 5]);
+    assert_eq!(frames(pattern_named(&lib, "Plain")), [None; 5]);
+}
+
+/// A Pattern brush that comes in without some of its settings is noted: spacing, a flip, another fit
+/// or a colorization that isn't read. One left out isn't counted for them, and one whose settings are
+/// all read has no note.
+#[test]
+fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
+    let read_note = |params: &str| {
+        let r = read_ok(&format!("{}{}{}", brush_art("Post art", 4.0), plugin_object(PATTERN_BRUSH, "Rail", params), layer("")));
+        r.warnings.iter().find(|w| w.contains("settings")).cloned()
+    };
+    let note = |numbers: &str, corner: &str| read_note(&format!("2 / Post art/ {corner}/ / / / 0 0/ 0 1 /  {numbers}"));
+    let noted = Some("Pattern brushes came in without the settings VectorCraft can't read yet (1)".to_string());
+    assert_eq!(read_note("2 / Post art/ / / / / 3 2/ 0 1 /  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field that isn't known");
+    assert_eq!(read_note("1 / Post art/ / / / / 0 1 /  1 0 0.5 0 1 0 0 0"), None, "the older form doesn't have that field");
+    assert_eq!(read_note("2 / Post art/ / / / / 0 0/ 0 1 / 3/  1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"), noted, "a field past the newer form's");
+    for numbers in [
+        "1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0 1",
+        "1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0 0",
+        "0 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0.5 0.25 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0.5 0 2 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0.5 0 1 1 0 0 0.5 0.5 0 0 0 0 0",
+        "1 2 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0.5 0 1 0 0 0 0.5 0.8 0 0 0 0 0",
+        "1 1 0.5 0 1 0 0 0",
+    ] {
+        assert_eq!(note(numbers, ""), noted, "{numbers}");
+        assert_eq!(note(numbers, "Post art"), None, "{numbers}: its corner slots differ, so it is left out");
+    }
+    for numbers in ["1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0", "1 1 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0", "1 0 0.5 0 1 0 0 0", "1 0 0.5"] {
+        assert_eq!(note(numbers, ""), None, "{numbers}");
+    }
+}
+
 /// A Pattern brush needs only its first 3 numbers, its scale the third (as a percentage), so the
-/// older form's 8 numbers read too; fewer than 3 aren't read.
+/// older form's 8 numbers read too, without a colorization; fewer than 3 aren't read.
 #[test]
 fn a_pattern_brush_reads_its_scale_from_three_or_more_numbers() {
     const SLOTS: &str = "1 / Tile one/ Tile two/ / / Tile five/ 0 1 / ";
-    for numbers in ["1 0 0.5", "1 0 0.5 0 1 0 0 0"] {
+    for numbers in ["1 1 0.5", "1 1 0.5 0 1 0 0 0"] {
         let d = brush::parse_tool_object(brush::Tool::Pattern, "Fence", &format!("{SLOTS}{numbers}")).unwrap();
-        let brush::DraftKind::Pattern { tiles, scale } = d.kind else { panic!("{d:?}") };
+        let brush::DraftKind::Pattern { tiles, scale, colorization, .. } = d.kind else { panic!("{d:?}") };
         assert_eq!(tiles[1].as_deref(), Some("Tile two"), "{numbers}");
         assert!((scale - 50.0).abs() < 1e-9, "{numbers}: {scale}");
+        assert_eq!(colorization, vectorcraft_brush::Colorization::None, "{numbers}: a number of the older form that isn't known");
     }
     for numbers in ["", "1", "1 0"] {
         assert_eq!(
@@ -13847,7 +14049,18 @@ fn a_brushs_art_brings_its_spot_colors_and_color_mode() {
     let r = read_ok(&format!("{odd}{}{}", plugin_object(SCATTER, "Odd", &SPRAY.replace("Dot art", "Odd art")), layer("")));
     assert!(r.doc.swatch("Lost ink").is_none());
     assert_eq!(r.doc.color_mode, ColorMode::Rgb);
-    // Nor does art that only a brush left out uses (a pattern brush).
+    // Every tile of a Pattern brush brings its own, one with a frame too.
+    let tile = |name: &str| {
+        let (frame, art) = (rect_path(1.0, 0.0, 3.0, 4.0), rect_path(0.0, 0.0, 4.0, 4.0));
+        format!("%AI8_BeginBrushPattern\n({name})\n0 A\n0 Xw\nu\n0 XR\n{frame}n\n0 1 1 0 ({name} ink) 0 x\n{art}f\nU\n%AI8_EndBrushPattern\n")
+    };
+    let tiles = ["Post", "Knot", "Tail", "Head"].map(tile).concat();
+    let rail = plugin_object(PATTERN_BRUSH, "Rail", "1 / Post/ Knot/ Knot/ Tail/ Head/ 0 1 /  1 0 1 0 1 0 0 0");
+    let r = read_ok(&format!("{tiles}{rail}{}", layer("")));
+    for ink in ["Post ink", "Knot ink", "Tail ink", "Head ink"] {
+        assert!(r.doc.swatch(ink).is_some_and(|s| s.spot), "{ink}: {:?}", r.warnings);
+    }
+    // Nor does art that only a brush left out uses (a Pattern brush whose corner slots differ).
     let tile = "%AI8_BeginBrushPattern\n(Tile one)\n0 A\n0 1 1 0 (Fence ink) 0 x\n0 0 m\n4 0 L\n4 4 L\nf\n%AI8_EndBrushPattern\n";
     let r = read_ok(&format!("{tile}{}{}", plugin_object(PATTERN_BRUSH, "Fence", FENCE), layer("")));
     assert!(vectorcraft_brush::library(&r.doc).is_empty(), "{:?}", r.warnings);
@@ -14820,6 +15033,10 @@ fn an_art_brushed_stroke_takes_the_brush_the_panel_keeps_under_its_name() {
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "the pattern brush is left out");
     let r = read_ok(&format!("{}{art_def}{style}{path}", plugin_object(CALLIGRAPHIC, "Ribbon", NIB)));
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Group { .. }), "the panel's Ribbon is the Calligraphic brush");
+    let rail = plugin_object(PATTERN_BRUSH, "Ribbon", "1 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0");
+    let r = read_ok(&format!("{rail}{art_def}{style}{path}"));
+    assert!(matches!(brush_named(&vectorcraft_brush::library(&r.doc), "Ribbon"), vectorcraft_brush::BrushKind::Art(_)), "{:?}", r.warnings);
+    assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "a Pattern brush doesn't take the name of the Art brush after it");
 }
 
 /// Type drawn with an Art brush keeps its drawn look under the type, which takes no style.
@@ -15782,6 +15999,7 @@ fn notes_on_names_that_arent_utf8_are_capped() {
         .collect();
     let s = read_names(&layers, "macintosh");
     let names: Vec<_> = s.doc.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect();
+    assert_eq!(names.len(), 6, "{names:?}");
     assert!(names.iter().all(|n| n.ends_with(" Café")), "{names:?}");
     let notes = name_notes(&s);
     assert_eq!(notes.len(), 4, "{notes:?}");
