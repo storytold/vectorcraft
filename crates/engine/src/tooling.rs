@@ -884,6 +884,7 @@ impl Session {
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
             alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
+            copy_refused: st.interaction.as_ref().is_some_and(|it| it.copy_shown == Some(false)),
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -2783,7 +2784,15 @@ impl Session {
                         && !matches!(cmd.as_str(), "guide.add" | "guide.move" | "text.editRange")
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
-                        self.queue_tool_preview(cmd, p)?;
+                        self.queue_tool_preview(cmd.clone(), p.clone())?;
+                        // Whether this drag can show a copy decides what its next move without Alt does
+                        // ([`ToolContext::copy_refused`]), so until one has shown, each copy is measured
+                        // here. The canvas reuses the measurement for its outlines.
+                        if crate::session::previews_copy(&cmd, &p)
+                            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.copy_shown != Some(true))
+                        {
+                            self.deferred_feedback(&cmd, &p);
+                        }
                         continue;
                     }
                     if holds {

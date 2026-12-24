@@ -3483,9 +3483,9 @@ fn a_drag_from_a_fill_with_anchors_selected_moves_the_anchors() {
 }
 
 /// With [`ToolContext::alt_drag_keeps_copy`] on, Direct Selection and Group Selection go on copying
-/// once Alt is let go: the copy cursor stays, the pressed anchor still snaps onto the original left
-/// behind, and a drag with direct-selected anchors copies on instead of moving them. The next drag
-/// without Alt moves.
+/// once Alt is let go: the cursor stays the one shown with Alt down (the copy cursor, and Group
+/// Selection's own), the pressed anchor still snaps onto the original left behind, and a drag with
+/// direct-selected anchors copies on instead of moving them. The next drag without Alt moves.
 #[test]
 fn a_kept_copy_snaps_and_shows_its_cursor_as_with_alt_down() {
     let (d, a, b) = two_squares();
@@ -3506,7 +3506,8 @@ fn a_kept_copy_snaps_and_shows_its_cursor_as_with_alt_down() {
         let matrix = matrix_json(craft_geom::Affine::translate(craft_geom::Vec2::new(100.0, 0.0)));
         let copy = Action::Preview("object.transform".into(), json!({"matrix": matrix, "copy": true, "drawBehind": true}));
         assert_eq!(out, vec![copy], "group: {group}");
-        assert_eq!(t.cursor(&c, Point::new(402.0, 301.0), none), Cursor::SelectionCopy, "group: {group}");
+        let cursor = if group { Cursor::GroupSelection } else { Cursor::SelectionCopy };
+        assert_eq!([alt, none].map(|m| t.cursor(&c, Point::new(402.0, 301.0), m)), [cursor, cursor], "group: {group}");
         t.pointer(&c, &at(PointerKind::Up, 402.0, 301.0, none));
         t.pointer(&c, &at(PointerKind::Down, 300.0, 300.0, none));
         let out = t.pointer(&c, &at(PointerKind::Drag, 350.0, 320.0, none));

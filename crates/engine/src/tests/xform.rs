@@ -977,6 +977,83 @@ fn an_alt_drag_in_perspective_copies_the_objects_once() {
     }
 }
 
+/// Alt pressed or let go partway through a move in perspective or of a ruler guide names the one undo
+/// step for what the drag did in the end, with `altDragKeepsCopy` on or off.
+#[test]
+fn a_move_in_perspective_or_of_a_guide_is_named_for_whether_it_copied() {
+    // The preference, Alt at each of the three moves (the last also at the release), and whether the drag copies.
+    for (keeps, alts, copied) in [(true, [false, true, false], true), (false, [false, true, true], true), (false, [true, true, false], false)] {
+        let what = format!("keeps: {keeps}, Alt: {alts:?}");
+        let label = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, keeps);
+        let [press, moves @ ..] = persp_drag(&s, square, false);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, press, false);
+        for (at, alt) in moves.into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, at, alt);
+        }
+        drag_at(&mut s, PointerKind::Up, moves[2], alts[2]);
+        assert_eq!(layer_kids(&s, 0).len(), if copied { 4 } else { 2 }, "{what}: the objects");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step in perspective");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+
+        let mut s = session();
+        keep_copy(&mut s, keeps);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let undo = undo_len(&s);
+        drag_at(&mut s, PointerKind::Down, (100.0, 200.0), false);
+        for (x, alt) in [120.0, 140.0, 160.0].into_iter().zip(alts) {
+            drag_at(&mut s, PointerKind::Drag, (x, 200.0), alt);
+        }
+        drag_at(&mut s, PointerKind::Up, (160.0, 200.0), alts[2]);
+        assert_eq!(s.doc().unwrap().doc.ruler_guides().len(), if copied { 2 } else { 1 }, "{what}: the guides");
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step for the guide");
+        assert_eq!(label(&s).as_deref(), Some(if copied { "Copy Guide" } else { "Move Guide" }), "{what}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a move in perspective whose first previews asked for a copy with the
+/// pointer past the plane's horizon, where none can be made, has shown no copy: with Alt let go, it
+/// moves the objects themselves. A copy shown later in the drag is kept, also when a preview past the
+/// horizon comes after it. The same holds with Real-time Drawing off, whether or not the canvas drew
+/// between the moves.
+#[test]
+fn a_copy_that_could_not_be_shown_is_not_kept_once_alt_is_released() {
+    for real_time in [true, false] {
+        for shown_later in [false, true] {
+            let what = format!("real-time drawing: {real_time}, a copy shown later: {shown_later}");
+            let (mut s, square) = square_and_group_in_perspective();
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            let [press, moves @ ..] = persp_drag(&s, square, false);
+            let past = (grid(&s).vp_right + 30.0, press.1);
+            s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+            let step = |s: &mut Session, at, alt| drag_at(s, PointerKind::Drag, at, alt);
+            drag_at(&mut s, PointerKind::Down, press, true);
+            step(&mut s, past, true);
+            if real_time {
+                assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none(), "{what}: no copy past the horizon");
+            }
+            step(&mut s, moves[0], false);
+            assert_eq!(previewed(&s).1["copy"], json!(false), "{what}: Alt let go before a copy showed");
+            if shown_later {
+                step(&mut s, moves[1], true);
+                step(&mut s, past, false);
+                step(&mut s, moves[2], false);
+                assert_eq!(previewed(&s).1["copy"], json!(true), "{what}: the copy shown is kept");
+            }
+            drag_at(&mut s, PointerKind::Up, if shown_later { moves[2] } else { moves[0] }, false);
+            assert_eq!(layer_kids(&s, 0).len(), if shown_later { 4 } else { 2 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_later { "Copy in Perspective" } else { "Move in Perspective" }), "{what}");
+        }
+    }
+}
+
 /// Each move of an Alt-drag with the Perspective Selection tool leaves the document and the selected
 /// objects that one command with that move's params gives: `perspective.move` for objects and
 /// `perspective.plane.move` for a plane widget. A move with Alt released moves the objects (or the
