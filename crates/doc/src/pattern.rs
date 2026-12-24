@@ -302,6 +302,15 @@ impl PatternDef {
         }
         out
     }
+    /// [`Self::offsets_covering`] for `region` in the space `paint_xf` places the pattern in. Empty
+    /// for a placement that can't be undone; one at a very small scale can be.
+    pub fn offsets_placed(&self, paint_xf: Affine, region: Rect) -> Vec<Vec2> {
+        let inverse = paint_xf.inverse();
+        if !paint_xf.determinant().is_finite() || !inverse.is_finite() {
+            return vec![];
+        }
+        self.offsets_covering(inverse.transform_rect_bbox(region))
+    }
     /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
     /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
     /// `None` where it places nothing.
@@ -5628,6 +5637,22 @@ mod tests {
             group.appearance.set_contents_at(contents_at);
             let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!(&found.paint, want, "the contents above {contents_at} rows");
+        }
+    }
+
+    /// A large tile at a very small scale is placed like any other; a flat placement and one of
+    /// numbers too large to undo place nothing.
+    #[test]
+    fn a_placement_at_a_very_small_scale_has_its_offsets() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 1e8)]);
+        let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+        let small = Affine::scale(4e-7);
+        assert!(small.determinant() < 1e-12);
+        let offsets = def.offsets_placed(small, page);
+        assert!(offsets.contains(&Vec2::ZERO) && offsets.len() < 30, "{offsets:?}");
+        assert!(!def.exceeds_tile_limit(small, page));
+        for xf in [Affine::new([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), Affine::scale(0.0), Affine::scale(1e200)] {
+            assert!(def.offsets_placed(xf, page).is_empty(), "{xf:?}");
         }
     }
 

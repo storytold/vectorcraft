@@ -517,8 +517,8 @@ impl<'a> Scene<'a> {
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
                 let doc = self.doc;
                 let area = bp.bounding_box().intersect(self.region);
-                let def = doc.pattern(pattern).filter(|_| xf.determinant().is_finite() && xf.determinant().abs() > 1e-12);
-                let offsets = def.map(|def| def.offsets_covering(xf.inverse().transform_rect_bbox(area))).unwrap_or_default();
+                let def = doc.pattern(pattern);
+                let offsets = def.map(|def| def.offsets_placed(*xf, area)).unwrap_or_default();
                 let count = offsets.len().saturating_mul(def.map_or(0, |def| shown_art(def).count()));
                 if count > self.tiles_left {
                     self.tiles_left = 0;

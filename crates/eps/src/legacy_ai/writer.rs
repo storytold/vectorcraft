@@ -679,7 +679,7 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let offsets = if invertible(*xf) { def.offsets_covering(xf.inverse().transform_rect_bbox(area)) } else { vec![] };
+        let offsets = def.offsets_placed(*xf, area);
         if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
             let brushes = vectorcraft_brush::BrushLookup::default();
             let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
