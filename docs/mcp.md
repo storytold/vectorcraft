@@ -23181,7 +23181,7 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 In the open window, `ui.retype` opens **Type › Retype**, also available in the context menu for supported artwork and the Properties quick action. Opening the panel leaves the selected artwork unchanged. Find Matching Fonts runs the font search described below.
 
-`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
+`type.retypeFonts {count?, installed?, script?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
@@ -23201,6 +23201,19 @@ search can read up to 2 GiB; the fonts that match are loaded and ranked with the
 than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
+
+`script` limits which fonts, and which of their characters, are compared. `all` (also omitted or null) sets no
+script limit: the limits above still apply, and private-use characters and characters that are plain shapes, such as ■,
+are not compared with any choice. `roman` compares the Latin letters, digits, marks, signs such as ≈ and Western punctuation of the
+fonts that have Latin letters. `japanese` compares the kana, kanji, Japanese punctuation, enclosed characters such as ①,
+symbols such as ℃, and full-width and half-width forms of the fonts that have kana or are made for Japanese; of the
+installed fonts not loaded yet, it reads those of the families whose names or font tables mark them as Japanese, or that have a loaded font with kana.
+A font with kana in any other installed family is not compared until a font of that family with kana is loaded. To tell
+the families apart, the search looks at the names and tables of one font file of each; it reads no glyphs of the other
+families, and they do not count as `skipped`. Any other value is an error. This division into scripts
+is VectorCraft's own. Kana and kanji match as other glyphs do: a glyph outlined as one path or compound path matches as
+a whole. When the parts of a glyph are separate paths, such as the two strokes of い, each path is compared on its own
+and does not match the glyph. Forms that no character maps to, such as vertical forms, are not compared.
 
 ## Retype installed fonts
 
@@ -23253,14 +23266,20 @@ it was. Each row shows the font's family and style over a sample of the font. Wh
 click on a row sets that font on it, as the font menus do; live type inside a selected group counts too. The list
 stays when the selection changes.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, size, text, similar}`. `similar`
-is described under [Similar fonts to download](#similar-fonts-to-download). `searched` is
+The Script menu (All Scripts, Roman or Japanese) runs `retype.setScript {script}`, with `script` `all`, `roman` or
+`japanese`; a missing or any other value is an error. It limits the next search as `type.retypeFonts`' `script` does,
+and the list stays as it is until then. Choosing another script stops a search Find Matching Fonts started in the
+background. After a search in Japanese the panel lists no similar fonts to download, as the
+letter shapes they are found by are Latin.
+
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, script, size, text, similar}`. `similar`
+is described under [Similar fonts to download](#similar-fonts-to-download). `script` is what the Script menu shows. `searched` is
 false until a search runs and after a reset. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups); the panel then says that some shapes were not compared.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
-changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the size
-and text; a search Find Matching Fonts started in the background stops and does not fill the list. `retype.find`, `retype.preview` and `retype.reset` return what `retype.list` returns.
+changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
+and text; a search Find Matching Fonts started in the background stops and does not fill the list. `retype.find`, `retype.setScript`, `retype.preview` and `retype.reset` return what `retype.list` returns.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retypeFonts","params":{"count":5}}}
