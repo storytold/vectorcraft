@@ -283,15 +283,8 @@ fn instructed_font() -> Vec<u8> {
     (maxp[1], maxp[5]) = (1, 3);
     let name = crate::test_fonts::name_table(&[(1, "DFKai-SB"), (2, "Regular")]).unwrap();
     let mut font = write_fonts::FontBuilder::new();
-    let tables = [
-        (b"head", head),
-        (b"hhea", hhea),
-        (b"hmtx", words(&[500, 0]).repeat(3)),
-        (b"maxp", maxp),
-        (b"glyf", glyf),
-        (b"loca", loca),
-        (b"name", name),
-    ];
+    let tables =
+        [(b"head", head), (b"hhea", hhea), (b"hmtx", words(&[500, 0]).repeat(3)), (b"maxp", maxp), (b"glyf", glyf), (b"loca", loca), (b"name", name)];
     for (tag, data) in tables {
         font.add_raw(write_fonts::types::Tag::new(tag), data);
     }
