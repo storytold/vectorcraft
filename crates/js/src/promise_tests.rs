@@ -111,6 +111,33 @@ fn promise_statics_reject_host_classes_registered_without_construct() {
     assert_eq!(result, JsValue::String(["true"; 6].join(",")));
 }
 
+/// An object of a host class whose indexer throws for a name nothing has fulfills a promise, through
+/// `Promise.resolve`, an async function's return and `await`, and through an empty-handler proxy;
+/// a `then` its prototype has is still called.
+#[test]
+fn an_object_with_a_throwing_indexer_fulfills_a_promise() {
+    let mut r = Realm::with_options(Options { es2015: true, es2017: true, ..Options::default() }, Limits::default());
+    let index: HostFunction = std::rc::Rc::new(|_| Err(HostError::Error("Not found".into())));
+    let class = HostClass { name: "Named".into(), parent: None, members: Vec::new(), info: Vec::new(), index: Some(index), construct: None };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Named", &[1.0]))]).unwrap();
+    let source = "var log = []; \
+        function same(v) { log.push(v === it); } \
+        function failed(e) { log.push(e.message); } \
+        try { it.then; } catch (e) { log.push(e.message); } \
+        var p = new Proxy(it, {}); \
+        Promise.resolve(it).then(same, failed) \
+            .then(function () { return (async function () { return it; })(); }).then(same, failed) \
+            .then(function () { return (async function () { same(await it); })(); }).then(null, failed) \
+            .then(function () { return p; }).then(function (v) { log.push(v === p); }, failed) \
+            .then(function () { \
+                Object.prototype.then = function (ok) { delete Object.prototype.then; ok('adopted'); }; \
+                return it; \
+            }) \
+            .then(function (v) { log.push(v); }, failed);";
+    r.run(source).unwrap();
+    assert_eq!(r.run("log.join()").unwrap(), JsValue::String("Not found,true,true,true,true,adopted".into()));
+}
+
 #[test]
 fn promise_prototype_has_a_configurable_string_tag() {
     assert_eq!(

@@ -229,7 +229,7 @@ fn list_index(h: &Host, a: &[Data], placed: bool) -> Answer {
 
 /// `removeAll()`: deletes every image of the collection in one command. A hidden or locked one, or
 /// one in a hidden or locked layer or group, stops it before anything is deleted, and so does one on
-/// a locked artboard.
+/// a locked artboard, and an image that would be left first in an ordinary group named as a tracing.
 fn list_remove_all(h: &Host, a: &[Data], placed: bool) -> Answer {
     let doc = list_doc(h, a, placed)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
@@ -248,10 +248,12 @@ fn list_remove_all(h: &Host, a: &[Data], placed: bool) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
-    if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
-    }
-    Ok(Data::Undefined)
+    super::delete_items(h, doc, &ids)
+}
+
+/// `placedItems[key]` and `rasterItems[key]`: a position, or a name as `getByName` reads it.
+fn list_key(h: &Host, a: &[Data], placed: bool) -> Answer {
+    super::at_key(a, |a| list_at(h, a, placed), |a| list_by_name(h, a, placed))
 }
 
 /// `PlacedItems.add()`: a placed item with no file yet, which assigning `file` places.
@@ -281,7 +283,7 @@ macro_rules! both {
 
 both! {
     placed_length, raster_length => list_length;
-    placed_at, raster_at => list_at;
+    placed_key, raster_key => list_key;
     placed_by_name, raster_by_name => list_by_name;
     placed_index, raster_index => list_index;
     placed_remove_all, raster_remove_all => list_remove_all;
@@ -856,8 +858,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     raster.extend(variables::item_members(l, "RasterItem"));
     vec![
-        class("PlacedItems", None, placed_list, Some(super::function(l, placed_at))),
-        class("RasterItems", None, raster_list, Some(super::function(l, raster_at))),
+        class("PlacedItems", None, placed_list, Some(super::function(l, placed_key))),
+        class("RasterItems", None, raster_list, Some(super::function(l, raster_key))),
         class("PlacedItem", Some("PageItem"), placed, None),
         class("RasterItem", Some("PageItem"), raster, None),
     ]

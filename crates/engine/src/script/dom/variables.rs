@@ -425,6 +425,11 @@ fn vars_index(h: &Host, a: &[Data]) -> Answer {
     }
 }
 
+/// `variables[key]`: a position, or a name as `getByName` reads it.
+fn vars_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| vars_at(h, a), |a| vars_by_name(h, a))
+}
+
 /// `variables.add()`: `variable.define` of a text variable named `Variable1`, `Variable2`… (the
 /// first free name). → the new variable.
 fn vars_add(h: &Host, a: &[Data]) -> Answer {
@@ -565,6 +570,11 @@ fn sets_index(h: &Host, a: &[Data]) -> Answer {
         },
         _ => Err(HostError::Type("give a name or an index".into())),
     }
+}
+
+/// `dataSets[key]`: a position, or a name as `getByName` reads it.
+fn sets_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| sets_at(h, a), |a| sets_by_name(h, a))
 }
 
 /// `dataSets.add()`: `dataset.capture`, which records what the bound objects hold now as a new
@@ -764,7 +774,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("add", method(l, vars_add), returns("Variable", &[])),
                 ("removeAll", method(l, vars_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, vars_at)),
+            Some(function(l, vars_key)),
         ),
         class(
             "Variable",
@@ -791,7 +801,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("add", method(l, sets_add), returns("Dataset", &[])),
                 ("removeAll", method(l, sets_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, sets_at)),
+            Some(function(l, sets_key)),
         ),
         class(
             "Dataset",
