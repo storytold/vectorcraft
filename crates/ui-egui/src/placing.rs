@@ -1285,10 +1285,6 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
-    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
-    if crate::canvas::edit_in_progress(app) {
-        return None;
-    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;
