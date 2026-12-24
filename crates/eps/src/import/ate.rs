@@ -984,6 +984,15 @@ impl Texts {
         Texts { paints, ..self }
     }
 
+    /// Adds the warning to `notes`, once, when a run or a named character style of the file has gone
+    /// without the paint of its art style for want of room (so far: making either takes it).
+    pub(super) fn note_paints_left_out(&self, notes: &mut Vec<String>) {
+        let note = super::ai::TYPE_PAINTS_LEFT_OUT;
+        if self.paints.values().any(|p| p.left_out()) && !notes.iter().any(|n| n == note) {
+            notes.push(note.into());
+        }
+    }
+
     /// The text document with the widths `page` (the file's page, [`vectorcraft_pdf::PageWidths`])
     /// gives the characters of its fonts, by each record's PostScript name: a record that keeps no
     /// version is set in the installed copy of its font that sets them at those widths
@@ -995,6 +1004,13 @@ impl Texts {
         self
     }
 
+    /// The attributes (key 6) that character sheet `sheet` sets, then those of the sheets it is based
+    /// on (key 5), [`MAX_SHEETS_BASED_ON`] sheets at most.
+    fn set_features<'a>(&'a self, sheet: &'a Val) -> impl Iterator<Item = &'a Val> {
+        let based_on = |entry: &&'a Val| sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
+        std::iter::successors(Some(sheet), based_on).take(MAX_SHEETS_BASED_ON).filter_map(|entry| entry.get("6"))
+    }
+
     /// The named character sheets with core formatting and inherited values.
     /// Other attributes remain on the effective runs.
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
@@ -1003,7 +1019,16 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON);
+                let mut style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON);
+                // The definition holds what the style and the ones it is based on set. A paint that only
+                // the defaults give isn't in it, so it takes none of the file's room for paints.
+                let sets = |keys: [&str; 2]| self.set_features(sheet).any(|f| keys.iter().any(|k| f.get(k).is_some()));
+                if !sets(["53", "56"]) {
+                    style.fill_paint = None;
+                }
+                if !sets(["54", "57"]) {
+                    style.stroke_paint = None;
+                }
                 // A run places the source pattern or gradient in its own text frame.
                 // A reusable style has no source frame of its own.
                 let placed = |on: bool, paint: &Option<Arc<TypePaint>>| on && paint.as_ref().is_some_and(|p| p.is_placed());
@@ -1012,26 +1037,21 @@ impl Texts {
                 let c = char_style(&style, scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY, |p| !p.is_placed());
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
-                let mut at = Some(sheet);
-                for _ in 0..MAX_SHEETS_BASED_ON {
-                    let Some(entry) = at else { break };
-                    if let Some(features) = entry.get("6") {
-                        for (keys, fields) in CHAR_STYLE_ATTRS {
-                            if keys.iter().any(|key| features.get(key).is_some()) {
-                                for field in *fields {
-                                    if (placed_fill && *field == "fill") || (placed_stroke && *field == "stroke") {
-                                        continue;
-                                    }
-                                    let value = values
-                                        .get(field)
-                                        .cloned()
-                                        .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
-                                    attrs.insert((*field).into(), value);
+                for features in self.set_features(sheet) {
+                    for (keys, fields) in CHAR_STYLE_ATTRS {
+                        if keys.iter().any(|key| features.get(key).is_some()) {
+                            for field in *fields {
+                                if (placed_fill && *field == "fill") || (placed_stroke && *field == "stroke") {
+                                    continue;
                                 }
+                                let value = values
+                                    .get(field)
+                                    .cloned()
+                                    .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
+                                attrs.insert((*field).into(), value);
                             }
                         }
                     }
-                    at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
                 }
                 (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
             })
@@ -3810,6 +3830,35 @@ mod tests {
         let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new());
         assert_eq!(defs.len(), 1);
         assert!(!dots.left_out(), "nor of a pattern");
+    }
+
+    /// A named character style asks for a copy of a swatch link that it, or a style it is based on,
+    /// sets, and for none that it only has from the defaults and so leaves out of its definition.
+    #[test]
+    fn a_named_character_style_takes_no_room_for_paints_it_doesnt_set() {
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 };
+        let red = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Ink) >>";
+        // The styles Plain, Inked and one based on Inked; the first sheet has the link on both paints.
+        let sheets = [
+            format!("/0 (Normal) /6 << /53 {red} /57 true /54 {red} >>"),
+            "/0 (Plain) /6 << /1 18 >>".to_string(),
+            format!("/0 (Inked) /6 << /53 {red} >>"),
+            "/0 (Based) /5 2 /6 << /1 18 >>".to_string(),
+        ];
+        let left_out = |style: usize| {
+            let paint = TypePaint::of(ink.clone(), 0);
+            let char_sheets: Vec<Val> = sheets.iter().map(|s| read(s.as_bytes()).unwrap()).collect();
+            // Only the style asked about has a name, so only it is defined.
+            let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
+            let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
+            let defs = texts.character_style_defs(1.0, &HashMap::new());
+            assert_eq!(defs.len(), 1);
+            let mut notes = vec![];
+            texts.note_paints_left_out(&mut notes);
+            texts.note_paints_left_out(&mut notes);
+            (defs[0].attrs.contains_key("fill"), notes.len())
+        };
+        assert_eq!([1, 2, 3].map(left_out), [(false, 0), (true, 1), (true, 1)]);
     }
 
     /// The later frames of a thread hold no text, so making them takes no copy of a pattern or of a

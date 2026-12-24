@@ -857,6 +857,8 @@ pub(super) fn build_weighing(
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
         doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
+        // A style's swatch link takes the room that the type left.
+        texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the

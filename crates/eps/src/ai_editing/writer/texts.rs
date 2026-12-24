@@ -216,11 +216,16 @@ impl Eq for GradientLink {}
 
 impl std::hash::Hash for GradientLink {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        gradient_key(&self.0.gradient).hash(state);
-        if let Some(g) = &self.0.geom {
-            // 0 and -0 are equal, so they hash alike.
-            [g.start.x, g.start.y, g.end.x, g.end.y].map(|v| (v + 0.0).to_bits()).hash(state);
-        }
+        // 0 and -0 are equal, so they hash alike.
+        let bits = |v: f64| (v + 0.0).to_bits();
+        let GradientPaint { gradient, geom, angle, swatch, freeform, contour } = &*self.0;
+        (gradient_key(gradient), bits(*angle), swatch).hash(state);
+        let geom = geom.map(|g| ([g.start.x, g.start.y, g.end.x, g.end.y, g.aspect].map(bits), g.focal.map(|f| [f.x, f.y].map(bits))));
+        geom.hash(state);
+        contour.map(|c| (bits(c.distance), std::mem::discriminant(&c.direction))).hash(state);
+        // Freeform points a linear or radial gradient still has: their places tell them apart.
+        let points = freeform.as_ref().map(|f| f.points.iter().map(|p| [p.at.x, p.at.y].map(bits)).collect::<Vec<_>>());
+        points.hash(state);
     }
 }
 
@@ -1891,6 +1896,45 @@ mod tests {
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
         assert!(doc.places_held(&[&t]));
+    }
+
+    /// Gradients that differ in one setting only hash apart, so many of them are found without
+    /// comparing each with the rest, and equal ones hash alike, a zero of either sign included.
+    #[test]
+    fn gradients_that_differ_in_one_setting_hash_apart() {
+        use std::hash::BuildHasher;
+        use vectorcraft_color::gradient::GradientGeom;
+        use vectorcraft_color::{ContourDirection, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+        let plain = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops)) };
+        let points = |x: f64| Freeform { points: vec![FreeformPoint::new(Point::new(x, 0.0), Color::BLACK)], ..Freeform::default() };
+        let contour = |direction| Some(ContourGradient { distance: 12.0, direction });
+        let at = |g: GradientGeom| GradientPaint { geom: Some(g), ..plain.clone() };
+        let paints = [
+            plain.clone(),
+            GradientPaint { geom: None, ..plain.clone() },
+            at(GradientGeom { start: Point::new(1.0, 0.0), ..geom }),
+            at(GradientGeom { end: Point::new(20.0, 0.0), ..geom }),
+            at(GradientGeom { aspect: 0.5, ..geom }),
+            at(GradientGeom { focal: Some(Point::ZERO), ..geom }),
+            at(GradientGeom { focal: Some(Point::new(2.0, 0.0)), ..geom }),
+            GradientPaint { angle: 45.0, ..plain.clone() },
+            GradientPaint { swatch: Some("Dawn".into()), ..plain.clone() },
+            GradientPaint { freeform: Some(points(1.0)), ..plain.clone() },
+            GradientPaint { freeform: Some(points(2.0)), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Inward), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Outward), ..plain.clone() },
+        ];
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        let hash = |p: &GradientPaint| hasher.hash_one(GradientLink(Box::new(p.clone())));
+        let hashes: HashSet<u64> = paints.iter().map(hash).collect();
+        assert_eq!(hashes.len(), paints.len());
+        let zero = GradientPaint { geom: Some(GradientGeom { focal: Some(Point::ZERO), ..geom }), ..plain.clone() };
+        let minus = Point::new(-0.0, -0.0);
+        let negative = GradientPaint { geom: Some(GradientGeom { start: minus, focal: Some(minus), ..geom }), angle: -0.0, ..plain };
+        assert_eq!(zero, negative);
+        assert_eq!(hash(&zero), hash(&negative));
     }
 
     /// Runs with the same gradient in the same place name one style, one with the gradient in
