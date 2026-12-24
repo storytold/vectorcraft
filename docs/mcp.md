@@ -11193,7 +11193,9 @@ page containing only a semi-transparent image stays linked and has no affected a
 output also count image pixel alpha. Spot and global swatches that its regions link to
 join the document, and a color whose swatch the document defines differently is unlinked. A placed document that
 overlaps no transparency stays linked, except with `textToOutlines` when its file holds type, or with
-`strokesToOutlines` when its file holds strokes that only groups and layers hold. The command then replaces the placed
+`strokesToOutlines` when its file holds strokes that only groups and layers hold. When the object to flatten is an
+envelope, a blend, a live Repeat or another live object that holds the placed document, `strokesToOutlines` alone
+leaves the placed document linked. The command otherwise replaces the placed
 document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
 Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
 instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
@@ -11203,8 +11205,13 @@ still has the contents that were placed, which the page then shows and the comma
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
 two cases leaves art as it is, the result carries a `warning` that counts the placed documents that can still hold type
-or strokes; PDF, EPS and print output write such a symbol instance as it is without that warning. The command fails without
-changes when the files' art and symbols come to more than 1,000,000 objects. The Flattener Preview counts a placed
+or strokes, each one in such a symbol instance included; PDF, EPS and print output write such a symbol instance as it is
+without that warning. Files placed inside one another are looked into eight deep, as the page reads them: type and
+strokes only in a deeper file, which the page shows as its saved preview, change nothing and give no warning. The
+command fails without changes when the art of the files and of the symbol instances it replaces comes to more than
+1,000,000 objects. The definitions of symbols that stay join the document once each and do not count, and the copies of
+a live Repeat in the art count toward the limit of 4,000,000 objects that the command has for the copies it places. The
+Flattener Preview counts a placed
 document in `outlinedText` or `outlinedStrokes`, and PDF 1.3, EPS and print output with these options write the
 outlines while the open document keeps its links. The options are described in
 [Transparency Flattener options](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/transparency-flattener-options.html);

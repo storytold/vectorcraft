@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageObject, Node, NodeKind, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageObject, Node, NodeKind, Symbol, SymbolOverride, TextObject};
 
 use crate::tests_links::{BLUE, Folder, RED, open, png, save, session, write};
 use crate::*;
@@ -546,41 +546,80 @@ fn flattening_keeps_type_wrapped_around_the_box_of_a_linked_file() {
 }
 
 /// A symbol instance with an effect on its fill stays as it is when the symbol holds a linked file,
-/// with a warning: the type beside it is outlined, and the page looks the same.
+/// with a warning that counts each linked file in the symbol: the type beside it is outlined, and
+/// the page looks the same.
 #[test]
 fn flattening_keeps_a_file_in_a_symbol_with_a_fill_effect_and_warns() {
     let _g = settings_lock();
     let dir = Folder::new("flatten-symbol-file");
-    let (card, src) = (dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    let card = dir.file("card.vectorcraft");
     source(&card, "flatten-symbol-file", |d| {
         d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", png(60, 60, RED)));
         let image =
             ImageObject { key: "photo".into(), width: 60, height: 60, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))), letters(d)]
     });
-    let mut file = session();
-    let link = place(&mut file, &card);
-    file.edit("Make a symbol of the link", |d, _| {
-        let layer = d.layers[0].id;
-        let art = Arc::unwrap_or_clone(d.remove(link)?);
-        let mut n = instance(d, "Card", art);
-        *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
-        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
-        d.insert(Some(layer), usize::MAX, n)?;
-        let beside = letters(d);
-        d.insert(Some(layer), usize::MAX, beside)?;
-        Ok(())
-    })
-    .unwrap();
-    save(&mut file, &src);
+    for (links, warning) in [(1, "1 placed document can still hold"), (2, "2 placed documents can still hold")] {
+        let src = dir.file(&format!("poster-{links}.vectorcraft"));
+        let mut file = session();
+        let placed: Vec<_> = (0..links).map(|_| place(&mut file, &card)).collect();
+        file.edit("Make a symbol of the links", |d, _| {
+            let layer = d.layers[0].id;
+            let mut art = vec![];
+            for link in &placed {
+                art.push(d.remove(*link)?);
+            }
+            let art = Node::group(d.alloc_id(), art);
+            let mut n = instance(d, "Card", art);
+            *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+            n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+            d.insert(Some(layer), usize::MAX, n)?;
+            let beside = letters(d);
+            d.insert(Some(layer), usize::MAX, beside)?;
+            Ok(())
+        })
+        .unwrap();
+        save(&mut file, &src);
 
-    let mut s = session();
-    let id = place(&mut s, &src);
-    let before = picture(&s);
-    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
-    assert!(r["warning"].as_str().unwrap().contains("1 placed document can still hold"), "{r}");
-    assert_eq!(tally(doc(&s)), Tally { symbols: 1, ..Default::default() });
-    assert_looks_like(&s, &before, "file in a symbol");
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        assert!(r["warning"].as_str().unwrap().contains(warning), "{links}: {r}");
+        assert_eq!(tally(doc(&s)), Tally { symbols: 1, ..Default::default() }, "{links}");
+        assert_looks_like(&s, &before, &format!("{links} in a symbol"));
+    }
+}
+
+/// A linked file whose only strokes are in a symbol instance is replaced for the strokes the
+/// instance shows: one it adds to its symbol's art counts, and one it takes away does not.
+#[test]
+fn flattening_outlines_the_strokes_that_a_symbol_instance_adds() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-instance-strokes");
+    for (case, adds) in [("adds", true), ("removes", false)] {
+        let title = format!("flatten-instance-{case}");
+        let src = dir.file(&format!("{case}.vectorcraft"));
+        source(&src, &title, |d| {
+            let art = if adds { filled(d, Rect::new(20.0, 20.0, 180.0, 80.0), solid(BLUE)) } else { frame(d) };
+            let mut n = instance(d, "Badge", art);
+            d.symbols[0].dynamic = true;
+            let stroke = Some(if adds { solid(RED) } else { Paint::None });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { stroke, ..Default::default() }];
+            // The removed stroke leaves nothing to see.
+            let beside = filled(d, Rect::new(0.0, 0.0, 10.0, 10.0), solid(BLUE));
+            vec![n, beside]
+        });
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        let p = json!({"ids": [id.0], "strokesToOutlines": true});
+        let counted = s.execute("flattener.preview", &p).unwrap()["counts"]["outlinedStrokes"].clone();
+        assert_eq!(counted, usize::from(adds), "{case}: the preview counts the file");
+        s.execute(FLATTEN, &p).unwrap();
+        assert_eq!(tally(doc(&s)), Tally { placed: usize::from(!adds), ..Default::default() }, "{case}");
+        assert_looks_like(&s, &before, case);
+    }
 }
 
 /// A half-transparent rectangle over the page → its id.

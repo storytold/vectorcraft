@@ -611,8 +611,8 @@ pub(super) struct Kept {
     /// The placed documents whose files hold what the outline options outline, and the symbol
     /// instances in the art of files already opened that do, each with the opened file it is in.
     linked: Vec<(NodeId, Option<NodeId>)>,
-    /// How many placed documents and symbol instances show art that an outline option leaves as it
-    /// is ([`Holds::unread`]), while such an option is on.
+    /// How many placed documents, those in symbol instances included, show art that an outline
+    /// option leaves as it is ([`Holds::unread`]), while such an option is on.
     pub(super) unread: usize,
 }
 
@@ -707,15 +707,15 @@ impl Kept {
     /// place first.
     fn note_linked(&mut self, d: &Document, n: &Node, o: &FlattenOptions, at: At, (shown, repeat): (bool, Option<NodeId>), files: &mut Files) {
         let holds = match &n.kind {
-            NodeKind::PlacedDocument(p) if files.opens(at.file, n.id, &p.key) => files.placed(d, p),
-            NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.instance(d, n, symbol),
+            NodeKind::PlacedDocument(p) if files.opens(at.file, n.id, &p.key) => files.placed_within(d, p, at.file),
+            NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.instance(d, n, symbol, at.file),
             _ => return,
         };
         // In a clipping path it clips by its box, which its art would change.
         if holds == Holds::default() || super::in_clipping_path(d, n.id) {
             return;
         }
-        self.unread += usize::from(holds.unread);
+        self.unread = self.unread.saturating_add(holds.unread);
         let text = o.text_to_outlines && holds.text;
         let strokes = o.strokes_to_outlines && at.leaf && holds.strokes;
         if !text && !strokes {
@@ -3144,9 +3144,9 @@ pub(super) fn apply(
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
-/// Put `plan` in `d`. `unread` takes how many placed documents and symbol instances still hold art
-/// that an outline option leaves as it is ([`Kept::unread`]) once the files are opened: one
-/// placed document can hold several.
+/// Put `plan` in `d`. `unread` takes how many placed documents, those in symbol instances included,
+/// still hold art that an outline option leaves as it is ([`Kept::unread`]) once the files are
+/// opened: one placed document can hold several.
 pub(super) fn apply_with_repeat_placement(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
@@ -3238,7 +3238,7 @@ pub(super) fn apply_with_repeat_placement(
     for k in plan.work {
         let opened = files.opened();
         let k = k.place_outline_sources(d, o, expansion, &mut files)?;
-        *unread += k.unread;
+        *unread = unread.saturating_add(k.unread);
         if o.strokes_to_outlines && files.opened() > opened {
             // The files' brushes joined the document's.
             brushes = vectorcraft_brush::library(d);

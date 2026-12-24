@@ -358,7 +358,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions, unread:
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     // For a plan that changes nothing; applying one counts what the opened files leave.
-    *unread = planned.iter().flat_map(|p| &p.work).map(|k| k.unread).sum();
+    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));

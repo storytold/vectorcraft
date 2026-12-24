@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::placed_document::MAX_DEPTH;
+use vectorcraft_doc::symbol_overrides::dynamic_art;
 
 use super::apply::stroked;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
@@ -26,10 +27,15 @@ pub(super) struct Holds {
     /// Stroked shapes anywhere in the art, those in live objects included: what flattening the art
     /// itself outlines.
     pub(super) any_strokes: bool,
-    /// Art that stays as it is although it can hold type or strokes: that of a file that can't be
-    /// read, or changed since it was read, and that of the instances [`Files::instance`] leaves.
-    pub(super) unread: bool,
+    /// How many placed documents stay with art that can hold type or strokes: those whose file, or
+    /// a file placed in it, can't be read or changed since it was read, and those in the instances
+    /// [`Files::instance`] leaves.
+    pub(super) unread: usize,
 }
+
+/// What the symbols of one document hold, by name. An instance that changes strokes of its symbol
+/// has an entry of its own, with its id.
+type Symbols = HashMap<(String, Option<NodeId>), Holds>;
 
 /// The placed documents one flattening looks at and replaces by their art.
 pub(super) struct Files {
@@ -37,8 +43,9 @@ pub(super) struct Files {
     /// another is there) and by how many files it was looked at inside: at [`MAX_DEPTH`], the files
     /// in it are not looked at.
     placed: HashMap<(String, String, usize), Holds>,
-    /// What each of the document's symbols that a file's art shows holds, by name.
-    symbols: HashMap<String, Holds>,
+    /// What each of the document's symbols that a file's art shows holds, by how many files that art
+    /// is in.
+    symbols: HashMap<usize, Symbols>,
     /// How many files are being looked at inside one another.
     depth: usize,
     /// The placed documents replaced by their art, each with the keys of the files it was in and
@@ -75,8 +82,13 @@ impl Files {
     /// Whether placed document `id` showing the file `key`, in the art of the opened `file`, can be
     /// replaced: not when that art is in the same file, or in [`MAX_DEPTH`] files.
     pub(super) fn opens(&self, file: Option<NodeId>, id: NodeId, key: &str) -> bool {
-        let within = file.and_then(|f| self.opened.get(&f)).map_or(&[][..], Vec::as_slice);
+        let within = self.within(file);
         !self.stay.contains(&id) && within.len() < MAX_DEPTH && !within.iter().any(|k| k == key)
+    }
+
+    /// The keys of the files that the art of the opened `file` is in.
+    fn within(&self, file: Option<NodeId>) -> &[String] {
+        file.and_then(|f| self.opened.get(&f)).map_or(&[], Vec::as_slice)
     }
 
     /// Whether symbol instance `id` could not be replaced.
@@ -99,55 +111,115 @@ impl Files {
                 self.depth += 1;
                 self.art(&read.doc, &read.art, (true, false), &mut HashMap::new(), &mut h);
                 self.depth -= 1;
+                // While `p` stays, it is one placed document, whatever its file places.
+                h.unread = h.unread.min(1);
             }
-            None => h.unread = true,
+            None => h.unread = 1,
         }
         self.placed.insert(at, h);
         h
     }
 
-    /// What the art that instance `n` of symbol `name` of `d` shows holds.
-    pub(super) fn instance(&mut self, d: &Document, n: &Node, name: &str) -> Holds {
-        let mut known = std::mem::take(&mut self.symbols);
+    /// What the file `p` of `d` shows holds, `p` being in the art of the opened `file` if any: the
+    /// files around it count toward [`MAX_DEPTH`].
+    pub(super) fn placed_within(&mut self, d: &Document, p: &PlacedDocument, file: Option<NodeId>) -> Holds {
+        self.depth = self.within(file).len();
+        let h = self.placed(d, p);
+        self.depth = 0;
+        h
+    }
+
+    /// What the art that instance `n` of symbol `name` of `d`, in the art of the opened `file`, shows
+    /// holds.
+    pub(super) fn instance(&mut self, d: &Document, n: &Node, name: &str, file: Option<NodeId>) -> Holds {
+        let depth = self.within(file).len();
+        self.depth = depth;
+        let mut known = self.symbols.remove(&depth).unwrap_or_default();
         let h = self.instance_in(d, n, name, &mut known);
-        self.symbols = known;
+        self.symbols.insert(depth, known);
+        self.depth = 0;
         h
     }
 
     /// The art drawn for an instance in perspective or with effects on its fills and strokes names
     /// the resources of the files placed in it as the canvas mounts them, which the document does not
     /// hold. Such an instance stays as it is.
-    fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut HashMap<String, Holds>) -> Holds {
-        let h = self.symbol_in(d, name, known);
+    fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
+        let h = self.symbol_in(d, n, name, known);
         if h != Holds::default() && expands_as_drawn(n) && places_files(d, n, &mut HashSet::new()) {
-            return Holds { any_text: h.any_text, any_strokes: h.any_strokes, unread: true, ..Holds::default() };
+            // The type and strokes can also be the symbol's own: then the warning still says that
+            // art stays.
+            let unread = self.files_with_art(d, n, false, &mut HashMap::new()).max(1);
+            return Holds { any_text: h.any_text, any_strokes: h.any_strokes, unread, ..Holds::default() };
         }
         h
     }
 
-    fn symbol_in(&mut self, d: &Document, name: &str, known: &mut HashMap<String, Holds>) -> Holds {
-        if let Some(h) = known.get(name) {
+    /// What the art of symbol `name` holds as instance `n` shows it, with the strokes that the
+    /// instance adds to it or takes from it.
+    fn symbol_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
+        let restroked = n.extras().symbol_overrides.iter().any(|o| o.stroke.is_some());
+        let key = (name.to_owned(), restroked.then_some(n.id));
+        if let Some(h) = known.get(&key) {
             return *h;
         }
-        known.insert(name.to_owned(), Holds::default());
+        known.insert(key.clone(), Holds::default());
         let mut h = Holds::default();
         if let Some(s) = d.symbols.iter().find(|s| s.name == name) {
             // An instance draws its symbol's art also when that art is marked hidden.
-            self.shown_art(d, &s.art, (true, false), known, &mut h);
+            if restroked {
+                self.shown_art(d, &dynamic_art(&s.art, n), (true, false), known, &mut h);
+            } else {
+                self.shown_art(d, &s.art, (true, false), known, &mut h);
+            }
         }
-        known.insert(name.to_owned(), h);
+        known.insert(key, h);
         h
+    }
+
+    /// How many placed documents whose files hold type or strokes, or can't be read, are in `n`, art
+    /// of `d`, with those in its symbols, its opacity masks and the inline graphics of its type.
+    /// Hidden ones count, as they do outside symbols, and those in a clipping path (`clipping`: `n`
+    /// is in one) do not. `known`: how many are in the symbols of `d`, by name.
+    fn files_with_art(&mut self, d: &Document, n: &Node, clipping: bool, known: &mut HashMap<String, usize>) -> usize {
+        let clipping = clipping || n.is_clipping_path();
+        let mut count = match &n.kind {
+            NodeKind::PlacedDocument(p) if !clipping => usize::from(self.placed(d, p) != Holds::default()),
+            NodeKind::SymbolInstance { symbol, .. } if !clipping => self.files_in_symbol(d, symbol, known),
+            NodeKind::Text(t) if !clipping => {
+                let inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
+                inline.fold(0, |sum: usize, i| sum.saturating_add(self.files_in_symbol(d, &i.symbol, known)))
+            }
+            _ => 0,
+        };
+        if let Some(mask) = n.extras().mask.as_deref() {
+            count = count.saturating_add(self.files_with_art(d, &mask.art, false, known));
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            count = count.saturating_add(self.files_with_art(d, c, clipping || (i == 0 && n.clips()), known));
+        }
+        count
+    }
+
+    fn files_in_symbol(&mut self, d: &Document, name: &str, known: &mut HashMap<String, usize>) -> usize {
+        if let Some(count) = known.get(name) {
+            return *count;
+        }
+        known.insert(name.to_owned(), 0);
+        let count = d.symbols.iter().find(|s| s.name == name).map_or(0, |s| self.files_with_art(d, &s.art, false, known));
+        known.insert(name.to_owned(), count);
+        count
     }
 
     /// Add what `n`, art with the resources of `d`, holds to `h`. `at`: whether only groups and
     /// layers hold it, and whether it is in a clipping path. `symbols`: what the symbols of `d` hold.
-    fn art(&mut self, d: &Document, n: &Node, at: (bool, bool), symbols: &mut HashMap<String, Holds>, h: &mut Holds) {
+    fn art(&mut self, d: &Document, n: &Node, at: (bool, bool), symbols: &mut Symbols, h: &mut Holds) {
         if n.visible {
             self.shown_art(d, n, at, symbols, h);
         }
     }
 
-    fn shown_art(&mut self, d: &Document, n: &Node, (leaf, clipping): (bool, bool), symbols: &mut HashMap<String, Holds>, h: &mut Holds) {
+    fn shown_art(&mut self, d: &Document, n: &Node, (leaf, clipping): (bool, bool), symbols: &mut Symbols, h: &mut Holds) {
         let clipping = clipping || n.is_clipping_path();
         let inner = match &n.kind {
             NodeKind::Text(_) => {
@@ -168,7 +240,7 @@ impl Files {
         h.any_text |= inner.any_text;
         h.any_strokes |= inner.any_strokes;
         h.strokes |= leaf && inner.strokes;
-        h.unread |= inner.unread;
+        h.unread = h.unread.saturating_add(inner.unread);
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         for (i, c) in n.children().into_iter().flatten().enumerate() {
             self.art(d, c, (leaf, clipping || (i == 0 && n.clips())), symbols, h);
@@ -418,6 +490,11 @@ mod tests {
         assert!(!files.placed(d, p).text, "too deep to be read");
         let (d, p) = &chain[1];
         assert!(files.placed(d, p).text);
+        // A file in the art of an opened one is a file deeper than when it is placed directly.
+        let (d, p) = &chain[MAX_DEPTH - 1];
+        assert!(files.placed_within(d, p, None).text, "the deepest file read");
+        files.opened.insert(NodeId(1), vec!["around".into()]);
+        assert!(!files.placed_within(d, p, Some(NodeId(1))).text, "too deep in an opened file");
     }
 
     #[test]
