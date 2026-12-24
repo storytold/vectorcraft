@@ -2970,6 +2970,26 @@ fn the_copies_of_a_nested_instance_in_perspective_in_a_repeat_count_with_all_its
     }
 }
 
+/// An instance whose symbol holds a square and an instance of a symbol of twenty squares takes part as
+/// the one square when there is room for five objects, flat and in perspective.
+#[test]
+fn an_instance_keeps_the_art_that_fits_beside_a_nested_one_past_the_symbol_art() {
+    let squares = Node::group(NodeId(20), (30..50).map(|id| Arc::new(white_square(id))).collect());
+    let held = Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(instance_of(7, "squares"))]);
+    let doc = doc_with_symbols(vec![("squares", squares), ("held", held)]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let flat = instance_of(6, "held");
+    for (what, n) in [("flat", flat.clone()), ("in perspective", on_plane(flat))] {
+        for (room, shapes) in [(5, 1), (crate::SYMBOL_ART_MAX_NODES, 21)] {
+            let nodes = SymbolNodes::default();
+            nodes.restart_with(room);
+            let mut out = vec![];
+            leaves(Some(&doc), &n, Some(&hook), &nodes, &mut out);
+            assert_eq!((out.len(), nodes.spent()), (shapes, shapes == 1), "{what}, room for {room}");
+        }
+    }
+}
+
 /// The effect of an instance in a repeat, itself in the symbol of an instance in perspective, runs
 /// before the projection of that instance in a group with an effect: the 100 pt square is offset by
 /// 10 pt to 90 and 210, and then projected.

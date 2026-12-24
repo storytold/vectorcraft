@@ -282,15 +282,16 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 }
 
 /// [`plain_instance_art`] before the instances left in the art are drawn and the groups inside it pass
-/// on their transparency.
+/// on their transparency. A nested instance that `nodes` has no room for is left out of it. `None` when
+/// `nodes` has no room for what the Transform effects of its fills and strokes add on its plane.
 fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     let mut art = instance_art(doc, n, hook, nodes)?;
     crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_nested_text(doc, &mut art, false);
     let before = art.count_with_masks() as u64;
     crate::reshape::transform_items_on_plane(&mut art, n, doc);
-    nodes.charge_count((art.count_with_masks() as u64).saturating_sub(before));
-    if nodes.spent() {
+    let added = (art.count_with_masks() as u64).saturating_sub(before);
+    if added > 0 && !nodes.charge_count(added) {
         return None;
     }
     crate::reshape::project_onto_plane(&mut art, n, doc);
