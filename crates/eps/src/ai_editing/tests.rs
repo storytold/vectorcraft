@@ -7954,6 +7954,16 @@ fn named_character_styles_come_back_with_their_links_and_overrides() {
     assert_eq!(decoded.matches("/1 18.5 ").count(), 1, "only the sheet writes its style's size: {decoded}");
 }
 
+/// Type in a character style that sets no tracking writes none: Normal's sheet has it, written as a
+/// run writes it.
+#[test]
+fn type_in_a_character_style_leaves_normals_tracking_to_its_sheet() {
+    let linked = vectorcraft_doc::CharStyle { style_name: Some("Large".into()), size: 18.5, ..Default::default() };
+    let doc = in_character_styles((200.0, 100.0), &[("Large", serde_json::json!({"size": 18.5}))], vec![linked]);
+    let decoded = text_document(&program(&doc));
+    assert_eq!(decoded.matches("/8 0 ").count(), 2, "Normal's sheet and the attributes stories start from: {decoded}");
+}
+
 /// A character style without a name, with a name longer than the reader takes or with the name of an
 /// earlier style, and attributes the sheets don't hold are left out and reported; type in a style
 /// left out keeps its attributes without the link.

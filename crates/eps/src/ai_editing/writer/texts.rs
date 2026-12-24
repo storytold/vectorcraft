@@ -1797,7 +1797,8 @@ impl TextDoc {
             (4, V::Bool(true)),
             (6, real(1.0)),
             (7, real(1.0)),
-            (8, real(0.0)),
+            // As a run writes it: attributes are the same when they are written the same.
+            (8, V::Int(0)),
             (9, real(0.0)),
             (12, V::Int(0)),
             // Every run writes its own key 35, so this only sets where new type starts: Standard (1).
