@@ -27,6 +27,7 @@ use craft::ui::pickers::SelectLook;
 use craft::ui::rails::LastUsed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_engine::script::workspaces::{ScriptWorkspaces, WorkspaceCall, WorkspaceChange};
 use vectorcraft_engine::units::{Measure, UnitOverrides};
 
 use crate::VectorcraftApp;
@@ -574,20 +575,24 @@ fn keep_toolbars_and_units(ui: &mut UiState) {
     }
 }
 
-/// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
-pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
-    let (name, existing) =
-        ui.workspaces.set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
-    if resolve(&ui.workspaces.set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
+/// The name a workspace saved as `name` in `set` gets, and the id of the user workspace it would
+/// replace, or why `set` refuses the name.
+fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<String>), String> {
+    let (name, existing) = set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
+    if resolve(set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
         return Err("This workspace name is not available".into());
     }
     // Preview the actual allocator rather than duplicating its slug and suffix rules.
-    let mut next = ui.workspaces.set.clone();
-    let id =
-        next.save(&name, DockWorkspace::clone(&ui.dock_workspace), chrome_of(&record(ui)), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
-    if resolve(&ui.workspaces.set, &id).is_some_and(|w| w.id != id) {
+    let id = set.clone().save(&name, DockWorkspace::default(), WorkspaceChrome::default(), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    if resolve(set, &id).is_some_and(|w| w.id != id) {
         return Err("This workspace name is not available".into());
     }
+    Ok((name, existing))
+}
+
+/// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
+pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
+    let (name, existing) = savable(&ui.workspaces.set, name)?;
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
@@ -742,6 +747,78 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
         w.name = to;
     }
     Ok(())
+}
+
+// ---------- scripts ----------
+
+/// The copy of the workspaces a script run changes: their names, ids and which is current, with
+/// empty layouts.
+struct ScriptCopy(WorkspaceSet<String>);
+
+impl ScriptWorkspaces for ScriptCopy {
+    fn change(&mut self, call: WorkspaceCall) -> Option<WorkspaceChange> {
+        let set = &mut self.0;
+        let id = acts_on(set, &call).ok()?;
+        match (&call, &id) {
+            (WorkspaceCall::Save(name), _) => {
+                set.save(name, DockWorkspace::default(), WorkspaceChrome::default(), WorkspaceKeeps::NONE).ok()?;
+            }
+            (WorkspaceCall::Switch(_), Some(id)) => set.select(id, &mut DockWorkspace::default()).map(drop).ok()?,
+            (WorkspaceCall::Delete(_), Some(id)) => set.delete(id).map(drop).ok()?,
+            (WorkspaceCall::Switch(_) | WorkspaceCall::Delete(_), None) => return None,
+            (WorkspaceCall::Reset, _) => {}
+        }
+        Some(WorkspaceChange { call, id })
+    }
+}
+
+/// The id of the workspace `call` acts on in `set`, `None` when there is none (a save under a new
+/// name), or why `set` refuses the name to save.
+fn acts_on(set: &WorkspaceSet<String>, call: &WorkspaceCall) -> Result<Option<String>, String> {
+    match call {
+        WorkspaceCall::Save(name) => savable(set, name).map(|(_, existing)| existing),
+        WorkspaceCall::Switch(key) | WorkspaceCall::Delete(key) => Ok(resolve(set, key).map(|w| w.id.clone())),
+        WorkspaceCall::Reset => Ok(Some(set.current.clone())),
+    }
+}
+
+/// The workspaces the next script run may change, for [`vectorcraft_engine::Session::script_workspaces`].
+pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
+    let set = &ui.workspaces.set;
+    let bare = |list: &[NamedWorkspace<String>]| {
+        list.iter().map(|w| NamedWorkspace::new(w.id.clone(), w.name.clone(), DockWorkspace::default()).titled(w.title())).collect()
+    };
+    let mut copy = WorkspaceSet::new(bare(&set.builtin));
+    copy.saved = bare(&set.saved);
+    copy.current.clone_from(&set.current);
+    Box::new(ScriptCopy(copy))
+}
+
+/// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
+/// since the run started: the first change that can no longer be made, or that would act on another
+/// workspace, is left out with the ones after it, which may rest on it. The status bar and the run's
+/// report then show why. → that error.
+pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
+    let changes = app.session.take_script_workspace_changes();
+    let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
+    app.session.report_script_workspace_error(&error);
+    app.status(error.clone());
+    Some(error)
+}
+
+fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Result<(), String> {
+    if acts_on(&app.ui.workspaces.set, &change.call)? != change.id {
+        return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
+    }
+    match &change.call {
+        WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
+        WorkspaceCall::Switch(key) => switch(app, key).map(drop),
+        WorkspaceCall::Delete(key) => delete(&mut app.ui, key),
+        WorkspaceCall::Reset => {
+            reset(app);
+            Ok(())
+        }
+    }
 }
 
 // ---------- the menu ----------

@@ -5219,9 +5219,24 @@ through `$`:
   throw an error with nothing changed. Changing the `DocumentPreset` `getPresetSettings` gives changes nothing else.
   A run makes at most 10,000 `DocumentPreset` objects, those of `new DocumentPreset()` and `getPresetSettings`
   together; one more throws a `RangeError`.
-  `app.saveWorkspace`, `switchWorkspace`, `deleteWorkspace`, `resetWorkspace`, `loadColorSettings` and
-  `showPresets`, and `Document.exportPerspectiveGridPreset` and `importPerspectiveGridPreset`, throw an error that
-  says they are not available yet.
+  `app.loadColorSettings` and `showPresets`, and `Document.exportPerspectiveGridPreset` and
+  `importPerspectiveGridPreset`, throw an error that says they are not available yet.
+- In the app, `app.saveWorkspace(name)`, `switchWorkspace(name)`, `deleteWorkspace(name)` and `resetWorkspace()`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) save the panels and bars as a workspace and make it
+  current, switch to a workspace, delete a saved one and put the current one back as it was saved, as
+  `window.workspace.new`, `window.workspace`, `window.workspace.delete` and `window.workspace.reset` do. Each gives a
+  boolean. The rest are VectorCraft's own rules. The calls act on the run's own copy of the workspaces, and the app
+  makes the changes in order when the run ends without an error, so a saved workspace holds the panels and bars as they
+  are then; a run that fails or is stopped changes no workspace. A call gives `true` when the change can be made, and
+  `false`, with nothing changed, when no workspace has the name, the name to save is a built-in workspace's or is
+  another workspace's id, or the workspace to delete is built in or current. When the person changes the workspaces
+  while the script runs, the first change that can no longer be made, or that would act on another workspace than the
+  one the script changed, is left out with the ones after it; the status bar and `workspaceError` in the run's report
+  say why. Names are read in
+  any case and without the spaces around them, and saving under a saved workspace's name replaces it. A name that is not
+  a string throws a `TypeError`, an empty one an error, and one of more than 4,096 bytes a `RangeError`, as does the
+  101st call of these methods in a run. A run outside the app, or inside `command.batch`, throws `Workspaces are not
+  available here`.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,

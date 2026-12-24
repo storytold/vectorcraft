@@ -59,8 +59,9 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
 /// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
-/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
-/// `showPresets` of `Application`, throw "not available yet". Reading a preference changes nothing,
+/// grid preset files of `Document`, and `loadColorSettings` and `showPresets` of `Application`,
+/// throw "not available yet". The workspace methods change the app's workspaces, as Window ›
+/// Workspace does, and write no file the script names. Reading a preference changes nothing,
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
@@ -116,11 +117,11 @@ const INSIDE: &[(&str, &str)] = &[
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut deleteWorkspace \
-         deleteWorkspace= documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
+         documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
          getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
          loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
-         redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
-         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         redo redraw resetWorkspace saveWorkspace selection selection= selectTool \
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace textFonts toString \
          typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),

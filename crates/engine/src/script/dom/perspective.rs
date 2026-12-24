@@ -30,8 +30,7 @@
 //!   `documents.addDocument` and `getPresetSettings` take: `Print` first, then the other New
 //!   Document profiles, then `Basic CMYK` and `Basic RGB`. Each read gives a new
 //!   array; a script that changes that array does not change the list a later read gives.
-//! - The workspace methods, `loadColorSettings`, `showPresets` and the perspective grid preset
-//!   files are not available yet.
+//! - `loadColorSettings`, `showPresets` and the perspective grid preset files are not available yet.
 
 use serde_json::json;
 use vectorcraft_js::{Data, HostError};
@@ -271,7 +270,6 @@ pub(super) fn application_members(l: &Link) -> Vec<Described> {
         ("getPresetSettings", method(l, preset_settings), returns("DocumentPreset", &[("preset", "string")])),
         ("startupPresetsList", get(l, startup_presets), typed("Array")),
     ]);
-    let missing = ["saveWorkspace", "switchWorkspace", "deleteWorkspace", "resetWorkspace", "loadColorSettings", "showPresets"];
-    m.extend(missing.into_iter().map(|n| later(l, "Application", n)));
+    m.extend(["loadColorSettings", "showPresets"].into_iter().map(|n| later(l, "Application", n)));
     m
 }
