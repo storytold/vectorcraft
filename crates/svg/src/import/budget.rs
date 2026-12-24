@@ -186,13 +186,15 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
+/// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
+pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
+    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+}
+
 /// The id `<use>` `u` refers to, as usvg reads it.
 pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    let link = u
-        .attributes()
-        .find(|a| a.name() == "href" && a.namespace().is_none())
-        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
+    Some(svgtypes::IRI::from_str(link_of(u)?).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
