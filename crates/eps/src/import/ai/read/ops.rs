@@ -2051,10 +2051,16 @@ pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
 /// [`styled`] reads one gradient fill on objects other than type, and each gradient on type where the
 /// drawn look places it. A stroke that names a brush is read with that brush's name, as [`styled`]
 /// reads it on a path or compound path when the Brushes panel keeps that brush at those settings,
-/// which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. `None` when the reader doesn't
-/// read it, it paints with a pattern, or it has more or fewer gradients than `own_gradients`.
-/// `parsed` is left as it is, for the next object.
-pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) -> Option<StyleRead> {
+/// which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. A pattern is placed as the style
+/// places it ([`style_pattern`]), by the name in the style: `tiles` holds the tiles of the file's
+/// patterns by that name, and takes art space to the document. `None` when the reader doesn't read
+/// it, it paints with a pattern that `tiles` doesn't have, or it has more or fewer gradients than
+/// `own_gradients`. `parsed` is left as it is, for the next object.
+pub(crate) fn read_parsed_style(
+    parsed: &ParsedStyle,
+    own_gradients: &[&Paint],
+    tiles: Option<(&HashMap<String, Rect>, Affine)>,
+) -> Option<StyleRead> {
     use crate::import::ai::style::StyleItem;
     let mut st = parsed.style.clone();
     let mut own = own_gradients.iter().copied();
@@ -2079,9 +2085,14 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) 
     if own.next().is_some() {
         return None;
     }
+    let (v7, names) = (HashSet::new(), ShownNames::default());
+    let pattern = |name: &str, matrix, controls: &[f64]| {
+        let (tiles, space) = tiles?;
+        style_pattern(name, matrix, controls, tiles, &v7, &names, space)
+    };
     // No gradient is taken by name: on an object, one that isn't its own is placed where its drawn
     // look has it.
-    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new(), |_, _, _| None)?;
+    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new(), pattern)?;
     for (item, (brush, paint)) in appearance.items.iter_mut().zip(strokes) {
         if let AppearanceItem::Stroke(s) = item {
             if let Some(brush) = brush {

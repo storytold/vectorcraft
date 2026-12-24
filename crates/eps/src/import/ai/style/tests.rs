@@ -1501,7 +1501,7 @@ fn a_stroke_filter_paints_with_its_gradient() {
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
     let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name);
-    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own));
+    let read = |data: &str, own: &[&Paint]| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own, None));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let stack = compound("Stack Style Filter", std::slice::from_ref(&gradient));
@@ -1515,8 +1515,8 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);
-    let first = crate::import::read_parsed_style(&parsed, &[&own]).unwrap();
-    let second = crate::import::read_parsed_style(&parsed, &[&black]).unwrap();
+    let first = crate::import::read_parsed_style(&parsed, &[&own], None).unwrap();
+    let second = crate::import::read_parsed_style(&parsed, &[&black], None).unwrap();
     assert_eq!((first.appearance.items[0].paint(), second.appearance.items[0].paint()), (&own, &black));
     assert_eq!(parsed.style, parse(&data, "Odd").unwrap().style);
     // A gradient that isn't the object's own, a pattern, another name, more or fewer gradients than
@@ -1525,6 +1525,14 @@ fn a_style_is_read_as_a_writer_checks_it() {
     assert!(read(&data, &[&own, &black]).is_none());
     let pattern = style(&[compound("Stack Style Filter", &[fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])]);
     assert!(read(&pattern, &[]).is_none());
+    // With the tiles of the file's patterns, a pattern among them comes in where the style places it.
+    let with_tiles = |name: &str| {
+        let tiles = std::collections::HashMap::from([(name.to_owned(), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0))]);
+        crate::import::read_parsed_style(&parse(&pattern, "Odd").unwrap(), &[], Some((&tiles, craft_geom::Affine::FLIP_Y)))
+    };
+    let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::translate((0.0, -10.0)) };
+    assert_eq!(with_tiles("Dots").unwrap().appearance.items[0].paint(), &placed);
+    assert!(with_tiles("Checks").is_none());
     assert!(parse(&data, "Even").is_none());
     // Two gradient fills under a gradient stroke, the top one first: each takes the object's own,
     // bottom first.

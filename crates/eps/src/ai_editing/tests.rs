@@ -9660,7 +9660,8 @@ fn type_keeps_fills_strokes_and_effects_of_its_own() {
 
 /// Type `got` has the appearance of type `want`, each gradient placed on the box of `want`'s layout,
 /// where the type draws it: the same stops (place, color, opacity, midpoint) and the same parameter
-/// at the corners, edge midpoints and center of that box.
+/// at the corners, edge midpoints and center of that box; each pattern under its name, placed within
+/// a hundredth of a point.
 fn assert_type_appearance(got: &Node, want: &Node, what: &str) {
     let NodeKind::Text(t) = &want.kind else { panic!("{what}: type: {want:?}") };
     let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
@@ -9673,6 +9674,14 @@ fn assert_type_appearance(got: &Node, want: &Node, what: &str) {
     };
     let (xs, ys) = ([bounds.x0, bounds.center().x, bounds.x1], [bounds.y0, bounds.center().y, bounds.y1]);
     for (got, want) in got.items.iter_mut().zip(&mut want.items) {
+        if let Paint::Pattern { pattern, xf } = want.paint() {
+            let Paint::Pattern { pattern: name, xf: at } = got.paint() else { panic!("{what}: a pattern: {got:?}") };
+            assert_eq!(name, pattern, "{what}");
+            let apart = at.as_coeffs().iter().zip(xf.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(apart < 0.01, "{what}: {at:?} for {xf:?}");
+            (*got.paint_mut(), *want.paint_mut()) = (solid(SKY), solid(SKY));
+            continue;
+        }
         let Paint::Gradient(wanted) = want.paint() else { continue };
         let Paint::Gradient(read) = got.paint() else { panic!("{what}: a gradient: {got:?}") };
         assert_eq!((read.gradient.kind, stops(read)), (wanted.gradient.kind, stops(wanted)), "{what}");
@@ -9767,6 +9776,122 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
     assert!(!program(&type_with_appearances()).contains(" 1 Bg\n"));
 }
 
+/// A `w` × `h` document with a pattern under each of `names`, a red square of 4 pt in a tile of
+/// 10 pt, that no swatch names.
+fn tiled_document(w: f64, h: f64, names: &[&str]) -> Document {
+    let mut doc = one_swatch_document(w, h);
+    for name in names {
+        let dot = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut def = vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(def);
+    }
+    doc
+}
+
+fn tiled_fill(name: &str, xf: Affine) -> AppearanceItem {
+    AppearanceItem::Fill(FillLayer::new(patterned(name, xf)))
+}
+
+fn tiled_stroke(name: &str, xf: Affine, width: f64) -> AppearanceItem {
+    AppearanceItem::Stroke(StrokeLayer::new(patterned(name, xf), width))
+}
+
+/// Type with patterns on fills and strokes of its own is written as type with an art style and comes
+/// back as the same type with the same appearance, each pattern where it was: on a fill, a fill
+/// turned and scaled, a stroke, a fill under a solid stroke, beside a gradient, a fill and a stroke at
+/// one place, two patterns, a fill that Offset Path grows and a hidden one, on point type, area type,
+/// vertical type, type on a path and type turned and scaled. The data defines each pattern once.
+#[test]
+fn type_keeps_pattern_fills_and_strokes_of_its_own() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = tiled_document(400.0, 420.0, &["Dots", "Checks"]);
+    let line = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 1.5));
+    let (at, turned) = (Affine::translate((3.0, 4.0)), Affine::translate((3.0, 7.0)) * Affine::rotate(0.5) * Affine::scale(0.5));
+    let unseen = FillLayer { visible: false, ..FillLayer::new(patterned("Dots", turned)) };
+    let grown = FillLayer { effects: vec![fx("path.offsetPath", serde_json::json!({"offset": 3.0}))], ..FillLayer::new(patterned("Dots", at)) };
+    let stacks = [
+        ("One fill", vec![tiled_fill("Dots", Affine::IDENTITY)]),
+        ("Turned fill", vec![tiled_fill("Dots", turned)]),
+        ("On a stroke", vec![tiled_stroke("Dots", at, 3.0)]),
+        ("Under a stroke", vec![tiled_fill("Dots", at), line()]),
+        ("Gradient", vec![graded_fill(sunset()), tiled_stroke("Dots", at, 2.0)]),
+        ("On both", vec![tiled_fill("Dots", at), tiled_stroke("Dots", at, 2.0)]),
+        ("Two patterns", vec![tiled_fill("Dots", at), tiled_stroke("Checks", turned, 2.0)]),
+        ("Grown", vec![AppearanceItem::Fill(grown)]),
+        ("Hidden", vec![AppearanceItem::Fill(unseen), line()]),
+    ];
+    let mut count = stacks.len();
+    for (i, (name, items)) in stacks.into_iter().enumerate() {
+        let mut n = label(&mut doc, 20.0, 30.0 + 40.0 * i as f64, name);
+        n.appearance = Appearance { items, ..Appearance::default() }.into();
+        put(&mut doc, n);
+    }
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area type on two lines", style(16.0, Color::BLACK));
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(220.0, 20.0, 340.0, 80.0)) };
+    area.xf = Affine::IDENTITY;
+    let mut down = TextObject::point(craft_geom::Point::new(370.0, 30.0), "Down", style(18.0, Color::BLACK));
+    down.vertical = true;
+    let mut on_path = TextObject::point(craft_geom::Point::ZERO, "On a path", style(16.0, Color::BLACK));
+    on_path.kind = TextKind::OnPath { path: shapes::line((220.0, 160.0).into(), (340.0, 130.0).into()), start: 0.0, end: None };
+    on_path.xf = Affine::IDENTITY;
+    let mut spun = TextObject::point(craft_geom::Point::ZERO, "Turned", style(16.0, Color::BLACK));
+    spun.xf = Affine::translate((220.0, 260.0)) * Affine::rotate(0.5) * Affine::scale(1.5);
+    let kinds = [("Area", area), ("Down", down), ("On a path", on_path), ("Turned", spun)];
+    count += kinds.len();
+    for (name, t) in kinds {
+        let mut n = named(text_node(&mut doc, t), name);
+        n.appearance = Appearance { items: vec![tiled_fill("Checks", at), tiled_stroke("Dots", turned, 1.0)], ..Appearance::default() }.into();
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
+    assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
+    let back = read_back(&doc);
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        assert_type_appearance(got, want, want.name.as_deref().unwrap_or_default());
+    }
+}
+
+/// The patterns of type whose names the data holds cut to 31 bytes come back under the names of their
+/// definitions, one for each pattern, and a tile's global color comes back linked to its swatch.
+#[test]
+fn types_own_patterns_keep_their_definitions() {
+    let cut = "abcdefghijabcdefghijabcdefghija";
+    let (first, second) = (format!("{cut}one"), format!("{cut}two"));
+    let mut doc = tiled_document(200.0, 100.0, &[]);
+    doc.swatches = vec![Swatch { name: "Brand".into(), paint: solid(LEAF), global: true, spot: false }].into();
+    for (name, paint) in
+        [(&first, Paint::Solid { color: LEAF, swatch: Some("Brand".into()), tint: 1.0 }), (&second, solid(Color::rgb(1.0, 0.0, 0.0)))]
+    {
+        let dot = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
+        let mut def = vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(def);
+    }
+    let mut n = label(&mut doc, 20.0, 60.0, "Named");
+    let items = vec![tiled_fill(&first, Affine::IDENTITY), tiled_stroke(&second, Affine::IDENTITY, 2.0)];
+    n.appearance = Appearance { items, ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+    assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
+    let names: Vec<&str> =
+        got.appearance.items.iter().filter_map(|i| if let Paint::Pattern { pattern, .. } = i.paint() { Some(&**pattern) } else { None }).collect();
+    assert_eq!(names, [cut.to_owned(), format!("{} 2", &cut[..29])]);
+    let art = |name: &str| back.pattern(name).unwrap().art.iter().find_map(|n| n.appearance.items.first().map(|i| i.paint().clone())).unwrap();
+    let Paint::Solid { swatch, .. } = art(names[0]) else { panic!("a color") };
+    assert_eq!(swatch.as_deref(), Some("Brand"));
+    assert!(matches!(art(names[1]), Paint::Solid { swatch: None, .. }));
+}
+
 /// Type with a conic gradient on a fill and a diamond gradient on a stroke of its own stays type:
 /// they come back as the linear and the radial gradient the data holds for them, with the same stops
 /// where the type draws them, and the save has the warning of each.
@@ -9836,6 +9961,94 @@ fn threaded_type_keeps_gradients_of_its_own() {
     assert_thread_kept(&doc, &ids, &[], "gradients on two frames");
 }
 
+/// The frames of a thread keep patterns of their own: a fill on the first, a fill turned and a stroke
+/// on the second and none on the third.
+#[test]
+fn threaded_type_keeps_patterns_of_its_own() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    doc.patterns = tiled_document(10.0, 10.0, &["Dots", "Checks"]).patterns;
+    let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(0.5);
+    let stacks = [vec![tiled_fill("Dots", Affine::IDENTITY)], vec![tiled_fill("Dots", turned), tiled_stroke("Checks", Affine::IDENTITY, 1.0)]];
+    for (id, items) in ids.iter().zip(stacks) {
+        doc.node_mut(*id).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+    }
+    let text = assert_thread_kept(&doc, &ids, &[], "patterns on two frames");
+    assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
+}
+
+/// With room for only some of its objects, type with a pattern is written within the limit, and the
+/// pattern is defined only when what is written paints with it.
+#[test]
+fn type_with_a_pattern_past_the_object_limit_defines_no_unused_pattern() {
+    let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+    let mut n = label(&mut doc, 20.0, 60.0, "Limit");
+    n.appearance = Appearance { items: vec![tiled_fill("Dots", Affine::IDENTITY)], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&whole.program).unwrap();
+    assert_eq!(export_within(&doc, &opts(), read).unwrap().program, whole.program);
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}");
+        let text = shown(&out.program);
+        let (typed, defined) = (text.matches("/AI11Text :").count(), text.matches("%AI3_BeginPattern: ").count());
+        assert_eq!(defined, usize::from(text.contains("(Dots) 0 0 1 1 0 0 0 0 0 [")), "room for {max}: {text}");
+        assert_eq!(typed > 0, text.contains("1 (Anon 1) XW"), "room for {max}: {text}");
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(typed);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of its look");
+}
+
+/// Type that paints with a pattern whose tile doesn't fit within the object limit has tiles written a
+/// few times in a save, not again for each type object: neither that tile nor the tile of another
+/// pattern that is hidden, which its outlines don't draw.
+#[test]
+fn a_tile_past_the_object_limit_isnt_written_for_each_type_object() {
+    let save = |count: usize, beside: bool| {
+        let mut doc = tiled_document(200.0, 40.0 + 20.0 * count as f64, &["Dots", "Checks"]);
+        let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Checks", Affine::IDENTITY)) });
+        let dots: Vec<Arc<Node>> =
+            (0..60).map(|i| Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 4.0, 1.0 + 0.1 * f64::from(i)), Color::WHITE))).collect();
+        doc.patterns[0].art = dots;
+        for i in 0..count {
+            let mut n = label(&mut doc, 10.0, 20.0 + 20.0 * i as f64, "Dotted");
+            let items = beside.then(hidden).into_iter().chain([tiled_fill("Dots", Affine::IDENTITY)]).collect();
+            n.appearance = Appearance { items, ..Appearance::default() }.into();
+            put(&mut doc, n);
+        }
+        writer::TILES_WRITTEN.set(0);
+        let out = export_within(&doc, &opts(), 50).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+        let text = shown(&out.program);
+        assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("(Anon "), "{text}");
+        writer::TILES_WRITTEN.get()
+    };
+    for beside in [false, true] {
+        let few = save(2, beside);
+        assert!((1..=3).contains(&few), "{few}");
+        assert_eq!(save(8, beside), few);
+    }
+}
+
+/// Type whose hidden pattern has a tile that doesn't fit within the object limit is written as its
+/// outlines, whole: nothing drawn is left out, so the save doesn't warn of the limit.
+#[test]
+fn a_hidden_pattern_past_the_object_limit_leaves_nothing_out() {
+    let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+    doc.patterns[0].art = (0..60).map(|_| Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE))).collect();
+    let mut n = label(&mut doc, 20.0, 60.0, "Dotted");
+    let hidden = FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) };
+    n.appearance = Appearance { items: vec![AppearanceItem::Fill(hidden)], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let out = export_within(&doc, &opts(), 50).unwrap();
+    assert_eq!(out.warnings, [writer::TYPE]);
+    let text = shown(&out.program);
+    assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("/AI11Text :"), "{text}");
+}
+
 /// With room for only some of its objects, type with a gradient is left out whole or written as type:
 /// the gradient is defined only when the type is.
 #[test]
@@ -9865,7 +10078,7 @@ fn type_with_a_gradient_past_the_object_limit_defines_no_gradient() {
 fn type_written_as_outlines_takes_back_its_gradient() {
     let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(gradient_paint(sunset(), None, None)) });
     // The bottom fill of a style is written last.
-    let refused = AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }));
+    let refused = AppearanceItem::Fill(FillLayer { overprint: true, ..FillLayer::new(solid(SKY)) });
     let mut alone = one_swatch_document(200.0, 100.0);
     let mut n = label(&mut alone, 20.0, 60.0, "Outlines");
     n.appearance = Appearance { items: vec![refused, hidden()], ..Appearance::default() }.into();
@@ -9881,6 +10094,40 @@ fn type_written_as_outlines_takes_back_its_gradient() {
         assert_eq!(writer::GRADIENTS_UNDONE.get(), 1, "{what}");
         let text = program(&doc);
         assert!(!text.contains("%AI5_BeginGradient: ") && !text.contains("(Anon "), "{what}: {text}");
+    }
+}
+
+/// Type whose style can't be written for another reason than its pattern has no tile written, and a
+/// thread with a frame no style holds takes back the pattern another frame's style defined, with the
+/// objects counted for it: a hidden pattern, which the outlines don't draw, isn't defined.
+#[test]
+fn type_written_as_outlines_takes_back_its_pattern() {
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) });
+    let refused = AppearanceItem::Fill(FillLayer { overprint: true, ..FillLayer::new(solid(SKY)) });
+    let mut alone = tiled_document(200.0, 100.0, &["Dots"]);
+    let mut n = label(&mut alone, 20.0, 60.0, "Outlines");
+    n.appearance = Appearance { items: vec![refused, hidden()], ..Appearance::default() }.into();
+    put(&mut alone, n);
+    let (mut threaded, ids) = threaded_slices(&["One story ", "in two"]);
+    threaded.patterns = alone.patterns.clone();
+    threaded.node_mut(ids[0]).unwrap().appearance =
+        Appearance { items: vec![hidden()], effects: vec![drop_shadow()], ..Appearance::default() }.into();
+    threaded.node_mut(ids[1]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))];
+    // Above the thread, so that its frames are written with room for these.
+    for x in [10.0, 30.0] {
+        let n = square(&mut threaded, Rect::new(x, 70.0, x + 10.0, 80.0), SKY);
+        put(&mut threaded, n);
+    }
+    for (what, doc, tiles) in [("alone", alone, 0), ("a thread", threaded, 1)] {
+        writer::TILES_WRITTEN.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(writer::TILES_WRITTEN.get(), tiles, "{what}");
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let text = shown(&out.program);
+        assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("(Anon "), "{what}: {text}");
+        // The objects of the program are all that is counted against the limit.
+        let read = crate::import::objects_read(&out.program).unwrap();
+        assert_eq!(export_within(&doc, &opts(), read).unwrap().program, out.program, "{what}");
     }
 }
 
@@ -9952,8 +10199,9 @@ fn type_with_an_effect_keeps_its_variable() {
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
-/// placed by hand, a pattern fill, a Warp, a brush, dashes aligned to corners), its story leaves
-/// out what it paints (an underline, its type path's fill, a character's pattern that can't be written
+/// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
+/// lies at two places or is moved by an effect, a Warp, a brush, dashes aligned to corners), its
+/// story leaves out what it paints (an underline, its type path's fill, a character's pattern that can't be written
 /// as a pattern), it is in a thread with a frame whose appearance is one of these, or it is somewhere a
 /// style isn't written on type (in perspective, an opacity mask's art, a symbol, a large canvas, a
 /// clipping object). Neither its story nor a style of its own is left behind.
@@ -9965,7 +10213,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 22] = [
+    let cases: [(&str, Make); 28] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10050,9 +10298,43 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![graded_fill(sunset())], vec![moved]);
             put(doc, n);
         }),
-        ("a pattern fill", |doc| {
-            let fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
-            let n = with(doc, vec![AppearanceItem::Fill(FillLayer::new(fill))], vec![]);
+        ("a pattern the document doesn't have", |doc| {
+            let n = with(doc, vec![tiled_fill("Dots", Affine::IDENTITY)], vec![]);
+            put(doc, n);
+        }),
+        ("a pattern in rows like bricks", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            doc.patterns[0].tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+            let n = with(doc, vec![tiled_fill("Dots", Affine::IDENTITY)], vec![]);
+            put(doc, n);
+        }),
+        ("a pattern whose art reaches past its tile", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            doc.patterns[0].tile = Rect::new(0.0, 0.0, 3.0, 3.0);
+            let n = with(doc, vec![tiled_stroke("Dots", Affine::IDENTITY, 2.0)], vec![]);
+            put(doc, n);
+        }),
+        ("a pattern with a flat placement", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            let n = with(doc, vec![tiled_fill("Dots", Affine::scale_non_uniform(1.0, 0.0))], vec![]);
+            put(doc, n);
+        }),
+        ("one pattern at two places", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            let items = vec![tiled_fill("Dots", Affine::IDENTITY), tiled_stroke("Dots", Affine::translate((3.0, 0.0)), 2.0)];
+            let n = with(doc, items, vec![]);
+            put(doc, n);
+        }),
+        ("a hidden pattern at another place than the shown one", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            let hidden = FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::translate((3.0, 0.0)))) };
+            let n = with(doc, vec![AppearanceItem::Fill(hidden), tiled_fill("Dots", Affine::IDENTITY)], vec![]);
+            put(doc, n);
+        }),
+        ("a pattern that a Transform moves", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "patterns": true}));
+            let n = with(doc, vec![tiled_fill("Dots", Affine::IDENTITY)], vec![moved]);
             put(doc, n);
         }),
         ("a Warp", |doc| {

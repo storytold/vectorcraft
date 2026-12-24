@@ -99,6 +99,24 @@ fn type_with_a_gradient_fill_stays_type_and_with_a_gradient_stroke_does_not() {
     }
 }
 
+/// Type with a pattern fill or a pattern stroke of its own stays type in this form too, with the
+/// pattern where it was.
+#[test]
+fn type_with_a_pattern_fill_or_stroke_of_its_own_stays_type() {
+    let at = Affine::translate((3.0, 4.0));
+    let dots = || patterned("Dots", at);
+    for item in [AppearanceItem::Fill(FillLayer::new(dots())), AppearanceItem::Stroke(StrokeLayer::new(dots(), 2.0))] {
+        let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+        let mut n = label(&mut doc, 20.0, 60.0, "Dotted");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+        assert_type_appearance(got, &n, "version 14");
+    }
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]
