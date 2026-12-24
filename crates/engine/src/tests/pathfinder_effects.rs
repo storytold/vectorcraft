@@ -558,7 +558,8 @@ fn expand_envelope_leaves_the_effect_of_type_off_a_clipping_path() {
         let mut s = session();
         let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
         let text = NodeId(r["id"].as_u64().unwrap());
-        add_effect(&mut s, text, "threeD.rotate", true);
+        let extrude = Effect { id: "threeD.extrude".into(), params: json!({"depth": 20, "position": "isometricTop"}), visible: true };
+        edit(&mut s, text, |n| n.appearance.effects.push(extrude));
         add_effect(&mut s, text, "pathfinder.intersect", true);
         select(&mut s, &[text]);
         let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
@@ -580,7 +581,7 @@ fn expand_envelope_leaves_the_effect_of_type_off_a_clipping_path() {
         s.execute("object.envelope.expand", &json!({})).unwrap();
         let mut listed = vec![];
         node(&s, id).walk(&mut |n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
-        let kept: &[&str] = if clips { &["threeD.rotate"] } else { &["threeD.rotate", "pathfinder.intersect"] };
+        let kept: &[&str] = if clips { &["threeD.extrude"] } else { &["threeD.extrude", "pathfinder.intersect"] };
         assert_eq!(listed, kept, "clips: {clips}");
     }
 }
