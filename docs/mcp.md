@@ -3579,7 +3579,9 @@ the numbered name.
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
-stops that is not a dithered fill and whose curve does not have too many stops (a diamond as four such shadings). PDF
+stops that is not a dithered fill and has at most 4,096 stops on its curve. A diamond is four such shadings when its
+stops are opaque: with a translucent stop it is an image in process colors, without the spot plate. So is a conic
+gradient with more than 97 stops on its curve, and any conic gradient in a PDF/A file. PDF
 writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
 or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
 PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
@@ -12299,8 +12301,9 @@ their CMYK amounts, with a warning where the export writes other colors in RGB o
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
 gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
-a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Freeform gradients and dithered fills export to PDF as images in process colors, and Method
-above covers Perceptual gradients and gradients mixed around the hue wheel.
+a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Freeform gradients, dithered fills, diamond gradients with a translucent
+stop, and conic gradients with more than 97 stops on their curve or in a PDF/A file export to PDF as images in process
+colors, and Method above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stops":[{"offset":0,"swatch":"Ink"},{"offset":1,"swatch":"Ink","tint":20}]}}}

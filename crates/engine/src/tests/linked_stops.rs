@@ -652,8 +652,17 @@ fn spot_gradients_drawn_as_images_warn() {
             if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#ffffff"}) }
         })
         .collect();
+    let conic_stops: Vec<Value> = (0..98)
+        .map(|i| {
+            let offset = f64::from(i) / 97.0;
+            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#00ff00"}) }
+        })
+        .collect();
+    let translucent = json!([{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00", "opacity": 0.5}]);
     for (what, edit) in [
-        ("dithered Perceptual Ink → RGB green", with(ink_to_green, json!({"dither": true, "method": "perceptual"}))),
+        ("Classic conic Ink and RGB green, 98 stops", json!({"kind": "conic", "stops": conic_stops, "method": "classic"})),
+        ("Perceptual diamond Ink → translucent RGB green", json!({"kind": "diamond", "stops": translucent, "method": "perceptual"})),
+        ("dithered Perceptual Ink → RGB green", with(ink_to_green, json!({"kind": "linear", "dither": true, "method": "perceptual"}))),
         ("dithered Classic Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "classic"}))),
         ("dithered Perceptual Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "perceptual"}))),
         ("Perceptual Ink and paper, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
