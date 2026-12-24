@@ -234,8 +234,9 @@ pub struct Structure {
     /// Where the drawn looks lay that objects read with their art style took the place of (the
     /// document's coordinates): the page draws Illustrator's rendering of those styles there.
     pub restyled: Vec<Rect>,
-    /// The visible symbol instances read with their art style, whose drawn look may hold the instance:
-    /// their boxes, measured once their symbols' type is made, are left out as [`Self::restyled`] is.
+    /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
+    /// look may hold the instance: their boxes, measured once their symbols' type is made, are left
+    /// out as [`Self::restyled`] is.
     pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
     /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the

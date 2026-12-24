@@ -69,10 +69,10 @@ impl Writer<'_> {
     /// (the blend is then written as its steps).
     pub(super) fn live_blend(&mut self, n: &Node) -> Option<LiveBlend> {
         let NodeKind::Blend { children: keys, spec } = &n.kind else { return None };
-        // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
-        // clipping object aren't read as live blends. (No blend is written live in a look: a blend's
-        // own look holds its steps, and other styled objects' looks hold no blends.)
-        if !self.blends_live || self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        // Hidden lines (pattern tiles, opacity masks) but those of a group with an art style, symbols'
+        // definitions and art cut to a clipping object aren't read as live blends. (No blend is
+        // written live in a look, which holds its steps.)
+        if !self.blends_live || (self.hidden > 0 && !self.at_group()) || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
             return None;
         }
         // Baking changes its keys, or the art it sits in ([`unbaked_blends`]).

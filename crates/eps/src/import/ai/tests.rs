@@ -9819,6 +9819,46 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     assert_eq!(live, 0, "{:#?}", outer.art);
 }
 
+/// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
+/// its instance, and its area is left out of the comparison with the page, as an instance's own is. A
+/// hidden instance leaves the group in it.
+#[test]
+fn a_styled_group_showing_an_instance_is_left_out_of_the_page_check() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let placed = instance("Dot", [2.0, 0.0, 0.0, -2.0, 20.0, 50.0]);
+    for shown in [true, false] {
+        let state = format!("0 A\n0 Xw\n{square}0 A\n{} Xw\n", u8::from(!shown));
+        let members = format!("{state}{placed}9 () XW\n0 Xw\n");
+        let hidden: String = members.lines().map(|l| format!("%_{l}\n")).collect();
+        let group = format!("0 Ae\nu\n{members}U\n%_u\n{hidden}%_U\n1 (Shadow) XW\n");
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&group)));
+        let a = art(&r.doc);
+        let [n] = a.as_slice() else { panic!("shown: {shown}: {a:#?}") };
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "shown: {shown}: {n:#?}");
+        assert_eq!(n.appearance.effects.len(), 1, "shown: {shown}: {:?}", n.appearance);
+        let Some([_, dot]) = n.children().map(Vec::as_slice) else { panic!("shown: {shown}: {n:#?}") };
+        assert!(matches!(dot.kind, NodeKind::SymbolInstance { .. }), "shown: {shown}: {dot:#?}");
+        assert_eq!(dot.visible, shown);
+        let noted = if shown { vec![n.id] } else { vec![] };
+        assert_eq!(r.restyled_instances, noted, "shown: {shown}");
+    }
+}
+
+/// A drawn look that stays, for want of its style, keeps the keys of a live blend in it, which the file
+/// has on `%_` lines as it has the styled object.
+#[test]
+fn a_look_that_stays_keeps_the_keys_of_its_blend() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+    let r = read_ok(&layer(&format!("0 Ae\nu\n{blend}U\n%_{hidden_rect}f\n1 (Missing) XW\n")));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([blend]) = look.children().map(Vec::as_slice) else { panic!("{look:#?}") };
+    let NodeKind::Blend { children, .. } = &blend.kind else { panic!("{look:#?}") };
+    assert_eq!(children.len(), 2, "{children:#?}");
+}
+
 /// An envelope on `%_` lines after its drawn look takes its style across the plugin's `XP`: a live
 /// envelope, whose drawn art, kept in case it takes its place again, takes the style too, and one
 /// that stays its drawn art.

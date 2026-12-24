@@ -368,11 +368,12 @@ impl Writer<'_> {
     }
 
     /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
-    /// masks' art, pattern tiles and art cut to a clipping object, and where the reader would open it
+    /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
+    /// with an art style, [`Writer::at_group`]), and where the reader would open it
     /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
     pub(super) fn envelope_record(&self, n: &Node) -> Option<Record> {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
-        if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
+        if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
             return None;
         }
         if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {

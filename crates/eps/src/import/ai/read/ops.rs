@@ -1571,10 +1571,18 @@ fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
 }
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
-/// it is a visible symbol instance whose look `shows`: the look may hold the instance itself, whose box
-/// is known only with its symbol's art.
+/// it is a visible symbol instance or a group that shows one, and its look `shows`: the look may hold
+/// the instance itself, whose box is known only with its symbol's art.
 fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
-    if shows && object.visible && matches!(object.kind, NodeKind::SymbolInstance { .. }) {
+    fn shows_instance(n: &Node) -> bool {
+        n.visible
+            && match &n.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Group { children, .. } => children.iter().any(|c| shows_instance(c)),
+                _ => false,
+            }
+    }
+    if shows && shows_instance(object) {
         instances.push(object.id);
     }
 }
@@ -2140,10 +2148,10 @@ fn strip(n: &mut Node, hidden: &HashSet<NodeId>, kept_type: &HashSet<NodeId>) {
     }
 }
 
-/// `n`, read from `%_` lines, came in in place of its drawn look: what it holds is art of its own
-/// now, so it leaves `hidden`. Its text slots stay there and go into `kept_type`
-/// ([`Reader::kept_type`]).
-fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
+/// What `n`, an object that came in in place of its drawn look or steps, holds was read from `%_`
+/// lines and is art of its own, so it leaves `hidden`. Its text slots stay there and go into
+/// `kept_type` ([`Reader::kept_type`]).
+pub(super) fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
     for c in n.children().into_iter().flatten() {
         if slot_of(c.name.as_deref()).is_none() {
             hidden.remove(&c.id);

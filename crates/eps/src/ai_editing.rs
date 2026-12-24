@@ -152,7 +152,8 @@
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path,
 //!   group, clipping group, symbol instance, gradient mesh, blend or envelope without type (not in a
 //!   graph, nor in a symbol's art when it is an instance; the last three when they are written
-//!   live) with live effects or linked to a graphic style is written as its drawn look (`u`, its
+//!   live, and a group holding any of the last four when all of them are) with live effects or
+//!   linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members; an instance's, mesh's,

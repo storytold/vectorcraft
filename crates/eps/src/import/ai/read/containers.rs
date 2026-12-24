@@ -1,6 +1,6 @@
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
-use super::ops::{paints_apart, path_rule, take_attributes};
+use super::ops::{keep_contents, paints_apart, path_rule, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -1227,9 +1227,12 @@ impl<'a> Reader<'a> {
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
                 // On `%_` lines as its steps are, it is an object after its drawn look
-                // ([`Self::style_marker`]).
+                // ([`Self::style_marker`]). On plain lines, its keys are its own, not copies that the
+                // `strip` of a look around it would remove.
                 if self.hidden_ids.contains(&steps.id) {
                     self.hidden_ids.insert(blend.id);
+                } else {
+                    keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
                 }
                 f.children.push(blend);
             }

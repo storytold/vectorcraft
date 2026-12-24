@@ -326,7 +326,7 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
-/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art.
+/// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
     let symbols = doc.symbol_boxes();
     ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()

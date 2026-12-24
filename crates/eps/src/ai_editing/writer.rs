@@ -56,6 +56,8 @@ pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
     SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
+#[cfg(test)]
+pub(super) use styles::GROUP_STYLES_TRIED;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
@@ -182,6 +184,10 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// How many of the reader's envelope checks were left, and those that the definitions written
+    /// had taken.
+    checks: usize,
+    kept_checks: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +257,8 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// The reader's envelope checks that those definitions take ([`Self::checks_left`]).
+    definition_checks: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -305,6 +313,14 @@ pub(super) struct Writer<'a> {
     /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which an object of the
     /// document's own tree is being written after its art style's drawn look ([`Self::styled_object`]).
     own_level: Option<(u32, u32)>,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the members of a group
+    /// written with an art style are being written, in its drawn look and then in the group itself
+    /// ([`Self::styled_object`]), where a blend and an envelope may be written live
+    /// ([`Self::at_group`]).
+    group_level: Option<(u32, u32)>,
+    /// A member of that group, a gradient mesh, blend, envelope or symbol instance, isn't written
+    /// live: the group is written without the style.
+    member_lost: bool,
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
     /// id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
@@ -468,6 +484,8 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             own_level: None,
+            group_level: None,
+            member_lost: false,
             bound: vec![],
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
@@ -527,6 +545,7 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
+            definition_checks: 0,
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
@@ -605,6 +624,8 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            checks: self.checks_left,
+            kept_checks: self.definition_checks,
         }
     }
 
@@ -620,12 +641,13 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_checks = c.kept_checks + c.checks.saturating_sub(self.checks_left);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
-    /// definitions written since, and the images `lines` marks
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// objects counted as written with their graphic style, and the envelope checks taken are given
+    /// back, except those of the definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices). An image whose whole copy is among them is no
     /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
@@ -634,6 +656,7 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.checks_left = c.checks.saturating_sub(self.definition_checks - c.kept_checks);
         self.painted = c.painted;
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
@@ -970,6 +993,7 @@ impl<'a> Writer<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } if self.live_instance_in_room(n, symbol, *xf) => self.symbol_instance(n, symbol, *xf, xy),
+            _ if self.live_or_lost(n, xy) => {}
             NodeKind::SymbolInstance { symbol, xf } => {
                 if !self.open_group("u") {
                     return;
@@ -1025,10 +1049,8 @@ impl<'a> Writer<'a> {
                 self.wrap_moved = moved;
                 self.end_group("U", xy);
             }
-            NodeKind::Envelope { .. } if self.envelope(n, xy) => {}
             NodeKind::Envelope { .. } => self.drawn_art(n, xy, Some(envelopes::ENVELOPES), true),
             NodeKind::Mesh(m) => self.drawn_art(n, xy, Some(self.mesh_drawn_why(m)), true),
-            NodeKind::Blend { .. } if self.blend(n, xy) => {}
             NodeKind::Blend { .. } => self.drawn_art(n, xy, Some(blends::BLENDS), true),
             NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 self.drawn_art(n, xy, Some(LIVE), true);
@@ -1064,6 +1086,33 @@ impl<'a> Writer<'a> {
         if let Some(g) = graph {
             self.graph_end(g, start, charged);
         }
+    }
+
+    /// Is the object being written a member, at any depth in its groups, of a group being written with
+    /// an art style, in its drawn look or in the group itself ([`Self::group_level`])?
+    fn at_group(&self) -> bool {
+        self.group_level == Some((self.hidden, self.nest))
+    }
+
+    /// Blend or envelope `n` written live, or in a drawn look as its art, without a warning, as the
+    /// object is written after the look. A blend, envelope, gradient mesh or symbol instance that isn't
+    /// written live and is a member of a group being written with an art style writes nothing: the group
+    /// is written without the style ([`Self::member_lost`]). False, writing nothing, for any other
+    /// object, which is written as its kind is.
+    fn live_or_lost(&mut self, n: &Node, xy: Xy) -> bool {
+        match n.kind {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } if self.in_look => {
+                self.drawn_art(n, xy, None, false);
+                return true;
+            }
+            NodeKind::Blend { .. } if self.blend(n, xy) => return true,
+            NodeKind::Envelope { .. } if self.envelope(n, xy) => return true,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::SymbolInstance { .. } => {}
+            _ => return false,
+        }
+        let lost = self.at_group();
+        self.member_lost |= lost;
+        lost
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the

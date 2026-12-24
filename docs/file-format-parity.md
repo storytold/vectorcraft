@@ -208,9 +208,10 @@ private editing data. VectorCraft:
   other than Trap that has the default Pathfinder Options, Soft Mix with its Mixing Rate; a group whose Pathfinder effect has
   other options is written with the operation applied, and so is one whose Divide or Outline has a shown member with a
   stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
-  Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
-  group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
-  fills written as tiles or gradients that fit their object. Clipping groups clipped by a path or compound path keep them
+  Outline. Groups keep them when their members are paths, compound paths, symbol instances, gradient meshes, blends, envelopes without type or such groups, without effects of their own; the
+  instances, meshes, blends and envelopes must be written live, so a group with a blend or an envelope loses its effects in an opacity mask's art, and a group with any of the four loses them in a graph and beside a member that needs an art style of its own, as a clipping group does. When the
+  group's effects change its members' outlines, a member's strokes are plain lines, its fills are not pattern
+  fills written as tiles or gradients that fit their object, the art of its instances' symbols follows the same rule, and it holds no mesh, blend or envelope. Clipping groups clipped by a path or compound path keep them
   as groups do when no member has a brush, several fills or strokes, a fill or stroke with an opacity or a blending mode of its own, or a link to a graphic style, and so do symbol instances
   outside symbols' art that are otherwise written as instances, both outside graphs and without Pathfinder effects, Transform,
   Twist or Free Distort. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, blends and envelopes without type that are
