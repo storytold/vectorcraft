@@ -238,13 +238,15 @@ pub struct Paper {
     pub width: f64,
     /// Height in points.
     pub height: f64,
+    /// Whether the user saved it in macOS ([`add_saved_papers`]); a driver's paper otherwise.
+    pub saved: bool,
 }
 
 impl Paper {
     /// CUPS's keyword (`Custom.144x216`) for a size the user saved in macOS; `None` for a driver's paper.
     pub fn saved_keyword(&self) -> Option<&str> {
-        let (keyword, _) = self.key.split_once('\t')?;
-        (keyword.starts_with("Custom.") && is_paper_keyword(keyword)).then_some(keyword)
+        let (keyword, _) = self.key.split_once('\t').filter(|_| self.saved)?;
+        is_paper_keyword(keyword).then_some(keyword)
     }
 }
 
@@ -268,7 +270,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 /// names stay two choices.
 pub fn add_saved_papers(papers: &mut Vec<Paper>, saved: impl IntoIterator<Item = (String, f64, f64)>) {
     for (label, width, height) in saved {
-        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height });
+        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, saved: true });
     }
 }
 
@@ -292,7 +294,7 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
         } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
             let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
             let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
-            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height });
+            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, saved: false });
         }
     }
     for p in &mut papers {
@@ -318,7 +320,7 @@ pub fn windows_papers(out: &str) -> Vec<Paper> {
             let label = if label.is_empty() { key } else { label };
             let (width, height) = (w * 0.72, h * 0.72);
             let key = format!("{label}\t{w}x{h}");
-            push_paper(&mut papers, Paper { key, label: label.into(), width, height });
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height, saved: false });
         }
     }
     // Sizes that share a name show their size in inches after it.
@@ -368,7 +370,7 @@ pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
             }
             let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
             if let Some((width, height)) = size {
-                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height });
+                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, saved: false });
             }
         }
     }
@@ -482,7 +484,7 @@ pub fn ipp_papers(out: &str) -> Vec<Paper> {
                 continue;
             }
             if let Some((width, height)) = pwg_size(name) {
-                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height });
+                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, saved: false });
             }
         }
     }

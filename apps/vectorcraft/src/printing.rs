@@ -831,7 +831,7 @@ mod paper_lookup_tests {
     use vectorcraft_ui_egui::print::{Paper, Papers};
 
     fn paper(key: &str) -> Vec<Paper> {
-        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0 }]
+        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0, saved: false }]
     }
 
     /// The test clock: `secs` seconds after a fixed start.

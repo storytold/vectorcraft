@@ -411,7 +411,7 @@ fn own_media() -> Vec<(String, String)> {
 /// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom.
 fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     let custom = Media::Custom.id();
-    let mut out = if papers.iter().all(|p| p.saved_keyword().is_some()) {
+    let mut out = if papers.iter().all(|p| p.saved) {
         let mut out = own_media();
         let at = out.iter().position(|(i, _)| i == custom).unwrap_or(out.len());
         out.splice(at..at, papers.iter().map(|p| (format!("{PRINTER_PAPER}{}", p.key), p.label.clone())));
@@ -438,7 +438,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
 /// The dialog's own paper of the size of `p`, either way up, to within half a point. None for a size the user saved in
 /// macOS, which keeps its name.
 fn own_media_of(p: &Paper) -> Option<Media> {
-    if p.saved_keyword().is_some() {
+    if p.saved {
         return None;
     }
     let (w, h) = (p.width.min(p.height), p.width.max(p.height));
@@ -499,9 +499,10 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
 
 /// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
 /// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
+/// A size saved in macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
-    papers.iter().find(|p| name(p) == name(old) && same_size(old, p))
+    papers.iter().find(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.

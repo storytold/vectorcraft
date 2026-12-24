@@ -522,7 +522,7 @@ impl PrintService for PaperPrint {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
         Papers::Ready(match printer {
             "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
             _ => vec![],
@@ -688,7 +688,7 @@ impl PrintService for CardPrinters {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
-        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }])
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height, saved: false }])
     }
 }
 
@@ -729,7 +729,7 @@ impl PrintService for NearLetter {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let width = if printer == "Far" { 611.6 } else { 611.2 };
-        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }])
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0, saved: false }])
     }
 }
 
@@ -915,13 +915,13 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
     );
 }
 
-/// Two printers on a Mac with paper sizes saved under Manage Custom Sizes: Office's driver lists no papers, and Card's
-/// lists US Letter. Each job's paper is recorded.
+/// Printers on a Mac with paper sizes saved under Manage Custom Sizes: Office's driver lists no papers, and Card's lists
+/// US Letter. Lid was removed in macOS by the time Late is looked up. Each job's paper is recorded.
 struct SavedPaperPrint(Rc<RefCell<Vec<Option<String>>>>);
 
 impl PrintService for SavedPaperPrint {
     fn printers(&mut self) -> Vec<Printer> {
-        vec![Printer::new("Office").is_default(true), Printer::new("Card")]
+        vec![Printer::new("Office").is_default(true), Printer::new("Card"), Printer::new("Late")]
     }
 
     fn applies_paper(&self) -> bool {
@@ -939,6 +939,7 @@ impl PrintService for SavedPaperPrint {
             _ => vec![],
         };
         let saved = [("Jar", 144.5, 72.0), ("Lid", 144.5, 72.0), ("My Letter", 612.0, 792.0), ("Flyer", 792.0, 612.0), ("Dot", 2.0, 2.0)];
+        let saved = saved.into_iter().filter(|(name, ..)| printer != "Late" || *name != "Lid");
         crate::print::add_saved_papers(&mut papers, saved.map(|(name, w, h)| (name.to_string(), w, h)));
         Papers::Ready(papers)
     }
@@ -994,6 +995,29 @@ fn a_size_saved_in_macos_stays_chosen_on_another_printer() {
     assert_eq!(fields(&app)["media"], "printer:Custom.144.5x72\tLid");
     confirm(&mut app);
     assert_eq!(*sent.borrow(), [Some("Custom.144.5x72".to_string())]);
+}
+
+#[test]
+fn a_saved_size_removed_in_macos_becomes_custom_not_another_of_its_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Late"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!((f["media"].as_str(), f["width"].as_f64(), f["height"].as_f64()), (Some("custom"), Some(144.5), Some(72.0)), "{f}");
+}
+
+#[test]
+fn a_windows_form_named_like_a_custom_size_is_no_saved_size() {
+    let papers = crate::print::windows_papers("300\tCustom.8\t850\t1100\n301\tCustom.8\t827\t1169\n");
+    assert_eq!(papers.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["Custom.8\t850x1100", "Custom.8\t827x1169"]);
+    assert!(papers.iter().all(|p| p.saved_keyword().is_none()), "{papers:?}");
 }
 
 #[test]
@@ -1139,7 +1163,7 @@ impl PrintService for KeywordPrint {
         if printer == "Slow" {
             return Papers::Pending;
         }
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
         Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
     }
 }
@@ -1649,7 +1673,9 @@ fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
 
         fn papers(&mut self, _: &str, _: bool) -> Papers {
             Papers::Ready(
-                ["CR80", "CR80Alt"].map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0 }).to_vec(),
+                ["CR80", "CR80Alt"]
+                    .map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0, saved: false })
+                    .to_vec(),
             )
         }
     }
