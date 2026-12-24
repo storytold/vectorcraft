@@ -3,9 +3,9 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
+    filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, note_band_work_fallback, pan_margin,
     rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
-    separated_plane, transparent_bitmap,
+    separated_plane, transparent_bitmap, view_margin,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -162,6 +162,24 @@ thread_local! {
     pub(super) static BAND_DESTINATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Image-stack work charged in each band for tests of the ink passes.
     pub(super) static BAND_STACK_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Most pixels the raster of [`Renderer::pixel_content`] holds: [`PIXEL_BUDGET`].
+pub(super) fn pixel_content_budget() -> f64 {
+    #[cfg(test)]
+    {
+        PIXEL_CONTENT_BUDGET.get()
+    }
+    #[cfg(not(test))]
+    {
+        PIXEL_BUDGET
+    }
+}
+
+/// The pixels to count on for a raster of [`Renderer::pixel_content`] cropped to the view: a drag's
+/// keeps to [`DRAG_PIXEL_BUDGET`] and may cover twice the view with what the effects look at around it.
+pub(super) fn crop_budget(dragging: bool) -> f64 {
+    if dragging { 0.5 * DRAG_PIXEL_BUDGET } else { pixel_content_budget() }
 }
 
 /// How many stroke rows built a separate outline for their raster effects on this thread.
@@ -334,17 +352,16 @@ impl Renderer {
         if !(full.area().is_finite() && full.x1 > screen.x0 && full.y1 > screen.y0 && full.x0 < screen.x1 && full.y0 < screen.y1) {
             return;
         }
-        #[cfg(test)]
-        let budget = PIXEL_CONTENT_BUDGET.get();
-        #[cfg(not(test))]
-        let budget = PIXEL_BUDGET;
+        let budget = pixel_content_budget();
         let fits = full.area() <= budget;
         // Device pixels from a pixel to the content deciding it (`None`: anywhere).
         // De-Interlace's field lines and Color Halftone's pixels: the rows of the document's
         // raster grid (1 to 2400 ppi).
         let ppi = doc_raster_ppi(f.doc);
         let line = 72.0 / ppi;
-        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.own_px()));
+        // The pixels an effect looks across whatever their size are wider in a raster over the budget.
+        let size = (screen.width(), screen.height());
+        let margin = view_margin(chain.iter().copied(), line, f.own_px(), size, crop_budget(f.opts.dragging)).map(|(m, _)| m);
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
