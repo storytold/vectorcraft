@@ -238,6 +238,10 @@ pub(crate) struct TextLine {
     last: Point,
     /// Where the last glyph that isn't a space ends.
     visible: Point,
+    /// The last glyph added to horizontal type set [`visible`](Self::visible).
+    sets_visible: bool,
+    /// Where [`visible`](Self::visible) was before that glyph, if it has no text and no advance.
+    visible_before: Option<Point>,
     /// The last glyph's baseline direction.
     last_dir: Vec2,
     /// The last glyph's size (points).
@@ -438,6 +442,8 @@ impl TextLine {
             next: at.origin,
             last: at.origin,
             visible: at.origin,
+            sets_visible: false,
+            visible_before: None,
             last_dir: at.dir,
             last_size: at.size,
             baseline: vec![],
@@ -672,7 +678,12 @@ impl TextLine {
     /// something (`None`).
     pub fn note_spaces(&mut self, spaces: Option<usize>) {
         self.end_spaces = spaces.map_or(0, |n| self.end_spaces.saturating_add(n));
-        if self.visible == self.next {
+        if spaces.is_some()
+            && let Some(before) = self.visible_before.take()
+        {
+            // Nothing is drawn there and the pen stays: the length ends where it did.
+            self.visible = before;
+        } else if self.sets_visible {
             self.visible_spaces = self.end_spaces;
         }
     }
@@ -778,7 +789,9 @@ impl TextLine {
         // Pen-only glyphs retain a baseline but no character slot: later text still points
         // to its own glyph, even after several suppressed glyphs or a style change.
         self.next = at.origin + at.dir * advance;
-        if pen || !text.trim().is_empty() {
+        self.visible_before = (pen && advance.abs() <= at.size * 1e-3).then_some(self.visible);
+        self.sets_visible = pen || !text.trim().is_empty();
+        if self.sets_visible {
             self.visible = self.next;
         }
         self.last = at.origin;
@@ -2285,7 +2298,7 @@ mod tests {
     /// what is drawn past its length. Glyphs outside an ActualText span count like those in one.
     #[test]
     fn end_whitespace_outside_a_lines_length_is_undrawn() {
-        use TextContent::{Actual, Mapped, Pen};
+        use TextContent::{Actual, Divided, Mapped, Pen};
         let look = Look {
             font: 1,
             family: "Source Sans 3".into(),
@@ -2298,22 +2311,26 @@ mod tests {
             overprint_fill: false,
             overprint_stroke: false,
         };
-        // Glyphs of one em each, given as the text they take and whether they show nothing.
-        let undrawn = |upright: bool, glyphs: &[(TextContent<'_>, bool)]| {
-            let at = |i: usize| {
-                let along = 20.0 * i as f64;
+        // Glyphs given as the text they take and whether they show nothing. They advance one em
+        // each, but those that show nothing start `gap` points on and advance `space`.
+        let spaced = |upright: bool, (gap, space): (f64, f64), glyphs: &[(TextContent<'_>, bool)]| {
+            let at = |along: f64| {
                 let origin = if upright { Point::new(100.0, along) } else { Point::new(along, 100.0) };
                 Placement { origin, dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 }
             };
-            let mut line = TextLine::new(at(0), 1.0);
+            let mut line = TextLine::new(at(0.0), 1.0);
             line.file_font = true;
+            let mut along = 0.0;
             for (i, &(content, blank)) in glyphs.iter().enumerate() {
-                let (at, top) = (at(i), Upright { top: at(i).origin });
+                let (before, advance) = if blank { (gap, space) } else { (0.0, 20.0) };
+                along += before;
+                let (at, top) = (at(along), Upright { top: at(along).origin });
+                along += advance;
                 let added = match (content, upright) {
                     (Mapped(text), true) => line.push_upright(&look, at, 1.0, top, text),
-                    (Mapped(text), false) => line.push(&look, at, 1.0, 20.0, text),
+                    (Mapped(text), false) => line.push(&look, at, 1.0, advance, text),
                     (_, true) => line.push_upright_content(&look, at, 1.0, top, content),
-                    (_, false) => line.push_content(&look, at, 1.0, 20.0, content),
+                    (_, false) => line.push_content(&look, at, 1.0, advance, content),
                 };
                 assert!(added, "glyph {i} goes on the line");
                 if !matches!(content, Mapped(_)) {
@@ -2321,8 +2338,10 @@ mod tests {
                 }
             }
             let (.., facts) = line.finish().expect("a line of type");
-            facts.respace.expect("its spacing").undrawn
+            let spacing = facts.respace.expect("its spacing");
+            (spacing.undrawn, spacing.length)
         };
+        let undrawn = |upright: bool, glyphs: &[(TextContent<'_>, bool)]| spaced(upright, (0.0, 20.0), glyphs).0;
         // Two of the three spaces are drawn by no glyph.
         let one_of_three = [(Actual("a   "), false), (Pen, true)];
         assert_eq!((undrawn(true, &one_of_three), undrawn(false, &one_of_three)), (2, 2));
@@ -2335,5 +2354,16 @@ mod tests {
         // It ends after a later glyph without text.
         let two_of_two = [(Actual("a"), false), (Actual("  "), true), (Pen, true)];
         assert_eq!((undrawn(true, &two_of_two), undrawn(false, &two_of_two)), (0, 0));
+        // A glyph that shows something ends no line with the whitespace it takes: the space before
+        // it is still within the length.
+        let inked_space = [(Actual("a "), false), (Pen, true), (Actual(" "), false)];
+        assert_eq!(undrawn(false, &inked_space), 1);
+        // A blank glyph without an advance is no part of the length, right after the ink or a gap on.
+        for gap in [0.0, 1.5] {
+            let still = |glyphs: &[(TextContent<'_>, bool)]| spaced(false, (gap, 0.0), glyphs);
+            assert_eq!(still(&[(Actual("a"), false), (Divided(" "), true)]), (1, 20.0), "its own space, {gap}");
+            assert_eq!(still(&[(Actual("a "), false), (Pen, true)]), (1, 20.0), "a space the glyph before took, {gap}");
+            assert_eq!(still(&[(Mapped("a"), false), (Mapped(" "), true), (Actual(" "), true)]), (2, 20.0), "after a mapped space, {gap}");
+        }
     }
 }
