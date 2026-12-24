@@ -1,4 +1,4 @@
-use super::directives::{holds_text_slot, masks_with_text_slot};
+use super::directives::{holds_text_slot, masks_with_text_slot, pair_ids};
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule, take_attributes};
@@ -653,6 +653,7 @@ impl<'a> Reader<'a> {
         for c in fill.children_mut().into_iter().flatten() {
             let mut copy = self.doc.reid(c);
             self.reid_masks(&mut copy, 0);
+            self.copy_slots(c, &copy);
             if let NodeKind::Path { clipping, .. } = &mut copy.kind {
                 *clipping = false;
             }
@@ -667,6 +668,7 @@ impl<'a> Reader<'a> {
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
+            self.copy_slots(&mask.art, &art);
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
@@ -684,6 +686,30 @@ impl<'a> Reader<'a> {
         });
         self.nodes = self.nodes.saturating_add(weight);
         Some(fill)
+    }
+
+    /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint
+    /// and clipped groups that those of `read` have.
+    fn copy_slots(&mut self, read: &Node, copy: &Node) {
+        if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
+            return;
+        }
+        fn copied<T: Clone>(of: &mut HashMap<NodeId, T>, from: NodeId, to: NodeId) {
+            if let Some(v) = of.get(&from).cloned() {
+                of.insert(to, v);
+            }
+        }
+        let mut ids = HashMap::new();
+        pair_ids(read, copy, &mut ids, 0);
+        for (&from, &to) in &ids {
+            copied(&mut self.slot_names, from, to);
+            copied(&mut self.slot_frames, from, to);
+            copied(&mut self.painted_frames, from, to);
+            copied(&mut self.ungrouped_looks, from, to);
+            if let Some(slot) = self.type_clips.get(&from).and_then(|slot| ids.get(slot)).copied() {
+                self.type_clips.insert(to, slot);
+            }
+        }
     }
 
     pub(super) fn end_layer(&mut self) -> Result<(), String> {
@@ -1283,7 +1309,14 @@ impl<'a> Reader<'a> {
         if let NodeKind::Envelope { content, .. } = &kind {
             content.iter().for_each(|c| collect(c, &mut ids));
         }
-        if self.unread.iter().any(|(id, _)| ids.contains(id)) {
+        // So it does where type masks an object of the contents: the type isn't made yet, and the
+        // two can't be compared without it.
+        fn masked_by_type(n: &Node) -> bool {
+            n.extras().mask.as_ref().is_some_and(|m| !m.disabled && (holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)))
+                || n.children().into_iter().flatten().any(|c| masked_by_type(c))
+        }
+        let masked = matches!(&kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| masked_by_type(c)));
+        if masked || self.unread.iter().any(|(id, _)| ids.contains(id)) {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }
@@ -1352,7 +1385,8 @@ impl Reader<'_> {
         }
         collect(drawn, &mut ids);
         p.before.iter().chain(&p.inner).for_each(|n| collect(n, &mut ids));
-        let unread = self.unread.iter().any(|(id, _)| ids.contains(id));
+        // Type in the opacity masks of the contents isn't laid out with theirs.
+        let unread = self.unread.iter().any(|(id, _)| ids.contains(id)) || p.before.iter().chain(&p.inner).any(|n| masks_with_text_slot(n, 0));
         if unread || self.typed_envelopes.len() >= crate::import::ai::envelope::MAX_CHECKED {
             self.warn(crate::import::ai::envelope::TYPE_DRAWN);
             return;
@@ -1363,45 +1397,129 @@ impl Reader<'_> {
 }
 
 impl Reader<'_> {
-    /// The slot of each text object with a painted frame becomes an empty text object in that frame,
-    /// painted as its type path ([`TextObject::type_path_paint`]): the import gives the paint to the
-    /// type that fills the slot. The frame shows with the transparency the text object ends up with;
-    /// one that its own art sets differently goes on its fill and stroke. For type that took the place
-    /// of its groups, that is the transparency it had in them: theirs is over the frame and the type both.
+    /// The slot of each text object with a painted frame, those in the art of opacity masks included,
+    /// becomes an empty text object in that frame, painted as its type path
+    /// ([`TextObject::type_path_paint`]): the import gives the paint to the type that fills the slot.
+    /// The frame shows with the transparency the text object ends up with; one that its own art sets
+    /// differently goes on its fill and stroke. For type that took the place of its groups, that is the
+    /// transparency it had in them: theirs is over the frame and the type both.
     pub(super) fn paint_slot_frames(&mut self) {
-        let mut frames = std::mem::take(&mut self.painted_frames);
+        let frames = std::mem::take(&mut self.painted_frames);
         let looks = std::mem::take(&mut self.ungrouped_looks);
         if frames.is_empty() {
             return;
         }
-        let mut differs = false;
-        for (id, at) in self.doc.index_paths(frames.keys().copied()) {
-            let (Some((frame, own)), Some(slot)) = (frames.remove(&id), self.doc.node_mut_at(&at)) else { continue };
-            let NodeKind::Path { path, .. } = frame.kind else { continue };
-            let mut paint = (*frame.appearance).clone();
-            let look = looks.get(&id).copied().unwrap_or_else(|| look_of(slot));
-            if own && (frame.opacity, frame.blend) != (look.0, look.1) {
-                // A fill and a stroke that are see-through one by one show each other where they
-                // overlap, and in a text object that is see-through as a whole they can't be less so.
-                let opaque = look == (1.0, BlendMode::Normal, false, false);
-                differs |= !opaque || paint.items.len() > 1;
-                for item in paint.items.iter_mut().filter(|_| opaque) {
-                    let (opacity, blend) = match item {
-                        AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
-                        AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
-                    };
-                    (*opacity, *blend) = (*opacity * frame.opacity, frame.blend);
+        let mut slots = PaintedSlots { frames, looks, differs: false, done: HashMap::new() };
+        for (id, at) in self.doc.index_paths(slots.frames.keys().copied()) {
+            let (Some(frame), Some(slot)) = (slots.frames.remove(&id), self.doc.node_mut_at(&at)) else { continue };
+            slots.paint(slot, frame);
+        }
+        // What is left is in the art of opacity masks, or left out. The drawn art kept aside for live
+        // envelopes has the masks of what took its place.
+        if !slots.frames.is_empty() {
+            for layer in &mut self.doc.layers {
+                if let Some(painted) = slots.masks_in(layer, false) {
+                    *layer = Arc::new(painted);
                 }
             }
-            let mut text = TextObject::point(Point::ZERO, "", Default::default());
-            text.kind = TextKind::Area { frame: path };
-            text.type_path_paint = Some(Box::new(paint));
-            slot.kind = NodeKind::Text(Box::new(text));
+            for (_, n) in &mut self.envelopes_drawn {
+                if let Some(painted) = slots.masks_in(n, false) {
+                    *n = painted;
+                }
+            }
         }
-        if differs {
+        if slots.differs {
             self.warn(FRAME_TRANSPARENCY);
         }
     }
+}
+
+/// The painted frames that [`Reader::paint_slot_frames`] gives to their text objects' slots.
+struct PaintedSlots {
+    /// [`Reader::painted_frames`].
+    frames: HashMap<NodeId, (Node, bool)>,
+    /// [`Reader::ungrouped_looks`].
+    looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
+    /// A frame's own transparency has no place beside its text object's.
+    differs: bool,
+    /// The mask art passed so far by its address, held so that no other takes it, and what it became
+    /// when that is other art: art that several objects share stays shared.
+    done: HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>,
+}
+
+impl PaintedSlots {
+    /// `slot` as an empty text object in its painted `frame`, whose art sets a transparency of its own
+    /// or not.
+    fn paint(&mut self, slot: &mut Node, (frame, own): (Node, bool)) {
+        let NodeKind::Path { path, .. } = frame.kind else { return };
+        let mut paint = (*frame.appearance).clone();
+        let look = self.looks.get(&slot.id).copied().unwrap_or_else(|| look_of(slot));
+        if own && (frame.opacity, frame.blend) != (look.0, look.1) {
+            // A fill and a stroke that are see-through one by one show each other where they
+            // overlap, and in a text object that is see-through as a whole they can't be less so.
+            let opaque = look == (1.0, BlendMode::Normal, false, false);
+            self.differs |= !opaque || paint.items.len() > 1;
+            for item in paint.items.iter_mut().filter(|_| opaque) {
+                let (opacity, blend) = match item {
+                    AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
+                    AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
+                };
+                (*opacity, *blend) = (*opacity * frame.opacity, frame.blend);
+            }
+        }
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: path };
+        text.type_path_paint = Some(Box::new(paint));
+        slot.kind = NodeKind::Text(Box::new(text));
+    }
+
+    /// `n` with the slots painted in the opacity masks on it and on the objects in it, and in mask art
+    /// (`in_mask`) its own and those of the objects in it; `None` when there are none.
+    fn masks_in(&mut self, n: &Node, in_mask: bool) -> Option<Node> {
+        let mask = n.extras().mask.as_deref().and_then(|m| self.mask_art(&m.art));
+        let mut changed = vec![];
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            changed.extend(self.masks_in(c, in_mask).map(|c| (i, Arc::new(c))));
+        }
+        let frame = if in_mask { self.frames.get(&n.id).cloned() } else { None };
+        if mask.is_none() && changed.is_empty() && frame.is_none() {
+            return None;
+        }
+        let mut n = with_parts(n, mask, changed);
+        if let Some(frame) = frame {
+            self.paint(&mut n, frame);
+        }
+        Some(n)
+    }
+
+    /// Mask art `art` with its slots painted; `None` when it has none.
+    fn mask_art(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
+        if let Some((_, done)) = self.done.get(&Arc::as_ptr(art)) {
+            return done.clone();
+        }
+        let painted = self.masks_in(art, true).map(Arc::new);
+        self.done.insert(Arc::as_ptr(art), (art.clone(), painted.clone()));
+        painted
+    }
+}
+
+/// `n` with `mask` as the art of its opacity mask, where there is one, and each of `children` in the
+/// place it names.
+pub(crate) fn with_parts(n: &Node, mask: Option<Arc<Node>>, children: Vec<(usize, Arc<Node>)>) -> Node {
+    let mut n = n.clone();
+    if let Some(art) = mask
+        && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+    {
+        m.art = art;
+    }
+    if let Some(slots) = n.children_mut().filter(|_| !children.is_empty()) {
+        for (i, c) in children {
+            if let Some(slot) = slots.get_mut(i) {
+                *slot = c;
+            }
+        }
+    }
+    n
 }
 
 /// The transparency of `n`: its opacity, blending mode, isolation and knockout shape.

@@ -2,7 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
-use super::mask_type::{MaskPlaces, mask_type_made, masks_show_type, take_mask_type};
+use super::mask_type::{MaskPlaces, MaskType, mask_type_made, masks_show_type, take_mask_type};
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
@@ -715,7 +715,8 @@ pub(super) fn build_weighing(
             && n.visual_bounds().is_some_and(|b| missing.iter().any(|r| !b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).is_zero_area()))
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
-    let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
+    let clipping = type_clips.values().copied().collect();
+    let framed = place_frame_paint(&mut doc, 0, &infos, &mut content, &clipping, &mut notes);
     let mut empty = mask_type.left_out;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
@@ -865,7 +866,7 @@ pub(super) fn build_weighing(
             notes.push(ai::LINKED_PREVIEWS.to_string());
         }
     }
-    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
+    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &mask_type, &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -903,19 +904,28 @@ pub(super) fn build_weighing(
 
 /// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
 /// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
-/// for it. `filled` has what each text slot of the layers became, and `retyped` the type a live
-/// envelope holds in place of a text object.
+/// for it. `filled` has what each text slot of the layers became, `masks` what those in opacity masks
+/// did, and `retyped` the type a live envelope holds in place of a text object.
 fn plain_type_note(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
     filled: &std::collections::HashMap<NodeId, Filled>,
+    masks: &MaskType,
     retyped: &std::collections::HashMap<NodeId, NodeId>,
 ) -> Option<String> {
+    let in_masks = masks.objects_with(left.iter().map(|t| t.slot), doc);
     let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    let masks_type = |slot: &NodeId| masks.filled.get(slot).is_some_and(|f| f.text.iter().any(|id| in_masks.contains(id)));
+    let came_in = |slot: &NodeId| {
+        filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type))) || masks_type(slot)
+    };
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
     // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
-    let drawn = |slot: &NodeId| came_in(slot) || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    let drawn = |slot: &NodeId| {
+        came_in(slot)
+            || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()))
+            || masks.filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| in_masks.contains(id)))
+    };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
 }
 
@@ -2842,13 +2852,13 @@ const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nest
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
-enum PlacedFrame {
+pub(super) enum PlacedFrame {
     Group(NodeId),
     Beside(NodeId),
 }
 
 /// What each slot became (`filled`) holds its frame too.
-fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
+pub(super) fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
     for (slot, placed) in framed {
         let objects = &mut filled.entry(slot).or_default().objects;
         match placed {
@@ -2880,17 +2890,19 @@ fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
 /// taller frame too, and where it is the page's the paint is left out. Where the page's parts come with
 /// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
 /// them past the depth limit, it is one of them with no group, or its paint is left out where they
-/// would be grouped for the slot's sake. The frames, by their slot.
-fn place_frame_paint(
+/// would be grouped for the slot's sake. In the art of an opacity mask, held as `doc`'s one layer, on
+/// an object `masked` deep (0 for the layers themselves), a group past the depth limit would take the
+/// mask out, so the paint is left out there. The frames, by their slot.
+pub(super) fn place_frame_paint(
     doc: &mut Document,
+    masked: usize,
     infos: &[SlotInfo],
     content: &mut [Content],
-    type_clips: &std::collections::HashMap<NodeId, NodeId>,
+    clipping: &BTreeSet<NodeId>,
     notes: &mut Vec<String>,
 ) -> Vec<(NodeId, PlacedFrame)> {
     let mut placed = vec![];
     let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
-    let clipping: BTreeSet<NodeId> = type_clips.values().copied().collect();
     let at = doc.index_paths(infos.iter().map(|i| i.id));
     for (info, content) in infos.iter().zip(content) {
         let Some(at) = at.get(&info.id) else { continue };
@@ -2915,6 +2927,12 @@ fn place_frame_paint(
         if clips {
             if !notes.iter().any(|n| n == CLIPPING_FRAME_UNPAINTED) {
                 notes.push(CLIPPING_FRAME_UNPAINTED.into());
+            }
+            continue;
+        }
+        if masked > 0 && masked + at.len() >= vectorcraft_doc::MAX_DEPTH {
+            if !notes.iter().any(|n| n == DEEP_FRAME_UNPAINTED) {
+                notes.push(DEEP_FRAME_UNPAINTED.into());
             }
             continue;
         }

@@ -2429,6 +2429,65 @@ fn type_in_opacity_masks_that_is_not_made_is_noted() {
     assert_eq!(paths, 1);
 }
 
+/// The painted frame of area type in an opacity mask masks with its type: as the type's own path, and
+/// where the type gets a taller frame to show in, as a path of the file's size behind it.
+#[test]
+fn the_painted_frame_of_type_in_an_opacity_mask_masks_with_it() {
+    for (at, own) in [([30.0, 50.0, 80.0, 70.0], true), ([30.0, 50.0, 80.0, 53.0], false)] {
+        let masked = masked_by(&framed_object(0, 0, at, RED_FILL, "f"));
+        let art = native_with_text(&layer("Art", true, &masked), &area_document("Framed", at));
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Framed"], "{at:?}: {notes:?}");
+        let mask = d.layers[0].children().unwrap()[0].extras().mask.clone().expect("the mask");
+        assert_eq!(matches!(mask.art.kind, NodeKind::Text(_)), own, "{at:?}: {:?}", mask.art);
+        let mut painted = vec![];
+        mask.art.walk(&mut |n| match n.kind {
+            NodeKind::Path { .. } => painted.push(n.clone()),
+            _ => painted.extend(n.type_path_shape()),
+        });
+        let [frame] = painted.as_slice() else { panic!("{at:?}: {painted:?}") };
+        assert!(is_at(frame, at), "{at:?}: {frame:?}");
+        assert_eq!(frame.appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), "{at:?}");
+    }
+}
+
+/// Type in an opacity mask whose look drew only the type, in a style that isn't read, comes in with a
+/// note that its other fills, strokes and effects are left out. With no such look there is no note.
+#[test]
+fn type_in_an_opacity_mask_that_lost_its_style_is_noted() {
+    let at = [30.0, 50.0, 80.0, 70.0];
+    let object = framed_object(0, 0, at, RED_FILL, "n");
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    for (art, noted) in [(format!("{look}{object}1 (Unlisted) XW\n"), true), (object, false)] {
+        let file = native_with_text(&layer("Art", true, &masked_by(&art)), &area_document("Plain", at));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Plain"], "{noted}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n == crate::import::ai::TYPE_STYLE_UNREAD), noted, "{notes:?}");
+    }
+}
+
+/// At the depth limit a group round type in an opacity mask and its frame would take the mask with it:
+/// the type stays in the mask, and a note says that the frame's paint is left out.
+#[test]
+fn a_painted_frame_too_deep_in_an_opacity_mask_leaves_the_mask() {
+    let short = [30.0, 50.0, 80.0, 53.0];
+    // In `groups` groups the masked object is `groups + 2` deep, and the mask's art one deeper.
+    for (groups, painted) in [(vectorcraft_doc::MAX_DEPTH - 4, true), (vectorcraft_doc::MAX_DEPTH - 3, false)] {
+        let masked = masked_by(&framed_object(0, 0, short, RED_FILL, "f"));
+        let body = format!("{}{masked}\n{}", "u\n".repeat(groups), "U\n".repeat(groups));
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &body), &area_document("Deep", short)))).unwrap();
+        assert_eq!(mask_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Deep"], "{groups}: {notes:?}");
+        let mut paths = 0;
+        d.walk(|n| {
+            if let Some(m) = n.extras().mask.as_deref() {
+                m.art.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. }) || n.type_path_shape().is_some()));
+            }
+        });
+        assert_eq!(paths, usize::from(painted), "{groups}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n.contains("nested too deep to go behind its type")), !painted, "{groups}: {notes:?}");
+    }
+}
+
 /// The type of all the file's opacity masks counts towards one text limit, by its story's size and its
 /// frame's path, before any story is decoded: in one mask, and one text object in each of many masks.
 #[test]

@@ -2,17 +2,17 @@
 //! as an empty text slot ([`super::ai::slot_of`]), and the import fills it with the type the file's text
 //! document makes of its story. A mask's art is in the same space as the layers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kurbo::BezPath;
 use vectorcraft_doc::TextObject;
 use vectorcraft_doc::swatches::walk_with_masks;
 
-use super::build::{SlotFonts, clip_by_type, frame_path};
+use super::build::{SlotFonts, clip_by_type, frame_path, frames_join_slots, place_frame_paint};
 use super::plan::{StoryReads, blank_frame, make_slots};
-use super::slots::{Content, SlotInfo, collect_slots, fill_slots};
+use super::slots::{Content, Filled, SlotInfo, collect_slots, fill_slots};
 use super::symbol_type::holds_slot;
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, ai};
 
 /// Why a file whose masks hold more type than an import makes isn't read from its layers.
 const MASK_TYPE_TOO_LONG: &str = "it has too much text";
@@ -43,7 +43,7 @@ impl MaskPlaces<'_> {
         budget: &mut usize,
         bind: &mut dyn FnMut(&mut TextObject) -> bool,
         notes: &mut Vec<String>,
-    ) -> Result<Option<(Vec<Content>, usize)>, &'static str> {
+    ) -> Result<Option<MaskContent>, &'static str> {
         let mut infos: Vec<SlotInfo> = vec![];
         collect_slots(std::slice::from_ref(art), true, &mut infos);
         if infos.is_empty() {
@@ -79,8 +79,17 @@ impl MaskPlaces<'_> {
                 }
             });
         }
-        Ok(Some((content, left_out)))
+        Ok(Some(MaskContent { infos, content, left_out }))
     }
+}
+
+/// What the text slots of one mask's art take ([`MaskPlaces::content`]).
+struct MaskContent {
+    infos: Vec<SlotInfo>,
+    /// For each of `infos`, in order.
+    content: Vec<Content>,
+    /// How many of them are left out.
+    left_out: usize,
 }
 
 /// Does the art of any opacity mask in `n`, or in the art of its masks, hold a text slot?
@@ -106,7 +115,7 @@ pub(super) fn mask_type_made(layers: &[Arc<Node>], read: &mut StoryReads<'_>, pl
     }
     let (mut seen, mut left) = (HashSet::new(), budget);
     for art in arts.into_iter().filter(|a| seen.insert(Arc::as_ptr(a))) {
-        if let Some((_, 1..)) = places.content(art, read, &mut left, &mut |_| false, &mut vec![]).ok()? {
+        if let Some(MaskContent { left_out: 1.., .. }) = places.content(art, read, &mut left, &mut |_| false, &mut vec![]).ok()? {
             return None;
         }
     }
@@ -122,9 +131,24 @@ pub(super) struct MaskType {
     pub(super) made: Vec<(u32, usize, NodeId)>,
     /// How many text objects are left out.
     pub(super) left_out: usize,
+    /// What each slot became.
+    pub(super) filled: HashMap<NodeId, Filled>,
 }
 
 impl MaskType {
+    /// The objects of `doc`'s layers and of their opacity masks, by id, when one of `slots` is in a mask.
+    pub(super) fn objects_with(&self, slots: impl IntoIterator<Item = NodeId>, doc: &Document) -> HashSet<NodeId> {
+        let mut ids = HashSet::new();
+        if slots.into_iter().any(|s| self.filled.contains_key(&s)) {
+            for layer in &doc.layers {
+                walk_with_masks(layer, &mut |n| {
+                    ids.insert(n.id);
+                });
+            }
+        }
+        ids
+    }
+
     /// The text objects made that `doc`'s layers still have in their opacity masks, each with its own
     /// scale ([`StoryReads::own_scale`]).
     pub(super) fn in_masks<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
@@ -163,15 +187,20 @@ pub(super) fn take_mask_type(
     if !doc.layers.iter().any(|l| masks_hold_type(l)) && !drawn.iter().any(|(_, n)| masks_hold_type(n)) {
         return Ok(MaskType::default());
     }
+    // How deep each envelope is, which the drawn art can take the place of.
+    let depths: HashMap<NodeId, usize> = doc.index_paths(drawn.iter().map(|(id, _)| *id)).into_iter().map(|(id, at)| (id, at.len())).collect();
     let mut layers = std::mem::take(&mut doc.layers);
-    let mut fill = Fill { doc, read, places, names, type_clips, left: budget, fonts, notes, done: HashMap::new(), taken: MaskType::default() };
+    let clipping = type_clips.values().copied().collect();
+    let mut fill =
+        Fill { doc, read, places, names, type_clips, clipping, left: budget, fonts, notes, done: HashMap::new(), taken: MaskType::default() };
     for l in &mut layers {
-        if let Some(filled) = fill.node(l)? {
+        if let Some(filled) = fill.node(l, 1)? {
             *l = filled;
         }
     }
-    for (_, n) in drawn {
-        if let Some(filled) = fill.node(n)? {
+    for (id, n) in drawn {
+        // One that isn't in the layers itself (in a mask's art, say) counts as an object of a layer.
+        if let Some(filled) = fill.node(n, depths.get(id).copied().unwrap_or(2))? {
             *n = Arc::unwrap_or_clone(filled);
         }
     }
@@ -187,6 +216,8 @@ struct Fill<'a, 'r, 'f> {
     places: MaskPlaces<'a>,
     names: &'a HashMap<NodeId, String>,
     type_clips: &'a HashMap<NodeId, NodeId>,
+    /// The slots of `type_clips`.
+    clipping: BTreeSet<NodeId>,
     left: usize,
     fonts: &'a mut SlotFonts<'f>,
     notes: &'a mut Vec<String>,
@@ -197,55 +228,48 @@ struct Fill<'a, 'r, 'f> {
 }
 
 impl Fill<'_, '_, '_> {
-    /// `n` with the slots in its masks and in those of the objects in it filled; `None` when there are
-    /// none.
-    fn node(&mut self, n: &Node) -> Result<Option<Arc<Node>>, String> {
+    /// `n`, `depth` deep in the document, with the slots in its masks and in those of the objects in it
+    /// filled; `None` when there are none.
+    fn node(&mut self, n: &Node, depth: usize) -> Result<Option<Arc<Node>>, String> {
         let mask = match n.extras().mask.as_deref() {
-            Some(m) => self.art(&m.art)?,
+            Some(m) => self.art(&m.art, depth)?,
             None => None,
         };
         let mut changed = vec![];
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            changed.extend(self.node(c)?.map(|c| (i, c)));
+            changed.extend(self.node(c, depth + 1)?.map(|c| (i, c)));
         }
         if mask.is_none() && changed.is_empty() {
             return Ok(None);
         }
-        let mut n = n.clone();
-        if let Some(art) = mask
-            && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        {
-            m.art = art;
-        }
-        if let Some(children) = n.children_mut() {
-            for (i, c) in changed {
-                if let Some(slot) = children.get_mut(i) {
-                    *slot = c;
-                }
-            }
-        }
-        Ok(Some(Arc::new(n)))
+        Ok(Some(Arc::new(ai::with_parts(n, mask, changed))))
     }
 
-    /// Mask art `art` with its slots filled, those in the masks of its objects first; `None` when it
-    /// has none.
-    fn art(&mut self, art: &Arc<Node>) -> Result<Option<Arc<Node>>, String> {
+    /// Mask art `art` on an object `depth` deep with its slots filled, those in the masks of its
+    /// objects first, and with the paint of their frames ([`place_frame_paint`]); `None` when it has
+    /// none.
+    fn art(&mut self, art: &Arc<Node>, depth: usize) -> Result<Option<Arc<Node>>, String> {
         if let Some((_, done)) = self.done.get(&Arc::as_ptr(art)) {
             return Ok(done.clone());
         }
-        let inner = self.node(art)?;
+        let inner = self.node(art, depth + 1)?;
         let from = inner.clone().unwrap_or_else(|| art.clone());
-        let Self { doc, read, places, names, type_clips, left, fonts, notes, taken, .. } = self;
+        let Self { doc, read, places, names, type_clips, clipping, left, fonts, notes, taken, .. } = self;
         let content = places.content(&from, read, left, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
         let filled = match content {
             None => inner,
-            Some((content, left_out)) => {
+            Some(MaskContent { infos, mut content, left_out }) => {
                 taken.left_out += left_out;
                 let compact = from.extras().compact_unlinked_mask;
-                let mut nodes = vec![from];
+                // The document's layers are out of it here ([`take_mask_type`]).
+                doc.layers = vec![from];
+                let framed = place_frame_paint(doc, depth, &infos, &mut content, clipping, notes);
+                let mut nodes = std::mem::take(&mut doc.layers);
                 let mut filled = HashMap::new();
                 fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut 0, &mut taken.made, &mut vec![], &mut filled)?;
+                frames_join_slots(framed, &mut filled);
                 clip_by_type(&mut nodes, type_clips, &filled);
+                taken.filled.extend(filled);
                 let mut art = match nodes.pop() {
                     Some(one) if nodes.is_empty() => one,
                     last => Arc::new(Node::group(doc.alloc_id(), nodes.into_iter().chain(last).collect())),

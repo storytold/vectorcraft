@@ -124,7 +124,8 @@ private editing data. VectorCraft:
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
   editing data of a `.ai`, EPS or PDF; other art opens in a group. Art in the mask that sets no paint of its
   own paints with the paint before the mask's dictionary, as the writer leaves out paint that doesn't change.
-  Type in an opacity mask opens as type from the text document, within the text limit of the whole file; a
+  Type in an opacity mask opens as type from the text document, within the text limit of the whole file, with the
+  fill and stroke of its frame or path (left out with a note where they need a group past the depth limit); a
   frame of threaded type there, and type the text document doesn't make, is left out with a note.
   Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
   as type; with no such art it is left out with a note. An opacity mask on text whose art stays as several objects that
