@@ -2640,6 +2640,17 @@ pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
     !path_shown(path, doc_path) && !matches!(fileio::document_path(path, doc_path), Err(craft_docpath::Refused::Url))
 }
 
+/// Is `link`, a file a document links as a request gives it, a URL and not a file, on every system? A
+/// `file:` URL names a file, and so does a path whose first name is a disk's (`Disk:Work:a.js`,
+/// `Disk:Work/a.js`), which [`craft_docpath::classify`] calls a URL on Windows: a URL has `//` after its
+/// scheme or a known scheme ([`names_url_scheme`]). An unlisted name without `//` (`acme:menu.js`) can't be
+/// told from a disk's, so it counts as a file.
+pub fn is_url(link: &str) -> bool {
+    let link = link.trim();
+    let scheme = link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//")) || names_url_scheme(link);
+    scheme && craft_docpath::classify(link) == craft_docpath::PathKind::Url
+}
+
 /// Does an SVG of `d` (a document whose links are looked for from `base`) written for the caller
 /// asking now name the file of a linked image that [`file_hidden`] keeps from it? An `<image>`
 /// names its image's file with SVG Options › Images set to Link (`link`), and with Embed when the
