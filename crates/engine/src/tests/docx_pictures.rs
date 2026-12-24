@@ -461,6 +461,40 @@ fn a_linked_picture_is_left_out() {
     assert_eq!(picture_symbols(&s), 0);
 }
 
+/// A picture that is cropped away shows nothing in the document, so it is left out without a warning
+/// whether its file is in the package or linked. A linked one that shows any part has the warning.
+#[test]
+fn a_picture_cropped_away_is_left_out_without_a_warning() {
+    let mut s = session();
+    let drawing = |blip: &str, crop: &str| {
+        let fill = format!("<a:blip {blip}/><a:srcRect {crop}/>");
+        frame("inline", &format!("<pic:pic><pic:blipFill>{fill}</pic:blipFill></pic:pic>"), (40, 40))
+    };
+    let vml =
+        |image: &str, crop: &str| format!(r#"<w:pict><v:shape style="width:30pt;height:15pt"><v:imagedata {image} {crop}/></v:shape></w:pict>"#);
+    let mut placed = |pictures: String| {
+        let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/logo.png")];
+        let main = main_part(&paragraph(&[words("Text"), run(&pictures)].concat()));
+        let (t, warnings) = place(&mut s, &package(&main, &rels, &[("word/media/image1.png", &png(20, 10, RED))]));
+        (t.plain_text(), warnings)
+    };
+    // A picture in the package, one whose relationship names a file outside it, and linked ones.
+    let all = |crop: &str, vml_crop: &str| {
+        let drawings = [r#"r:embed="rId1""#, r#"r:embed="rId2""#, r#"r:link="rId2""#].map(|blip| drawing(blip, crop)).concat();
+        let shapes = [r#"r:id="rId2""#, r#"r:href="rId2""#, r#"src="https://example.com/seal.png""#].map(|image| vml(image, vml_crop)).concat();
+        drawings + &shapes
+    };
+    let (text, warnings) = placed(all(r#"l="60000" r="40000""#, r#"croptop="0.5" cropbottom="32768f""#));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(text, "Text");
+    let (text, warnings) = placed(all(r#"l="60000" r="30000""#, r#"croptop="0.5""#));
+    assert_eq!(warnings, ["5 pictures in the Word document were left out: linked to a file outside the document"]);
+    assert_eq!(text, format!("Text{ART}"));
+    // The other form of a picture that is cropped away isn't placed in its stead.
+    let (text, warnings) = placed(alternate(&drawing(r#"r:link="rId2""#, r#"t="100%""#), &vml(r#"r:id="rId1""#, "")));
+    assert_eq!((text.as_str(), warnings), ("Text", vec![]));
+}
+
 /// A picture that can't be read is left out with a warning that says why, and the text is placed.
 #[test]
 fn pictures_that_cant_be_read_are_left_out() {
@@ -755,6 +789,11 @@ fn text_boxes_count_towards_the_limits() {
     }
     let ended = [paragraph(&words("Box")), half("")].concat();
     let e = refused(&[paragraph(&[words("Text"), run(&boxed(&ended))].concat()), half("")].concat());
+    assert!(e.contains("too much text or formatting"), "{e}");
+    // More paragraphs than are placed, with no text before the last text box. The last paragraph of
+    // the blank text and of each blank text box counts too.
+    let blank = [half(""), paragraph("").repeat(49_999)].map(|text| run(&boxed(&text))).concat();
+    let e = refused(&paragraph(&[blank, run(&boxed(&paragraph(&words("Box"))))].concat()));
     assert!(e.contains("too much text or formatting"), "{e}");
 }
 
@@ -1144,7 +1183,7 @@ fn an_object_shows_all_the_shapes_of_its_preview() {
 }
 
 /// An object whose preview picture can't be read is left out with a warning, a hidden one, also
-/// with a second form, and one without a preview picture without one.
+/// with a second form, one cropped away and one without a preview picture without one.
 #[test]
 fn an_object_without_a_picture_to_place_is_left_out() {
     let mut s = session();
@@ -1154,7 +1193,12 @@ fn an_object_without_a_picture_to_place_is_left_out() {
     let unseen = object(&format!(r#"<v:shape style="visibility:hidden"><v:imagedata r:id="rId1"/></v:shape>{}"#, inline("rId1", (30, 15))));
     let missing = shape(r#"<v:imagedata r:id="rIdNone"/>"#);
     let linked = shape(r#"<v:imagedata r:id="rId2"/>"#);
-    let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat();
+    let cropped = |name: &str| {
+        let linked = format!(r#"<v:shape style="width:30pt;height:15pt"><v:imagedata {name}="rId2" croptop="0.5" cropbottom="0.5"/></v:shape>"#);
+        object(&format!("{linked}{}", inline("rId1", (30, 15))))
+    };
+    let cropped = ["r:id", "r:href"].map(|name| run(&cropped(name))).concat();
+    let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat() + &cropped;
     let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/preview.wmz")];
     let red = png(20, 10, RED);
     let docx = package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &[("word/media/image1.png", &red)]);

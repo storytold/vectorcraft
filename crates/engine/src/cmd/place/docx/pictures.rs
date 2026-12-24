@@ -345,14 +345,13 @@ impl<'a> Drawings<'a> {
         for blip in fill.elements().chain(forms).filter(|c| c.name == "a:blip") {
             let found = match blip.attr("r:embed").filter(|id| !id.is_empty()) {
                 Some(id) => self.picture(id, picture),
-                None => blip.attr("r:link").map(|_| Err(LeftOut::Linked)),
+                None if blip.attr("r:link").is_some() => linked(crop),
+                None => continue,
             };
             match found {
                 Some(Err(why)) => left_out = left_out.or(Some(why)),
-                Some(Ok(_)) => return found,
-                // All of it is cropped away.
-                None if blip.attr("r:embed").is_some_and(|id| !id.is_empty()) => return None,
-                None => {}
+                // It is placed, or all of it is cropped away.
+                _ => return found,
             }
         }
         Some(Err(left_out.unwrap_or(LeftOut::Unreadable)))
@@ -366,7 +365,7 @@ impl<'a> Drawings<'a> {
         let picture = Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip };
         match data.attr("r:id").filter(|id| !id.is_empty()) {
             Some(id) => self.picture(id, picture),
-            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => Some(Err(LeftOut::Linked)),
+            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => linked(crop),
             None => Some(Err(LeftOut::Unreadable)),
         }
     }
@@ -387,12 +386,7 @@ impl<'a> Drawings<'a> {
         mut picture: Picture,
         art: impl FnOnce(&mut Self) -> std::result::Result<usize, LeftOut>,
     ) -> Option<std::result::Result<usize, LeftOut>> {
-        // Of a crop past ten times the picture's size, that much is kept.
-        picture.crop = picture.crop.map(|v| v.clamp(-10.0, 1.0));
-        let [l, t, r, b] = picture.crop;
-        if (1.0 - l - r).min(1.0 - t - b) < 1e-3 {
-            return None;
-        }
+        picture.crop = kept_crop(picture.crop)?;
         picture.size = picture.size.map(|(w, h)| {
             let k = (MAX_SIDE / w.max(h)).min(1.0);
             ((w * k).max(0.01), (h * k).max(0.01))
@@ -706,6 +700,21 @@ fn css<'e>(n: &'e El, name: &str) -> Option<&'e str> {
 /// Can something be drawn at this size?
 fn usable(&(w, h): &(f64, f64)) -> bool {
     [w, h].iter().all(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The crop of a picture, as the fractions of its image cut from the left, top, right and bottom.
+/// None: all of it is cropped away.
+pub(in crate::cmd::place) fn kept_crop(crop: [f64; 4]) -> Option<[f64; 4]> {
+    // Of a crop past ten times the picture's size, that much is kept.
+    let crop = crop.map(|v| v.clamp(-10.0, 1.0));
+    let [l, t, r, b] = crop;
+    ((1.0 - l - r).min(1.0 - t - b) >= 1e-3).then_some(crop)
+}
+
+/// Why a picture with `crop` that is linked to a file outside the package is left out. None: all of
+/// it is cropped away.
+fn linked(crop: [f64; 4]) -> Option<std::result::Result<usize, LeftOut>> {
+    kept_crop(crop).map(|_| Err(LeftOut::Linked))
 }
 
 /// Is `n`'s DrawingML attribute `name` on?
