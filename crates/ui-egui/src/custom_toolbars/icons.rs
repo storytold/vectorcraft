@@ -1,9 +1,10 @@
-//! The icons of the command buttons on toolbars made with New Toolbar, by button id, and the
-//! command icon set: drawings that only these buttons show. The set is registered only once a
-//! toolbar holds one of its commands, the first time that happens: when one is added
-//! ([`super::add_command`]), when a toolbar holding one is copied ([`super::duplicate`]), and when
-//! toolbars holding one are read back ([`super::sanitize`]: the saved preferences at startup, and a
-//! workspace switched to). It stays registered until the app quits.
+//! The icons of the command buttons on toolbars made with New Toolbar and in the Properties panel's
+//! Quick Actions, by button id, and the command icon set: drawings that only buttons on these
+//! toolbars and in the Properties panel show. The set is registered the first time one of them
+//! needs it: when a command of the set is added to a toolbar ([`super::add_command`]), when a
+//! toolbar holding one is copied ([`super::duplicate`]), when toolbars holding one are read back
+//! ([`super::sanitize`]: the saved preferences at startup, and a workspace switched to), and when
+//! the Properties panel shows a button for one. It stays registered until the app quits.
 
 use std::sync::Once;
 
