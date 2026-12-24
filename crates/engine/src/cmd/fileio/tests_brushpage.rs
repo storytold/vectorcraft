@@ -185,6 +185,42 @@ fn an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member() {
     }
 }
 
+/// As [`an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member`], for a clipping layer.
+/// Shown, the hidden member 50 pt to the right would be part of the result of Add, and the hidden
+/// clipping path would cut the result of Intersect to 10 × 10 pt.
+#[test]
+fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_member() {
+    // Each member's distance from the left edge, its side and whether it is shown, the clipping path first.
+    let add = [(0.0, 100.0, true), (0.0, 100.0, true), (150.0, 10.0, false)];
+    let intersect = [(0.0, 10.0, false), (0.0, 100.0, true), (0.0, 100.0, true)];
+    for (effect, members) in [("pathfinder.add", add), ("pathfinder.intersect", intersect)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut squares = members.map(|(x, side, visible)| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            n
+        });
+        squares[0].set_clipping_path(true);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let NodeKind::Layer { clip, children, .. } = &mut layer.kind else { panic!("expected a layer") };
+        *clip = true;
+        *children = squares.into_iter().map(Arc::new).collect();
+        layer.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        s.add_document(doc, None);
+        for layer_shown in [true, false] {
+            Arc::make_mut(&mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).layers[0]).visible = layer_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": true})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, layer shown {layer_shown}: {w} × {h}");
+        }
+    }
+}
+
 #[test]
 fn export_for_screens_of_the_full_document_holds_its_brush_art() {
     let (mut s, _, _) = nib_session();
