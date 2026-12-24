@@ -11,7 +11,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
@@ -54,6 +54,9 @@ const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
@@ -936,8 +939,12 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    for inst in def.instances_in(*xf, area) {
-                        self.node(&inst, true);
+                    let tiles = def.instances_in(*xf, area);
+                    if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                        self.dense_pattern(def, bounds, area);
+                    }
+                    for inst in &tiles {
+                        self.node(inst, true);
                     }
                 }
                 None => {
@@ -952,6 +959,26 @@ impl<'a> Scene<'a> {
                 self.rect_fill(area);
             }
             Paint::None => {}
+        }
+    }
+
+    /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
+    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
+        match def.stand_in_paint(self.plate) {
+            Some((Paint::None, _)) => {}
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if self.plate => self.warn(PATTERN_OFF_PLATE),
+            found => {
+                self.warn(PATTERN_TILES);
+                let (p, overprint) = found.unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+                // Overprinting paper white puts no ink on the plate.
+                if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {
+                    return;
+                }
+                let on = self.overprint_on(self.overprints(overprint, &p));
+                self.paint_area(&p, bounds, area);
+                self.overprint_off(on);
+            }
         }
     }
 
