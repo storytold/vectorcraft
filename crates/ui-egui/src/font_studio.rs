@@ -6171,6 +6171,17 @@ mod tests {
 
     /// The Create Font dialog on a document with one glyph that has no outline issues.
     pub(super) fn studio_with_a_clean_glyph() -> crate::tests::panel_harness::Panel {
+        clean_glyph_panel(clean_glyph_app())
+    }
+
+    /// [`studio_with_a_clean_glyph`] whose background work runs on `jobs`, that of the picture stores included.
+    pub(super) fn studio_with_jobs(jobs: std::sync::Arc<dyn craft::host::Jobs>) -> crate::tests::panel_harness::Panel {
+        let mut app = clean_glyph_app();
+        app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
+        clean_glyph_panel(app)
+    }
+
+    fn clean_glyph_app() -> VectorcraftApp {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut doc = Document::new(300., 500.);
         doc.artboards[0].name = "A".into();
@@ -6182,6 +6193,10 @@ mod tests {
         let mut app = VectorcraftApp::new(session, Default::default());
         let uid = app.session.active().map(|st| st.uid);
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), margin: 50, ..Default::default() });
+        app
+    }
+
+    fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel

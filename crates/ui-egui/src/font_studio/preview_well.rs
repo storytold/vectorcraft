@@ -45,14 +45,21 @@ pub(super) fn show(ui: &mut egui::Ui, name: &str, sample: Option<&live_preview::
         if on_paper {
             well.fill = PAPER;
         }
+        let (ctx, room) = (cx.painter.ctx(), rect.shrink(style.tokens.space.pad.regular));
+        let picture = sample.and_then(|sample| {
+            let ink = if on_paper { egui::Color32::BLACK } else { cx.ink() };
+            sample_picture(ctx, room, sample, ink, well.fill)
+        });
+        if let Some((_, behind)) = &picture {
+            well.fill = *behind;
+        }
         cx.with_draw(|draw| draw.surface_styled(rect, &well));
-        match sample {
-            Some(sample) => {
-                let ink = if on_paper { egui::Color32::BLACK } else { cx.ink() };
-                paint_sample(cx, rect.shrink(style.tokens.space.pad.regular), sample, ink);
-            }
+        if let Some((state, _)) = &picture {
+            pictures(ctx).paint(cx, room.round_to_pixels(ctx.pixels_per_point()), state, &ThumbPaint::default().checker(false));
+        }
+        if sample.is_none() {
             // The picture of the last drawing does not stand in for the next one's.
-            None => pictures(cx.painter.ctx()).retain(cx.painter.ctx(), |_| false),
+            pictures(ctx).retain(ctx, |_| false);
         }
     };
     Picture::painter(label, ThumbAspect::of_size(width, height), paint).extent(PictureSize::Fill).show(ui);
@@ -74,12 +81,12 @@ struct Request {
     ink: egui::Color32,
 }
 
-impl ThumbSource<u8> for Request {
-    fn revision(&self, _: &u8, _: &ThumbRequest) -> Revision {
+impl ThumbSource<egui::Color32> for Request {
+    fn revision(&self, _: &egui::Color32, _: &ThumbRequest) -> Revision {
         Revision::of(&(self.sample.serial, self.size, self.density.to_bits(), self.ink.to_array(), crate::panels::color_key()))
     }
 
-    fn render(&self, _: &u8, _: &ThumbRequest) -> ThumbRender {
+    fn render(&self, _: &egui::Color32, _: &ThumbRequest) -> ThumbRender {
         let (art, size, density, ink) = (self.sample.art.clone(), self.size, self.density, self.ink);
         let colors = vectorcraft_color::cms::active();
         ThumbRender::Later(Box::new(move |cancel| {
@@ -91,27 +98,45 @@ impl ThumbSource<u8> for Request {
     }
 }
 
-/// The pictures of the well.
-fn pictures(ctx: &egui::Context) -> Thumbnails<u8> {
+/// The pictures of the well, by the color of the well each was drawn for.
+fn pictures(ctx: &egui::Context) -> Thumbnails<egui::Color32> {
     Thumbnails::in_context(ctx, STORE, ThumbnailOptions::new())
 }
 
-/// Paints `sample` in `ink` into `rect`, drawn once for each sample, size, density, ink and color settings.
-fn paint_sample(cx: &ContentPainterCx<'_>, rect: egui::Rect, sample: &live_preview::Picture, ink: egui::Color32) {
-    let ctx = cx.painter.ctx();
+/// The picture to show in `rect` and the color of the well behind it. `sample` is drawn in `ink` for a well of the color
+/// `behind`, once for each sample, size, density, ink and color settings. Until that picture is ready the last one shows on
+/// the color it was drawn for, as its ink may not read on `behind`. `None` while there is no picture.
+fn sample_picture(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    sample: &live_preview::Picture,
+    ink: egui::Color32,
+    behind: egui::Color32,
+) -> Option<(TextureState, egui::Color32)> {
     let rect = rect.round_to_pixels(ctx.pixels_per_point());
     let (size, density) = raster(ctx, rect.size());
     if size.contains(&0) {
-        return;
+        return None;
     }
     let source = Request { sample: sample.clone(), size, density, ink };
     let thumbs = pictures(ctx);
     let asked = ThumbRequest::exact(rect.width().max(rect.height()), density);
-    let state = thumbs.state(ctx, &source, &0, &asked, Priority::VISIBLE);
-    // The well itself shows while the first picture is drawn.
-    if state.shown().is_some() || matches!(state, TextureState::Failed { .. }) {
-        thumbs.paint(cx, rect, &state, &ThumbPaint::default().checker(false));
+    let state = thumbs.state(ctx, &source, &behind, &asked, Priority::VISIBLE);
+    let key = egui::Id::unique(STORE);
+    // A picture for `behind` is newer than the last one of another color, also while it stands in for the next one. One of
+    // another color can also land after the well has gone back to `behind`, and would stand in for a much later sample.
+    if state.shown().is_some() {
+        thumbs.retain(ctx, |kept| *kept == behind);
+        ctx.data_mut(|data| data.insert_temp(key, behind));
+        return Some((state, behind));
     }
+    if matches!(state, TextureState::Failed { .. }) {
+        return Some((state, behind));
+    }
+    // The well itself shows while the first picture is drawn.
+    let last = ctx.data(|data| data.get_temp::<egui::Color32>(key)).filter(|last| *last != behind)?;
+    let state = thumbs.cache().state(ctx, &last, source.revision(&last, &asked));
+    state.shown().is_some().then_some((state, last))
 }
 
 /// `art` in `ink` on a transparent picture of `size` pixels with `density` pixels per point.
@@ -126,13 +151,16 @@ fn draw(art: &SampleArt, [width, height]: [u32; 2], density: f32, ink: egui::Col
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use craft::host::ManualJobs;
     use craft::host::queue::Cancel;
     use craft::ui::contract::Role;
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
     use vectorcraft_engine::font_export::{Features, collect_with_metrics, export};
 
-    use super::super::tests::{settle_preview, studio_with_a_clean_glyph};
+    use super::super::tests::{settle_preview, studio_with_a_clean_glyph, studio_with_jobs};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -237,7 +265,7 @@ mod tests {
         let (size, ink) = ([200, 112], egui::Color32::WHITE);
         let source = Request { sample: live_preview::Picture::new(art("A")?), size, density: 1., ink };
         let request = ThumbRequest::exact(200., 1.);
-        let job = || match source.render(&0, &request) {
+        let job = || match source.render(&PAPER, &request) {
             ThumbRender::Later(job) => job,
             _ => panic!("expected a deferred picture"),
         };
@@ -249,24 +277,103 @@ mod tests {
         Ok(())
     }
 
+    /// Whether the well shows on [`PAPER`].
+    fn on_paper(panel: &mut Panel) -> bool {
+        let center = well(panel, PICTURE).center();
+        let shapes = panel.clipped_shapes();
+        shapes.iter().any(|(_, shape)| matches!(shape, egui::Shape::Rect(rect) if rect.fill == PAPER && rect.rect.contains(center)))
+    }
+
+    /// Sets the color `layers` of the font and its sample in it. The job that draws the picture of the sample waits.
+    fn set_layers(panel: &mut Panel, jobs: &ManualJobs, layers: &str) {
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.features.layers = layers.into();
+            studio.drop_preview();
+        }
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        jobs.run_all();
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(jobs.waiting() > 0, "the picture of {layers:?} is asked for");
+    }
+
+    /// Draws the picture asked for and shows it.
+    fn take_picture(panel: &mut Panel, jobs: &ManualJobs) {
+        jobs.run_all();
+        panel.frame();
+    }
+
+    /// The number of pictures the store holds.
+    fn held(panel: &Panel) -> usize {
+        pictures(panel.ctx()).cache().statistics(panel.ctx()).entries
+    }
+
     /// A sample with colors of its own shows on paper, where dark ones read in a dark theme too. Others show in the well
     /// of the theme.
     #[test]
     fn a_color_font_shows_on_paper() {
-        let mut panel = studio_with_a_clean_glyph();
-        settle_preview(&mut panel);
-        let on_paper = |panel: &mut Panel| {
-            let center = well(panel, PICTURE).center();
-            let shapes = panel.clipped_shapes();
-            shapes.iter().any(|(_, shape)| matches!(shape, egui::Shape::Rect(rect) if rect.fill == PAPER && rect.rect.contains(center)))
-        };
-        assert!(!on_paper(&mut panel));
-        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
-            studio.features.layers = "A=A#000000".into();
-            studio.drop_preview();
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = studio_with_jobs(jobs.clone());
+        for (layers, colored) in [("", false), ("A=A#000000", true)] {
+            set_layers(&mut panel, &jobs, layers);
+            take_picture(&mut panel, &jobs);
+            assert_eq!(on_paper(&mut panel), colored, "{layers:?}");
         }
-        settle_preview(&mut panel);
+    }
+
+    /// The last picture keeps the color it was drawn for until the next picture is ready: the ink of a dark theme does not
+    /// read on paper, and black layers do not read in a dark well.
+    #[test]
+    fn the_last_picture_keeps_the_color_behind_it() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = studio_with_jobs(jobs.clone());
+        set_layers(&mut panel, &jobs, "");
+        take_picture(&mut panel, &jobs);
+        assert_eq!(held(&panel), 1);
+        for (layers, before) in [("A=A#000000", false), ("", true)] {
+            set_layers(&mut panel, &jobs, layers);
+            assert_eq!(on_paper(&mut panel), before, "the picture of the font before {layers:?} is still shown");
+            take_picture(&mut panel, &jobs);
+            assert_eq!(on_paper(&mut panel), !before, "the picture of {layers:?} is ready");
+            assert_eq!(held(&panel), 1, "the picture before {layers:?} is dropped");
+        }
+    }
+
+    /// The first picture of a font that got color layers shows, also when another one is asked for by the time it is drawn.
+    #[test]
+    fn a_picture_that_stands_in_for_the_next_shows_on_its_color() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = studio_with_jobs(jobs.clone());
+        set_layers(&mut panel, &jobs, "");
+        take_picture(&mut panel, &jobs);
+        set_layers(&mut panel, &jobs, "A=A#000000");
+        jobs.run_all();
+        if let Some(shown) = panel.app().ui.font_studio.as_mut().and_then(|studio| studio.live.shown.as_mut()) {
+            shown.serial = u64::MAX;
+        }
         assert!(on_paper(&mut panel));
+        assert!(jobs.waiting() > 0, "the next picture is not drawn yet");
+        assert_eq!(held(&panel), 1);
+    }
+
+    /// A picture for another color that is drawn after the well went back to the sample before is not kept.
+    #[test]
+    fn a_picture_that_comes_too_late_is_dropped() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = studio_with_jobs(jobs.clone());
+        set_layers(&mut panel, &jobs, "");
+        take_picture(&mut panel, &jobs);
+        let plain = panel.app().ui.font_studio.as_ref().and_then(|studio| studio.live.shown.clone());
+        set_layers(&mut panel, &jobs, "A=A#000000");
+        jobs.run_all();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.live.shown = plain;
+        }
+        assert!(!on_paper(&mut panel));
+        assert_eq!(held(&panel), 1);
     }
 
     fn well(panel: &Panel, name: &str) -> egui::Rect {
