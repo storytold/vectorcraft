@@ -37,7 +37,7 @@ pub(super) struct Found {
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
-    /// Ids of the groups our export marked as not isolated ([`MIXES`](crate::export::MIXES)).
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`mixing`]).
     pub(super) mixing: HashSet<String>,
     /// The text importer reads styles from this SVG before tracking IDs are added.
     pub(super) text_source: Option<String>,
@@ -317,7 +317,7 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && !edits.ids.is_empty() {
+    if attribute_selectors && (!edits.ids.is_empty() || !found.mixing.is_empty()) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
@@ -327,26 +327,50 @@ pub(super) fn prepass<'s>(
     Ok((edits.apply(svg), found))
 }
 
-/// Do the style sheets have an attribute selector, which an id made up may match?
+/// Do the style sheets have an attribute selector, which what is written here may match?
 fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
     xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
 }
 
-/// The ids of the groups export marked as not isolated ([`MIXES`](crate::export::MIXES)), made up where
-/// they have none.
+/// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
+pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
+
+/// The ids of the clip paths of the groups export marked as not isolated
+/// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
+/// symbol's art, but keeps the clip path of each and its id. A marked group without one is given
+/// [`UNCLIPPED`].
 fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
-    let marked = xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES));
-    marked.map(|g| edits.id(svg, g)).collect()
+    let is = |n: &XNode, name: &str| n.is_element() && n.tag_name().name() == name;
+    let clip_paths: HashSet<&str> = xml.descendants().filter(|n| is(n, "clipPath")).filter_map(|n| n.attribute("id")).collect();
+    let css = css::Styles::new(xml);
+    let mut ids = HashSet::new();
+    for g in xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES)) {
+        let own = css.own(g, "clip-path").and_then(|v| Some(svgtypes::FuncIRI::from_str(&v).ok()?.0.to_string()));
+        ids.insert(own.filter(|id| clip_paths.contains(id.as_str())).unwrap_or_else(|| {
+            edits.style(svg, g, &format!("clip-path:url(#{UNCLIPPED})"));
+            UNCLIPPED.to_string()
+        }));
+    }
+    let root = xml.root_element();
+    if ids.contains(UNCLIPPED)
+        && let Some(end) = svg.get(..root.range().end).and_then(|s| s.rfind("</"))
+    {
+        // In the root's namespace, by its prefix.
+        let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
+        let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\"><{q}path d=\"M0 0h1v1z\"/></{q}clipPath>"));
+    }
+    ids
 }
 
 /// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched without the made-up ids. `None` when that takes too much text.
+/// they matched. `None` when that takes too much text.
 pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> Option<HashSet<String>> {
     if !svg.contains(crate::export::MIXES) {
         return Some(HashSet::new());
     }
     let ids = mixing(svg, xml, edits);
-    if !edits.ids.is_empty() && has_attribute_selectors(xml) {
+    if !edits.styles.is_empty() && has_attribute_selectors(xml) {
         id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
     }
     Some(ids)

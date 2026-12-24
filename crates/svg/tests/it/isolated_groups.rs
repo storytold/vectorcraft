@@ -1,10 +1,10 @@
 //! Blend modes inside groups that SVG isolates (#14047). The colors expected are those Chromium
 //! draws for the same SVGs.
 
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, TextKind, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, Symbol, TextKind, TextObject};
 use vectorcraft_svg::{ExportOptions, base64_encode, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
@@ -88,8 +88,8 @@ fn an_svg_image_is_isolated() {
         assert!(mixes(&format!("{}{marked}", image(&svg("")))), "{id}");
     }
     let selected = format!(r#"<style>g:first-child, g[id]{{display:none}}</style><g opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
-    assert!(mixes(&image(&svg(&selected))), "an id made up for the group matches no selector");
-    // Nor does it name an element of the SVG around the image.
+    assert!(mixes(&image(&svg(&selected))), "nothing is written that a selector matches");
+    // Attributes of an element around the image stay there.
     let rect = r#"<rect width="9" height="9" p:pen="2" xmlns:p="urn:plotter"/>"#;
     let marked = format!(r#"<g opacity=".5" data-vc-blend-through="true">{CYAN}{CYAN}</g>"#);
     let doc = import(&svg(&format!("{rect}{}", image(&svg(&marked))))).unwrap();
@@ -280,4 +280,55 @@ fn type_after_an_isolated_layer_leaves_its_sublayers() {
     let drawn = render_artboard(&import(&svg).unwrap());
     assert!(!drawn.rgba.is_empty());
     assert!(drawn.rgba.chunks(4).all(|p| p[2] > 250), "no green where the type is");
+}
+
+/// The mark works on the art of a symbol, which SVG writes once and shows with `<use>`: the instances
+/// come back as instances, their art blending as it did.
+#[test]
+fn groups_in_a_symbol_come_back_from_svg_as_they_were() {
+    let rect = |d: &mut Document, r: Rect, color: Color| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    let square = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for clipped in [false, true] {
+        let mut d = Document::new(90.0, 40.0);
+        let yellow = rect(&mut d, square, Color::rgb8(255, 255, 0));
+        let mut cyan = rect(&mut d, square, Color::rgb8(0, 255, 255));
+        cyan.blend = BlendMode::Multiply;
+        let mut clip = rect(&mut d, Rect::new(2.0, 2.0, 18.0, 18.0), Color::BLACK);
+        clip.appearance = Default::default();
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let children = clipped.then_some(clip).into_iter().chain([cyan]).map(Arc::new).collect();
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clipped });
+        group.opacity = if clipped { 1.0 } else { 0.5 };
+        let art = Node::group(d.alloc_id(), vec![Arc::new(yellow), Arc::new(group)]);
+        let instance = |d: &mut Document, symbol: &str, x: f64| {
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((x, 0.0)) })
+        };
+        // The second symbol holds an instance of the first.
+        let nested = instance(&mut d, "Mark", 0.0);
+        let dot = rect(&mut d, Rect::new(0.0, 25.0, 9.0, 34.0), Color::BLACK);
+        let nested = Node::group(d.alloc_id(), vec![Arc::new(nested), Arc::new(dot)]);
+        for (name, art) in [("Mark", art), ("Nested", nested)] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        for (symbol, x) in [("Mark", 0.0), ("Mark", 25.0), ("Nested", 50.0)] {
+            let instance = instance(&mut d, symbol, x);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), usize::MAX, instance).unwrap();
+        }
+        let svg = export(&d, &ExportOptions::default());
+        let back = import(&svg).unwrap();
+        let instances = |d: &Document| d.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!((instances(&back), back.symbols.len()), (3, 2), "clipped {clipped}: {svg}");
+        let (canvas, back) = (render_artboard(&d), render_artboard(&back));
+        // Multiplied with the yellow: cyan alone would leave blue there.
+        for x in [10, 35, 60] {
+            let [_, green, blue, _] = canvas.pixel(x, 10);
+            assert!(green > 250 && blue < 4, "clipped {clipped}, x {x}");
+        }
+        assert_similar(&back, &canvas, 4.0, 0.01);
+    }
 }

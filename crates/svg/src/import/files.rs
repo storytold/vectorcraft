@@ -906,7 +906,7 @@ impl Files {
 /// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)).
 #[derive(Clone, Default)]
 pub(in crate::import) struct Groups {
-    /// The ids of those export marked as not isolated.
+    /// The ids of the clip paths of those export marked as not isolated.
     pub(in crate::import) mixing: HashSet<String>,
     /// The ids of its own clip paths.
     pub(in crate::import) clip_paths: HashSet<String>,

@@ -1,8 +1,6 @@
-use super::convert::{
-    aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, only_clips, rule, uncut, unique_name, without_ids,
-};
+use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
 use super::layers::filter_names;
-use super::prepass::{Label, link};
+use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
@@ -63,7 +61,7 @@ impl Importer {
     /// it as it is (but for a transform) and isn't a text.
     pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
         match g.children() {
-            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() => Some(w),
+            [usvg::Node::Group(w)] if w.id().is_empty() && self.is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
     }
@@ -166,6 +164,16 @@ impl Importer {
         }
     }
 
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
+        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform?
+    fn is_plain(&self, g: &usvg::Group) -> bool {
+        self.clip(g).is_none() && only_clips(g)
+    }
+
     /// Does SVG isolate group `g` for another reason than its `isolation` property
     /// (<https://www.w3.org/TR/compositing-1/#isolation>)? A transform doesn't, nor does the clip path
     /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>`: its id, `clipPath` and a
@@ -176,7 +184,8 @@ impl Importer {
             let made = cp.id().strip_prefix("clipPath").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
             !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
         };
-        !self.mixing.contains(g.id()) && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+        let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
+        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -208,7 +217,7 @@ impl Importer {
             return Some((g, g.blend_mode()));
         }
         if !(g.id().is_empty() || made_up(g.id()))
-            || g.clip_path().is_some()
+            || self.clip(g).is_some()
             || g.mask().is_some()
             || self.text_slot(g).is_some()
             || self.data.contains_key(g.id())
@@ -239,7 +248,7 @@ impl Importer {
             usvg::Node::Group(g) => {
                 !self.guide_layers.contains(g.id())
                     && !(self.sublayers.contains(g.id()) && names.contains(self.name_of(g.id())))
-                    && g.clip_path().is_none()
+                    && self.clip(g).is_none()
                     && self.text_slot(g).is_none()
                     && g.children().iter().all(|c| self.discarded_guide_sibling(c, names))
             }
@@ -376,7 +385,7 @@ impl Importer {
         let (mut xf, mut inner) = (ts, g);
         while let [usvg::Node::Group(s)] = inner.children()
             && s.id().is_empty()
-            && is_plain(s)
+            && self.is_plain(s)
             && self.text_slot(s).is_none()
             && !self.limits_blending(s)
         {
@@ -390,7 +399,7 @@ impl Importer {
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = g.clip_path().is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
+        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
         let name = match self.symbols.get(&sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
@@ -542,7 +551,7 @@ impl Importer {
             Some(c) => c,
             None => self.children(g, ts),
         };
-        let mut n = if let Some(cp) = g.clip_path() {
+        let mut n = if let Some(cp) = self.clip(g) {
             // SVG filters before it clips: the effects go on the art inside the clip.
             if !effects.is_empty() {
                 let mut inner = self.named("", NodeKind::Group { children, clip: false })?;
@@ -835,7 +844,7 @@ impl Importer {
         let mut m = ts * aff(cp.transform());
         let mut kids = cp.root().children();
         while let [usvg::Node::Group(g)] = kids
-            && g.clip_path().is_none()
+            && self.clip(g).is_none()
         {
             m *= aff(g.transform());
             kids = g.children();

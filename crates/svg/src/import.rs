@@ -378,7 +378,7 @@ pub(crate) fn import_finding(
             let name = im.name_of(g.id()).to_string();
             let mut art = im.children(g, ts);
             // A clip path with no shape shows nothing of the layer: it stays, empty.
-            let clip = match g.clip_path() {
+            let clip = match im.clip(g) {
                 Some(cp) => {
                     art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
                     !art.is_empty()
@@ -512,7 +512,7 @@ struct Importer {
     filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
-    /// Ids of the groups our export marked as not isolated ([`prepass`]).
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).
     mixing: HashSet<String>,
     /// The ids of the file's own clip paths ([`Importer::isolates`]).
     clip_paths: HashSet<String>,
