@@ -5,7 +5,7 @@ use craft_geom::kurbo::PathEl;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{StrokePlan, has_raster, pixel_gradient};
+use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
@@ -23,8 +23,13 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The art can hold the pieces of a mesh-warped image ([`holds_warp_pieces`]) and the file
+    /// writes them wider ([`Writer::page_pieces`]).
+    warp_pieces: bool,
+    /// The regular definition and, when needed, one that retains clear bounds for live filters: for
+    /// the symbol's own size and axes (`None`) and, when the art holds `warp_pieces`, for each
+    /// other size and turn on the page (the bits of the placement's rounded linear part).
+    written: HashMap<Option<[u32; 4]>, [Option<WrittenSymbol>; 2]>,
 }
 
 struct WrittenSymbol {
@@ -89,8 +94,63 @@ pub(crate) struct Reuse {
     scales: bool,
 }
 
+/// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
+/// overlap by a set distance along the page's axes, so a def of such art stands only for placements
+/// with the size and the axes it was written for ([`keeps_page_axes`]). `find` finds a symbol of
+/// `doc` by name.
+pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
+    let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
+    let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
+    while let Some(n) = stack.pop() {
+        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+            return true;
+        }
+        let mut show = |name: &'d str| {
+            if symbols.insert(name)
+                && let Some(s) = find(name)
+            {
+                stack.push(&s.art);
+            }
+        };
+        let mut paints = vec![];
+        for ap in node_appearances(n) {
+            if ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(bends) {
+                return true;
+            }
+            paints.extend(ap.items.iter().map(|i| i.paint()));
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => show(symbol),
+            NodeKind::Text(t) => {
+                for run in &t.runs {
+                    paints.extend([&run.style.fill, &run.style.stroke]);
+                    if let Some(art) = &run.inline {
+                        show(&art.symbol);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for p in paints {
+            if let Paint::Pattern { pattern, .. } = p
+                && patterns.insert(pattern.as_str())
+                && let Some(def) = doc.pattern(pattern)
+            {
+                stack.extend(def.art.iter().map(|a| &**a));
+            }
+        }
+        stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
+        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+    }
+    false
+}
+
 /// How deep symbols may sit in one another's art (deeper instances are left out).
 const MAX_SYMBOL_NEST: u32 = 8;
+
+/// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
+/// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
+const MAX_PLACED_SYMBOLS: u32 = 256;
 
 /// Whether writing this art can try to place another symbol, whose output depends on depth.
 fn has_symbol_placements(n: &Node) -> bool {
@@ -398,6 +458,14 @@ pub(super) fn preserves_stroke_width(xf: Affine) -> bool {
     const EPS: f64 = 1e-9;
     let [a, b, c, d, _, _] = xf.as_coeffs();
     (a * a + b * b - 1.0).abs() < EPS && (c * c + d * d - 1.0).abs() < EPS && (a * c + b * d).abs() < EPS
+}
+
+/// Whether the transform's linear part is a quarter turn, a reflection along an axis or a
+/// combination of them: distances along the page's axes stay the same.
+pub(super) fn keeps_page_axes(xf: Affine) -> bool {
+    const EPS: f64 = 1e-9;
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    preserves_stroke_width(xf) && ((b.abs() < EPS && c.abs() < EPS) || (a.abs() < EPS && d.abs() < EPS))
 }
 
 /// Whether the transform scales all directions equally, including under reflection.
@@ -1331,6 +1399,9 @@ impl Writer<'_> {
             self.warn(TINY_MASKS);
         }
         if !self.knockout || self.tiny() {
+            // Without knockout masks, a wider overlap of partly transparent pieces would show.
+            let pieces = if self.knockout { self.page_pieces(&children.iter().collect::<Vec<_>>()) } else { None };
+            let children = pieces.as_ref().filter(|(_, translucent)| !translucent).map_or(children, |(pieces, _)| pieces.as_slice());
             for c in children {
                 self.node(c);
             }
@@ -1338,9 +1409,9 @@ impl Writer<'_> {
         }
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
-        if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
-            let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-            if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
+        if let Some((pieces, translucent)) = self.page_pieces(&elements) {
+            let elements: Vec<&std::sync::Arc<Node>> = pieces.iter().collect();
+            if translucent {
                 return self.warp_pieces(&elements, hidden);
             }
             return self.plain_elements(&elements, hidden);
@@ -1524,6 +1595,30 @@ impl Writer<'_> {
         self.def(2, "</g>");
         self.def(1, "</mask>");
         mid
+    }
+
+    /// When `elements` are the pieces of a mesh-warped image: each reaching past its triangle by a
+    /// set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows
+    /// no seams between them, and whether the image is partly transparent. With
+    /// [`super::ExportOptions::editor_markers`] the pieces stay as they are: that SVG holds the
+    /// document's own shapes.
+    fn page_pieces(&self, elements: &[&std::sync::Arc<Node>]) -> Option<(Vec<std::sync::Arc<Node>>, bool)> {
+        if elements.is_empty() || !elements.iter().all(|c| c.knockout_outline().is_some()) {
+            return None;
+        }
+        let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let translucent = vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces);
+        let placed = self.outer_xf * self.xf;
+        let widen = |c: &Node| if self.opts.editor_markers { None } else { vectorcraft_effects::page_warp_piece(c, placed, translucent) };
+        Some((elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect(), translucent))
+    }
+
+    /// The decimal places for the pieces of a bent image written in a user space that `placed` puts
+    /// on the page. Enlarged, they keep the page's precision, or their overlap could be rounded
+    /// away.
+    pub(super) fn placed_decimals(&self, placed: Affine) -> u8 {
+        let extra = (vectorcraft_doc::image_quad::max_stretch(placed).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
+        self.decimals.max(self.opts.decimals.saturating_add(extra))
     }
 
     /// The pieces of a partly transparent mesh-warped image (`elements`) as the elements of a
@@ -1799,8 +1894,9 @@ impl Writer<'_> {
                     }
                     let m = self.xf * *xf;
                     let stroke_xf = self.stroke_instance_xf * *xf;
-                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
-                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+                    if let Some((def, exact)) = self.symbol_use(sym, n, m, stroke_xf, inline) {
+                        let matrix = if exact { exact_matrix(m) } else { self.matrix(m) };
+                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{matrix}\"") };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
                         break 'instance_art;
                     }
@@ -1873,7 +1969,9 @@ impl Writer<'_> {
     /// transform after those of the instances it sits in), written on first use. Instances whose
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
+    /// The flag is set for a bent image at a size or turn of its own, whose transform is written
+    /// exactly: rounded, it would move the image and change the overlap of its pieces.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<(String, bool)> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -1893,7 +1991,8 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            let warp_pieces = !self.opts.editor_markers && holds_warp_pieces(self.doc, &find, vec![art]);
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, warp_pieces, written: HashMap::new() });
         }
         let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
@@ -1912,11 +2011,31 @@ impl Writer<'_> {
                 return None;
             }
         }
+        // The pieces of a bent image are written for their size and turn on the page. Past the
+        // limit, further sizes and turns share the def written for the symbol's own.
+        let placed = self.outer_xf * xf;
+        let (mut def_xf, mut placement) = (Affine::IDENTITY, None);
+        let own_placement = def.warp_pieces && !keeps_page_axes(placed);
+        if own_placement {
+            let [a, b, c, d, ..] = placed.as_coeffs();
+            // Rounded, so that transforms composed in another order give the same def. What is as good
+            // as zero is measured against the same axis's other part: the axes can differ in scale.
+            let rounded = |v: f64, other: f64| if v.abs() > other.abs() * 1e-9 { (v as f32).to_bits() } else { 0 };
+            let own = Some([rounded(a, b), rounded(b, a), rounded(c, d), rounded(d, c)]);
+            let known = def.written.contains_key(&own);
+            if known || self.placed_symbols < MAX_PLACED_SYMBOLS {
+                self.placed_symbols += u32::from(!known);
+                (def_xf, placement) = (Affine::new([a, b, c, d, 0.0, 0.0]), own);
+            } else {
+                self.warn("some symbol instances that hold bent images share a definition at another size or turn, so faint lines can show");
+            }
+        }
+        let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         let active = self.filter_context.active;
         let variant = usize::from(active);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = defs[variant].as_ref().or_else(|| defs[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -1924,7 +2043,7 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
-            return Some(written.id.clone());
+            return Some((written.id.clone(), own_placement));
         }
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
         // (every instance shows it).
@@ -1938,6 +2057,9 @@ impl Writer<'_> {
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
+        let saved_decimals = self.decimals;
+        self.decimals = self.placed_decimals(def_xf);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -1955,6 +2077,7 @@ impl Writer<'_> {
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
+        (self.outer_xf, self.decimals) = (saved_outer_xf, saved_decimals);
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
@@ -1969,10 +2092,10 @@ impl Writer<'_> {
         self.def(1, &format!("<symbol id=\"{id}\"{name} overflow=\"visible\">"));
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
-        if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
+        if let Some(defs) = self.symbols.get_mut(&key).and_then(|def| def.written.get_mut(&placement)) {
+            defs[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
         }
-        Some(id)
+        Some((id, own_placement))
     }
 }
 

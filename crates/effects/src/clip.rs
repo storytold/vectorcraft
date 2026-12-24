@@ -5,6 +5,8 @@ use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 
+use crate::warp_pieces::mask_dims;
+
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
@@ -514,9 +516,9 @@ impl PieceAlpha<'_> {
 }
 
 /// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
-/// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
-/// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
-/// pixels of its image (looked up in `doc`) are. Each distinct
+/// than opaque anywhere inside its triangle: it or its image is partly transparent, its opacity mask
+/// is not opaque white, a color mask clears some of its colors, a colorize paint draws its light
+/// pixels partly transparent, or the pixels of its image (looked up in `doc`) are. Each distinct
 /// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
 /// and PDF writers draw them one over another without masks.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
@@ -532,7 +534,7 @@ pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Op
         let Some(image) = n.warp_piece_image() else { continue };
         let NodeKind::Image(im) = &image.kind else { continue };
         let e = image.extras();
-        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
             return true;
         }
         if under.is_some_and(|a| a.over(doc, image, im)) {
@@ -561,8 +563,8 @@ pub struct WarpSeams {
 
 /// A piece of a mesh-warped image whose pixels decide whether its overlaps show through.
 struct SeamPiece {
-    /// The piece's triangle, in document space.
-    triangle: [craft_geom::Point; 3],
+    /// The corners of the convex shape that cuts the piece's image, in document space.
+    shape: Vec<craft_geom::Point>,
     /// Maps document space to the pixels of its image as decoded.
     to_pixels: craft_geom::Affine,
     /// The index of its image's alpha in [`WarpSeams::alphas`].
@@ -594,10 +596,10 @@ impl WarpSeams {
                 let image = n.warp_piece_image()?;
                 let NodeKind::Image(im) = &image.kind else { return None };
                 let e = image.extras();
-                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
                     return None;
                 }
-                let triangle = triangle(n.knockout_outline()?)?;
+                let shape = convex_corners(n.knockout_outline()?)?;
                 let alpha = match under.filter(|a| a.over(doc, image, im)) {
                     Some(a) => *combined.get_or_insert_with(|| {
                         alphas.push((a.width, a.height, a.alpha.to_vec()));
@@ -620,20 +622,21 @@ impl WarpSeams {
                     return None;
                 }
                 let scale = craft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
-                Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha })
+                Some(SeamPiece { shape, to_pixels: scale * im.xf.inverse(), alpha })
             })
             .collect();
         WarpSeams { pieces, alphas }
     }
 
     /// Whether piece `above` (an index into the pieces) drawn over piece `below` can show the
-    /// lower piece through where they overlap: either piece or its image is partly transparent, a
-    /// color mask or a colorize paint changes its alpha, or a pixel of either image within
-    /// [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for a piece that is not a
-    /// triangle of an image that can be decoded; `false` when the triangles do not overlap.
+    /// lower piece through where they overlap: either piece or its image is partly transparent, an
+    /// opacity mask that is not opaque white, a color mask or a colorize paint changes its alpha, or
+    /// a pixel of either image within [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for
+    /// a piece that is not a convex, straight-sided part of an image that can be decoded; `false`
+    /// when the parts do not overlap.
     pub fn shows_through(&self, below: usize, above: usize) -> bool {
         let (Some(Some(a)), Some(Some(b))) = (self.pieces.get(below), self.pieces.get(above)) else { return true };
-        let overlap = convex_intersection(&a.triangle, &b.triangle);
+        let overlap = convex_intersection(&a.shape, &b.shape);
         overlap.len() >= 3 && [a, b].into_iter().any(|p| self.translucent_near(p, &overlap))
     }
 
@@ -669,32 +672,34 @@ impl WarpSeams {
     }
 }
 
-/// The three corners of the straight-sided triangle `outline` draws, in document space.
-fn triangle(outline: &Node) -> Option<[craft_geom::Point; 3]> {
+/// The corners of the one convex, straight-sided shape `outline` draws, in document space.
+fn convex_corners(outline: &Node) -> Option<Vec<craft_geom::Point>> {
     let (bp, _) = clip_outline(outline)?;
     let mut points = vec![];
     for el in bp.elements() {
         match el {
-            craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) if points.is_empty() || points.last() != Some(p) => points.push(*p),
-            craft_geom::PathEl::MoveTo(_) | craft_geom::PathEl::LineTo(_) | craft_geom::PathEl::ClosePath => {}
+            craft_geom::PathEl::MoveTo(p) if points.is_empty() => points.push(*p),
+            craft_geom::PathEl::LineTo(p) => points.push(*p),
+            craft_geom::PathEl::ClosePath => {}
             _ => return None,
         }
     }
-    if points.len() == 4 && points.first() == points.last() {
-        points.pop();
-    }
-    let [a, b, c] = points.as_slice() else { return None };
-    Some([*a, *b, *c])
+    let area = signed_area(&points).abs();
+    let hull = craft_geom::shapes::convex_hull(points);
+    // A convex shape fills its hull.
+    (hull.len() >= 3 && area > 0.0 && (signed_area(&hull).abs() - area).abs() <= 1e-6 * area).then_some(hull)
 }
 
-/// Twice the signed area of polygon `poly`.
-fn signed_area(poly: &[craft_geom::Point]) -> f64 {
-    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum()
+/// Twice the signed area of polygon `poly`, measured from its first corner: from the origin, the
+/// area of a small polygon far away is lost to rounding.
+pub(crate) fn signed_area(poly: &[craft_geom::Point]) -> f64 {
+    let Some(from) = poly.first() else { return 0.0 };
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*a - *from).cross(*b - *from)).sum()
 }
 
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they
 /// do not overlap).
-fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
+pub(crate) fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
     let orientation = signed_area(clip).signum();
     if orientation == 0.0 {
         return vec![];

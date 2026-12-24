@@ -200,6 +200,10 @@ fn write(
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
+        outer_xf: Affine::IDENTITY,
+        placed_patterns: 0,
+        placed_symbols: 0,
+        warp_patterns: HashMap::new(),
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
@@ -456,6 +460,16 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
+    /// How the user space being written in is placed on the page: the transforms of the pattern
+    /// tiles, groups and text elements around it (in a symbol def, the size and turn it is written
+    /// for).
+    outer_xf: Affine,
+    /// How many pattern defs were written for a placement of their own ([`Writer::pattern_def`]).
+    placed_patterns: u32,
+    /// How many symbol defs were written for a size or turn of their own ([`Writer::symbol_use`]).
+    placed_symbols: u32,
+    /// Whether the art of each pattern looked at so far can hold the pieces of a bent image.
+    warp_patterns: HashMap<String, bool>,
     /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.

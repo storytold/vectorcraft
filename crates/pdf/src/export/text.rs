@@ -93,6 +93,9 @@ impl Exporter<'_> {
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+        // The characters' patterns are placed in text space.
+        let placed_xf = self.placed_xf;
+        self.placed_xf = placed_xf * t.xf;
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
@@ -189,6 +192,7 @@ impl Exporter<'_> {
                 self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
             }
         }
+        self.placed_xf = placed_xf;
         if let Some((fl, st, _)) = fill_stroke {
             let mut rest_source = source_xf.map(|xf| xf * fill_stroke_rest.clone());
             fill_stroke_rest.apply_affine(t.xf);
