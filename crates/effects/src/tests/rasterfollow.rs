@@ -2132,6 +2132,22 @@ fn the_shape_art_of_a_skipped_transform_keeps_its_shadows() {
     assert!(near(&shadows_in(&art), &[(10.0, 5.0), (1.0, 0.5)]), "{:?}", shadows_in(&art));
 }
 
+/// The same goes for a symbol instance, also with a Pathfinder effect listed first, which its art does
+/// not have.
+#[test]
+fn the_shape_art_of_an_instances_skipped_transform_keeps_its_shadow() {
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { name: "Wavy".into(), art: Arc::new(path_node(35, wavy(30_000), vec![])), dynamic: false });
+    let hook = |c: &Node| crate::outline_object(Some(&d), c);
+    for first in [vec![], vec![fx("pathfinder.add", json!({}))]] {
+        let mut n = Node::new(NodeId(36), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = [first, vec![shadow(10.0, 5.0, 4.0), thousandfold()]].concat();
+        let art = crate::shape_art(Some(&d), &n, Some(&hook)).unwrap();
+        assert!(near(&shadows_in(&art), &[(10.0, 5.0)]), "{:?}", shadows_in(&art));
+        assert!(!art.appearance.effects.iter().any(|e| e.id == "pathfinder.add"));
+    }
+}
+
 /// A path whose own Transform effect is left out past the budget, in a group whose geometry effect
 /// (a move, which leaves offsets as they are) runs after its members' own, is drawn with its shadow
 /// at its own offset; one within the budget scales the shadow with the path.

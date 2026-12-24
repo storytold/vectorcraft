@@ -168,6 +168,7 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, inside the art of the
 /// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let _operand = OperandArt::enter();
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
@@ -236,7 +237,6 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
     if nodes.spent() || shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
         return None;
     }
-    let _operand = OperandArt::enter();
     let art = hook(n).filter(|art| nodes.charge_with_masks(art))?;
     shown.push(symbol.clone());
     let masked = RefCell::new(HashMap::new());
@@ -404,6 +404,7 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
 /// that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+    let _operand = OperandArt::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
@@ -420,7 +421,6 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
 
 /// [`shape_art_in`] before the groups inside the art pass on their transparency.
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
-    let _operand = OperandArt::enter();
     let fx = crate::reshape::geometry_effects(n);
     let outline = hook.unwrap_or(&crate::outline_text);
     match &n.kind {
@@ -629,7 +629,9 @@ thread_local! {
 }
 
 /// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
-/// an operation as ([`compound_shape_operand`]), not as the art it draws.
+/// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
+/// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
+/// included.
 struct OperandArt(bool);
 
 impl OperandArt {
@@ -651,8 +653,9 @@ impl Drop for OperandArt {
 /// the operation. A live-effect plug-in of its own that paints its pieces gives a group of them
 /// ([`crate::reshape::own_effects_art`]). An empty area gives a group without objects, which the
 /// effects around it leave empty. Past the budget ([`compound_shape_area`]), its members take part as
-/// those of a group do. `None` for a compound shape with a visible Pathfinder effect of its own other
-/// than Trap, which can make several shapes of the area.
+/// those of a group do, without the fills and strokes of the compound shape. `None` for a compound
+/// shape with a visible Pathfinder effect of its own other than Trap, which can make several shapes of
+/// the area.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
     if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
@@ -663,16 +666,20 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // Neither a path nor the members alone have contents between the fills and strokes.
+    m.appearance.contents_index = None;
     let Some(path) = area else {
         crate::note_incomplete_effect();
-        return Some(evaluate_container(doc, &m).unwrap_or(m));
+        m.appearance.items.clear();
+        return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
+            members_as_drawn(doc, &mut m);
+            m
+        }));
     };
     if path.is_empty() {
         return Some(Node::group(n.id, vec![]));
     }
     m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
-    // A path has no contents between its fills and strokes.
-    m.appearance.contents_index = None;
     if crate::reshape::geometry_effects(&m).is_empty() {
         return Some(m);
     }

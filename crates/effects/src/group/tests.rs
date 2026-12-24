@@ -4678,19 +4678,36 @@ fn a_compound_shape_takes_part_as_one_shape_under_the_effect_of_a_group() {
     assert_eq!(art.iter().filter(|c| c.appearance.items.iter().any(paints)).count(), 2, "the fill and the stroke");
 }
 
-/// The one shape has the area that the shape modes of the members make, with and without a geometry
-/// effect of the compound shape itself, which runs before the one of the group.
+/// The one shape has the area that the shape modes of the members make. The compound shape's own Offset
+/// Path runs before the scale of the group: a shape `width` by 10 pt, offset by 10 pt and then halved,
+/// is `width / 2 + 10` by 15 pt (`width / 2 + 20` by 25 pt the other way round).
 #[test]
 fn a_compound_shape_under_the_effect_of_a_group_keeps_its_shape_modes_and_its_own_effect() {
-    for (mode, want) in [(ShapeMode::Add, 150.0), (ShapeMode::Subtract, 50.0), (ShapeMode::Intersect, 50.0), (ShapeMode::Exclude, 100.0)] {
-        let plain = stroked_compound_shape(mode);
-        let doubled = with_effect(plain.clone(), scaled(200.0));
-        for (what, shape, want) in [("plain", plain, want), ("doubled", doubled, 4.0 * want)] {
-            let leaves = member_leaves(None, &moved_group(vec![Arc::new(shape)], 3.0, 0.0), None);
-            assert_eq!(leaves.len(), 1, "{mode:?}, {what}");
-            assert!((shape_area(&leaves[0]) - want).abs() < 0.01, "{mode:?}, {what}: {}", shape_area(&leaves[0]));
-        }
+    let cases =
+        [(ShapeMode::Add, 150.0, 15.0), (ShapeMode::Subtract, 50.0, 5.0), (ShapeMode::Intersect, 50.0, 5.0), (ShapeMode::Exclude, 100.0, 15.0)];
+    for (mode, area, width) in cases {
+        let shape = stroked_compound_shape(mode);
+        let leaves = member_leaves(None, &moved_group(vec![Arc::new(shape.clone())], 3.0, 0.0), None);
+        assert_eq!(leaves.len(), 1, "{mode:?}");
+        assert!((shape_area(&leaves[0]) - area).abs() < 0.01, "{mode:?}: {}", shape_area(&leaves[0]));
+
+        let halved = with_effect(Node::group(NodeId(40), vec![Arc::new(with_effect(shape, offset_10()))]), scaled(50.0));
+        let leaves = member_leaves(None, &halved, None);
+        assert_eq!(leaves.len(), 1, "{mode:?}, offset");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!((b.width() - (width / 2.0 + 10.0)).abs() < 1e-3 && (b.height() - 15.0).abs() < 1e-3, "{mode:?}, offset: {b:?}");
     }
+}
+
+/// [`shape_art`], which gives Make Compound Shape its paint, has the compound shape in the group as one
+/// path with its fill and its stroke.
+#[test]
+fn the_shape_art_of_a_group_with_an_effect_holds_a_compound_shape_as_one_path() {
+    let shape = stroked_compound_shape(ShapeMode::Add);
+    let art = shape_art(None, &moved_group(vec![Arc::new(shape.clone())], 3.0, 0.0), None).unwrap();
+    let [made] = &art.children().unwrap()[..] else { panic!("one path: {art:?}") };
+    assert!(matches!(made.kind, NodeKind::Path { .. }));
+    assert_eq!(made.appearance.items, shape.appearance.items);
 }
 
 /// A compound shape inside another, in a group with an effect, takes part in the area of the outer one,
@@ -4727,6 +4744,31 @@ fn a_compound_shape_in_a_symbol_takes_part_as_one_shape_under_an_effect() {
     }
 }
 
+/// An instance without effects places a symbol that holds a compound shape in a repeat with an effect,
+/// or in the inline graphic of type: the compound shape is one shape there too, with its fill and its
+/// stroke. The repeat's effect halves it, and the graphic keeps its proportions, 15 by 10.
+#[test]
+fn a_compound_shape_in_a_repeat_or_type_in_a_symbol_takes_part_as_one_shape() {
+    let shape = stroked_compound_shape(ShapeMode::Add);
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("shape"), CharStyle::default()));
+    let doc = doc_with_symbols(vec![
+        ("shape", Node::group(NodeId(20), vec![Arc::new(shape.clone())])),
+        ("repeat", Node::group(NodeId(21), vec![Arc::new(with_effect(one_cell(shape), scaled(50.0)))])),
+        ("type", Node::group(NodeId(22), vec![Arc::new(Node::new(NodeId(23), NodeKind::Text(Box::new(text))))])),
+    ]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (symbol, width) in [("repeat", Some(7.5)), ("type", None)] {
+        let leaves = member_leaves(Some(&doc), &instance_of(6, symbol), Some(&hook));
+        assert_eq!(leaves.len(), 1, "{symbol}");
+        assert_eq!(leaves[0].appearance.items.len(), 2, "{symbol}");
+        assert_eq!(leaves[0].appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "{symbol}");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!((b.width() / b.height() - 1.5).abs() < 1e-3, "{symbol}: {b:?}");
+        assert!(width.is_none_or(|w: f64| (b.width() - w).abs() < 1e-3), "{symbol}: {b:?}");
+    }
+}
+
 /// A path without paint beside the compound shape takes part as a shape of its own and still cuts, and
 /// a compound shape without paint takes part as its area.
 #[test]
@@ -4750,7 +4792,8 @@ fn unpainted_paths_still_cut_beside_a_compound_shape_under_the_effect_of_a_group
 }
 
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
-/// shape a box, and one past the budget takes part as its members.
+/// shape a box. One past the budget takes part as its members, each with its own effect applied before
+/// the one of the group, and its own fill adds nothing.
 #[test]
 fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     let mut apart = (*sq(2, 30.0, Color::BLACK)).clone();
@@ -4766,10 +4809,18 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     }
 
     // 200 squares in one place overlap in 19,900 pairs.
-    let mut many = Node::group(NodeId(10), (100..300).map(|id| sq(id, 0.0, Color::BLACK)).collect());
+    let member = |id| Arc::new(with_effect((*sq(id, 0.0, Color::BLACK)).clone(), offset_10()));
+    let mut many = Node::group(NodeId(10), (100..300).map(member).collect());
     many.extras_mut().compound_shape = true;
+    many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
-    assert_eq!(member_leaves(None, &moved_group(vec![Arc::new(many)], 3.0, 0.0), None).len(), 200);
+    let leaves = member_leaves(None, &with_effect(Node::group(NodeId(40), vec![Arc::new(many)]), scaled(50.0)), None);
+    assert_eq!(leaves.len(), 200);
+    for leaf in &leaves {
+        // 10 pt, offset by 10 pt on each side and then halved.
+        let b = leaf.geometric_bounds().unwrap();
+        assert!((b.width() - 15.0).abs() < 1e-3, "{:?}: {b:?}", leaf.id);
+    }
 }
 
 /// The ruler guides of a layer with a Pathfinder effect, a Transform effect that copies its art, or
