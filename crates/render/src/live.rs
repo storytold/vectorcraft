@@ -48,8 +48,10 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// A piece of a mesh-warped image, a scale step, and the sides it stops at
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
-/// The images of a knockout group, and the sides each of their pieces stops at.
-type WarpEdges = (Arc<WarpImages>, Arc<Vec<Sides>>);
+/// The images of a knockout group, held weakly (the reference keeps their allocation, so no other
+/// images get its address, but none of their pieces or outlines), and the sides each of their pieces
+/// stops at.
+type WarpEdges = (Weak<WarpImages>, Arc<Vec<Sides>>);
 
 /// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
 pub(crate) struct WarpImages {
@@ -134,7 +136,8 @@ pub struct JoinedPieces {
 /// when each of its pieces, clipped by its shape alone, paints that shape whole: pieces that opacity
 /// masks cut and those of an image whose pixels are small beside `reach` stop at the image's frame,
 /// and an outline over them would draw the image's outer edge too light. A piece the warp squeezed
-/// to a line stays with the pieces around it, and a hidden one is no part of the outline.
+/// to a line stays with the pieces around it, unless other art was added to it, which the outline
+/// would cut. A hidden piece is no part of the outline.
 pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
     let WarpImages { pieces: shown, image_of, outlines } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
     let within = crate::effects::warp_pieces_edge_over(&shown, &image_of, reach);
@@ -142,7 +145,7 @@ pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
     let mut before = None;
     let mut joined: Vec<Option<(usize, Node)>> = Vec::with_capacity(shown.len());
     for ((c, image), within) in shown.iter().zip(&image_of).zip(within) {
-        if crate::effects::collapsed_warp_piece(c) {
+        if painted_straight(c) && crate::effects::collapsed_warp_piece(c) {
             joined.push(before.map(|image| (image, Node::clone(c))));
             continue;
         }
@@ -177,10 +180,10 @@ pub(crate) struct LiveCache {
     pub(crate) widened: FrameCache<WidenedKey, (Arc<Node>, Arc<Node>)>,
     /// The mesh-warped images of knockout groups, by the first piece in each group
     /// ([`Renderer::warp_images`]).
-    warp_images: FrameCache<usize, Arc<WarpImages>>,
+    pub(crate) warp_images: FrameCache<usize, Arc<WarpImages>>,
     /// The sides those images' pieces stop at, by the first piece in the group and scale step
     /// ([`Renderer::warp_edges`]).
-    warp_edges: FrameCache<(usize, usize), WarpEdges>,
+    pub(crate) warp_edges: FrameCache<(usize, usize), WarpEdges>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -767,12 +770,14 @@ impl Renderer {
         let (step, pixel) = pixel_step(f)?;
         let key = (Arc::as_ptr(images.pieces.first()?) as usize, step);
         if let Some(kept) = self.live.warp_edges.get(&key, self.stamp)
-            && Arc::ptr_eq(&kept.0, images)
+            && std::ptr::eq(kept.0.as_ptr(), Arc::as_ptr(images))
         {
             return Some(kept.1.clone());
         }
         let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
-        self.live.warp_edges.insert(key, (images.clone(), sides.clone()), sides.len() * size_of::<Sides>(), self.stamp);
+        // The bytes count the images' allocation that the weak reference keeps.
+        let bytes = size_of::<WarpImages>() + sides.len() * size_of::<Sides>();
+        self.live.warp_edges.insert(key, (Arc::downgrade(images), sides.clone()), bytes, self.stamp);
         Some(sides)
     }
 

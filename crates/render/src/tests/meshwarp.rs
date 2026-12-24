@@ -375,6 +375,51 @@ fn a_painted_clipping_path_shows_over_a_squeezed_image() {
     assert_eq!(drawn(&d).pixel(120, 120), [0, 0, 255, 255]);
 }
 
+/// A piece whose image the warp squeezed to a line is written with the pieces around it, and on its
+/// own when it holds other art too.
+#[test]
+fn art_added_to_a_squeezed_piece_is_not_joined_with_the_image() {
+    // GUARDS: a squeezed piece was joined whatever it held, and the image's outline cut that art.
+    for added in [false, true] {
+        let d = warped(&|p| p, false, false, |g| {
+            let parts = Arc::make_mut(&mut g.children_mut().unwrap()[9]).children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("an image") };
+            im.xf = Affine::new([20.0, 0.0, 0.0, 0.0, 10.0, 50.0]);
+            if added {
+                let square = craft_geom::shapes::rectangle(Rect::new(92.0, 40.0, 98.0, 60.0));
+                parts.push(Arc::new(Node::path(NodeId(900), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+            }
+        });
+        let joined = joined_warp_pieces(d.layers[0].children().unwrap()[0].children().unwrap(), 0.5);
+        let alone: Vec<usize> = joined.pieces.iter().enumerate().filter(|(_, p)| p.is_none()).map(|(i, _)| i).collect();
+        assert_eq!(alone, if added { vec![9] } else { vec![] }, "added {added}");
+    }
+}
+
+/// The sides kept for a bent image's pieces are used again while the image's pieces and outline are
+/// kept, and do not keep those.
+#[test]
+fn the_sides_kept_for_warp_pieces_do_not_keep_the_images() {
+    // GUARDS: the sides held the pieces and outlines past the budget of the cache that counts them.
+    let d = warped(&|p| p, false, false, |_| {});
+    let opts = RenderOptions { background: None, ..Default::default() };
+    let mut r = Renderer::new();
+    let frame = |r: &mut Renderer| r.render(&d, 400, 400, Affine::scale(4.0), &opts).pixels;
+    let sides = |r: &Renderer| r.live.warp_edges.used_in(r.stamp).map(|(_, sides)| sides.clone()).collect::<Vec<_>>();
+    let first = frame(&mut r);
+    let kept = sides(&r);
+    assert_eq!(kept.len(), 1);
+    assert!(frame(&mut r) == first, "the second frame");
+    assert!(std::sync::Arc::ptr_eq(&kept[0], &sides(&r)[0]), "the second frame uses the sides the first one kept");
+
+    let images: Vec<_> = r.live.warp_images.used_in(r.stamp).map(std::sync::Arc::downgrade).collect();
+    assert_eq!(images.len(), 1);
+    r.live.warp_images.clear();
+    assert_eq!(r.live.warp_edges.len(), 1, "the sides are still kept");
+    assert!(images[0].upgrade().is_none(), "the sides keep the images");
+    assert!(frame(&mut r) == first, "a frame that finds the images again");
+}
+
 /// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
 /// again.
 #[test]
