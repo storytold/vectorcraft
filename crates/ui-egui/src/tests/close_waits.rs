@@ -62,6 +62,11 @@ fn prompt_open(app: &VectorcraftApp) -> bool {
     app.dialogs().unwrap().with(|h| h.is_open::<WaitPrompt>())
 }
 
+/// The first line of the open prompt.
+fn prompt_message(app: &VectorcraftApp) -> String {
+    app.dialogs().unwrap().with(|h| h.get_mut::<WaitPrompt>().expect("the prompt is open").0.shown_message(&app.host))
+}
+
 fn asks_to_save(app: &VectorcraftApp) -> bool {
     app.dialogs().unwrap().with(|h| h.is_open::<HostedUnsavedChangesDialog>())
 }
@@ -276,7 +281,7 @@ fn quit_follows_a_font_being_installed() {
         assert!(!prompt_open(&app) && !app.quits(), "{choice:?}: not before the delay");
         app.now_override = Some(2.0 * export_progress::DELAY);
         frame(&mut app);
-        assert!(prompt_open(&app), "{choice:?}");
+        assert_eq!(prompt_message(&app), "A font is still being installed or removed.", "{choice:?}");
         if let Some(choice) = choice {
             press(&mut app, choice);
         }
@@ -288,6 +293,34 @@ fn quit_follows_a_font_being_installed() {
         assert!(!prompt_open(&app), "{choice:?}");
         assert_eq!(app.quits(), choice != Some(PromptChoice::Cancel), "{choice:?}: once the font is installed");
     }
+}
+
+/// The prompt of a Quit that follows a file and a font names the font once the file is written.
+#[test]
+fn the_quit_prompt_names_the_font_once_the_file_is_written() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), move || {
+        let _ = released.recv();
+        Box::new(|_: &mut VectorcraftApp| {})
+    });
+    assert!(matches!(app.close_decision(), CloseDecision::Hold));
+    app.now_override = Some(2.0 * export_progress::DELAY);
+    frame(&mut app);
+    assert!(prompt_message(&app).contains("a.vectorcraft"), "{}", prompt_message(&app));
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(!app.quits());
+    assert_eq!(prompt_message(&app), "A font is still being installed or removed.");
+    release.send(()).unwrap();
+    background::wait_lookups(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.quits() && !prompt_open(&app));
 }
 
 /// A window that lost its graphics device can't ask: its close follows the files, and a second request closes at once.

@@ -452,6 +452,11 @@ impl Background {
         false
     }
 
+    /// Is work started with [`look_up_to_the_end`] all that Quit still waits for?
+    pub(crate) fn only_awaits(&self) -> bool {
+        self.jobs.is_empty() && self.queue.is_empty() && self.awaits()
+    }
+
     /// The labels of the saves and exports that wait in the queue.
     pub(crate) fn queued_labels(&self) -> impl Iterator<Item = &str> {
         self.queue.iter().map(|q| q.label.as_str())
@@ -953,6 +958,25 @@ pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
     wait_all(app);
     #[cfg(not(target_arch = "wasm32"))]
     wait_awaited(app);
+}
+
+/// Gives the work started with [`look_up_to_the_end`] `limit` to end before the app quits without waiting for it, so
+/// that a change to the font store that has begun is not cut short. What still runs after that goes on.
+pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Duration) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::RecvTimeoutError;
+        let end = std::time::Instant::now() + limit;
+        for lookup in std::mem::take(&mut app.background.awaited) {
+            match lookup.rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+                Ok(found) => found(app),
+                Err(RecvTimeoutError::Disconnected) => (lookup.lost)(app),
+                Err(RecvTimeoutError::Timeout) => app.background.awaited.push(lookup),
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, limit);
 }
 
 /// Applies the result of all work started with [`look_up_to_the_end`], waiting for what still runs.
