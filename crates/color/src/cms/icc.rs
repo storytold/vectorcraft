@@ -569,6 +569,16 @@ impl IccProfile {
         Some((lab::xyz_to_lab(xyz), bpc_skipped))
     }
 
+    /// The C, M and Y (with no black) that this CMYK profile prints closest to `inks`,
+    /// media-relative, searched for from `init`. `None` when the profile has no transform to Lab.
+    pub(super) fn without_black(&self, inks: [f32; 4], init: [f32; 3]) -> Option<[f32; 3]> {
+        let lab = |inks: [f32; 4]| self.to_d50_lab(&inks, Intent::RelativeColorimetric, false).map(|(lab, _)| lab);
+        let target = lab(inks)?;
+        // Inks the transform fails on are as far away as can be, so the search doesn't step there.
+        let far = lab::Lab::new(1e6, 0.0, 0.0);
+        Some(super::GenericCmyk::solve_cmy_in(|[c, m, y]| lab([c, m, y, 0.0]).unwrap_or(far), target, init))
+    }
+
     fn direct_xf(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Arc<Direct>> {
         if dest.kind != ProfileKind::Rgb {
             return None;
