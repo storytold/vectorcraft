@@ -100,6 +100,18 @@ impl GraphDesign {
         Some(n.trim().to_string()).filter(|n| !n.is_empty())
     }
 
+    /// The start of the numbered variants of the design name `name` (`Coin` of `Coin 2`): `name`, cut so that a
+    /// variant is no longer than [`Self::MAX_NAME`].
+    pub fn numbered_stem(name: &str) -> &str {
+        // A space and the number. Two documents hold at most twice as many designs as one can.
+        const NUMBER: usize = 5;
+        if name.chars().count() + NUMBER <= Self::MAX_NAME {
+            return name;
+        }
+        let end = name.char_indices().nth(Self::MAX_NAME - NUMBER).map_or(name.len(), |(at, _)| at);
+        name[..end].trim_end()
+    }
+
     /// `art` as plain design art: a graph inside it becomes the plain group it draws as, so a marker never holds a
     /// graph of its own (that its commands would then edit).
     pub fn plain_art(art: &crate::Node) -> crate::Node {
@@ -612,6 +624,27 @@ impl GraphSpec {
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
+    }
+
+    /// The names of the designs that the series name for their markers and their columns.
+    pub fn design_names(&self) -> impl Iterator<Item = &str> {
+        let columns = self.series_columns.iter().flatten().map(|c| c.design.as_str());
+        self.series_markers.iter().flatten().map(String::as_str).chain(columns)
+    }
+
+    /// Visit the name of each design that a series names for its markers or its columns, to change it. `None` gives
+    /// the series its default marks.
+    pub fn map_designs(&mut self, mut f: impl FnMut(&mut Option<String>)) {
+        self.series_markers.iter_mut().filter(|marker| marker.is_some()).for_each(&mut f);
+        for series in &mut self.series_columns {
+            let Some(column) = series else { continue };
+            let mut design = Some(std::mem::take(&mut column.design));
+            f(&mut design);
+            match design {
+                Some(design) => column.design = design,
+                None => *series = None,
+            }
+        }
     }
 
     /// How wide Draw Filled Lines draws a line, in points: [`Self::line_width`], else [`DEFAULT_FILLED_LINE_WIDTH`]. A
