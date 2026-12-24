@@ -14842,8 +14842,11 @@ with a white background. Inner Glow and Feather paint inside the object, and sha
 reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
 when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
 and copies it draws, and area type and type on a path with those on the type's frame or path, also
-when the type clips a group and in a symbol's art.
-A Repeater that clips its copies adds no reach past its boundary. In one object, evaluating blends, envelopes and
+when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend or repeat
+adds reach only where the type is drawn as outlines: under a geometry effect, or when the blend or repeat has an
+effect of its own such as a Drop Shadow. An envelope always draws its type as outlines. An Intertwine group is
+measured with its raster effects only in an envelope, which draws them. The copies of a Repeater that clips them add no reach past its boundary, and the Repeater's own effects, such as a
+Drop Shadow, still do. In one object, evaluating blends, envelopes and
 repeats for this makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective of
 their own. An object that holds Rasterize images on white, SVG filters or Radial Blurs is measured in several passes,
 and all of them together make at most 16 times as many. In that total a symbol instance whose art is measured counts

@@ -1506,12 +1506,20 @@ fn with_type_rows(symbols: &SymbolBoxes, n: &Node, c: &Node, b: Rect) -> Rect {
 }
 
 /// How far type `n` draws past its visual bounds with its letters, their strokes and its type path
-/// ([`own_drawn_box`]). 0 for any other kind of object.
+/// ([`own_drawn_box`]). 0 for any other kind of object. A type path with effects does not count:
+/// [`type_path_reach`] and [`clip_paint_reach`] measure it, as the effects do not turn or grow with
+/// the copies of a repeat as the letters do ([`placed_type_reach_in`]).
 fn letters_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    if !matches!(n.kind, NodeKind::Text(_)) {
-        return 0.0;
-    }
-    past_box(effects::measuring_effects(|| own_drawn_box(symbols, n)), n.visual_bounds_with(symbols))
+    let NodeKind::Text(t) = &n.kind else { return 0.0 };
+    let letters = type_path_fx(n).map(|_| {
+        let mut t = t.clone();
+        t.type_path_paint = None;
+        let mut letters = n.clone();
+        letters.kind = NodeKind::Text(t);
+        letters
+    });
+    let drawn = effects::measuring_effects(|| own_drawn_box(symbols, letters.as_ref().unwrap_or(n)));
+    past_box(drawn, n.visual_bounds_with(symbols))
 }
 
 /// [`placed_effect_bounds`] with the room culling leaves ([`cull_bounds`]). The pieces are made only
@@ -1872,7 +1880,8 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
 
 /// Visits `n` and the source art in it whose paint can show. Unless `culls`, that leaves out the
 /// sources of a clipped Repeater, whose boundary holds what they paint, and the members under the
-/// clipping path of a clip group or clipping layer, which hides what they paint past it.
+/// clipping path of a clip group or clipping layer, which hides what they paint past it. The clip
+/// hides the raster effects of the clipping path's fills too ([`effects::without_clipped_raster`]).
 fn walk_shown_art(n: &Node, culls: bool, f: &mut impl FnMut(&Node)) {
     if culls {
         n.walk_art(&mut |c| f(c));
@@ -1880,7 +1889,11 @@ fn walk_shown_art(n: &Node, culls: bool, f: &mut impl FnMut(&Node)) {
     }
     f(n);
     for c in art_members(n).iter().take(shown_members(n, culls)) {
-        walk_shown_art(c, culls, f);
+        if n.clips() {
+            walk_shown_art(&effects::without_clipped_raster(c), culls, f);
+        } else {
+            walk_shown_art(c, culls, f);
+        }
     }
 }
 

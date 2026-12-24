@@ -66,7 +66,7 @@ use crate::{
     expanded_live_group_charged, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
     needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps,
-    staged_effects,
+    staged_effects, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -509,11 +509,16 @@ fn art_members(n: &Node) -> &[Arc<Node>] {
 
 /// Visits `n` and the source art in it whose paint can show: only the clipping path of a clip group
 /// or clipping layer, which hides what its other members paint past it, and not the sources of a
-/// clipped Repeater, whose boundary holds what they paint.
+/// clipped Repeater, whose boundary holds what they paint. The clip hides the raster effects of the
+/// clipping path's fills too ([`without_clipped_raster`]).
 fn walk_shown_art(n: &Node, f: &mut impl FnMut(&Node)) {
     f(n);
     for c in shown_members(n) {
-        walk_shown_art(c, f);
+        if n.clips() {
+            walk_shown_art(&without_clipped_raster(c), f);
+        } else {
+            walk_shown_art(c, f);
+        }
     }
 }
 
@@ -522,14 +527,32 @@ fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     art_members(n).iter().take(if n.clips() { 1 } else { usize::MAX })
 }
 
-/// Whether `n` has a visible geometry effect, its own or on a fill or stroke of its own.
-fn has_geometry_effect(n: &Node) -> bool {
-    has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(i.effects()))
+/// Whether `n` has a visible effect, its own or on a fill or stroke of its own, whose reach can
+/// depend on the size of the art it runs on: a geometry effect, a Radial Blur or an SVG filter.
+fn has_proportional_effect(n: &Node) -> bool {
+    let proportional = |fx: &[vectorcraft_doc::Effect]| {
+        let by_size = |e: &RasterFx| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
+        has_geometry(fx) || raster_effects(fx).iter().any(by_size)
+    };
+    proportional(&n.appearance.effects) || n.appearance.items.iter().any(|i| proportional(i.effects()))
 }
 
 /// Whether `n` is an Intertwine group with a visible geometry effect of its own.
 fn is_reshaped_intertwine(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Intertwine { .. }) && !geometry_effects(n).is_empty()
+}
+
+/// Whether `n` is an Intertwine group with a visible effect of its own.
+fn is_effected_intertwine(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Intertwine { .. }) && n.appearance.effects.iter().any(|e| e.visible)
+}
+
+/// Whether `n` is an Intertwine group that draws none of its raster effects outside an envelope: one
+/// without Vector Halftone, a color adjustment, a 3D effect or a Transform effect that makes art of
+/// the group, all of which draw the group with its other effects. Crop Marks draw the group itself.
+fn leaves_out_raster(n: &Node) -> bool {
+    let drawn = |n: &Node| has_transform_art(n) || has_halftone(n) || has_adjustment(n) || has_revolve(n) || has_solid(n);
+    matches!(n.kind, NodeKind::Intertwine { .. }) && !drawn(n)
 }
 
 /// The box of the region that clipping path `clip` clips to ([`crate::clip_outline`]), `None` when it
@@ -973,8 +996,11 @@ enum SymbolCheck {
     TypeRows,
     /// Whether the art holds an Intertwine group with geometry effects.
     ReshapedIntertwine,
-    /// Whether an object in the art, or a fill or stroke of one, has a geometry effect.
-    GeometryEffects,
+    /// Whether the art holds an Intertwine group with effects.
+    EffectedIntertwine,
+    /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can
+    /// follow the size of the art ([`has_proportional_effect`]).
+    ProportionalEffects,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -990,7 +1016,7 @@ enum SymbolPass {
 
 /// A symbol's name, the scale and turn of an instance and of the measurement frame, whether the
 /// instance outlines the type in the art ([`Drawn::outlines_symbol_type`]), and whether an envelope
-/// bends an Intertwine group with geometry effects in the art ([`Drawn::bent`]).
+/// bends an Intertwine group with effects in the art ([`Drawn::bent`]).
 type SymbolPaintKey = (String, [u64; 8], bool, bool);
 
 /// The measurements of art that a symbol instance places alike for a [`SymbolPaintKey`].
@@ -1029,7 +1055,7 @@ impl InstanceCount {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 9]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 10]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -1050,7 +1076,7 @@ struct Drawn<'s, 'd> {
     /// Whether a live object around the art being measured draws the type in it as outlines
     /// ([`outlines_type`]).
     outlined_type: Cell<bool>,
-    /// Whether an envelope around the art being measured bends it: it draws the geometry effects of an
+    /// Whether an envelope around the art being measured bends it: it draws the effects of an
     /// Intertwine group, which the group on its own leaves out.
     bent: Cell<bool>,
     three_d: bool,
@@ -1231,7 +1257,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if leaf && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
         }
-        let own = own_raster(n);
+        let mut own = own_raster(n);
+        // The art of an envelope holds the groups it makes of the Intertwine groups in it.
+        if leaves_out_raster(n) {
+            own.object.clear();
+        }
         let content = self.paint_before_stack(n, a, own_box, measure, &own, whole || !own.object.is_empty());
         if own.object.is_empty() {
             return content;
@@ -1381,7 +1411,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let [p, q, r, s, e, f] = xf.as_coeffs();
         let [i, j, k, l, ..] = a.as_coeffs();
-        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), outlined, self.bent.get() && self.holds_reshaped_intertwine(n));
+        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), outlined, self.bent.get() && self.holds_effected_intertwine(n));
         let mut cached = self.symbol_paint.borrow().get(&key).copied().unwrap_or_default();
         // Only the passes over the current object share its allowances.
         if cached.object != self.object.get() {
@@ -1518,15 +1548,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// How far the effects in live object `n` reach past its box on the farthest side: each object is
-    /// measured in the source art, the steps of blends as they are drawn, and the regions that
-    /// geometry effects move where they clip ([`Self::region_reach`]). 0 for a clipped Repeater, whose
-    /// boundary holds what its copies paint. A clip hides what the members under its clipping path
-    /// paint past it.
+    /// measured in the source art, the steps of blends as they are drawn, the regions that
+    /// geometry effects move where they clip ([`Self::region_reach`]), and the art that the envelopes
+    /// in `n` bend ([`Self::bent_reach`]). 0 for a clipped Repeater, whose boundary holds what its
+    /// copies paint. A clip hides what the members under its clipping path paint past it.
     fn live_reach(&self, n: &Node) -> f64 {
         if is_clipped_repeater(n) {
             return 0.0;
         }
-        let mut reach = if self.bent.get() { 0.0 } else { self.region_reach(n) };
+        let mut reach = if self.bent.get() { 0.0 } else { self.region_reach(n).max(self.bent_reach(n)) };
         // [`Self::members_reach`] measures the Intertwine groups that an envelope bends.
         let measure = |c: &Node| self.bending(false, || self.source_extent(c));
         walk_shown_art(n, &mut |c| reach = reach.max(self.reach_past(measure(c), c)));
@@ -1569,7 +1599,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 clear_type_rows(&mut drawn);
                 self.reach_past(self.drawing_type(false, || self.member_extent(&drawn)), c)
             }
-            NodeKind::SymbolInstance { .. } if self.bent.get() && self.holds_reshaped_intertwine(c) => {
+            NodeKind::SymbolInstance { .. } if self.bent.get() && self.holds_effected_intertwine(c) => {
                 let art = self.measure_symbol_art(c, Affine::IDENTITY, SymbolPass::Extent);
                 self.reach_past(art.and_then(|p| p.bounds), c)
             }
@@ -1578,16 +1608,32 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Text(_) => self.reach_past(type_path_with_effects(c).and_then(|frame| self.member_extent(&frame)), c),
             _ => self.members_reach(c, outlined),
         };
-        // An envelope leaves the geometry effects of an Intertwine group out of a clipping path.
-        let bends = |c: &Node| bent && !(n.clips() && self.holds_reshaped_intertwine(c));
+        // An envelope leaves the effects of an Intertwine group out of a clipping path.
+        let bends = |c: &Node| bent && !(n.clips() && self.holds_effected_intertwine(c));
         shown_members(n).filter(|c| c.visible).map(|c| self.bending(bends(c), || reach(c))).fold(0.0, f64::max)
     }
 
-    /// `n` with each Intertwine group in it that has geometry effects as the plain group that an
-    /// envelope makes of it, which those effects reshape. The groups and layers in `n` without a clip
-    /// are searched. `None` when they hold no such group.
+    /// How far the art that the envelopes in live object `n` bend reaches past the box of each, on the
+    /// farthest side, when it holds an effect whose reach follows the size of the bent art
+    /// ([`Self::placed_extent`]). 0 in an envelope, which measures all the art it bends itself, and in
+    /// a clip, which hides what its members paint past it. Objects with effects of their own are
+    /// measured with everything in them ([`Self::members_reach`]).
+    fn bent_reach(&self, n: &Node) -> f64 {
+        if matches!(n.kind, NodeKind::Envelope { .. }) || n.clips() || n.is_compound_shape() {
+            return 0.0;
+        }
+        let reach = |c: &Arc<Node>| match &c.kind {
+            NodeKind::Envelope { .. } => self.reach_past(self.placed_extent(c), c),
+            _ => self.bent_reach(c),
+        };
+        art_members(n).iter().filter(|c| c.visible && !has_object_effects(c)).map(reach).fold(0.0, f64::max)
+    }
+
+    /// `n` with each Intertwine group in it that has effects as the plain group with those effects
+    /// that an envelope makes of it. The groups and layers in `n` without a clip are searched. `None`
+    /// when they hold no such group.
     fn with_bent_intertwines(&self, n: &Node) -> Option<Node> {
-        if is_reshaped_intertwine(n) {
+        if is_effected_intertwine(n) {
             let mut group = self.live_group(n)?;
             group.appearance.effects.extend(n.appearance.effects.iter().cloned());
             return Some(self.with_bent_intertwines(&group).unwrap_or(group));
@@ -1628,8 +1674,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The area of the keys and steps of a blend on a spine, of the copies of a radial, mirror or
-    /// Repeater repeat that holds effects, and of the art that an envelope with a geometry effect in it
-    /// bends, each with its own effects where `n` places it. `None` for any other live object.
+    /// Repeater repeat that holds effects, and of the art that an envelope with an effect in it whose
+    /// reach follows the size of the art bends ([`has_proportional_effect`]), each with its own effects
+    /// where `n` places it. `None` for any other live object.
     fn placed_extent(&self, n: &Node) -> Option<Rect> {
         let placed = match &n.kind {
             NodeKind::Repeat(r) if is_clipped_repeater(n) => {
@@ -1645,7 +1692,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 return self.member_extent(&group);
             }
             NodeKind::Repeat(r) => !matches!(r.kind, RepeatKind::Grid { .. }) && (r.distorted() || self.holds_effects(n)),
-            NodeKind::Envelope { content, .. } => content.iter().any(|c| self.art_holds(c, SymbolCheck::GeometryEffects, has_geometry_effect)),
+            NodeKind::Envelope { content, .. } => {
+                content.iter().any(|c| self.art_holds(c, SymbolCheck::ProportionalEffects, has_proportional_effect))
+            }
             _ => is_blend_on_spine(n),
         };
         let art = placed.then(|| self.live_group(n)).flatten()?;
@@ -1808,6 +1857,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
+        }
+        if leaves_out_raster(n) {
+            return self.raster_extent(n);
         }
         if let Some((stage, maps)) = self.raster_stage(n) {
             let b = self.member_extent(&stage)?;
@@ -1992,6 +2044,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.art_holds(n, SymbolCheck::ReshapedIntertwine, is_reshaped_intertwine)
     }
 
+    /// Whether `n` is or holds an Intertwine group with effects, in nested symbol art too.
+    fn holds_effected_intertwine(&self, n: &Node) -> bool {
+        self.art_holds(n, SymbolCheck::EffectedIntertwine, is_effected_intertwine)
+    }
+
     /// Whether `test`, which only an object with effects passes, accepts `n` or an object in it, in
     /// nested symbol art too. `check` keeps the result for each symbol.
     fn art_holds(&self, n: &Node, check: SymbolCheck, test: fn(&Node) -> bool) -> bool {
@@ -2086,11 +2143,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// opacity too unless `shown`. The steps of a blend can show the effects of a key that is hidden
     /// or at 0% opacity. A clipped Repeater's boundary holds what the effects in it paint.
     fn reaches_within(&self, n: &Node, shown: bool) -> bool {
+        if shown && !(n.visible && n.opacity > 0.0) {
+            return false;
+        }
         // An instance's fill or stroke without paint passes its effects on too.
         let own = || own_raster(n).iter().any(reaches) || has_instance_row_raster(n);
         let in_frame = || n.type_path_shape().is_some_and(|frame| own_raster(&frame).iter().any(reaches));
         let in_art = || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_has_raster_reach(n, symbol));
-        (!shown || n.visible && n.opacity > 0.0) && (own() || in_frame() || in_art()) || self.members_reach_past(n, shown)
+        own() || in_frame() || in_art() || self.members_reach_past(n, shown)
     }
 
     /// Whether a raster effect in live object `n` can paint past it, without those that live type

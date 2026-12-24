@@ -17,7 +17,11 @@ glows at 0% opacity add no reach. A symbol instance is measured with the raster 
 when a group, a clipping group, another symbol or an effect of the instance holds or reshapes it. A blend,
 envelope or repeat is measured with the raster effects on the steps, bent art and copies it draws, and area type and
 type on a path with those on the type's frame or path, also when the type clips a group and in a symbol's art.
-A Repeater that clips its copies adds no reach past its boundary. Evaluating the blends, envelopes and repeats in one object for this makes at most 131,072
+A raster effect on a fill or stroke of type in a blend or repeat adds reach only where the type is drawn as outlines:
+under a geometry effect, or when the blend or repeat has an effect of its own such as a Drop Shadow. An envelope always
+draws its type as outlines. An Intertwine group is measured with its raster
+effects only in an envelope, which draws them. The copies of a Repeater that clips them add no reach past its boundary,
+and the Repeater's own effects still do. Evaluating the blends, envelopes and repeats in one object for this makes at most 131,072
 objects, not counting those with a geometry or 3D effect or a perspective of their own. The passes that Rasterize images
 on white, SVG filters and Radial Blurs in it need make at most 16 times as many together, where a symbol instance whose
 art is measured counts as 32 and a pass as 1. Past either limit the others are measured without the raster effects in

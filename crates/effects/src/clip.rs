@@ -170,6 +170,27 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
 }
 
+/// Clipping path `clip`, a path or compound path, without the raster effects that paint only inside
+/// the clip: those of its fills, and its own when none of its strokes paint ([`Node::clip_paint`]).
+/// Its geometry effects stay, as they reshape the region it clips to. Any other object is unchanged.
+pub fn without_clipped_raster(clip: &Node) -> std::borrow::Cow<'_, Node> {
+    let raster = |e: &vectorcraft_doc::Effect| !crate::raster_effects(std::slice::from_ref(e)).is_empty();
+    let leaf = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let fills = leaf && clip.appearance.items.iter().any(|i| i.is_fill() && i.effects().iter().any(raster));
+    let own = leaf && clip.appearance.effects.iter().any(raster) && clip.clip_paint().stroke.is_none();
+    if !fills && !own {
+        return std::borrow::Cow::Borrowed(clip);
+    }
+    let mut m = clip.clone();
+    if own {
+        m.appearance.effects.retain(|e| !raster(e));
+    }
+    for item in m.appearance.items.iter_mut().filter(|i| i.is_fill()) {
+        item.effects_mut().retain(|e| !raster(e));
+    }
+    std::borrow::Cow::Owned(m)
+}
+
 /// Clip group or clipping layer `n` with its clipping path as Expand Appearance leaves it: clipping
 /// to the region the canvas clips to, without effects. What the clipping path paints, with its
 /// effects, becomes art beside that region for the caller to expand
