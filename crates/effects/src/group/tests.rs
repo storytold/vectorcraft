@@ -4632,6 +4632,137 @@ fn masks_of_image_pieces_in_the_masks_of_graph_designs_stay_linked() {
     }
 }
 
+/// With Don't Fill Open Paths on, a group's own fill leaves out its open subpaths whatever the
+/// group's effects make of them: Offset Path and Outline Stroke close them.
+#[test]
+fn a_groups_fill_leaves_out_the_open_paths_its_own_effects_close() {
+    use craft_geom::SubPath;
+    let triangle = || SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let bare = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let node = |id: u64, path: PathData| Arc::new(Node::path(NodeId(id), path, bare.clone()));
+    let mixed = PathData::new(square.subpaths.iter().cloned().chain([triangle()]).collect());
+    let mask = |path: PathData| {
+        let mut clip = Node::path(NodeId(5), path, Appearance::default());
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let mut g = Node::group(NodeId(6), vec![Arc::new(clip), node(7, shapes::rectangle(Rect::new(60.0, 0.0, 90.0, 30.0)))]);
+        if let NodeKind::Group { clip, .. } = &mut g.kind {
+            *clip = true;
+        }
+        Arc::new(g)
+    };
+    let members = [
+        ("two paths", vec![node(1, square.clone()), node(2, PathData::single(triangle()))]),
+        ("one path of both", vec![node(1, mixed.clone())]),
+        ("a clipping path of both", vec![mask(mixed)]),
+        ("a sublayer's group", vec![node(1, square.clone()), Arc::new(Node::group(NodeId(3), vec![node(2, PathData::single(triangle()))]))]),
+        ("an open clipping path", vec![node(1, square), mask(PathData::single(triangle()))]),
+    ];
+    let effects = [offset_10(), effect("path.outlineStroke", serde_json::json!({}))];
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, children) in members {
+        for e in &effects {
+            for on in [false, true] {
+                let mut d = Document::new(100.0, 100.0);
+                d.setup.dont_fill_open_paths = on;
+                let mut g = Node::group(NodeId(10), children.clone());
+                g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+                g.appearance.effects.push(e.clone());
+                let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+                let mut filled: Option<Rect> = None;
+                drawn.walk(&mut |n| {
+                    if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                        && let Some(b) = n.geometric_bounds()
+                    {
+                        filled = Some(filled.map_or(b, |f| f.union(b)));
+                    }
+                });
+                let right = filled.unwrap_or_else(|| panic!("{what}, {}: the square is filled", e.id)).x1;
+                assert_eq!(right > 50.0, !on, "{what}, {}, setting {on}: the fill ends at {right}", e.id);
+            }
+        }
+    }
+}
+
+/// A path that was closed keeps the fill of its group when the group's own effect opens it.
+#[test]
+fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let line = Node::path(NodeId(2), PathData::single(line), Appearance::default());
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(square), Arc::new(line)]), effect("addon.path.dashes", serde_json::json!({})));
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+    let mut fills = vec![];
+    drawn.walk(&mut |n| {
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first()
+            && f.paint == red
+        {
+            fills.push((f.effects.is_empty(), n.geometric_bounds().map(|b| b.x1 < 50.0)));
+        }
+    });
+    assert_eq!(fills, [(true, Some(true))], "the square's dashes, with no effect left to drop them");
+}
+
+/// Which subpaths a group's fill leaves out does not depend on the names of its members.
+#[test]
+fn a_groups_fill_paints_a_closed_member_whatever_its_name() {
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let line = Arc::new(Node::path(NodeId(2), PathData::single(line), Appearance::default()));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let mark = || Some(open_fills::OPEN_PARTS.to_string());
+    for (path_name, group_name) in [(None, None), (mark(), None), (None, mark()), (mark(), mark())] {
+        let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        square.name = path_name.clone();
+        let mut inner = Node::group(NodeId(3), vec![Arc::new(square)]);
+        inner.name = group_name.clone();
+        let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(inner), line.clone()]), offset_10());
+        g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+        let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+        let (mut fills, mut names) = (vec![], vec![]);
+        drawn.walk(&mut |n| {
+            if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red) {
+                fills.extend(n.geometric_bounds().map(|b| b.x1 < 50.0));
+            }
+            names.extend(n.name.clone());
+        });
+        assert_eq!(fills, [true], "the square and not the line, with names {path_name:?} and {group_name:?}");
+        assert_eq!(names, group_name.into_iter().chain(path_name).collect::<Vec<_>>(), "the members keep their names");
+    }
+}
+
+/// Finding the subpaths a group's fill leaves out costs a bounded placement nothing more: a group
+/// that fits with Don't Fill Open Paths off fits with it on.
+#[test]
+fn a_group_costs_a_bounded_placement_the_same_with_open_paths_unfilled() {
+    use craft_geom::SubPath;
+    let line = SubPath::polyline(&[Point::new(0.0, 60.0), Point::new(20.0, 60.0), Point::new(0.0, 80.0)], false);
+    let squares = [0.0, 60.0].map(|x| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)).subpaths[0].clone());
+    let squares = Node::path(NodeId(1), PathData::new(squares.to_vec()), Appearance::default());
+    let line = Node::path(NodeId(2), PathData::single(line), Appearance::default());
+    let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(squares), Arc::new(line)]), offset_10());
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))))];
+    let place = |on: bool, limit: usize| {
+        let mut d = Document::new(100.0, 100.0);
+        d.setup.dont_fill_open_paths = on;
+        let g = d.with_open_fills_hidden_in(&g);
+        let mut left = limit;
+        let drawn = vectorcraft_doc::live::with_placement_work(&mut left, || (evaluate_container(Some(&d), &g), 0));
+        (drawn.is_some_and(|(art, _)| art.is_some()), limit - left)
+    };
+    let (drawn, cost) = place(false, 1000);
+    assert!(drawn && cost > 0, "the squares' two outlines are charged: {cost}");
+    assert_eq!(place(true, cost), (true, cost), "drawn within the same limit");
+    assert!(!place(true, cost - 1).0, "a limit too small for the group still refuses it");
+}
+
 #[test]
 fn a_symbol_in_linked_mask_art_follows_the_projection() {
     let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
