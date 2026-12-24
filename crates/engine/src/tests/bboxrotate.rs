@@ -170,6 +170,237 @@ fn free_transform_shears_along_the_turned_side() {
     }
 }
 
+/// A committed vertical shear keeps the page-aligned box: the box used to tilt by -atan(slant)
+/// (#14215). The shear opts into keeping the angles; every other transform tracks where it
+/// takes the x-axis, as before.
+#[test]
+fn vertical_shear_keeps_the_page_aligned_box() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    // About the center the slanted shape is 100 wide and taller by the slant on each side.
+    let slant = 20f64.to_radians().tan();
+    let b = selection_box(&s);
+    assert!(near(b.angle, 0.0) && near(b.rect.width(), 100.0), "{b:?}");
+    assert!(near(b.rect.height(), 100.0 * (1.0 + slant)), "{b:?}");
+}
+
+/// A Selection shear drag from just outside the left edge keeps the page-aligned box
+/// (#14215): the drag previews `object.transform` with `keepBoxAngle`, which the command takes.
+/// Without it the preview is refused and no shear commits; with the old tracking the committed
+/// box would tilt by -atan(slant), about -11.3 degrees here.
+#[test]
+fn selection_shear_drag_keeps_the_page_aligned_box() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let n = undo_len(&s);
+    // The shear strip: just outside the left edge, within the edge's span.
+    let press = Point::new(-8.0, 50.0);
+    let to = Point::new(-8.0, 70.0);
+    for (kind, p) in [(PointerKind::Down, press), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(Mods::default()), v).unwrap();
+    }
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Shear"));
+    // The dragged edge slides down 20 about the opposite edge: 100 wide, 120 tall, untilted.
+    assert_eq!(angle(&s, a), 0.0);
+    let b = selection_box(&s);
+    assert!(near(b.angle, 0.0) && near(b.rect.width(), 100.0), "{b:?}");
+    assert!(near(b.rect.height(), 120.0), "{b:?}");
+}
+
+/// A Free Transform shear drag (Cmd on a side handle) keeps the page-aligned box (#14215), as
+/// the Selection drag does: the committed shear keeps the boxes' angles.
+#[test]
+fn free_transform_shear_drag_keeps_the_page_aligned_box() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    let b = selection_box(&s);
+    // The Left handle, dragged 20 down the page with Cmd held once the drag started.
+    let left = b.to_doc() * Handle::Left.pos(b.rect);
+    let along = left + craft_geom::Vec2::new(0.0, 20.0);
+    let v = ViewInfo::default();
+    s.select_tool("freeTransform", v).unwrap();
+    let n = undo_len(&s);
+    let cmd = Mods { cmd: true, ..Default::default() };
+    for (kind, p, m) in [(PointerKind::Down, left, Mods::default()), (PointerKind::Drag, along, cmd), (PointerKind::Up, along, cmd)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(m), v).unwrap();
+    }
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Shear"));
+    assert_eq!(angle(&s, a), 0.0);
+    let b = selection_box(&s);
+    assert!(near(b.angle, 0.0) && near(b.rect.width(), 100.0), "{b:?}");
+    assert!(near(b.rect.height(), 120.0), "{b:?}");
+}
+
+/// A Shear tool drag down the left edge keeps the page-aligned box (#14215), as the Selection
+/// and Free Transform drags do: a vertical shear slants the axes instead of turning them.
+#[test]
+fn shear_tool_drag_keeps_the_page_aligned_box() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("shear", v).unwrap();
+    let n = undo_len(&s);
+    // Down the middle of the left edge, then 25 down the page: the edges slant about the center.
+    let press = Point::new(100.0, 125.0);
+    let to = Point::new(100.0, 150.0);
+    for (kind, p) in [(PointerKind::Down, press), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(Mods::default()), v).unwrap();
+    }
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Shear"));
+    assert_eq!(angle(&s, a), 0.0);
+    let b = selection_box(&s);
+    assert!(near(b.angle, 0.0) && near(b.rect.width(), 100.0), "{b:?}");
+    assert!(near(b.rect.height(), 100.0), "{b:?}");
+}
+
+/// A saved `object.shear` without `keepBoxAngle` was recorded before shears kept the boxes'
+/// angles, so replaying it tracks the sheared x-axis as it did then: a later absolute rotation
+/// in the same recording turns as far as when it was recorded. A step recorded now notes the
+/// flag and replays to the same geometry.
+#[test]
+fn saved_shears_without_keep_box_angle_replay_with_the_old_tracking() {
+    let same = |(r, a): (Rect, f64), (q, b): (Rect, f64)| [r.x0 - q.x0, r.y0 - q.y0, r.x1 - q.x1, r.y1 - q.y1, a - b].iter().all(|d| d.abs() < 1e-6);
+    // A vertical shear and the absolute rotation after it, each recorded live.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    let (shear_id, shear_params) = s.journal.last().unwrap().clone();
+    assert_eq!(shear_id, "object.shear");
+    assert_eq!(shear_params["keepBoxAngle"], json!(true));
+    s.execute("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    let kept = (s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), angle(&s, a));
+
+    // Replaying the recorded shear lands in the same place under the same absolute rotation.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.replay(&shear_id, &shear_params).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    s.execute("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    let replayed = (s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), angle(&s, a));
+    assert!(same(replayed, kept), "{replayed:?} vs {kept:?}");
+
+    // A step recorded before the flag tracks the sheared x-axis instead, so the same absolute
+    // rotation leaves different geometry: the shear tilted the box by -20 degrees first.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.replay("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert!(near(angle(&s, a), -20.0), "{}", angle(&s, a));
+    s.execute("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    let old = (s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), angle(&s, a));
+    assert!(!same(old, kept), "{old:?} vs {kept:?}");
+}
+
+#[test]
+fn vertical_shear_of_graph_keeps_graph_angle_on_data_edit() {
+    let mut s = session();
+    let g =
+        id_of(&s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120, "rows": [[1], [2]]})).unwrap());
+    sel(&mut s, &[g]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    let graph_angle = s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle;
+    assert_eq!(graph_angle, 0.0, "graph angle stays unchanged after vertical shear");
+    assert_eq!(angle(&s, g), 0.0, "graph box angle stays unchanged after vertical shear");
+    s.execute("graph.setData", &json!({"id": g.0, "rows": [[2], [3]]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().extras().graph.as_ref().unwrap().angle, 0.0);
+    assert_eq!(angle(&s, g), 0.0);
+}
+
+#[test]
+fn vertical_shear_of_guide_path_keeps_box_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let r = s.execute("object.shear", &json!({"axis": "vertical", "angle": 20, "guideLines": false})).unwrap();
+    let ids: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    let path = ids.into_iter().find(|&id| id != a).expect("guide path created alongside the art");
+    assert_eq!(angle(&s, path), 0.0, "guide path created by a shear keeps an upright box");
+}
+
+#[test]
+fn break_link_of_sheared_symbol_keeps_nested_box_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    sel(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let b = rect(&mut s, 120.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let inst = id_of(&s.execute("symbol.new", &json!({"name": "Sheared"})).unwrap());
+    sel(&mut s, &[inst]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert_eq!(angle(&s, inst), 0.0);
+    expand_instance(&mut s, "symbol.breakLink", inst);
+    let angles = art_angles(&s);
+    assert!(
+        angles.iter().all(|a| near(*a, 0.0) || near(*a, 90.0)),
+        "every nested box keeps its definition angle after vertical shear + breakLink: {angles:?}"
+    );
+    assert!(angles.iter().any(|a| near(*a, 90.0)), "nested 90° box must stay 90° after breakLink: {angles:?}");
+}
+
+#[test]
+fn break_link_of_rotated_stretched_reset_symbol_keeps_reset_box_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let b = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let inst = id_of(&s.execute("symbol.new", &json!({"name": "ObliqueReset"})).unwrap());
+    sel(&mut s, &[inst]);
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "basis": "page"})).unwrap();
+    s.execute("object.resetBoundingBox", &json!({})).unwrap();
+    assert_eq!(angle(&s, inst), 0.0);
+    expand_instance(&mut s, "symbol.breakLink", inst);
+    let angles = art_angles(&s);
+    assert!(angles.len() > 1, "the group and its art have angles: {angles:?}");
+    assert!(angles.iter().all(|a| near(*a, 0.0)), "every nested box keeps the reset 0° angle after breakLink: {angles:?}");
+}
+
+#[test]
+fn object_shear_rejects_non_object_params() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    for bad in [json!([]), json!("shear"), json!(15), json!(true), json!(null)] {
+        assert!(s.execute("object.shear", &bad).is_err(), "{bad} must return an error instead of panicking");
+    }
+}
+
+/// A non-uniform scale along rotated axes tracks the x-axis image, as before: only a shear
+/// opts out and keeps the box angle. A group turned 45° with a child reset to 0° takes the
+/// child to atan(1/3) under the scale a scale tool commits along the turned box.
+#[test]
+fn oblique_scale_tracks_the_x_axis_image() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("object.resetBoundingBox", &json!({})).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    assert!(near(angle(&s, g), 45.0));
+    sel(&mut s, &[g]);
+    s.execute("object.transform", &json!({"matrix": [1.5, -0.5, -0.5, 1.5, 0.0, 0.0]})).unwrap();
+    assert!(near(angle(&s, a), (1.0 / 3.0f64).atan().to_degrees()), "{} vs +18.43", angle(&s, a));
+}
+
 #[test]
 fn free_transform_distort_starts_from_the_turned_box() {
     let mut s = session();
