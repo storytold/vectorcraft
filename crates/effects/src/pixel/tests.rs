@@ -2898,8 +2898,8 @@ fn colored_pencil_strokes_change_pixels_and_keep_coverage() {
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
     let mut bare = src.clone();
     fx("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": 0})).apply(&mut bare, w, h, &space(w, h));
-    let paper = |(o, s): (&[u8; 4], &[u8; 4])| *o == [0, 0, 0, s[3]];
-    assert!(bare.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(paper), "without pressure only the black paper is left");
+    let paper: Vec<u8> = src.as_chunks::<4>().0.iter().flat_map(|s| [0, 0, 0, s[3]]).collect();
+    assert_eq!(bare, paper, "without pressure only the black paper is left");
 }
 
 #[test]

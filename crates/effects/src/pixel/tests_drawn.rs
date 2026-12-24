@@ -47,7 +47,7 @@ fn colored_pencil_leaves_flat_areas_as_gray_paper_and_draws_along_edges() {
     // The paper runs from black to white, and lines without pressure leave only paper.
     for (paper, v) in [(0, 0), (50, 255)] {
         let out = run("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": paper}), &src, 80, 40);
-        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(v)), "paper brightness {paper}");
+        assert_eq!(out, image(80, 40, |_, _| grey(v)), "paper brightness {paper}");
     }
 }
 
@@ -167,9 +167,10 @@ fn canvas_only_roughens_flat_areas_a_little() {
 /// The black ink of a CMYK object: the light on a surface goes in its other inks.
 #[test]
 fn a_rough_pastels_surface_adds_no_black_ink() {
-    let mut out = image(60, 60, |_, _| grey(200));
+    let src = image(60, 60, |_, _| grey(200));
+    let mut out = src.clone();
     fx("artistic.roughPastels", json!({})).apply(&mut out, 60, 60, &PixelSpace { channels: Channels::KPlane, ..space(60, 60) });
-    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(200)));
+    assert_eq!(out, src);
 }
 
 #[test]
@@ -275,7 +276,7 @@ fn underpainting_softens_edges_and_leaves_out_narrow_marks() {
     assert!(small >= 15 && large > small + 8, "{small} and {large}");
     let line = image(60, 60, |x, _| grey(if (29..31).contains(&x) { 40 } else { 220 }));
     let out = run("artistic.underpainting", json!({}), &line, 60, 60);
-    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(220)), "a line narrower than the brush goes");
+    assert_eq!(out, image(60, 60, |_, _| grey(220)), "a line narrower than the brush goes");
 }
 
 #[test]
