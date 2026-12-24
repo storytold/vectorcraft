@@ -12662,7 +12662,15 @@ its art, brushes or graphic styles uses; when no such name keeps the filter with
 name above the list, not selectable. `effect.apply {effect: "svg.filter", params: {xml}}` takes a filter
 directly and names it by its `id`; an `xml` that isn't one such filter is an error. A filter listed before the object's
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
-with the copy; one listed after it is drawn once around all the copies. A Transform effect without copies leaves the
+with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
+1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
+object has a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a perspective, or a painted fill or stroke
+with geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect
+that copies do not carry, such as a color adjustment, is also listed before the Transform effect; and on a compound
+shape, a Shaper Group, a group or layer with a Pathfinder effect, and any object other than a path, compound path, type,
+image, symbol instance, group or layer, such as a blend. On a path or compound path with Rasterize before its only
+Transform effect, Random off, each copy places the image Rasterize made, which includes a filter listed before
+Rasterize. A Transform effect without copies leaves the
 `scale`, `origin` and `axes` of a filter as they are, on the object and on its copies. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
