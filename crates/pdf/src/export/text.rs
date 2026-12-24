@@ -186,7 +186,9 @@ impl Exporter<'_> {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 let st = run.style.stroke_layer();
                 let overprint = PaintOverprint::Character(st.overprint);
-                self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
+                if !self.enlarged_stroke(s, &bp, &st, page, layout.bounds, overprint, t.xf) {
+                    self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
+                }
             }
         }
         if let Some((fl, st, _)) = fill_stroke {

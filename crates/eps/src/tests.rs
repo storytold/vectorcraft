@@ -3863,3 +3863,36 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
 }
+
+/// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
+/// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
+#[test]
+fn tiny_stretched_type_keeps_its_outlined_strokes() {
+    use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
+    let shown = |size: f64, patterned: bool| {
+        let mut d = doc_with(|d| {
+            let stroke =
+                if patterned { Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(size / 14.0) } } else { Paint::solid(Color::BLACK) };
+            let dash = Dash { pattern: vec![0.3 * size, 0.4 * size], offset: 0.0, align_corners: true };
+            let stroke_dash = (!patterned).then_some(dash);
+            let style = CharStyle { size, fill: Paint::None, stroke, stroke_width: 0.15 * size, stroke_dash, ..Default::default() };
+            let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+            text.xf *= Affine::scale_non_uniform(84.0 / size, 42.0 / size);
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+        });
+        // A filled square whose stroke is as heavy for its size however large the tiles are.
+        let black = Paint::solid(Color::BLACK);
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black.clone(), black, 1.0);
+        let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+        dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
+        d.patterns.push(dots);
+        d
+    };
+    for patterned in [false, true] {
+        let tiny = shown(0.014, patterned);
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, patterned));
+        assert!(canvas.ink() > 200, "the stroke shows on the canvas");
+        vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
+    }
+}
