@@ -177,6 +177,12 @@
 //!   anything ([`font_skip`]).
 //! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
 //!   whose window does not hold it ([`panel_dialog`]).
+//! - `section-name`: a panel test that asks for a collapsible section by its title alone, which finds
+//!   the region of the section and not its header ([`section_name`]).
+//! - `font-version`: a comparison of two reads of a value that the scan of the system's fonts can
+//!   change between them ([`font_version`]).
+//! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
+//!   ([`tag_count`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -215,6 +221,7 @@ mod fitted_bounds;
 mod flow;
 mod font_scan;
 mod font_skip;
+mod font_version;
 mod link_time;
 mod memo;
 mod name_scopes;
@@ -224,10 +231,12 @@ mod parallel;
 mod path_word;
 mod reach;
 mod render_origin;
+mod section_name;
 mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod tag_count;
 mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -316,10 +325,13 @@ pub enum Rule {
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
+    SectionName,
+    FontVersion,
+    TagCount,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 40] = [
+    pub const ALL: [Rule; 43] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -360,6 +372,9 @@ impl Rule {
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
+        Rule::SectionName,
+        Rule::FontVersion,
+        Rule::TagCount,
     ];
 
     pub fn id(self) -> &'static str {
@@ -404,6 +419,9 @@ impl Rule {
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
+            Rule::SectionName => "section-name",
+            Rule::FontVersion => "font-version",
+            Rule::TagCount => "tag-count",
         }
     }
 
@@ -489,6 +507,13 @@ impl Rule {
             Rule::DialogBeforePanel => {
                 "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
             }
+            Rule::SectionName => {
+                "ask for the header by its role (`rect_role(title, Role::BUTTON)`, `click_role`, `focused_role`, `access_role` with `AccessActionKind::Focus`): an open section's region has the title too"
+            }
+            Rule::FontVersion => {
+                "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
+            }
+            Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
         }
     }
 
@@ -539,13 +564,15 @@ impl Hit {
     }
 }
 
-/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, and
-/// the `cfg` predicates each file's module inherits from the `mod` declarations above it.
+/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, and by
+/// module the titles of the collapsible sections with whether each starts open.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    pub sections: HashMap<String, HashMap<String, Option<bool>>>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -600,7 +627,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources) };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -635,12 +662,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     for path in lost.keys() {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
-    let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
+    let beside = read_all(root, &helper_files)?;
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside) };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
+    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -2848,6 +2876,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
+    hits.extend(section_name::hits(&file, &ctx.sections));
+    hits.extend(font_version::hits(&file));
+    hits.extend(tag_count::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -7972,10 +8003,8 @@ const SKIP_GUARDS_ANY_CASE: &[&str] = &[
     "joiner_test_faces",
     "mark_text(",
     "arabic_style",
-    "has_family",
     "variable_font",
     "fontdb",
-    ".face(",
     "covers(",
     "thai",
     "cjk",
@@ -8083,11 +8112,13 @@ fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize)
     asserted
         || printed
         || names_resource(&src[stmt..end])
+        || font_skip::asks_for_font(m, open, (stmt, end))
         || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
         || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
-/// Whether the code asks for a resource that can be missing, the platform or a child process.
+/// Whether the code asks for a resource that can be missing, the platform or a child process. For the
+/// fonts that it asks a font database for, see [`font_skip::asks_for_font`].
 fn names_resource(code: &[u8]) -> bool {
     let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
