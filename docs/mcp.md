@@ -1116,7 +1116,8 @@ the suite) keep the agent to the folders you give it:
   is outside them; `error` then gives the reason without the path (for example `the folder can't be read`). The
   rows keep their `name`, `ids`, family, style and status, and the counts stay. `text.addFontFiles` gives
   `folder: null` when VectorCraft's Fonts folder is outside the read roots, and only the file name in `copied` and
-  `kept` `to` and in `skipped` `file` for a path outside them; the fonts are still copied.
+  `kept` `to` and in `skipped` `file` for a path outside them; the fonts are still copied. `text.documentFonts` and
+  `text.useDocumentFonts` give only the file name of a font file outside them.
 - `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show a folder preference outside the read roots
   (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`, `recoveryFolder`, `templatesFolder`) as
   `null`; an empty folder and the scratch disk choices `Startup` and `None` stay. In `prefs.get {}` and
@@ -2631,7 +2632,8 @@ lists every option with its default. If `decimals` would round a positive dimens
 (presentation attributes only; filters, masks, blend modes and embedded fonts left out, symbols as art, each with
 a warning). `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. Type drawn in a font only the document carries (kept from an opened file and not installed) is
+with a warning. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
+warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
 type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
@@ -3323,7 +3325,8 @@ its artwork; an artboard without a fill stays transparent. A blank page in a PDF
 placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
-the backdrop colour gives Clip, an inverting transfer function Invert), transparency groups keep isolation and knockout,
+the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
+art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
 their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
@@ -5153,7 +5156,8 @@ through `$`:
   `clipped`, `pageItems`, `groupItems`, `compoundPathItems` and `pathItems`, and a `CompoundPathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
-  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
+  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`,
+  and `groupItems.createFromFile(imageFile)` runs `file.place` with `link` false and `parent`, and returns the new group.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
   the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not
@@ -5193,7 +5197,16 @@ through `$`:
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). In a Shaper group, `groupItems.add()`,
-  `compoundPathItems.add()` and `clipped = true` throw and change nothing. A path that `move` or `duplicate` puts into a
+  `compoundPathItems.add()` and `clipped = true` throw and change nothing.
+  `groupItems.createFromFile(imageFile)` takes a `File` and embeds its vector art as one group in the same place as
+  `groupItems.add()`. The art keeps the size and position `file.place` gives it by default: its own size, centered on
+  the first artboard (a CAD drawing is laid out on that artboard), with the first page of a multi-page file, clipped
+  to the page. An HP-GL plot brings in every page with art instead, unclipped and each in its own place (see HP-GL
+  import). The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
+  document, and warnings go to the Script Console. The selection, the current layer and isolation mode stay as they are.
+  The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file whose first
+  page or artboard has no art or only hidden art, a hidden or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing.
+  The error for a page without art gives the import's warnings, such as an image that was left out. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
@@ -5218,9 +5231,9 @@ through `$`:
   the list. Reading an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
   `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
   throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
-  `Stale artboard`. `Layer.blendingMode`, `Layer.artworkKnockout` and `GroupItems.createFromFile` throw an
+  `Stale artboard`. `Layer.blendingMode` and `Layer.artworkKnockout` throw an
   error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
-  group was deleted throws `Stale page item` or `Stale document` first.
+  group was deleted throws `Stale page item` or `Stale document` before it looks at the file.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and
@@ -6319,7 +6332,7 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
+`text.rescanFonts`, `text.useDocumentFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
 `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
@@ -11279,6 +11292,10 @@ Its em box is its run's, whatever its scale: Character Alignment moves it with i
 the line's largest characters only when its run's size is), and Top-to-Top leading spaces its line by its run's
 em box (Roman leading by its run's leading). In right-to-left text it is a bidi neutral (U+FFFC): it takes the
 direction of the text around it and the line's reordering places it.
+Strokes and dashes in the art scale with the graphic: they have the symbol's own weights where the type draws the art
+at the size an instance of the symbol is placed at, and half of them at half that size. Strokes of symbol instances in
+the art keep their weights. The size and advance count strokes stretched with the art from the symbol's 20 × 20 pt
+square, so a thick stroke around art smaller than that reaches past the graphic's room in the line.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
@@ -16207,6 +16224,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   It has an effect only while `fontPreview` is on, and Preferences dims
   its checkbox while previews are off. It is VectorCraft's own option. `prefs.set` refuses a value that is not a
   boolean.
+- `loadDocumentFonts` (off by default): Preferences › Type › Load fonts from the document's Fonts folder. On, a document
+  that opens without some of its fonts uses the exact matches in the `Fonts` folder next to it while it is open, as with
+  `document.open`'s `loadDocumentFonts` (see `text.useDocumentFonts`). New from Template uses the template's folder,
+  and recovery uses the recovered document's original folder. It is VectorCraft's own option. The web version does not
+  show it, because a document there has no folder next to it.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
   matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.
@@ -16874,6 +16896,11 @@ the object stays linked and its id is in `missing`, so check `missing`. Object �
 `version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
 preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
+`parent`, a shown, unlocked layer or group, puts the art on top of that layer's or group's contents in every drawing
+mode. A Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
+Path group and a plug-in's generated art are refused as `parent`, and so are a group inside one of them or inside a
+graph, `parent` with `replace` or `template`, and an image that would go first in an ordinary group named
+`Image Trace`, which would make the group a tracing.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type names its font another way so it does not take that composite font's look.
 When an installed font has the name, the type takes another spelling of it that still names the installed font, without its
@@ -17635,8 +17662,8 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies without
-Random, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
+When only Transform effects follow a path's or compound path's own Rasterize and they make copies, with Random on
+or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
 Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
 Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
 with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
@@ -18290,7 +18317,8 @@ Draft #5804 adds a local, native-picker-only raster editor override when Use Sys
 `file.package {folder?, name?, copyLinks?, linksFolder?, relink?, copyFonts?, report?}` copies a saved document (an
 unsaved one is an error) into `folder/name` (default name `<document> Folder`): `<document>.vectorcraft`, its linked
 files in `Links/` (relinked: the packaged document points at the copies; the open one doesn't change), the fonts its
-type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead) and
+type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead, and so
+is a font used from a document's own Fonts folder when its file is outside the automation read roots) and
 `<document> Report.txt`. A placed `.vectorcraft` document is packaged with its own linked files and fonts, relinked to
 the copies (each file copied once); one that can't be read is copied as it is, and a cycle of placed documents or one
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
@@ -23459,6 +23487,33 @@ suitcase font's resource fork, are open and checked, a folder replaced later doe
 Copy only fonts you own or are licensed to install. `command.batch` returns before a search ends; later requests over MCP or the control channel poll
 `text.findFontFiles {}`. `vectorcraft-cli run` stops the search when its last step ends. The web build has no Fonts
 folder and no folder search.
+
+`text.useDocumentFonts {}` uses the fonts in the `Fonts` folder next to the document (and its subfolders) from where
+they are, in VectorCraft only, while a document that needs them is open. It takes the exact matches of the fonts the
+active document uses that aren't installed, copies and installs nothing, adds no undo step and doesn't mark the document
+as modified.
+
+- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`.
+- `document.open {path, loadDocumentFonts: true}` loads the fonts as the document opens. It adds `documentFonts` to
+  the reply only when it loaded fonts and includes search notes in `warnings`. The `loadDocumentFonts` preference
+  supplies the option when it is omitted. The command skips a missing folder or one outside the automation read roots.
+- `text.documentFonts {}` returns `{fonts, looked}` with the same font rows. `looked` is true after a complete
+  search of the current `Fonts` folder, even if no fonts matched. It is false when there is no such folder.
+
+An installed font always comes first. Of several files with a font, the
+first by path is used, or the one with the version the type names. Two documents with the same file share it. Two
+different files of one font both stay loaded: type that names no
+version is drawn from the one loaded first, and `drawnFrom` and a note name that file. Closing the last document that
+needs a font releases it; saving the document in another folder doesn't. A damaged file, or one larger than 256 MB, is
+not loaded and is named in `notes` (in `warnings` of `document.open`), 10 files at most, with a count of the rest. At
+most 1000 fonts are looked for and 1 GB is read. The command checks the 10-second limit before each file read.
+Search notes report limits that were reached and the count of unreadable folder entries. Links are not followed, and
+folders more than 8 levels below the `Fonts` folder are skipped. The first 64 fonts of a collection file are looked at.
+A font file is checked against the automation read roots by its path and, once it is open, by its real path (on FreeBSD
+the path is looked up again, and with read roots a file it no longer leads to is refused); its fonts are read from that
+open file.
+Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
+document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
 
 In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
 list built into the app has under exactly the same family and style, or PostScript name, with their source and license,

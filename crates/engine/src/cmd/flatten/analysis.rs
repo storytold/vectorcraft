@@ -1810,7 +1810,7 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
         }
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-    let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
+    let fx = rows.map(|i| effects::outset(i.effects(), b, n.id.0)).fold(effects::outset(&n.appearance.effects, b, n.id.0), f64::max);
     let b = b.inflate(fx, fx);
     // Baking leaves the copies of a distorted Repeater past the export's allowance to be drawn
     // with the boundary's geometry effects. Its symbol instances are placed as art already.
@@ -1827,7 +1827,7 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
 /// theirs.
 pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
     let before = |shown: Rect, fx: &[Effect]| {
-        effects::raster_effects(fx).iter().rev().fold(shown, |shown, fx| {
+        effects::raster_effects_of(fx, n.id.0).iter().rev().fold(shown, |shown, fx| {
             shown.union(match fx {
                 effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
                 fx => shown.inflate(fx.outset(bounds), fx.outset(bounds)),

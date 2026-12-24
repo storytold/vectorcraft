@@ -2503,7 +2503,7 @@ pub(crate) fn mask_drops_on<'a>(
                 }
                 // Inline artwork follows the glyph placement, including stroke scaling.
                 let mut art = (*def.art).clone();
-                art.transform(resolved.xf * inline.xf * doc.symbol_natural_xf(&run.symbol), true);
+                doc.inline_placement(&run.symbol, resolved.xf * inline.xf).place(&mut art);
                 if placed_xf != Affine::IDENTITY
                     && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
                 {
