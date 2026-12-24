@@ -965,14 +965,79 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
+/// Expand Brush Strokes on a compound shape whose copies do not carry a shadow of their own is refused
+/// while a brushed stroke draws, and leaves the shape as it was. With the Transform effect hidden, or
+/// the stroke at an opacity of 0, the shape stays editable, and the group takes the shadow.
+#[test]
+fn brush_art_on_copies_that_carry_no_shadow_refuses_expanding() {
+    use vectorcraft_doc::{AppearanceItem, Effect};
+
+    fn ids(effects: &[Effect]) -> Vec<&str> {
+        effects.iter().map(|e| e.id.as_str()).collect()
+    }
+    const SHADOW: &str = "stylize.dropShadow";
+    const TRANSFORM: &str = "distort.transform";
+    for case in ["hidden shadow", "shadow after the copies", "linked opacity mask"] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        let mut stack = [(SHADOW, json!({"x": 5, "y": 40, "blur": 0})), (TRANSFORM, json!({"moveH": 90, "copies": 1}))];
+        match case {
+            "shadow after the copies" => stack.reverse(),
+            "linked opacity mask" => {
+                give_mask(&mut s, shape);
+                assert!(s.doc().unwrap().doc.node(shape).unwrap().extras().mask.as_ref().unwrap().linked);
+            }
+            _ => {}
+        }
+        for (effect, params) in stack {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        let edit = |s: &mut Session, change: &dyn Fn(&mut vectorcraft_doc::Appearance)| {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            change(&mut d.node_mut(shape).unwrap().appearance);
+        };
+        let hide = |ap: &mut vectorcraft_doc::Appearance, id: &str| ap.effects.iter_mut().find(|e| e.id == id).unwrap().visible = false;
+        if case == "hidden shadow" {
+            edit(&mut s, &|ap| hide(ap, SHADOW));
+        }
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("turn off the effect that groups"), "{case}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{case}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{case}");
+
+        for silent in [false, true] {
+            edit(&mut s, &|ap| {
+                if silent {
+                    let Some(AppearanceItem::Stroke(st)) = ap.items.iter_mut().find(|i| !i.is_fill()) else { panic!("the brushed stroke") };
+                    st.opacity = 0.0;
+                } else {
+                    hide(ap, TRANSFORM);
+                }
+            });
+            let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+            let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+            let children = group.children().unwrap();
+            // The editable shape, and with the Transform effect hidden the brush art.
+            assert_eq!(children.len(), if silent { 1 } else { 2 }, "{case}, silent: {silent}");
+            assert!(children[0].is_compound_shape() && !vectorcraft_brush::has_brush(&children[0]), "{case}, silent: {silent}");
+            assert_eq!(ids(&children[0].appearance.effects), [TRANSFORM], "{case}, silent: {silent}");
+            assert_eq!(ids(&group.appearance.effects), [SHADOW], "{case}, silent: {silent}");
+            // Back to the shape as it was refused.
+            s.doc_mut().unwrap().doc = before.clone();
+        }
+    }
+}
+
 /// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a
-/// width or painted art in its brush, keeps the shape editable with its shadow and its Transform effect.
+/// width, an opacity or painted art in its brush, keeps the shape editable with its shadow and its
+/// Transform effect.
 #[test]
 fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
     use vectorcraft_doc::Appearance;
 
-    for silent in ["width", "paint", "no art", "unpainted art"] {
+    for silent in ["width", "paint", "opacity", "no art", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -991,6 +1056,10 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
                     }
                     "paint" => {
                         st.paint = Paint::None;
+                        None
+                    }
+                    "opacity" => {
+                        st.opacity = 0.0;
                         None
                     }
                     "no art" => {
