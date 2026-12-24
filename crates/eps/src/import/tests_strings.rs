@@ -212,7 +212,7 @@ fn token_and_search_copy_no_string() {
 }
 
 /// The operations `op` takes from the budget on the operands `src` leaves.
-fn cost(src: &str, op: Op) -> u64 {
+pub(super) fn cost(src: &str, op: Op) -> u64 {
     let mut it = after(src.as_bytes());
     let left = it.ops_left();
     assert_eq!(it.op(op), Ok(()), "{src} {op:?}");
@@ -307,6 +307,91 @@ fn operators_that_copy_a_large_dictionary_or_array_count_its_entries() {
     ] {
         let spent = cost(&format!("{d} {operands}"), op);
         assert!(spent >= 1000, "{operands} {op:?}: {spent} operations");
+    }
+}
+
+/// Reading an array the program may give any length counts one operation for each 16 elements (the
+/// number arrays of shadings, patterns and forms, a mesh's data, the widths of `xshow`), and copying
+/// one (`putinterval`) one for each element.
+#[test]
+fn operators_that_go_through_a_long_array_count_its_elements() {
+    let read = 65536 / 16;
+    let a = "/a 65536 array def /f << /FunctionType 2 /Domain [0 1] /N 1 >> def \
+             /sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords a /Function f >> def";
+    for (operands, op, least, broken) in [
+        ("sh", Op::ShFill, read, false),
+        ("<< /PatternType 2 /Shading sh >> matrix makepattern", Op::SetPattern, read, false),
+        ("<< /BBox a /PaintProc { } >>", Op::ExecForm, read, false),
+        ("/Helvetica findfont 10 scalefont setfont 0 0 moveto (a) a", Op::XShow, read, false),
+        ("65536 array 0 a", Op::PutInterval, 65536, false),
+        // The array holds no numbers: it is counted before that is found.
+        ("<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource a >>", Op::ShFill, read, true),
+    ] {
+        let src = format!("{a} {operands}");
+        let mut it = after(src.as_bytes());
+        let left = it.ops_left();
+        assert_eq!(it.op(op).is_err(), broken, "{operands} {op:?}");
+        let spent = left - it.ops_left();
+        assert!(spent >= least, "{operands} {op:?}: {spent} operations, not {least}");
+        it.release();
+    }
+}
+
+/// The most bytes the program may still ask for.
+fn memory_left(it: &mut Interp) -> usize {
+    let (mut least, mut most) = (0usize, 1usize << 31);
+    while least < most {
+        let n = least + (most - least).div_ceil(2);
+        let fits = it.alloc(n).is_ok();
+        it.unalloc(n);
+        if fits { least = n } else { most = n - 1 }
+    }
+    least
+}
+
+/// A string's copy as a key counts against the memory budget only where something keeps it: a new
+/// entry of a dictionary, a new font's name, or the changes `restore` undoes. Looking the key up,
+/// or giving it another value, keeps no copy.
+#[test]
+fn string_keys_count_against_the_memory_budget_only_when_kept() {
+    let once = 65536;
+    for (operands, op, copies) in [
+        ("1 dict s 1", Op::Put, 1),
+        ("1 dict dup s 1 put s 2", Op::Put, 0),
+        ("1 dict dup s 1 put save pop s 2", Op::Put, 1),
+        ("s 1", Op::Def, 1),
+        ("s 1 def s 2", Op::Def, 0),
+        ("s 1", Op::Store, 1),
+        ("s 1 def s 2", Op::Store, 0),
+        ("1 dict dup s 1 put s", Op::Undef, 0),
+        ("1 dict dup s 1 put save pop s", Op::Undef, 1),
+        ("mark s 1", Op::DictEnd, 1),
+        ("mark s 1 s 2", Op::DictEnd, 1),
+        ("s 1 def s", Op::Load, 0),
+        ("1 dict s", Op::Known, 0),
+        ("s", Op::FindFont, 1),
+        ("s findfont pop s", Op::FindFont, 0),
+        // The composite font's name, and its descendant's without the CMap's.
+        ("70000 string dup 69985 (-UniJIS-UTF16-H) putinterval", Op::FindFont, 2),
+        ("s 1 dict", Op::DefineFont, 1),
+        ("s findfont pop s 1 dict", Op::DefineFont, 1),
+        ("s findfont pop s 1 dict dup /FontName /F put", Op::DefineFont, 0),
+        ("s 1 /Form", Op::DefineResource, 1),
+        ("s 1 /Form defineresource pop s 2 /Form", Op::DefineResource, 0),
+        ("/x s", Op::ResourceStatus, 1),
+        ("/x s resourcestatus pop /x s", Op::ResourceStatus, 0),
+        ("/x 1 s defineresource pop /x s", Op::FindResource, 0),
+        ("/F /Identity-H [s]", Op::ComposeFont, 1),
+        ("s 1 dict /CIDFont defineresource pop /F /Identity-H [s]", Op::ComposeFont, 0),
+    ] {
+        let src = format!("/s {once} string def {operands}");
+        let mut it = after(src.as_bytes());
+        let left = memory_left(&mut it);
+        assert_eq!(it.op(op), Ok(()), "{operands} {op:?}");
+        let taken = left - memory_left(&mut it);
+        // What else the operators make is smaller than one copy.
+        assert_eq!(taken / once, copies, "{operands} {op:?}: {taken} bytes");
+        it.release();
     }
 }
 

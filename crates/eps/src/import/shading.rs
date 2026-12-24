@@ -187,7 +187,7 @@ impl Interp<'_> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let bytes = match get("DataSource").ok_or(PsError::Ps("undefined", "DataSource".into()))? {
             Obj::Array { items, .. } => {
-                self.spend_bytes(items.len())?;
+                self.spend_items(items.len())?;
                 let v: Option<Vec<f64>> = items.borrow().iter().map(Obj::as_num).collect();
                 return Ok(Vertices::Nums(v.ok_or(PsError::Ps("typecheck", "DataSource".into()))?, 0));
             }

@@ -349,9 +349,13 @@ impl Interp<'_> {
             DefineFont => {
                 let font = self.pop_dict()?;
                 let k = self.pop()?;
-                let k = self.stored_key(&k)?.ok_or(PsError::Ps("typecheck", "definefont".into()))?;
-                font.borrow_mut().entry(Key::name("FontName")).or_insert_with(|| k.obj());
-                self.fonts.borrow_mut().insert(k, Obj::Dict(font.clone()));
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "definefont".into()))?;
+                // Kept as the font's name when it has none, and among the fonts when it is new there.
+                if !font.borrow().contains_key(&Key::name("FontName")) || !self.fonts.borrow().contains_key(&key) {
+                    self.keep_key(&k, &key)?;
+                }
+                font.borrow_mut().entry(Key::name("FontName")).or_insert_with(|| key.obj());
+                self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
                 self.push(Obj::Dict(font))?;
             }
             UndefineFont => {
@@ -406,12 +410,16 @@ impl Interp<'_> {
                 let category = self.pop()?;
                 let v = self.pop()?;
                 let k = self.pop()?;
-                let k = self.stored_key(&k)?.ok_or(PsError::Ps("typecheck", "defineresource".into()))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "defineresource".into()))?;
                 // A category is defined by its implementation dictionary.
                 if category.is("Category") && !matches!(v, Obj::Dict(_)) {
                     return ps_err("typecheck", "defineresource");
                 }
-                self.instances(&category)?.borrow_mut().insert(k, v.clone());
+                let instances = self.instances(&category)?;
+                if !instances.borrow().contains_key(&key) {
+                    self.keep_key(&k, &key)?;
+                }
+                instances.borrow_mut().insert(key, v.clone());
                 self.push(v)?;
             }
             UndefineResource => {
@@ -552,7 +560,7 @@ impl Interp<'_> {
             // A number array (an encoded number string spaces glyphs by their widths).
             let widths = match self.pop()? {
                 Obj::Array { items, .. } => {
-                    self.spend_bytes(items.len())?;
+                    self.spend_items(items.len())?;
                     items.borrow().iter().filter_map(Obj::as_num).collect()
                 }
                 _ => vec![],
@@ -699,10 +707,12 @@ impl Interp<'_> {
     /// A name that ends in a predefined CMap other than a Unicode CMap and that an installed face
     /// has is that face's ([`Self::predefined_split`]).
     fn find_font(&mut self, k: &Obj) -> Res<DictRef> {
-        let key = self.stored_key(k)?.ok_or(PsError::Ps("typecheck", "findfont".into()))?;
+        let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", "findfont".into()))?;
         if let Some(Obj::Dict(d)) = self.fonts.borrow().get(&key) {
             return Ok(d.clone());
         }
+        // The font made below keeps it as its name.
+        self.keep_key(k, &key)?;
         let text = k.text().map(|t| t.to_string()).unwrap_or_default();
         let unicode = text
             .match_indices('-')
@@ -716,6 +726,8 @@ impl Interp<'_> {
             None => self.predefined_split(&text),
         };
         if let Some((cid_font, cmap)) = split {
+            // The descendant's name is a copy too.
+            self.alloc(cid_font.len())?;
             let cmap = self.find_cmap(&Obj::name(cmap))?;
             let dep = self.find_cid_font(&Obj::name(cid_font))?;
             return Ok(self.composed(key, cmap, vec![Obj::Dict(dep)]));

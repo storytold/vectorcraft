@@ -277,7 +277,7 @@ impl Obj {
     }
 
     /// The key this is in a dictionary. Not counted against the budgets: the operators take it from
-    /// `Interp::key_of` and `Interp::stored_key`.
+    /// `Interp::key_of`, and count a key that is kept with `Interp::keep_key`.
     pub fn key(&self) -> Option<Key> {
         match self {
             Self::Int(i) => Some(Key::Int(*i)),

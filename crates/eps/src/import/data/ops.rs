@@ -803,9 +803,12 @@ impl Interp<'_> {
         let src = self.pop()?;
         let mut font = None;
         if let Some(Obj::Dict(d)) = self.stack.last().cloned() {
-            let name = d.borrow().get(&Key::name("FontName")).cloned();
-            if let Some(k) = self.stored_key(&name.unwrap_or(Obj::Null))? {
+            let name = d.borrow().get(&Key::name("FontName")).cloned().unwrap_or(Obj::Null);
+            if let Some(k) = self.key_of(&name)? {
                 self.pop()?;
+                if !self.fonts.borrow().contains_key(&k) {
+                    self.keep_key(&name, &k)?;
+                }
                 self.fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
                 font = Some(d);
             }

@@ -397,15 +397,16 @@ impl Interp<'_> {
         if let Obj::Dict(d) = name {
             return Ok(d.clone());
         }
-        let key = self.stored_key(name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let key = self.key_of(name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
         if let Some(Obj::Dict(d)) = self.instances(&Obj::name("CIDFont"))?.borrow().get(&key) {
             return Ok(d.clone());
         }
         if let Some(Obj::Dict(d)) = self.fonts.borrow().get(&key) {
             return Ok(d.clone());
         }
-        // Made again for each name asked for, and kept by the font over it: four entries, and the
-        // six numbers of the matrix.
+        // Made again for each name asked for, and kept by the font over it: the name, four entries,
+        // and the six numbers of the matrix.
+        self.keep_key(name, &key)?;
         self.alloc(4 * std::mem::size_of::<(Key, Obj)>() + 6 * std::mem::size_of::<Obj>())?;
         let mut d = Dict::new();
         d.insert(Key::name("CIDFontName"), key.obj());
@@ -420,8 +421,10 @@ impl Interp<'_> {
     fn compose_font(&mut self) -> Res {
         let fonts = self.pop()?;
         let cmap = self.pop()?;
-        let key = self.pop()?;
-        let key = self.stored_key(&key)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let name = self.pop()?;
+        let key = self.key_of(&name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        // The new font keeps it as its name.
+        self.keep_key(&name, &key)?;
         let names = fonts.items().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
         // Each name makes or finds a font, which the new font keeps with a code for it.
         self.spend(names.len() as u64)?;
@@ -509,9 +512,13 @@ impl Interp<'_> {
                 }
             }
         }
-        let name = d.borrow().get(&Key::name("CIDFontName")).cloned();
-        if let Some(k) = self.stored_key(&name.unwrap_or(Obj::Null))? {
-            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(k, Obj::Dict(d.clone()));
+        let name = d.borrow().get(&Key::name("CIDFontName")).cloned().unwrap_or(Obj::Null);
+        if let Some(k) = self.key_of(&name)? {
+            let fonts = self.instances(&Obj::name("CIDFont"))?;
+            if !fonts.borrow().contains_key(&k) {
+                self.keep_key(&name, &k)?;
+            }
+            fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
         }
         if self.dicts.len() > 3 && self.dicts.last().is_some_and(|t| t.same(&d)) {
             self.dicts.pop();
@@ -629,11 +636,13 @@ impl Interp<'_> {
                 Some(Obj::Dict(d)) => d.borrow().get(&Key::Int(i64::from(cid))).and_then(Obj::as_num).filter(|g| *g >= 0.0).map(|g| g as u64),
                 Some(Obj::Str(s)) => (cid as usize).checked_mul(gd).and_then(|at| number(&s.borrow(), at, gd)),
                 Some(Obj::Array { items, .. }) => {
-                    // The strings one after another, each a whole number of entries.
-                    self.spend_bytes(items.len())?;
+                    // The strings one after another, each a whole number of entries. Those before the
+                    // one the CID is in are gone through for each glyph.
                     let Some(mut at) = (cid as usize).checked_mul(gd) else { return Ok(None) };
                     let mut found = None;
+                    let mut seen = 0;
                     for s in items.borrow().iter() {
+                        seen += 1;
                         let Obj::Str(s) = s else { continue };
                         let s = s.borrow();
                         let len = s.len() - s.len() % gd;
@@ -643,6 +652,7 @@ impl Interp<'_> {
                         }
                         at -= len;
                     }
+                    self.spend_items(seen)?;
                     found
                 }
                 Some(_) => None,

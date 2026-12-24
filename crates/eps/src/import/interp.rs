@@ -451,22 +451,26 @@ impl<'a> Interp<'a> {
 
     /// The key `o` is in a dictionary (`None` when it can't be one). A string is copied into its
     /// key, and a dictionary reads all of it: counted first, so a loop of long ones runs out of
-    /// the operation budget. A key a dictionary keeps comes from [`Self::stored_key`].
+    /// the operation budget. Whatever keeps the key calls [`Self::keep_key`] too.
     pub fn key_of(&mut self, o: &Obj) -> Res<Option<Key>> {
         self.spend_bytes(o.text_len())?;
         Ok(o.key())
     }
 
-    /// [`Self::key_of`] for a dictionary that keeps the key: the copy of a string counts against
-    /// [`MAX_MEMORY`] too.
-    pub fn stored_key(&mut self, o: &Obj) -> Res<Option<Key>> {
-        let key = self.key_of(o)?;
-        if matches!(o, Obj::Str(_) | Obj::ExecStr(_))
-            && let Some(Key::Name(copy)) = &key
-        {
-            self.alloc(copy.len())?;
+    /// Count `key`, which [`Self::key_of`] made of `o`, against [`MAX_MEMORY`] when it is a copy of
+    /// a string. Only for a key that is kept: a dictionary that has the key already keeps its own.
+    pub fn keep_key(&mut self, o: &Obj, key: &Key) -> Res {
+        match (o, key) {
+            (Obj::Str(_) | Obj::ExecStr(_), Key::Name(copy)) => self.alloc(copy.len()),
+            _ => Ok(()),
         }
-        Ok(key)
+    }
+
+    /// [`Self::keep_key`] for a key that [`Self::insert`] puts a value under in `d`: `d` keeps a new
+    /// key, and while a `save` is open the journal keeps every one.
+    fn keep_key_in(&mut self, d: &DictRef, o: &Obj, key: &Key) -> Res {
+        let kept = !self.saves.is_empty() || !d.borrow().contains_key(key);
+        if kept { self.keep_key(o, key) } else { Ok(()) }
     }
 
     /// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
@@ -537,7 +541,14 @@ impl<'a> Interp<'a> {
             let d = d.borrow();
             NUMBER_ARRAYS.iter().filter_map(|k| d.get(&Key::name(k))?.items()).map(Shared::len).sum()
         };
-        self.spend_bytes(n)
+        self.spend_items(n)
+    }
+
+    /// Count reading `n` elements of an array in place: one operation for each 16. A gradient
+    /// stitched from a thousand pieces reads their bounds for each of its stops, millions of
+    /// numbers, and may be painted many times.
+    pub fn spend_items(&mut self, n: usize) -> Res {
+        self.spend((n / 16) as u64)
     }
 
     /// The operations left in the budget (`max_ops`).
@@ -950,7 +961,11 @@ impl<'a> Interp<'a> {
                 let mut d = Dict::new();
                 for pair in items.chunks(2) {
                     let [k, v] = pair else { return ps_err("rangecheck", ">>") };
-                    d.insert(self.stored_key(k)?.ok_or(PsError::Ps("typecheck", ">>".into()))?, v.clone());
+                    let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", ">>".into()))?;
+                    if !d.contains_key(&key) {
+                        self.keep_key(k, &key)?;
+                    }
+                    d.insert(key, v.clone());
                 }
                 self.push(Obj::dict(d))?;
             }
@@ -1216,7 +1231,8 @@ impl<'a> Interp<'a> {
                         s.write(index(&k)?, &[b as i64 as u8])
                     }
                     Obj::Dict(d) => {
-                        let key = self.stored_key(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                        self.keep_key_in(&d, &k, &key)?;
                         self.insert(&d, key, Some(v))?;
                         true
                     }
@@ -1237,7 +1253,8 @@ impl<'a> Interp<'a> {
                 let at = self.pop_count()?;
                 let written = match (self.pop()?, src) {
                     (Obj::Array { items, .. }, Obj::Array { items: from, .. }) => {
-                        self.spend_bytes(from.len())?;
+                        // Its elements are copied, as `copy` copies an array's.
+                        self.spend(from.len() as u64)?;
                         items.write(at, &from.to_vec())
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
@@ -1289,9 +1306,10 @@ impl<'a> Interp<'a> {
             Def => {
                 let v = self.pop()?;
                 let k = self.pop()?;
-                let k = self.stored_key(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Load => {
                 let k = self.pop()?;
@@ -1302,11 +1320,12 @@ impl<'a> Interp<'a> {
             Store => {
                 let v = self.pop()?;
                 let k = self.pop()?;
-                let k = self.stored_key(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                self.spend_lookup(&k)?;
-                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).or(self.dicts.last()).cloned();
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                self.spend_lookup(&key)?;
+                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&key)).or(self.dicts.last()).cloned();
                 let d = d.ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Known => {
                 let k = self.pop()?;
@@ -1328,9 +1347,13 @@ impl<'a> Interp<'a> {
             }
             Undef => {
                 let k = self.pop()?;
-                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.pop_dict()?;
-                self.insert(&d, k, None)?;
+                // Only the journal of an open `save` keeps the key of an entry removed.
+                if !self.saves.is_empty() {
+                    self.keep_key(&k, &key)?;
+                }
+                self.insert(&d, key, None)?;
             }
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
@@ -1640,9 +1663,12 @@ impl<'a> Interp<'a> {
 
     // ---------- resources ----------
 
-    /// The resources of `category`.
+    /// The resources of `category`, an empty dictionary the first time it is named.
     pub fn category(&mut self, category: &Obj) -> Res<DictRef> {
-        let k = self.stored_key(category)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let k = self.key_of(category)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        if !self.resources.borrow().contains_key(&k) {
+            self.keep_key(category, &k)?;
+        }
         let mut all = self.resources.borrow_mut();
         Ok(all.entry(k).or_insert_with(|| Obj::Dict(new_dict())).clone()).and_then(|o| match o {
             Obj::Dict(d) => Ok(d),
