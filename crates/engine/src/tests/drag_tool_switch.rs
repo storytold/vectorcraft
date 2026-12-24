@@ -420,26 +420,30 @@ fn a_double_click_on_type_after_a_lost_release_keeps_the_drag() {
     assert_eq!((drawing(&s), labels(&s)), (dragged, steps));
 }
 
-/// Typing begun after a press in the type whose release never came goes on through the next press
-/// there: it stays one step.
+/// Typing begun after a press in the type whose release never came is no drag of that press. A
+/// double-click there selects a word and moves no caret, so the typing goes on as one step. A press
+/// moves the caret, which ends the typing as its own step, as it does after a release.
 #[test]
-fn typing_goes_on_through_a_press_after_a_lost_release() {
+fn typing_goes_on_through_a_double_click_after_a_lost_release() {
     let v = ViewInfo::default();
-    let mut s = session();
-    s.prefs.placeholder_text = false;
-    s.execute("text.create", &json!({"x": 100, "y": 100, "text": "XYZ", "size": 20})).unwrap();
-    s.select_tool("type", v).unwrap();
-    let mut steps = labels(&s);
-    send(&mut s, PointerKind::Down, 101.0, 95.0);
-    s.tool_text("a", v).unwrap();
-    assert!(s.typing_in_progress());
-    send(&mut s, PointerKind::Down, 101.0, 95.0);
-    send(&mut s, PointerKind::Up, 101.0, 95.0);
-    assert!(s.typing_in_progress(), "the press only moves the caret");
-    s.tool_text("b", v).unwrap();
-    s.select_tool("selection", v).unwrap();
-    steps.push("Typing".into());
-    assert_eq!(labels(&s), steps);
+    for (again, typed) in [(PointerKind::DoubleClick, 1), (PointerKind::Down, 2)] {
+        let mut s = session();
+        s.prefs.placeholder_text = false;
+        s.execute("text.create", &json!({"x": 100, "y": 100, "text": "XYZ", "size": 20})).unwrap();
+        s.select_tool("type", v).unwrap();
+        let mut steps = labels(&s);
+        send(&mut s, PointerKind::Down, 101.0, 95.0);
+        s.tool_text("a", v).unwrap();
+        assert!(s.typing_in_progress());
+        send(&mut s, again, 101.0, 95.0);
+        send(&mut s, PointerKind::Up, 101.0, 95.0);
+        assert_eq!(s.typing_in_progress(), again == PointerKind::DoubleClick, "{again:?}: only a press moves the caret");
+        s.tool_text("b", v).unwrap();
+        assert!(s.typing_in_progress(), "{again:?}");
+        s.select_tool("selection", v).unwrap();
+        steps.extend(vec!["Typing".to_string(); typed]);
+        assert_eq!(labels(&s), steps, "{again:?}");
+    }
 }
 
 /// The options the arrow keys changed during the canceled drag go back with it, and an option set

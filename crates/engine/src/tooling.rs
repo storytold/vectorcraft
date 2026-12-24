@@ -2757,7 +2757,7 @@ impl Session {
 
     /// The [`crate::Interaction::id`] of the interaction the tool began in the press under way and
     /// has not closed. One open since before the press is not the press's to end, and typing, which
-    /// goes on across presses, is no drag.
+    /// the press's release does not end, is no drag.
     fn open_press_drag(&self) -> Option<u64> {
         let press = self.press_drag?;
         let drag = self.shown_or_held_interaction().filter(|it| it.tool && it.label != "Typing")?.id;
