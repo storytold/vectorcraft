@@ -652,7 +652,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                         _ => Kind::Bool,
                     };
                     // The key follows: `value /Real (key) ,`.
-                    if let Some(Tok::Str(key)) = lex.next_token().map(|t| t.tok)
+                    if let Some(Tok::Str(key) | Tok::Hex(key)) = lex.next_token().map(|t| t.tok)
                         && let Some(f) = filters.last_mut()
                     {
                         let key = String::from_utf8_lossy(&key).into_owned();
@@ -684,7 +684,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 if op == ";"
                     && let Some(values) = dict_array.take()
                 {
-                    if let (Some(Tok::Str(key)), Some(f)) = (lex.next_token().map(|t| t.tok), filters.last_mut()) {
+                    if let (Some(Tok::Str(key) | Tok::Hex(key)), Some(f)) = (lex.next_token().map(|t| t.tok), filters.last_mut()) {
                         f.arrays.insert(String::from_utf8_lossy(&key).into_owned(), values);
                     }
                     operands.clear();
@@ -1519,10 +1519,14 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         TWIST => ("distort.twist", json!({"angle": real(f, "angle", 0.0, -3600.0..=3600.0)?})),
         ZIG_ZAG => ("distort.zigZag", zig_zag(f)?),
         // `blur` is in points here (`blur_radius_per_unit`). `PrevDres` repeats the document's
-        // resolution, and `style` checks the document scale, `PrevDocScale`. Another setting, or a
-        // radius that is missing, out of range or of another kind, keeps the drawn look.
+        // resolution, and `style` checks the document scale, `PrevDocScale`. Another setting, one
+        // that isn't a number, or a radius that is missing, out of range or of another kind, keeps
+        // the drawn look.
         GAUSSIAN => {
-            let known = f.arrays.is_empty() && f.kinds.keys().all(|k| matches!(k.as_str(), "blur" | "PrevDocScale" | "PrevDres"));
+            let number = |k: &str, kind: Kind| matches!(kind, Kind::Int | Kind::Real) && f.params.get(k).is_some_and(|v| v.is_finite());
+            let known = f.arrays.is_empty()
+                && f.data.is_none()
+                && f.kinds.iter().all(|(k, kind)| matches!(k.as_str(), "blur" | "PrevDocScale" | "PrevDres") && number(k, *kind));
             known.then_some(())?;
             ("blur.gaussian", json!({"radius": Settings(f).real("blur", 0.0..=1000.0)?}))
         }
@@ -1695,7 +1699,7 @@ fn symbol_entry(lex: &mut Lexer, operands: &mut Vec<V>, other_entry: &mut Option
     };
     let (close, key) = (next(), next());
     // Anything else is read as it comes (a `/KnownStyle` starting the next style, say).
-    let (Some(Tok::Word(b";")), Some(Tok::Str(key))) = (close, key) else {
+    let (Some(Tok::Word(b";")), Some(Tok::Str(key) | Tok::Hex(key))) = (close, key) else {
         lex.seek(at);
         return;
     };

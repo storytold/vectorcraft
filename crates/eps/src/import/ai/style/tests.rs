@@ -242,6 +242,37 @@ fn a_gaussian_blur_reads_its_radius() {
 }
 
 #[test]
+fn a_gaussian_blur_with_a_setting_that_isnt_read_is_not_plain() {
+    // GUARDS: a document scale that wasn't a number read as none, so the blur was taken as unscaled.
+    for unread in [
+        "(10) /String (PrevDocScale) ,\n",
+        "1 /Real (PrevDocScale) ,\n(10) /String (PrevDocScale) ,\n",
+        "/Real (PrevDocScale) ,\n",
+        "1 /Bool (PrevDocScale) ,\n",
+        "(300) /String (PrevDres) ,\n",
+        "/Binary : /ASCII85Decode ,\n%zz~>\n; (data) ,\n",
+    ] {
+        let style = effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{unread}"));
+        assert_eq!((style.plain, style.simple, style.stacked), (false, false, false), "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_in_hex() {
+    // GUARDS: an entry whose key was in hex was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real <626c7572> ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    // `PrevDocScale` at 10, then `other`, which isn't read, as a number and as an array.
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real <50726576446f635363616c65> ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in ["1 /Bool <6f74686572> ,\n", "/Array :\n1 /Real ,\n; <6f74686572> ,\n"] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
 fn a_blur_that_would_draw_in_another_order_is_not_simple() {
     // GUARDS: the object was reshaped and then blurred, whichever the file listed first, and its
     // shadow was cast from the unblurred object.

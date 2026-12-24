@@ -9684,6 +9684,34 @@ fn a_gaussian_blur_is_scaled_from_the_files_raster_effects_resolution() {
 }
 
 #[test]
+fn a_gaussian_blur_is_scaled_from_a_resolution_under_any_key_the_document_reads() {
+    // GUARDS: a `dpi.` or `AI Auto Rasterize` key in hex set the document's resolution, but the blur was
+    // read at 72 ppi; and a second `dpi.`, which the document leaves, replaced the first.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let hex_settings = "<4149204175746f20526173746572697a65>";
+    for (dpi, settings) in [
+        ("<6470692e>", "(AI Auto Rasterize)"),
+        ("/dpi.", "(AI Auto Rasterize)"),
+        ("(dpi.)", hex_settings),
+        ("(dpi.)", "/Dict (AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_72 /Int <6470692e>", "(AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_5000 /Int (dpi.)", "(AI Auto Rasterize)"),
+        // A `dpi.` in a dictionary inside the settings isn't theirs.
+        ("(dpi.) ,\n%_/Dictionary :\n%_72 /Int (dpi.) ,\n%_; (other)", "(AI Auto Rasterize)"),
+    ] {
+        let document = raster_settings(&format!("%_300 /Int {dpi} ,\n")).replace("(AI Auto Rasterize)", settings);
+        let doc = read_ok(&format!("{styles}{document}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, 300.0, "{dpi} {settings}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{dpi} {settings}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 0.96).abs() < 1e-9, "{dpi} {settings}: {read}");
+    }
+}
+
+#[test]
 fn objects_with_a_gaussian_blur_come_in_as_themselves_unless_a_style_gradient_needs_placing() {
     // GUARDS: a Gaussian Blur left every object but type as its drawn look (an image), not editable.
     let blurred_fill = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));

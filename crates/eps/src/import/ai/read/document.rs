@@ -179,10 +179,14 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
 /// the tokens of the editing data, for the art styles: they come before the `/Document`.
 #[derive(Default)]
 pub(super) struct RasterPpi {
-    /// The number just read (NaN after another number), then whether `/Int` followed it.
+    /// The number just read (NaN after another number or before `/Real` or `/Bool`), then whether
+    /// `/Int` followed it.
     number: Option<(f64, bool)>,
-    /// The `dpi.` of the dictionary being read.
-    entry: Option<f64>,
+    /// The first `dpi.` of each dictionary being read, the innermost last (at most [`MAX_DEPTH`]):
+    /// `None` before one, `Some(None)` when its value isn't a resolution.
+    open: Vec<Option<Option<f64>>>,
+    /// The resolution in the dictionary whose `;` was just read: its key follows.
+    closed: Option<f64>,
     /// The last resolution found.
     pub found: Option<f64>,
 }
@@ -190,14 +194,38 @@ pub(super) struct RasterPpi {
 impl RasterPpi {
     pub fn token(&mut self, tok: &Tok<'_>) {
         let number = self.number.take();
+        // The next `,`, `:` or `;` ends what can key the closed dictionary.
+        if matches!(tok, Tok::Word(_)) {
+            self.closed = None;
+        }
         match tok {
             Tok::Num(v) => self.number = Some((if number.is_some() { f64::NAN } else { *v }, false)),
             Tok::Name(b"Int") => self.number = number.filter(|n| !n.1).map(|n| (n.0, true)),
-            Tok::Name(b"Dictionary") => self.entry = None,
-            Tok::Str(key) if key == b"dpi." => {
-                self.entry = number.filter(|(v, int)| *int && v.fract() == 0.0 && (1.0..=2400.0).contains(v)).map(|n| n.0);
+            Tok::Name(b"Real" | b"Bool") => self.number = number.map(|_| (f64::NAN, false)),
+            Tok::Word(b":") => {
+                if self.open.len() >= MAX_DEPTH {
+                    self.open.remove(0);
+                }
+                self.open.push(None);
             }
-            Tok::Str(key) if key == b"AI Auto Rasterize" => self.found = self.entry.take().or(self.found),
+            Tok::Word(b";") => self.closed = self.open.pop().flatten().flatten(),
+            // A key is a string, in hex or not, or a name, as `obj::add_entry` takes it.
+            Tok::Str(key) | Tok::Hex(key) => self.key(key, number),
+            Tok::Name(key) => self.key(key, number),
+            _ => {}
+        }
+    }
+
+    /// The key `key`, of the number `number` or the dictionary just closed.
+    fn key(&mut self, key: &[u8], number: Option<(f64, bool)>) {
+        match (key, number) {
+            // Without a number before it, `dpi.` may be a value.
+            (b"dpi.", Some((v, int))) => {
+                if let Some(entry @ None) = self.open.last_mut() {
+                    *entry = Some((int && v.fract() == 0.0 && (1.0..=2400.0).contains(&v)).then_some(v));
+                }
+            }
+            (b"AI Auto Rasterize", _) => self.found = self.closed.take().or(self.found),
             _ => {}
         }
     }
