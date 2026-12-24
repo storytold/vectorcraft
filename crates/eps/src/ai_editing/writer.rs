@@ -1308,17 +1308,22 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Writes the definitions of the patterns with type in their tiles that the art of the layers and
-    /// symbols is painted with, before that art. A pattern's definition stays whatever becomes of the art
-    /// that uses it, so its stories come before those of a mask, an envelope or a symbol that may be left
-    /// out and take its own out again ([`texts::TextDoc::take_back`]).
+    /// Writes the definitions of the patterns that may have type in their tiles and that the art of the
+    /// layers and symbols is painted with, before that art. A pattern's definition stays whatever becomes
+    /// of the art that uses it, so its stories come before those of a mask, an envelope or a symbol that
+    /// may be left out and take its own out again ([`texts::TextDoc::take_back`]). A symbol instance in a
+    /// tile counts as type: the symbol's art isn't looked into, as many tiles can place one symbol.
     pub(super) fn typed_patterns(&mut self) {
         let doc = self.doc;
         let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).map(|a| &**a).collect();
         let painted = painted_patterns(doc, art);
         for def in doc.patterns.iter().filter(|def| painted.contains(&def.name)) {
             let mut typed = false;
-            walk_placed(doc, def.art.iter().map(|a| &**a).collect(), &mut |n| typed |= matches!(n.kind, NodeKind::Text(_)));
+            for art in &def.art {
+                vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                    typed |= matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
+                });
+            }
             if typed {
                 self.define_pattern(&def.name);
             }
