@@ -28,6 +28,11 @@
 //!   fill or stroke only.
 //! - `closed` is true when every subpath of the path is closed, and assigning it opens or closes
 //!   them all.
+//! - `polarity` is `PolarityValues.NEGATIVE` while `area` is negative and `PolarityValues.POSITIVE`
+//!   otherwise, on a path with no area too. Assigning the other value reverses every subpath, so a
+//!   path with no area reverses each time it is assigned `NEGATIVE` and still reads `POSITIVE`. A
+//!   path that is the same reversed is left as it is.
+//!   Assigning a guide the value it does not have throws an error that says it is not available yet.
 //! - `pathItems.add()` and the shape creators make their path on top of the active layer (a layer's
 //!   or group's: on top of its contents), whatever the drawing mode, painted as new art is; `add()` makes a path with no points. `filled` and `stroked` set to true give a path with no fill or stroke new art's fill or
 //!   stroke (solid, gradient or pattern), or black when new art has none. `PathPoints.add()` adds
@@ -35,10 +40,11 @@
 //!   Removing the last points leaves the path, with no points.
 //! - A point whose index is past the end of its path throws `Stale path point`, and so does a
 //!   point read before the run removed a point of its path or replaced its points
-//!   (`PathPoint.remove()`, `PathPoints.removeAll()`, `setEntirePath`), or before anything other
-//!   than the object model changed the path's points (a command run with `vc.run`, such as
-//!   `path.setAnchors`, `object.move` or `edit.undo`). Points stay valid through the object
-//!   model's other changes to the path or to an object that holds it, such as `translate()`.
+//!   (`PathPoint.remove()`, `PathPoints.removeAll()`, `setEntirePath`) or reversed them
+//!   (`polarity`), or before anything other than the object model changed the path's points (a
+//!   command run with `vc.run`, such as `path.setAnchors`, `object.move` or `edit.undo`). Points
+//!   stay valid through the object model's other changes to the path or to an object that holds
+//!   it, such as `translate()`.
 //! - Shape creators take sizes and radii that are finite and not negative; `sides` is a whole
 //!   number from 3 to 1000 and `points` one from 2 to 1000. `inscribed` true throws an error that
 //!   says it is not available yet. `rotateAbout` and `scaleAbout` default to
@@ -61,7 +67,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
@@ -1209,7 +1215,85 @@ fn path_set_evenodd(h: &super::Host, a: &[Data]) -> Answer {
 /// The area in square points: negative when the path runs counterclockwise on the page.
 fn path_area(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_path(h, item, |_, _, pd| num(pd.subpaths.iter().map(SubPath::signed_area).sum()))
+    read_path(h, item, |_, _, pd| num(area_of(pd)))
+}
+
+/// The signed area of `pd`'s subpaths together: negative when they run counterclockwise on the page.
+/// Each subpath is measured from its first point, so its rounding error grows with its own size and
+/// not with its distance from the other subpaths. An area no larger than its rounding error is 0,
+/// so a line has no direction and does not hide another subpath's area. The points can have been
+/// rounded where their coordinates were larger, so the error counts them as at least
+/// [`ROUNDED_AT`] from the origin.
+fn area_of(pd: &PathData) -> f64 {
+    const ROUNDED_AT: f64 = 16384.0;
+    let largest = |sp: &SubPath| sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
+    let (mut area, mut rounding) = (0.0, 0.0);
+    for sp in &pd.subpaths {
+        let Some(first) = sp.anchors.first().map(|a| a.p) else { continue };
+        let to_origin = Affine::translate(-first.to_vec2());
+        let near = SubPath::new(sp.anchors.iter().map(|a| a.transform(to_origin)).collect(), sp.closed);
+        let size = largest(&near);
+        let (own, error) = (near.signed_area(), float(sp.anchors.len() as u64) * size * (size + largest(sp).max(ROUNDED_AT)) * 1e-14);
+        if own.abs() > error {
+            area += own;
+            rounding += error;
+        }
+    }
+    if area.abs() <= rounding { 0.0 } else { area }
+}
+
+/// `PolarityValues.NEGATIVE` while the path's `area` is negative, else `PolarityValues.POSITIVE`.
+fn path_polarity(h: &super::Host, a: &[Data]) -> Answer {
+    let item = this_path(h, a)?;
+    read_path(h, item, |_, _, pd| Data::String(if area_of(pd) < 0.0 { NEGATIVE } else { POSITIVE }.into()))
+}
+
+/// The value of `polarity` for a path whose area is negative.
+const NEGATIVE: &str = "PolarityValues.NEGATIVE";
+/// The value of `polarity` for a path whose area is not negative.
+const POSITIVE: &str = "PolarityValues.POSITIVE";
+/// The error of assigning `polarity` a value a guide does not have.
+pub const GUIDE_POLARITY: &str = "Changing polarity on a guide is not available yet";
+
+/// Assigning `polarity` the value the path does not have reverses all its subpaths with one
+/// `path.reverse`, so holes in it stay holes. The selected anchors and segments stay selected under
+/// their new indexes, and the points read before go stale, since each index names another point. The
+/// value the path has, and any value on a path that is the same reversed (such as one with no
+/// points or one corner point), runs no command.
+fn path_set_polarity(h: &super::Host, a: &[Data]) -> Answer {
+    let negative = match arg(a, 1) {
+        Data::String(s) if s == NEGATIVE => true,
+        Data::String(s) if s == POSITIVE => false,
+        _ => return Err(HostError::Type("polarity must be a PolarityValues value".into())),
+    };
+    let item = this_path(h, a)?;
+    let (now, same, guide) = read_path(h, item, |_, n, pd| {
+        let same = |sp: &SubPath| {
+            let mut reversed = sp.clone();
+            reversed.reverse();
+            reversed == *sp
+        };
+        (area_of(pd) < 0.0, pd.subpaths.iter().all(same), matches!(n.kind, NodeKind::Path { guide: true, .. }))
+    })?;
+    if now == negative || same {
+        return Ok(Data::Undefined);
+    }
+    if let Some(e) = with_doc(h, item.doc, |_, st| protected(h, st, item.id)) {
+        return Err(e);
+    }
+    if guide {
+        return Err(HostError::Error(GUIDE_POLARITY.into()));
+    }
+    see_all_points(h)?;
+    let kept = h.dom.editing.replace(Some(item));
+    // The command gives the selection the points' new indexes, so the selection from before is not
+    // put back.
+    let r =
+        keeping_paint(h, || keeping_paths(h, item, || on_doc(h, item.doc.uid, false, |h| command(h, "path.reverse", &json!({"ids": [item.id.0]})))));
+    h.dom.editing.set(kept);
+    r?;
+    cut_points(h, item);
+    Ok(Data::Undefined)
 }
 
 fn path_length(h: &super::Host, a: &[Data]) -> Answer {
@@ -2366,6 +2450,7 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("closed", point_property(l, path_closed, path_set_closed), typed("boolean")),
         ("evenodd", property(l, path_evenodd, path_set_evenodd), typed("boolean")),
         ("area", get(l, path_area), typed("number")),
+        ("polarity", property(l, path_polarity, path_set_polarity), typed("PolarityValues")),
         ("length", get(l, path_length), typed("number")),
         ("guides", property(l, path_guides, path_set_guides), typed("boolean")),
         ("clipping", get(l, path_clipping), typed("boolean")),
@@ -2388,7 +2473,7 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset), typed("number")),
         ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
     ]);
-    m.extend(["polarity", "resolution"].into_iter().map(|n| later(l, "PathItem", n)));
+    m.push(later(l, "PathItem", "resolution"));
     m
 }
 
