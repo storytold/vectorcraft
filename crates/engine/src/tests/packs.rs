@@ -19,21 +19,27 @@ fn packs_lock() -> MutexGuard<'static, ()> {
 
 /// Puts the process back to no packs and no background installs when dropped, also when the test
 /// panicked: the jobs still running are cancelled and waited for, so none outlives its test. Then
-/// it deletes the test's folder.
+/// it deletes the test's folder. Jobs that still run after two minutes fail the test.
 struct Reset(PathBuf);
 
 impl Drop for Reset {
     fn drop(&mut self) {
-        while packs::busy() {
+        let start = std::time::Instant::now();
+        while packs::busy() && start.elapsed().as_secs() < 120 {
             for (locale, _, _) in packs::status().installing {
                 packs::cancel(&locale);
             }
             packs::cancel("");
             std::thread::yield_now();
         }
+        let stuck = packs::busy();
         packs::run_in_background(false);
         packs::set_backend(None);
         let _ = std::fs::remove_dir_all(&self.0);
+        // A second panic would end every test of the process.
+        if !std::thread::panicking() {
+            assert!(!stuck, "waited two minutes for the canceled installs to end");
+        }
     }
 }
 
@@ -201,9 +207,7 @@ fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
     assert_eq!(unknown(&mut s), without, "not used before it is installed");
     let before = s.doc().unwrap().revision;
     fake.hold.store(false, Ordering::Relaxed);
-    while s.poll_language_packs() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the install to end", || !s.poll_language_packs());
     s.poll_language_packs();
     assert!(s.doc().unwrap().revision > before, "the document is laid out again");
     assert_eq!(unknown(&mut s), [("fietz".to_string(), "nl".to_string())]);
@@ -219,9 +223,7 @@ fn a_cancelled_background_install_installs_nothing() {
     packs::run_in_background(true);
     assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["started"], true);
     packs::cancel("nl");
-    while packs::busy() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the canceled install to end", || !packs::busy());
     assert!(installed_locales(&mut s).is_empty());
     assert!(s.execute("proof.packs", &json!({})).unwrap()["errors"]["nl"].as_str().unwrap_or_default().contains("cancelled"));
 }
