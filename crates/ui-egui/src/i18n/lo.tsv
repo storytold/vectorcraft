@@ -1,10 +1,30 @@
 # Lao (lo) catalog. Same format as zh-hant.tsv:  context <TAB> source <TAB> translation
-# (empty context = a plain UI string; `@id` = a command id; `@plural` = "one|other" forms).
+# (empty context = a plain UI string; `@id` = a command id; `@plural` and `@msgplural` = "one|other"
+# in English and one form in Lao, which has no plural).
 #
 # Clean-room: written from the meaning of VectorCraft's English labels in ordinary Lao
-# vocabulary; no other application's Lao localisation was copied. Translated and native-reviewed by @bounkirdni-2025 Or Bone NI (Native Lao speaker).
-# Left in English on purpose (`MENU_KEEP_AS_IS` in the tests): the product name, language names,
-# OpenType, the built-in workspace names and the bracketed perspective grid preset names.
+# vocabulary; no other application's Lao localization was copied. Translated and reviewed by
+# @bounkirdni-2025 (Bone NI), a native Lao speaker. The rows under "Not reviewed yet" still need a
+# Lao speaker's review, and so do the later corrections: one word each for artboard and layer, menu
+# names as the menus show them, and about twenty single labels. Text without a row here shows in
+# English.
+@id	language.name	ພາສາລາວ
+
+# Not reviewed yet: these rows combine words the catalog already uses.
+	Art Optimized	ປັບໃຫ້ເໝາະກັບງານສິລະປະ
+	Type Optimized	ປັບໃຫ້ເໝາະກັບຕົວອັກສອນ
+	Flat	ຮາບພຽງ
+	To Center	ໄປຫາເຄິ່ງກາງ
+	To Edge	ໄປຫາຂອບ
+	Toolbar	ແຖບເຄື່ອງມື
+	{toolbar}, in the {tool} group	{toolbar}, ໃນກຸ່ມ {tool}
+	No menu item	ບໍ່ມີລາຍການເມນູ
+	Tool	ເຄື່ອງມື
+	Play Action	ຫຼິ້ນແອັກຊັນ
+	Brush Library	ຄັງແປງ
+	Symbol Library	ຄັງສັນຍະລັກ
+
+# Reviewed.
 	Glowing Edges…	ຂອບເຮືອງແສງ…
 	Glowing Edges	ຂອບເຮືອງແສງ
 	Edge Width	ຄວາມກວ້າງຂອບ
@@ -320,7 +340,7 @@
 	Type on a Path Options…	ຕົວເລືອກຂໍ້ຄວາມເທິງເສັ້ນພາທ…
 	Threaded Text	ຂໍ້ຄວາມເຊື່ອມຕໍ່ກັນ
 	Create	ສ້າງ
-	Release Selection	ຍົກເລີກການເລືອກ
+	Release Selection	ປົດປ່ອຍສ່ວນທີ່ເລືອກ
 	Remove Threading	ລຶບການເຊື່ອມຕໍ່ອອກ
 	Fit Headline	ປັບໃຫ້ພໍດີກັບຫົວຂໍ້
 	Decrease Font Size	ຫຼຸດຂະໜາດຟອນ
@@ -419,7 +439,8 @@
 	Twist…	ບິດກຽວ…
 	Zig Zag…	ຊິກແຊກ…
 	Pathfinder	ພາທໄຟນ໌ເດີ (Pathfinder)
-	Add	ຮວມເຂົ້າກັນ
+	Add	ເພີ່ມ
+@id	pathfinder.add	ຮວມເຂົ້າກັນ
 	Intersect	ຕັດກັນ
 	Exclude	ຍົກເວັ້ນສ່ວນຊ້ອນທັບ
 	Subtract	ລົບອອກ
@@ -680,23 +701,23 @@
 	  — missing	  — ຂາດ
 	  — substituted by {style}	  — ແທນທີ່ດ້ວຍ {style}
 	  — {n} characters from another font	  — ຕົວອັກສອນ {n} ຕົວຈາກຟອນອື່ນ
-	 a pin to warp  |  	 ກົດໝຸດເພື່ອບິດເບືອນ  |  
-	 a point to edit it  |  	 ກົດຈຸດເພື່ອແກ້ໄຂ  |  
-	 a stroke to add a width point  |  	 ກົດເສັ້ນເພື່ອເພີ່ມຈຸດຄວາມກວ້າງ  |  
-	 across a selected object to set the gradient direction	 ລາກຜ່ານວັດຖຸທີ່ເລືອກເພື່ອກຳນົດທິດທາງເກຣດຽນ
-	 across paths to push them along  |  	 ລາກຜ່ານເສັ້ນພາທເພື່ອຍູ້ໄປ  |  
-	 an anchor or path segment to select it  |  	 ກົດຈຸດຍຶດ ຫຼື ສ່ວນຂອງເສັ້ນພາທເພື່ອເລືອກ  |  
-	 an object to copy its attributes  |  	 ກົດວັດຖຸເພື່ອສຳເນົາຄຸນລັກສະນະ  |  
-	 an object, then another to blend them  |  	 ກົດວັດຖຸທີໜຶ່ງ ແລ້ວກົດອີກອັນໜຶ່ງເພື່ອປະສົມ  |  
+	 a pin to warp  |  	 ໝຸດເພື່ອບິດເບືອນ  |  
+	 a point to edit it  |  	 ຈຸດເພື່ອແກ້ໄຂ  |  
+	 a stroke to add a width point  |  	 ເສັ້ນເພື່ອເພີ່ມຈຸດຄວາມກວ້າງ  |  
+	 across a selected object to set the gradient direction	 ຜ່ານວັດຖຸທີ່ເລືອກເພື່ອກຳນົດທິດທາງເກຣດຽນ
+	 across paths to push them along  |  	 ຜ່ານເສັ້ນພາທເພື່ອຍູ້ໄປ  |  
+	 an anchor or path segment to select it  |  	 ຈຸດຍຶດ ຫຼື ສ່ວນຂອງເສັ້ນພາທເພື່ອເລືອກ  |  
+	 an object to copy its attributes  |  	 ວັດຖຸເພື່ອສຳເນົາຄຸນລັກສະນະ  |  
+	 an object, then another to blend them  |  	 ວັດຖຸທີໜຶ່ງ ແລ້ວກົດອີກອັນໜຶ່ງເພື່ອປະສົມ  |  
 	 for exact size	 ເພື່ອກຳນົດຂະໜາດທີ່ແນ່ນອນ
 	 for exact values	 ເພື່ອກຳນົດຄ່າທີ່ແນ່ນອນ
 	 from center  |  	 ຈາກຈຸດໃຈກາງ  |  
 	 keeps its proportions)	 ຮັກສາອັດຕາສ່ວນ)
 	 near a selected pin to rotate  |  	 ໃກ້ກັບໝຸດທີ່ເລືອກເພື່ອໝຸນ  |  
 	 on the canvas to create one	 ເທິງຜ້າໃບເພື່ອສ້າງ
-	 over paths to roughen their outlines  |  	 ລາກຜ່ານເສັ້ນພາທເພື່ອເຮັດໃຫ້ຂອບຫຍາບ  |  
+	 over paths to roughen their outlines  |  	 ຜ່ານເສັ້ນພາທເພື່ອເຮັດໃຫ້ຂອບຫຍາບ  |  
 	 over paths, and hold still to keep going  |  	 ຄ້າງໄວ້ເທິງເສັ້ນພາທເພື່ອດຳເນີນການຕໍ່  |  
-	 the art to add a pin  |  	 ກົດງານສິລະປະເພື່ອເພີ່ມໝຸດ  |  
+	 the art to add a pin  |  	 ງານສິລະປະເພື່ອເພີ່ມໝຸດ  |  
 	 the object to duplicate	 ວັດຖຸທີ່ຈະສຳເນົາຊ້ຳ
 	 the object to select  |  	 ວັດຖຸທີ່ຈະເລືອກ  |  
 	 to add	 ເພື່ອເພີ່ມ
@@ -734,7 +755,7 @@
 	 to zoom in  |  	 ເພື່ອຊູມເຂົ້າ  |  
 	 to zoom into an area	 ເພື່ອຊູມເຂົ້າພື້ນທີ່
 	Hold	ກົດຄ້າງໄວ້
-	 right or left to zoom in or out  |  	 ລາກໄປຂວາ ຫຼື ຊ້າຍ ເພື່ອຊູມເຂົ້າ ຫຼື ອອກ  |  
+	 right or left to zoom in or out  |  	 ໄປຂວາ ຫຼື ຊ້າຍ ເພື່ອຊູມເຂົ້າ ຫຼື ອອກ  |  
 	 to keep zooming	 ເພື່ອຊູມຕໍ່ເນື່ອງ
 	 to zoom out  |  	 ເພື່ອຊູມອອກ  |  
 	 while dragging to move perpendicular to the plane  |  	 ຂະນະທີ່ລາກເພື່ອຍ້າຍຕັ້ງສາກກັບລະນາບ  |  
@@ -839,7 +860,7 @@
 	Apply Last Gradient	ນຳໃຊ້ເກຣດຽນຫຼ້າສຸດ
 	Apply Paragraph Style	ນຳໃຊ້ຮູບແບບວັກຕອນ
 	Apply to All	ນຳໃຊ້ກັບທັງໝົດ
-	Apply to All ({count} more missing)	ນຳໃຊ້ກັບທັງໝົດ (ຂາດອີກ {count} ລາຍການ)
+@plural	Apply to All ({n} more missing)|Apply to All ({n} more missing)	ນຳໃຊ້ກັບທັງໝົດ (ຂາດອີກ {n} ລາຍການ)
 	Arc	ເສັ້ນໂຄ້ງ
 	Arc Tool	ເຄື່ອງມືແຕ້ມເສັ້ນໂຄ້ງ
 	Area / Path Type	ຂໍ້ຄວາມແບບພື້ນທີ່/ເສັ້ນພາທ
@@ -877,7 +898,6 @@
 	BLANK DOCUMENT PRESETS	ຄ່າຕັ້ງໄວ້ສຳລັບເອກະສານຫວ່າງເປົ່າ
 	Background Color:	ສີພື້ນຫຼັງ:
 	Background Contents	ເນື້ອຫາພື້ນຫຼັງ
-	Background Contents:	ເນື້ອຫາພື້ນຫຼັງ:
 	Background:	ພື້ນຫຼັງ:
 	Bar Graph Tool	ເຄື່ອງມືກຣາບແທ່ງ
 	Baseline Shift	ການຍ້າຍເສັ້ນພື້ນຖານ
@@ -905,7 +925,6 @@
 	Browser	ບຣາວເຊີ
 	Brush Affects:	ແປງມີຜົນຕໍ່:
 	Brush Definition	ຄຳກຳນົດແປງ
-	Brush Libraries (on the roadmap)	ຄັງແປງ (ຢູ່ໃນແຜນພັດທະນາ)
 	Brush Options…	ຕົວເລືອກແປງ…
 	Built-in presets are read-only: New… starts an editable copy.	ຄ່າຕັ້ງໄວ້ທີ່ຕິດມາກັບລະບົບແມ່ນອ່ານໄດ້ເທົ່ານັ້ນ: ສ້າງໃໝ່… ຈະເລີ່ມສຳເນົາທີ່ສາມາດແກ້ໄຂໄດ້.
 	Built-in presets don't change: New makes a copy you can edit.	ຄ່າຕັ້ງໄວ້ທີ່ຕິດມາກັບລະບົບບໍ່ສາມາດປ່ຽນແປງໄດ້: ສ້າງໃໝ່ ຈະສ້າງສຳເນົາທີ່ທ່ານສາມາດແກ້ໄຂໄດ້.
@@ -933,7 +952,7 @@
 	Character Set:	ຊຸດຕົວອັກສອນ:
 	Character Style Options	ຕົວເລືອກຮູບແບບຕົວອັກສອນ
 	Check Links	ກວດສອບລິ້ງຄ໌
-# Check Script (File › Scripts) and the report it shows on a script written for the reference app.
+# Check Script (File › Scripts) and the report it shows on a script written for another application.
 	Check Script	ກວດສອບສະຄຣິບ
 	Check Script…	ກວດສອບສະຄຣິບ…
 	Copy Report	ສຳເນົາລາຍງານ
@@ -1021,7 +1040,7 @@
 	Close Path	ອັດເສັ້ນທາງ
 	Close paths when ends are within:	ອັດເສັ້ນທາງເມື່ອປາຍເສັ້ນຢູ່ໃນໄລຍະ:
 	Collate	ຈັດເປັນຊຸດ
-	Collect in New Layer	ຮວບຮວມໃສ່ຊັ້ນໃໝ່
+	Collect in New Layer	ຮວບຮວມໃສ່ເລເຢີໃໝ່
 	Color Burn	ສີໄໝ້
 	Color Dodge	ສີຫຼົບ
 	Color Group:	ກຸ່ມສີ:
@@ -1090,7 +1109,7 @@
 	Copyright Status:	ສະຖານະລິຂະສິດ:
 	Corner Radius	ລັດສະໝີມຸມ
 	Corner Radius:	ລັດສະໝີມຸມ:
-	Corner:	ມຸມ:
+	Corner:	ປະເພດມຸມ:
 	Corners	ມຸມ
 	Round	ມົນ
 	Radius:	ລັດສະໝີ:
@@ -1098,14 +1117,13 @@
 	Corners…	ມຸມ…
 	Chamfer	ຕັດຫຼ່ຽມ
 	Create Clipping Mask	ສ້າງຄລິບປິ້ງມາດສ໌
-	Create Document	ສ້າງເອກະສານ
 	Create From:	ສ້າງຈາກ:
 	Create Graph	ສ້າງກຣາຟ
-	Create New Layer	ສ້າງຊັ້ນໃໝ່
-	Create New Sublayer	ສ້າງຊັ້ນຍ່ອຍໃໝ່
+	Create New Layer	ສ້າງເລເຢີໃໝ່
+	Create New Sublayer	ສ້າງເລເຢີຍ່ອຍໃໝ່
 	Create New Swatch…	ສ້າງແຜ່ນສີຕົວຢ່າງໃໝ່…
 	Create New {kind} Style	ສ້າງຮູບແບບ {kind} ໃໝ່
-	Create PDF layers from layers and sublayers	ສ້າງຊັ້ນ PDF ຈາກຊັ້ນ ແລະ ຊັ້ນຍ່ອຍ
+	Create PDF layers from layers and sublayers	ສ້າງເລເຢີ PDF ຈາກເລເຢີ ແລະ ເລເຢີຍ່ອຍ
 	Create PDF-Compatible File	ສ້າງໄຟລ໌ທີ່ເຂົ້າກັນໄດ້ກັບ PDF
 	Create Path	ສ້າງເສັ້ນທາງ
 	Create Slice	ສ້າງສ່ວນຕັດ
@@ -1142,15 +1160,15 @@
 	Delete	ລຶບ
 	Delete Anchor Point	ລຶບຈຸດຍຶດ
 	Delete Anchor Point Tool	ເຄື່ອງມືລຶບຈຸດຍຶດ
-	Delete Artboard	ລຶບອາຣ໌ດບອດ
-	Delete Artboards	ລຶບອາຣ໌ດບອດ
+	Delete Artboard	ລຶບອາດບອດ
+	Delete Artboards	ລຶບອາດບອດ
 	Delete Brush	ລຶບແປງ
 	Delete Character Style	ລຶບຮູບແບບຕົວອັກສອນ
-	Delete Empty Artboards	ລຶບອາຣ໌ດບອດວ່າງ
+	Delete Empty Artboards	ລຶບອາດບອດວ່າງ
 	Delete Freeform Point	ລຶບຈຸດຮູບແບບອິດສະຫຼະ
 	Delete Graphic Style	ລຶບຮູບແບບກຣາຟິກ
 	Delete Graphic Style (Alt-click: without asking)	ລຶບຮູບແບບກຣາຟິກ (Alt-ກົດ: ໂດຍບໍ່ຖາມ)
-	Delete Layer	ລຶບຊັ້ນ
+	Delete Layer	ລຶບເລເຢີ
 	Delete Mesh Point	ລຶບຈຸດຕາໜ່າງ
 	Delete PDF Preset	ລຶບຄ່າຕັ້ງໄວ້ລ່ວງໜ້າ PDF
 	Delete Paragraph Style	ລຶບຮູບແບບວັກຕອນ
@@ -1175,7 +1193,7 @@
 	Delete Workspace	ລຶບພື້ນທີ່ເຮັດວຽກ
 	Delete the graphic style “{name}”?	ລຶບຮູບແບບກຣາຟິກ “{name}” ແທ້ຫຼືບໍ່?
 	Delete theme	ລຶບຮູບແບບສີສັນ
-	Delete these {count} swatches and groups?	ລຶບ {count} ແຜ່ນສີຕົວຢ່າງ ແລະ ກຸ່ມເຫຼົ່ານີ້ແທ້ຫຼືບໍ່?
+@plural	Delete this {n} swatch or group?|Delete these {n} swatches and groups?	ລຶບ {n} ແຜ່ນສີຕົວຢ່າງ ແລະ ກຸ່ມເຫຼົ່ານີ້ແທ້ຫຼືບໍ່?
 	Delete this saved preset	ລຶບຄ່າຕັ້ງໄວ້ລ່ວງໜ້າທີ່ບັນທຶກໄວ້ນີ້
 	Delete {kind} Style	ລຶບຮູບແບບ {kind}
 	Delete “{name}”?	ລຶບ “{name}” ແທ້ຫຼືບໍ່?
@@ -1186,7 +1204,7 @@
 	Detail:	ລາຍລະອຽດ:
 	Devices	ອຸປະກອນ
 	Dialog	ກ່ອງຂໍ້ຄວາມ
-	Diamond	ຮູບດອກຈິກ
+	Diamond	ຮູບເພັດ
 	Difference	ຜົນຕ່າງ
 	Differences from {preset}:	ຈຸດແຕກຕ່າງຈາກ {preset}:
 	Dim Copies to:	ຫຼຸດຄວາມແຈ້ງຂອງຊຸດສຳເນົາລົງເປັນ:
@@ -1251,16 +1269,16 @@
 	Draw:	ແຕ້ມ:
 	Drawing Mode	ໂໝດການແຕ້ມ
 	Duplicate	ສຳເນົາຊ້ຳ
-	Duplicate Artboard	ສຳເນົາຊ້ຳອາຣ໌ດບອດ
-	Copy Artboard	ສຳເນົາອາຣ໌ດບອດ
-	Cut Artboard	ຕັດອາຣ໌ດບອດ
-	Duplicate Artboards	ສຳເນົາຊ້ຳອາຣ໌ດບອດ
+	Duplicate Artboard	ສຳເນົາຊ້ຳອາດບອດ
+	Copy Artboard	ສຳເນົາອາດບອດ
+	Cut Artboard	ຕັດອາດບອດ
+	Duplicate Artboards	ສຳເນົາຊ້ຳອາດບອດ
 	Duplicate Brush	ສຳເນົາຊ້ຳແປງ
 	Duplicate Character Style	ສຳເນົາຊ້ຳຮູບແບບຕົວອັກສອນ
 	Duplicate Effect	ສຳເນົາຊ້ຳເອັບເຟັກ
 	Duplicate Graphic Style	ສຳເນົາຊ້ຳຮູບແບບກຣາຟິກ
 	Duplicate Item	ສຳເນົາຊ້ຳລາຍການ
-	Duplicate Layer	ສຳເນົາຊ້ຳຊັ້ນ
+	Duplicate Layer	ສຳເນົາຊ້ຳເລເຢີ
 	Duplicate Paragraph Style	ສຳເນົາຊ້ຳຮູບແບບວັກຕອນ
 	Duplicate Selected Item	ສຳເນົາຊ້ຳລາຍການທີ່ເລືອກ
 	Duplicate Swatch	ສຳເນົາຊ້ຳແຜ່ນສີຕົວຢ່າງ
@@ -1271,7 +1289,7 @@
 	EPS Options Dialog	ກ່ອງຂໍ້ຄວາມຕົວເລືອກ EPS
 	Each page prints as one image, at the document's raster effects resolution.	ແຕ່ລະໜ້າຈະພິມອອກເປັນຮູບດຽວ, ຕາມຄວາມລະອຽດເອັບເຟັກແຣສເຕີຂອງເອກະສານ.
 	East Asian Type	ຕົວອັກສອນອາຊີຕາເວັນອອກ
-	Edit Artboards	ແກ້ໄຂອາຣ໌ດບອດ
+	Edit Artboards	ແກ້ໄຂອາດບອດ
 	Edit Color Group	ແກ້ໄຂກຸ່ມສີ
 	Edit Freeform Point	ແກ້ໄຂຈຸດຮູບແບບອິດສະຫຼະ
 	Edit Gradient	ແກ້ໄຂການໄລ່ລະດັບສີ
@@ -1285,7 +1303,6 @@
 	Edit or Apply Color Group…	ແກ້ໄຂ ຫຼື ນຳໃຊ້ກຸ່ມສີ…
 	Edit or Apply Colors	ແກ້ໄຂ ຫຼື ນຳໃຊ້ສີ
 	Edit the applied effect, or add another one?	ແກ້ໄຂເອັບເຟັກທີ່ນຳໃຊ້ແລ້ວ ຫຼື ເພີ່ມອັນໃໝ່?
-	Edit the selected point's colour in the Color panel	ແກ້ໄຂສີຂອງຈຸດທີ່ເລືອກໃນແຜງສີ
 	Edit the stop	ແກ້ໄຂຈຸດຢຸດ
 	Edit theme	ແກ້ໄຂຮູບແບບສີສັນ
 	Edit…	ແກ້ໄຂ…
@@ -1306,8 +1323,8 @@
 	Embedded	ຖືກຝັງໄວ້
 	Embedded Image	ຮູບພາບທີ່ຖືກຝັງໄວ້
 	Emulsion:	ໜ້ານ້ຳຢາເຄມີ:
-	Enable Background Export	ເປີດນຳໃຊ້ການສົ່ງອອກພື້ນຫຼັງ
-	Enable Background Save	ເປີດນຳໃຊ້ການບັນທຶກພື້ນຫຼັງ
+	Enable Background Export	ເປີດນຳໃຊ້ການສົ່ງອອກໃນພື້ນຫຼັງ
+	Enable Background Save	ເປີດນຳໃຊ້ການບັນທຶກໃນພື້ນຫຼັງ
 	Enable Contextual Task Bar	ເປີດນຳໃຊ້ແຖບໜ້າວຽກຕາມບໍລິບົດ
 	Enable Missing Glyph Protection	ເປີດນຳໃຊ້ການປ້ອງກັນຕົວອັກສອນທີ່ຂາດຫາຍ
 	Enable Opacity Mask	ເປີດນຳໃຊ້ໜ້າກາກຄວາມໂປ່ງໃສ
@@ -1342,13 +1359,12 @@
 	Expand Compound Shape	ຂະຫຍາຍຮູບຊົງປະສົມ
 	Expand Gradient Mesh	ຂະຫຍາຍຕາໜ່າງໄລ່ລະດັບສີ
 	Expand Gradient To	ຂະຫຍາຍການໄລ່ລະດັບສີໄປເປັນ
-	Expand Layers Panel Rows	ຂະຫຍາຍແຖວແຜງຊັ້ນ
-	Expand Options	ຂະຫຍາຍຕົວເລືອກ
+	Expand Layers Panel Rows	ຂະຫຍາຍແຖວແຜງເລເຢີ
+	Expand Options	ຕົວເລືອກການຂະຫຍາຍ
 	Expand Repeat	ຂະຫຍາຍການເຮັດຊ້ຳ
-	Expand applies to compound shapes (Alt-click a shape mode) — on the roadmap	ການຂະຫຍາຍນຳໃຊ້ກັບຮູບຊົງປະສົມ (Alt-ກົດ ໂໝດຮູບຊົງ) — ຢູ່ໃນແຜນພັດທະນາ
 	Expand:	ຂະຫຍາຍ:
 	Export All…	ສົ່ງອອກທັງໝົດ…
-	Export Artboard	ສົ່ງອອກອາຣ໌ດບອດ
+	Export Artboard	ສົ່ງອອກອາດບອດ
 	Export As	ສົ່ງອອກເປັນ
 	Export Assets	ສົ່ງອອກແອັດເສັດ
 	Export CSS	ສົ່ງອອກ CSS
@@ -1364,7 +1380,7 @@
 	Export Print Presets	ສົ່ງອອກຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການພິມ
 	Export Selected Art Only	ສົ່ງອອກສະເພາະຊິ້ນງານທີ່ເລືອກ
 	Export Selected CSS…	ສົ່ງອອກ CSS ທີ່ເລືອກ…
-	Export Settings	ສົ່ງອອກການຕັ້ງຄ່າ
+	Export Settings	ການຕັ້ງຄ່າການສົ່ງອອກ
 	Export Transparency Flattener Presets	ສົ່ງອອກຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການຮວບຄວາມໂປ່ງໃສ
 	Export and Clipboard Transparency Flattener Settings	ການຕັ້ງຄ່າການຮວບຄວາມໂປ່ງໃສສຳລັບການສົ່ງອອກ ແລະ ຄລິບບອດ
 	Export for Screens	ສົ່ງອອກສຳລັບໜ້າຈໍ
@@ -1384,14 +1400,14 @@
 	Feet & Inches	ຟຸດ ແລະ ນິ້ວ
 	Fewer <tspan> Elements	ຫຼຸດອົງປະກອບ <tspan> ລົງ
 	Fidelity:	ຄວາມຖືກຕ້ອງແມ່ຍຳ:
-	Figure:	ຮູບພາບ:
+	Figure:	ຕົວເລກ:
 	File Format:	ຮູບແບບໄຟລ໌:
 	File Formats	ຮູບແບບໄຟລ໌
 	File Handling	ການຈັດການໄຟລ໌
 	File Info	ຂໍ້ມູນໄຟລ໌
 	File Info Dialog	ກ່ອງຂໍ້ຄວາມຂໍ້ມູນໄຟລ໌
 	File Name:	ຊື່ໄຟລ໌:
-	File › Place… brings in an image, linked or embedded.	ໄຟລ໌ › ວາງ… ນຳເອົາຮູບພາບເຂົ້າມາ, ແບບເຊື່ອມໂຍງ ຫຼື ຝັງຕົວ.
+	File › Place… brings in an image, linked or embedded.	ໄຟລ໌ › ວາງໃສ່… ນຳເອົາຮູບພາບເຂົ້າມາ, ແບບເຊື່ອມໂຍງ ຫຼື ຝັງຕົວ.
 	Files	ໄຟລ໌
 	Files of a PDF standard can't be password-protected.	ໄຟລ໌ມາດຕະຖານ PDF ບໍ່ສາມາດໃສ່ລະຫັດຜ່ານປ້ອງກັນໄດ້.
 	Files of this standard tag their colours with ICC profiles.	ໄຟລ໌ມາດຕະຖານນີ້ຈະຕິດແທັກສີດ້ວຍໂປຣໄຟລ໌ ICC.
@@ -1460,7 +1476,7 @@
 	Global Brush Dimensions	ຂະໜາດມິຕິແປງທົ່ວໄປ
 	Global Process Color	ສີໂປຣເຊສທົ່ວໄປ
 	Go To Link	ໄປທີ່ລິ້ງຄ໌
-	Go to Artboard	ໄປທີ່ອາຣ໌ດບອດ
+	Go to Artboard	ໄປທີ່ອາດບອດ
 	Gradient Fill: click to apply, drag onto art	ຕື່ມການໄລ່ລະດັບສີ: ກົດເພື່ອນຳໃຊ້, ລາກໃສ່ຊິ້ນງານ
 	Gradient Mesh	ຕາໜ່າງໄລ່ລະດັບສີ
 	Gradient Tool	ເຄື່ອງມືໄລ່ລະດັບສີ
@@ -1498,7 +1514,7 @@
 	Harmony Rules:	ກົດເກນຄວາມກົມກຽວຂອງສີ:
 	Height	ລວງສູງ
 	Height:	ລວງສູງ:
-	Help › Search Commands…	ວິທີໃຊ້ › ຊອກຫາຄຳສັ່ງ…
+	Help › Search Commands…	ຊ່ວຍເຫຼືອ › ຄົ້ນຫາຄຳສັ່ງ…
 	Hide Code	ເຊື່ອງໂຄ້ດ
 	Hide Bar	ເຊື່ອງແຖບ
 	More Options	ຕົວເລືອກເພີ່ມເຕີມ
@@ -1518,7 +1534,7 @@
 	Highlight anchors on mouse over	ເນັ້ນຈຸດຍຶດເມື່ອເລື່ອນເມົາສ໌ໃສ່
 	History Options…	ຕົວເລືອກປະຫວັດ…
 	History States	ສະຖານະປະຫວັດ
-	Hollow	ໂກນ
+	Hollow	ກວງ
 	Home	ໜ້າຫຼັກ
 	Horizon Height:	ລວງສູງເສັ້ນຂອບຟ້າ:
 	Horizontal Distribute Space	ກະຈາຍໄລຍະຫ່າງຕາມລວງນອນ
@@ -1534,7 +1550,7 @@
 	ICC Profile	ໂປຣໄຟລ໌ ICC
 	Identify Objects By	ລະບຸວັດຖຸໂດຍ
 	Ignore	ລະເລີຍ
-	Ignore Artboards (all the art as one page)	ລະເລີຍອາຣ໌ດບອດ (ຮວມຊິ້ນງານທັງໝົດເປັນໜ້າດຽວ)
+	Ignore Artboards (all the art as one page)	ລະເລີຍອາດບອດ (ຮວມຊິ້ນງານທັງໝົດເປັນໜ້າດຽວ)
 	Auto Grouping	ຈັດກຸ່ມອັດຕະໂນມັດ
 	Enhanced	ປັບປຸງດີຂຶ້ນ
 	Ignore Color	ລະເລີຍສີ
@@ -1601,12 +1617,12 @@
 	Include Bleed	ຮວມໄລຍະຕັດຕົກ (Bleed)
 	Include CMYK PostScript in RGB Files	ຮວມ CMYK PostScript ໃນໄຟລ໌ RGB
 	Include Document Thumbnails	ຮວມຮູບຕົວຢ່າງນ້ອຍຂອງເອກະສານ
-	Include Hidden Layers	ຮວມຊັ້ນທີ່ເຊື່ອງໄວ້
+	Include Hidden Layers	ຮວມເລເຢີທີ່ເຊື່ອງໄວ້
 	Include Linked Files	ຮວມໄຟລ໌ທີ່ເຊື່ອມໂຍງ
 	Include Metadata	ຮວມເມຕາເດຕາ
 	Include SVG Code	ຮວມໂຄ້ດ SVG
 	Include Swatches for Tints	ຮວມແຜ່ນສີຕົວຢ່າງສຳລັບລະດັບຄວາມເຂັ້ມສີ (Tint)
-	Include non-printing layers	ຮວມຊັ້ນທີ່ບໍ່ສັ່ງພິມ
+	Include non-printing layers	ຮວມເລເຢີທີ່ບໍ່ສັ່ງພິມ
 	Ink	ນ້ຳມຶກ
 	Insert Character	ແຊກຕົວອັກສອນ
 	Inspect Document	ກວດກາເອກະສານ
@@ -1632,15 +1648,14 @@
 	Keep Plain Text	ຮັກສາຂໍ້ຄວາມທຳມະດາໄວ້
 	Keep both sides the same width	ຮັກສາລວງກວ້າງທັງສອງຂ້າງໃຫ້ເທົ່າກັນ
 	Keep this row's colors (exclude)	ຮັກສາສີຂອງແຖວນີ້ໄວ້ (ຍົກເວັ້ນ)
-	Kerning (0 = Auto)	ເຄີນນິງ (0 = ອັດຕະໂນມັດ)
 	Keyboard Increment	ໄລຍະເພີ່ມເທື່ອລະໜ້ອຍຂອງແປ້ນພິມ
 	Keyboard Shortcut Conflicts	ຂໍ້ຂັດແຍ່ງປຸ່ມລັດແປ້ນພິມ
 	Keyboard Shortcut Set	ຊຸດປຸ່ມລັດແປ້ນພິມ
 	Keywords:	ຄຳສຳຄັນ:
-	Knife	ມີດຕັດ
+	Knife	ມີດ
 	Knockout Group	ກຸ່ມເຈາະໂປ່ງ (Knockout Group)
-	Layer Options	ຕົວເລືອກຊັ້ນ
-	Layers Panel Options	ຕົວເລືອກແຜງຊັ້ນ
+	Layer Options	ຕົວເລືອກເລເຢີ
+	Layers Panel Options	ຕົວເລືອກແຜງເລເຢີ
 	Lock Others	ລັອກລາຍການອື່ນ
 	LZW Compression	ການບີບອັດແບບ LZW
 	Lab Spot Colors:	ສີພິເສດ Lab:
@@ -1652,7 +1667,7 @@
 	Lasso Tool	ເຄື່ອງມືເຊືອກບ້ວງ
 	Last Effect: {name}	ເອັບເຟັກຫຼ້າສຸດ: {name}
 	Last Page	ໜ້າສຸດທ້າຍ
-	Layer Options…	ຕົວເລືອກຊັ້ນ…
+	Layer Options…	ຕົວເລືອກເລເຢີ…
 	Layout:	ໂຄງຮ່າງ:
 	Leader:	ເສັ້ນນຳສາຍຕາ:
 	Leading	ໄລຍະຫ່າງແຖວ (Leading)
@@ -1719,9 +1734,8 @@
 	Location	ບ່ອນຢູ່
 	Location:	ບ່ອນຢູ່:
 	Lock (⌘2)	ລັອກ (⌘2)
-	Lossless (lossy WebP isn't available yet)	ບໍ່ສູນເສຍຄຸນນະພາບ (WebP ແບບສູນເສຍຍັງບໍ່ຮອງຮັບ)
 	Lossy:	ແບບສູນເສຍຄຸນນະພາບ:
-	Luminosity	ຄວາມສະຫວ່າງ
+	Luminosity	ຄວາມສ່ອງສະຫວ່າງ
 	Magic Wand Options	ຕົວເລືອກໄມ້ກາຍະສິດ
 	Magic Wand Settings	ການຕັ້ງຄ່າໄມ້ກາຍະສິດ
 	Magic Wand Tool	ເຄື່ອງມືໄມ້ກາຍະສິດ
@@ -1753,7 +1767,7 @@
 	Menu Dialog	ກ່ອງຂໍ້ຄວາມເມນູ
 	Merge Graphic Styles	ຮວມຮູບແບບກຣາຟິກ
 	Merge Graphic Styles…	ຮວມຮູບແບບກຣາຟິກ…
-	Merge Layers	ຮວມຊັ້ນ
+	Merge Layers	ຮວມເລເຢີ
 	Merge Selected	ຮວມລາຍການທີ່ເລືອກ
 	Merge Swatches	ຮວມແຜ່ນສີຕົວຢ່າງ
 	Merge colors into one row	ຮວມສີເຂົ້າເປັນແຖວດຽວ
@@ -1787,15 +1801,15 @@
 	Move	ຍ້າຍ
 	Move Anchors	ຍ້າຍຈຸດຍຶດ
 	Move Appearance	ຍ້າຍຮູບຮ່າງໜ້າຕາ
-	Move Artboard	ຍ້າຍອາຣ໌ດບອດ
-	Move Artboard Up/Down	ຍ້າຍອາຣ໌ດບອດ ຂຶ້ນ/ລົງ
+	Move Artboard	ຍ້າຍອາດບອດ
+	Move Artboard Up/Down	ຍ້າຍອາດບອດ ຂຶ້ນ/ລົງ
 	Move Direction Handle	ຍ້າຍດ້າມຈັບທິດທາງ
 	Move Down	ຍ້າຍລົງ
 	Move Effect	ຍ້າຍເອັບເຟັກ
 	Move Envelope Mesh Point	ຍ້າຍຈຸດຕາໜ່າງຊອງຮູບຊົງ
 	Move Graphic Style	ຍ້າຍຮູບແບບກຣາຟິກ
 	Move Guide	ຍ້າຍເສັ້ນແນະນຳ
-	Move Locked and Hidden Artwork with Artboard	ຍ້າຍຊິ້ນງານທີ່ຖືກລັອກ ແລະ ເຊື່ອງໄວ້ພ້ອມກັບອາຣ໌ດບອດ
+	Move Locked and Hidden Artwork with Artboard	ຍ້າຍຊິ້ນງານທີ່ຖືກລັອກ ແລະ ເຊື່ອງໄວ້ພ້ອມກັບອາດບອດ
 	Move Mesh Point	ຍ້າຍຈຸດຕາໜ່າງ
 	Move Plane	ຍ້າຍລະນາບ
 	Move Rows	ຍ້າຍແຖວ
@@ -1815,8 +1829,8 @@
 	New Art Appearance	ຮູບຮ່າງໜ້າຕາຊິ້ນງານໃໝ່
 	New Art Brush from Selection	ສ້າງແປງສິນລະປະໃໝ່ຈາກສ່ວນທີ່ເລືອກ
 	New Art Has Basic Appearance	ຊິ້ນງານໃໝ່ມີຮູບຮ່າງໜ້າຕາພື້ນຖານ
-	New Artboard	ອາຣ໌ດບອດໃໝ່
-	Artboard	ອາຣ໌ດບອດ
+	New Artboard	ອາດບອດໃໝ່
+	Artboard	ອາດບອດ
 	Exit	ອອກ
 	New Bristle Brush	ແປງຂົນຂວາດໃໝ່
 	Calligraphic Brush Options	ຕົວເລືອກແປງຂຽນອັກສອນວິຈິດ
@@ -1880,8 +1894,8 @@
 	New Graphic Style	ຮູບແບບກຣາຟິກໃໝ່
 	New Graphic Style (Alt-click to name it)	ຮູບແບບກຣາຟິກໃໝ່ (Alt-ກົດ ເພື່ອຕັ້ງຊື່)
 	New Graphic Style…	ຮູບແບບກຣາຟິກໃໝ່…
-	New Layer Options…	ຕົວເລືອກຊັ້ນໃໝ່…
-	New Layer…	ຊັ້ນໃໝ່…
+	New Layer Options…	ຕົວເລືອກເລເຢີໃໝ່…
+	New Layer…	ເລເຢີໃໝ່…
 	New Opacity Masks Are Clipping	ໜ້າກາກຄວາມໂປ່ງໃສໃໝ່ເປັນແບບຄລິບປິ້ງ
 	New Opacity Masks Are Inverted	ໜ້າກາກຄວາມໂປ່ງໃສໃໝ່ເປັນແບບກັບຄ່າ
 	New PDF Preset	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າ PDF ໃໝ່
@@ -1889,7 +1903,7 @@
 	New Pattern Brush from Selection	ສ້າງແປງລວດລາຍໃໝ່ຈາກສ່ວນທີ່ເລືອກ
 	New Print Preset	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການພິມໃໝ່
 	New Scatter Brush from Selection	ສ້າງແປງກະຈາຍໃໝ່ຈາກສ່ວນທີ່ເລືອກ
-	New Sublayer…	ຊັ້ນຍ່ອຍໃໝ່…
+	New Sublayer…	ເລເຢີຍ່ອຍໃໝ່…
 	New Swatch	ແຜ່ນສີຕົວຢ່າງໃໝ່
 	New Swatch…	ແຜ່ນສີຕົວຢ່າງໃໝ່…
 	New Symbol	ສັນຍະລັກໃໝ່
@@ -1937,7 +1951,7 @@
 	Nothing to print	ບໍ່ມີລາຍການທີ່ຈະພິມ
 	Nudge	ຂະຫຍັບໜ້ອຍໜຶ່ງ
 	Nudge in Perspective	ຂະຫຍັບໜ້ອຍໜຶ່ງໃນທັດສະນີຍະພາບ
-	Number of Artboards:	ຈຳນວນອາຣ໌ດບອດ:
+	Number of Artboards:	ຈຳນວນອາດບອດ:
 	Number of Colors:	ຈຳນວນສີ:
 	Number of Recent Files to Display	ຈຳນວນໄຟລ໌ຫຼ້າສຸດທີ່ຈະສະແດງ
 	Number of Recent Fonts	ຈຳນວນຟອນຕ໌ຫຼ້າສຸດ
@@ -1962,8 +1976,8 @@
 	One Point Perspective Preset 3	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າທັດສະນີຍະພາບ 1 ຈຸດ 3
 	One Point Perspective Preset 4	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າທັດສະນີຍະພາບ 1 ຈຸດ 4
 	One Point Perspective Preset 5	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າທັດສະນີຍະພາບ 1 ຈຸດ 5
-	One file per artboard: <name>-<artboard>.{ext}	ໜຶ່ງໄຟລ໌ຕໍ່ໜຶ່ງອາຣ໌ດບອດ: <name>-<artboard>.{ext}
-	One page per artboard.	ໜຶ່ງໜ້າຕໍ່ໜຶ່ງອາຣ໌ດບອດ.
+	One file per artboard: <name>-<artboard>.{ext}	ໜຶ່ງໄຟລ໌ຕໍ່ໜຶ່ງອາດບອດ: <name>-<artboard>.{ext}
+	One page per artboard.	ໜຶ່ງໜ້າຕໍ່ໜຶ່ງອາດບອດ.
 	Only Web Colors	ສະເພາະສີເວັບ
 	Opacity & Mask Define Knockout Shape	ຄວາມຕຶບແສງ ແລະ ໜ້າກາກກຳນົດຮູບຊົງເຈາະໂປ່ງ
 	Opacity Mask	ໜ້າກາກຄວາມໂປ່ງແສງ
@@ -2012,7 +2026,7 @@
 	Open a document to navigate it.	ເປີດເອກະສານເພື່ອນຳທາງ.
 	Open a document to preview its flattening.	ເປີດເອກະສານເພື່ອເບິ່ງຕົວຢ່າງການຮວມຊັ້ນ.
 	Open a document to preview its pages	ເປີດເອກະສານເພື່ອເບິ່ງຕົວຢ່າງໜ້າເຈ້ຍ
-	Open a document to see its artboards.	ເປີດເອກະສານເພື່ອເບິ່ງພື້ນທີ່ເຮັດວຽກ.
+	Open a document to see its artboards.	ເປີດເອກະສານເພື່ອເບິ່ງອາດບອດ.
 	Open a document to see its graphic styles.	ເປີດເອກະສານເພື່ອເບິ່ງຮູບແບບກຣາຟິກ.
 	Open a document to see its history.	ເປີດເອກະສານເພື່ອເບິ່ງປະຫວັດການແກ້ໄຂ.
 	Open a document to see its swatches.	ເປີດເອກະສານເພື່ອເບິ່ງຕົວຢ່າງສີ.
@@ -2051,7 +2065,7 @@
 	Overprint:	ພິມທັບ:
 	Overprints:	ພິມທັບ:
 	Override Character Color	ຂຽນທັບສີຕົວອັກສອນ
-	PDF 1.3 files have no transparency: the preset flattens it.	ໄຟລ໌ PDF 1.3 ບໍ່ຮອງຮັບຄວາມໂປ່ງໃສ: ຄ່າທີ່ກຳນົດໄວ້ຈະຮວມຊັ້ນໂປ່ງໃສໃຫ້ແบน.
+	PDF 1.3 files have no transparency: the preset flattens it.	ໄຟລ໌ PDF 1.3 ບໍ່ຮອງຮັບຄວາມໂປ່ງໃສ: ຄ່າທີ່ກຳນົດໄວ້ຈະຮວມຊັ້ນໂປ່ງໃສໃຫ້ແບນ.
 	PDF Info	ຂໍ້ມູນ PDF
 	PDF Preset	ຄ່າທີ່ກຳນົດໄວ້ລ່ວງໜ້າຂອງ PDF
 	PDF Preset:	ຄ່າທີ່ກຳນົດໄວ້ລ່ວງໜ້າຂອງ PDF:
@@ -2076,7 +2090,7 @@
 	Paragraph Style Options	ຕົວເລືອກຮູບແບບວັກຕອນ
 	Password	ລະຫັດຜ່ານ
 	Paste Offset	ໄລຍະຫ່າງການວາງ
-	Paste Remembers Layers	ຮັກສາຊັ້ນຂໍ້ມູນຕອນວາງ
+	Paste Remembers Layers	ຮັກສາເລເຢີຕອນວາງ
 	Pasted	ວາງແລ້ວ
 	Path Eraser	ຢາງລຶບເສັ້ນພາດ
 	Path Eraser Tool	ເຄື່ອງມືຢາງລຶບເສັ້ນພາດ
@@ -2091,7 +2105,6 @@
 	Pencil Tool	ເຄື່ອງມືສໍ
 	Percent:	ເປີເຊັນ:
 	Performance	ປະສິດທິພາບ
-	Performance & Storage	ປະສິດທິພາບ ແລະ ພື້ນທີ່ຈັດເກັບ
 	Permissions	ສິດການໃຊ້ງານ
 	Permissions password:	ລະຫັດຜ່ານສິດການໃຊ້ງານ:
 	Perspective Grid Options	ຕົວເລືອກຕາໜ່າງທັດສະນີຍະພາບ
@@ -2149,7 +2162,7 @@
 	Presets you save with the Save Preset button appear here.	ຄ່າທີ່ກຳນົດໄວ້ເຊິ່ງທ່ານບັນທຶກດ້ວຍປຸ່ມບັນທຶກຄ່າ ຈະສະແດງຢູ່ນີ້.
 	Presets:	ຄ່າທີ່ກຳນົດໄວ້:
 	Press 	ກົດ 
-	Preview All Layers	ເບິ່ງຕົວຢ່າງທຸກຊັ້ນຂໍ້ມູນ
+	Preview All Layers	ເບິ່ງຕົວຢ່າງທຸກເລເຢີ
 	Preview Mode	ໂໝດເບິ່ງຕົວຢ່າງ
 	Preview in Browser	ເບິ່ງຕົວຢ່າງໃນບຣາວເຊີ
 	Preview the document as it is now	ເບິ່ງຕົວຢ່າງເອກະສານໃນສະພາບປັດຈຸບັນ
@@ -2159,7 +2172,7 @@
 	Previous page	ໜ້າກ່ອນໜ້າ
 	Primary	ຫຼັກ
 	Print	ພິມ
-	Print Layers:	ຊັ້ນຂໍ້ມູນທີ່ຈະພິມ:
+	Print Layers:	ເລເຢີທີ່ຈະພິມ:
 	Print Preset	ຄ່າທີ່ກຳນົດໄວ້ສຳລັບການພິມ
 	Print Preset:	ຄ່າທີ່ກຳນົດໄວ້ສຳລັບການພິມ:
 	Print Presets	ຄ່າທີ່ກຳນົດໄວ້ສຳລັບການພິມ
@@ -2206,7 +2219,7 @@
 	Rating:	ການໃຫ້ຄະແນນ:
 	Real World:	ຂະໜາດຕົວຈິງ:
 	Real-time Drawing and Editing	ການແຕ້ມ ແລະ ແກ້ໄຂແບບທັນທີທັນໃດ
-	Rearrange All Artboards	ຈັດຮຽງພື້ນທີ່ເຮັດວຽກທັງໝົດໃໝ່
+	Rearrange All Artboards	ຈັດຮຽງອາດບອດທັງໝົດໃໝ່
 	Rearrange All	ຈັດຮຽງທັງໝົດໃໝ່
 	Layout Order:	ລຳດັບການຈັດວາງ:
 	Change to Left-to-Right Layout	ປ່ຽນການຈັດວາງຈາກຊ້າຍຫາຂວາ
@@ -2214,9 +2227,9 @@
 	Grid by Column	ຕາໜ່າງຕາມຖັນຕັ້ງ
 	Arrange by Row	ຈັດຮຽງຕາມແຖວນອນ
 	Arrange by Column	ຈັດຮຽງຕາມຖັນຕັ້ງ
-	Move Artwork with Artboard	ຍ້າຍງານສິນລະປະໄປພ້ອມກັບພື້ນທີ່ເຮັດວຽກ
-	Scale Artwork with Artboard	ຍໍ້-ຂະຫຍາຍງານສິນລະປະໄປພ້ອມກັບພື້ນທີ່ເຮັດວຽກ
-	Artboards: {n}	ພື້ນທີ່ເຮັດວຽກ: {n}
+	Move Artwork with Artboard	ຍ້າຍງານສິນລະປະໄປພ້ອມກັບອາດບອດ
+	Scale Artwork with Artboard	ຍໍ້-ຂະຫຍາຍງານສິນລະປະໄປພ້ອມກັບອາດບອດ
+	Artboards: {n}	ອາດບອດ: {n}
 	Recall Selection	ຮຽກຄືນສ່ວນທີ່ເລືອກ
 	Recent Colors	ສີຫຼ້າສຸດ
 	Recent Files	ໄຟລ໌ຫຼ້າສຸດ
@@ -2281,17 +2294,16 @@
 	Stop	ຢຸດ
 	Searching…	ກຳລັງຄົ້ນຫາ…
 	Not found	ບໍ່ພົບ
-	{folders} folder(s) and {files} file(s) searched	ຄົ້ນຫາແລ້ວ {folders} ໂຟລເດີ ແລະ {files} ໄຟລ໌
-	{count} folder(s) skipped, such as other apps' and the system's folders and hidden ones	ຂ້າມໄປ {count} ໂຟລເດີ ເຊັ່ນ: ໂຟລເດີຂອງແອັບອື່ນ, ໂຟລເດີລະບົບ ແລະ ໂຟລເດີທີ່ເຊື່ອງໄວ້
-	{count} folder(s) or file(s) couldn't be read	ບໍ່ສາມາດອ່ານໄດ້ {count} ໂຟລເດີ ຫຼື ໄຟລ໌
+@plural	{n} folder skipped, such as another app's or the system's folder or a hidden one|{n} folders skipped, such as other apps' and the system's folders and hidden ones	ຂ້າມໄປ {n} ໂຟລເດີ ເຊັ່ນ: ໂຟລເດີຂອງແອັບອື່ນ, ໂຟລເດີລະບົບ ແລະ ໂຟລເດີທີ່ເຊື່ອງໄວ້
+@plural	{n} folder or file couldn't be read|{n} folders or files couldn't be read	ບໍ່ສາມາດອ່ານໄດ້ {n} ໂຟລເດີ ຫຼື ໄຟລ໌
 	The search stopped at its limit: search a smaller folder.	ການຄົ້ນຫາຢຸດລົງຍ້ອນຮອດຂີດຈຳກັດ: ກະລຸນາຄົ້ນຫາໃນໂຟລເດີທີ່ນ້ອຍລົງ.
 	Copy only fonts you own or are licensed to install.	ສຳເນົາສະເພາະຟອນທີ່ທ່ານເປັນເຈົ້າຂອງ ຫຼື ມີໃບອະນຸຍາດຕິດຕັ້ງເທົ່ານັ້ນ.
 	VectorCraft copies the fonts to {folder}.	VectorCraft ຈະສຳເນົາຟອນໄປຍັງ {folder}.
 	Registry name:	ຊື່ລົງທະບຽນ:
 	Release Compound Shape	ຍົກເລີກຮູບຮ່າງປະສົມ
 	Release Opacity Mask	ຍົກເລີກໜ້າກາກຄວາມໂປ່ງໃສ
-	Release to Layers (Build)	ແຍກອອກເປັນຊັ້ນຂໍ້ມູນ (ແບບສະສົມ)
-	Release to Layers (Sequence)	ແຍກອອກເປັນຊັ້ນຂໍ້ມູນ (ແບບລຳດັບ)
+	Release to Layers (Build)	ແຍກອອກເປັນເລເຢີ (ແບບສະສົມ)
+	Release to Layers (Sequence)	ແຍກອອກເປັນເລເຢີ (ແບບລຳດັບ)
 	Relink	ເຊື່ອມໂຍງໃໝ່
 	Relink to Folder…	ເຊື່ອມໂຍງໃໝ່ກັບໂຟລເດີ…
 	Relink…	ເຊື່ອມໂຍງໃໝ່…
@@ -2383,8 +2395,8 @@
 	Run Plug-in	ເອີ້ນໃຊ້ປລັກອິນ
 	SAVED	ບັນທຶກແລ້ວ
 	Select Art	ເລືອກງານສິນລະປະ
-	Show All Layers	ສະແດງທຸກຊັ້ນຂໍ້ມູນ
-	Show Layers Only	ສະແດງສະເພາະຊັ້ນຂໍ້ມູນ
+	Show All Layers	ສະແດງທຸກເລເຢີ
+	Show Layers Only	ສະແດງສະເພາະເລເຢີ
 	SVG Options	ຕົວເລືອກ SVG
 	SVG Profile:	ໂປຣໄຟລ໌ SVG:
 	Sample Color	ດູດສີຕົວຢ່າງ
@@ -2415,7 +2427,7 @@
 	Save as preset:	ບັນທຶກເປັນຄ່າທີ່ກຳນົດໄວ້:
 	Save changes to {name}	ບັນທຶກການປ່ຽນແປງໃນ {name}
 	Save color group to Swatch panel	ບັນທຶກກຸ່ມສີລົງໃນແຜງຕົວຢ່າງສີ
-	Save each artboard to a separate file	ບັນທຶກແຕ່ລະພື້ນທີ່ເຮັດວຽກເປັນໄຟລ໌ແຍກຕ່າງຫາກ
+	Save each artboard to a separate file	ບັນທຶກແຕ່ລະອາດບອດເປັນໄຟລ໌ແຍກຕ່າງຫາກ
 	Save for Office Documents	ບັນທຶກສຳລັບເອກະສານ Office
 	Save for Web	ບັນທຶກສຳລັບເວັບ
 	Save for Web Presets	ຄ່າທີ່ກຳນົດໄວ້ສຳລັບການບັນທຶກເທິງເວັບ
@@ -2440,7 +2452,7 @@
 	Scale Lineweights	ຍໍ້-ຂະຫຍາຍຂະໜາດເສັ້ນ
 	Scale Strokes & Effects	ຍໍ້-ຂະຫຍາຍເສັ້ນຂອບ ແລະ ເອັບເຟັກ
 	Scale Tool	ເຄື່ອງມືຍໍ້-ຂະຫຍາຍ
-	Scale to Fit Artboard	ຍໍ້-ຂະຫຍາຍໃຫ້ພໍດີກັບພື້ນທີ່ເຮັດວຽກ
+	Scale to Fit Artboard	ຍໍ້-ຂະຫຍາຍໃຫ້ພໍດີກັບອາດບອດ
 	Scale:	ຂະໜາດອັດຕາສ່ວນ:
 	Scaling	ການຍໍ້-ຂະຫຍາຍ
 	Scaling:	ການຍໍ້-ຂະຫຍາຍ:
@@ -2452,10 +2464,8 @@
 	Screen	ໜ້າຈໍ
 	Screens	ໜ້າຈໍ
 	Search All	ຄົ້ນຫາທັງໝົດ
-	Search commands and tools	ຄົ້ນຫາຄຳສັ່ງ ແລະ ເຄື່ອງມື
-	Search commands and tools…	ຄົ້ນຫາຄຳສັ່ງ ແລະ ເຄື່ອງມື…
 	Secondary	ສຳຮອງ
-	Select All Art on Layer	ເລືອກງານສິນລະປະທັງໝົດເທິງຊັ້ນຂໍ້ມູນ
+	Select All Art on Layer	ເລືອກງານສິນລະປະທັງໝົດເທິງເລເຢີ
 	Select All Assets	ເລືອກຊັບສິນທັງໝົດ
 	Select All Instances	ເລືອກອິນສະແຕນຊ໌ທັງໝົດ
 	Select All Unused	ເລືອກລາຍການທີ່ບໍ່ໄດ້ໃຊ້ທັງໝົດ
@@ -2497,7 +2507,7 @@
 	Serialize Document	ແປງເອກະສານເປັນລຳດັບຂໍ້ມູນ (Serialize)
 	Set Anchors	ຕັ້ງຄ່າຈຸດຍຶດ
 	Set Bounds	ກຳນົດຂອບເຂດ
-	Set Current Layer	ຕັ້ງຊັ້ນຂໍ້ມູນປັດຈຸບັນ
+	Set Current Layer	ຕັ້ງເລເຢີປັດຈຸບັນ
 	Set Keyboard Shortcut	ກຳນົດປຸ່ມລັດແປ້ນພິມ
 	Set Mesh Point Color	ກຳນົດສີຈຸດຕາໜ່າງດັດຮູບ
 	Set Preference	ກຳນົດຄ່າລະບົບ
@@ -2555,7 +2565,6 @@
 	Show all plates	ສະແດງແມ່ພິມສີທັງໝົດ
 	Show handles when multiple anchors are selected	ສະແດງມືຈັບເມື່ອເລືອກຫຼາຍຈຸດຍຶດ
 	Show {kind} Brushes	ສະແດງແປງ {kind}
-	Show/hide plate (Alt-click: only this plate)	ສະແດງ/ເຊື່ອງແມ່ພິມສີ (Alt-ຄລິກ: ສະແດງສະເພາະແມ່ພິມສີນີ້)
 	Show:	ສະແດງ:
 	Shown with the optimised preview.	ສະແດງພ້ອມກັບຕົວຢ່າງທີ່ປັບໃຫ້ເໝາະສົມແລ້ວ.
 	Side 1:	ດ້ານ 1:
@@ -2572,7 +2581,7 @@
 	Size:	ຂະໜາດ:
 	Ridges per segment:	ຈຳນວນສັນຕໍ່ສ່ວນເສັ້ນ:
 	Size: {size}  Tracking: {tracking}	ຂະໜາດ: {size}  ໄລຍະຫ່າງຕົວອັກສອນ: {tracking}
-	Skip Blank Artboards	ຂ້າມພື້ນທີ່ເຮັດວຽກທີ່ຫວ່າງເປົ່າ
+	Skip Blank Artboards	ຂ້າມອາດບອດທີ່ຫວ່າງເປົ່າ
 	Slice Options	ຕົວເລືອກສ່ວນຕັດ
 	Slice Selection Tool	ເຄື່ອງມືເລືອກສ່ວນຕັດ
 	Slice Tool	ເຄື່ອງມືຕັດແບ່ງ
@@ -2583,7 +2592,7 @@
 	Small Caps (on the roadmap)	ຕົວພິມໃຫຍ່ຂະໜາດນ້ອຍ (ຢູ່ໃນແຜນພັດທະນາ)
 	Small Caps:	ຕົວພິມໃຫຍ່ຂະໜາດນ້ອຍ:
 	Smaller ↔ Larger	ນ້ອຍລົງ ↔ ໃຫຍ່ຂຶ້ນ
-	Smart Guides (View → Smart Guides)	ເສັ້ນນຳສາຍຕາອັດສະລິຍະ (ມຸມມອງ → ເສັ້ນນຳສາຍຕາອັດສະລິຍະ)
+	Smart Guides (View → Smart Guides)	ເສັ້ນແນະນຳອັດສະລິຍະ (ເບິ່ງ → ເສັ້ນແນະນຳອັດສະລິຍະ)
 	Smart Guides (⌘U)	ເສັ້ນນຳສາຍຕາອັດສະລິຍະ (⌘U)
 	Smooth	ຮຽບນຽນ
 	Corner	ມຸມ
@@ -2702,7 +2711,6 @@
 	Use Library Item	ໃຊ້ລາຍການໃນຄັງ
 	Graphic	ກຣາຟິກ
 	Show all open documents	ສະແດງເອກະສານທີ່ເປີດຢູ່ທັງໝົດ
-	Symbol Libraries (on the roadmap)	ຄັງສັນຍະລັກ (ຢູ່ໃນແຜນພັດທະນາ)
 	Symbol Screener Tool	ເຄື່ອງມືປັບຄວາມໂປ່ງໃສສັນຍະລັກ
 	Symbol Scruncher Tool	ເຄື່ອງມືດຶງສັນຍະລັກເຂົ້າຫາກັນ
 	Symbol Shifter Tool	ເຄື່ອງມືຍ້າຍຕຳແໜ່ງສັນຍະລັກ
@@ -2817,7 +2825,7 @@
 	Unlink harmony colors	ຍົກເລີກການເຊື່ອມໂຍງສີກົມກຽວ
 	Unlink the mask	ຍົກເລີກການເຊື່ອມໂຍງໜ້າກາກ
 	Unlock	ປົດລັອກ
-	Unlock All Layers	ປົດລັອກທຸກຊັ້ນຂໍ້ມູນ
+	Unlock All Layers	ປົດລັອກທຸກເລເຢີ
 	Unnamed Objects	ວັດຖຸທີ່ບໍ່ມີຊື່
 	Unprintable margin:	ໄລຍະຂອບທີ່ພິມບໍ່ໄດ້:
 	Unshift	ຍົກເລີກການເລື່ອນ
@@ -2826,7 +2834,7 @@
 	Update Changed Links	ອັບເດດການເຊື່ອມໂຍງທີ່ມີການປ່ຽນແປງ
 	Update Modified Links	ອັບເດດການເຊື່ອມໂຍງທີ່ມີການແກ້ໄຂ
 	Use 	ໃຊ້ 
-	Use Artboards	ໃຊ້ພື້ນທີ່ເຮັດວຽກ
+	Use Artboards	ໃຊ້ອາດບອດ
 	Use Black Point Compensation	ໃຊ້ການຊົດເຊີຍຈຸດດຳ
 	Use Compression	ໃຊ້ການບີບອັດ
 	Use Even-Odd Fill Rule	ໃຊ້ກົດການຖົມສີແບບຄູ່-ຄິກ (Even-Odd)
@@ -2879,7 +2887,6 @@
 	Vertical Type Tool	ເຄື່ອງມືຂໍ້ຄວາມແນວຕັ້ງ
 	Vertical Type on a Path Tool	ເຄື່ອງມືພິມຂໍ້ຄວາມແນວຕັ້ງຕາມເສັ້ນພາດ
 	Vertical:	ແນວຕັ້ງ:
-	View Artboard Only	ເບິ່ງສະເພາະພື້ນທີ່ເຮັດວຽກ
 	View Opacity Mask	ເບິ່ງໜ້າກາກຄວາມໂປ່ງໃສ
 	View PDF after saving	ເປີດເບິ່ງ PDF ຫຼັງບັນທຶກ
 	Viewing Angle:	ມຸມມອງສາຍຕາ:
@@ -2904,7 +2911,7 @@
 	Width and Height	ຄວາມກວ້າງ ແລະ ຄວາມສູງ
 	Width:	ຄວາມກວ້າງ:
 	Wrinkle Tool	ເຄື່ອງມືເຮັດຮອຍຫຍໍ້
-	Write Layers	ຂຽນຊັ້ນຂໍ້ມູນ
+	Write Layers	ຂຽນເລເຢີ
 	Yards	ຫລາ
 	Your browser downloads the files (several as one .zip).	ບຣາວເຊີຂອງທ່ານກຳລັງດາວໂຫຼດໄຟລ໌ (ຫຼາຍໄຟລ໌ຮວມເປັນ .zip ດຽວ).
 	Your changes will be lost if you don't save them.	ການປ່ຽນແປງຂອງທ່ານຈະສູນຫາຍ ຖ້າທ່ານບໍ່ບັນທຶກ.
@@ -2929,13 +2936,20 @@
 	the preset	ຄ່າທີ່ກຳນົດໄວ້
 	tile {number}	ແຜ່ນ {number}
 	to	ຫາ
-	{count} file(s) in {folder}{note}. Show the package folder?	ມີ {count} ໄຟລ໌ ໃນ {folder}{note}. ສະແດງໂຟລເດີແພັກເກດບໍ່?
-	{count} linked file(s) not found	ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {count} ໄຟລ໌
+@plural	{n} file in {folder} {note}. Show the package folder?|{n} files in {folder} {note}. Show the package folder?	ມີ {n} ໄຟລ໌ ໃນ {folder} {note}. ສະແດງໂຟລເດີແພັກເກດບໍ່?
+@plural	{n} file in {folder}. Show the package folder?|{n} files in {folder}. Show the package folder?	ມີ {n} ໄຟລ໌ ໃນ {folder}. ສະແດງໂຟລເດີແພັກເກດບໍ່?
+@plural	{n} linked file not found|{n} linked files not found	ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌
+@msgplural	{n} linked file not found|{n} linked files not found	ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌
+@msgplural	({n} linked file not found)|({n} linked files not found)	(ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌)
 	fonts not copied: {fonts}	ຟອນທີ່ບໍ່ໄດ້ສຳເນົາ: {fonts}
-	{count} linked image(s) changed since this document was saved. Show the new versions?	ຮູບພາບທີ່ເຊື່ອມໂຍງ {count} ຮູບ ມີການປ່ຽນແປງຕັ້ງແຕ່ບັນທຶກເອກະສານນີ້. ສະແດງເວີຊັນໃໝ່ບໍ່?
-	{count} linked image(s) changed on disk. Show the new versions?	ຮູບພາບທີ່ເຊື່ອມໂຍງ {count} ຮູບ ໃນດິສກ໌ມີການປ່ຽນແປງ. ສະແດງເວີຊັນໃໝ່ບໍ່?
-	{count} more rules: Export writes every one.	ມີອີກ {count} ກົດເກນ: ການສົ່ງອອກຈະຂຽນທັງໝົດ.
-	{count} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	ວັດຖຸທີ່ບໍ່ມີຊື່ {count} ອັນຖືກລະເວັ້ນ: ຕັ້ງຊື່ໃຫ້ພວກມັນ ຫຼື ເປີດ 'ວັດຖຸທີ່ບໍ່ມີຊື່' ໃນເມນູແຜງຄວບຄຸມ.
+@msg	fonts not copied: {fonts}	ຟອນທີ່ບໍ່ໄດ້ສຳເນົາ: {fonts}
+@msg	(fonts not copied: {fonts})	(ຟອນທີ່ບໍ່ໄດ້ສຳເນົາ: {fonts})
+@msg	({note}) ({more})	({note}) ({more})
+@msg	{note}) ({more}	{note}) ({more}
+@plural	{n} linked image changed since this document was saved. Show the new version?|{n} linked images changed since this document was saved. Show the new versions?	ຮູບພາບທີ່ເຊື່ອມໂຍງ {n} ຮູບ ມີການປ່ຽນແປງຕັ້ງແຕ່ບັນທຶກເອກະສານນີ້. ສະແດງເວີຊັນໃໝ່ບໍ່?
+@plural	{n} linked image changed on disk. Show the new version?|{n} linked images changed on disk. Show the new versions?	ຮູບພາບທີ່ເຊື່ອມໂຍງ {n} ຮູບ ໃນດິສກ໌ມີການປ່ຽນແປງ. ສະແດງເວີຊັນໃໝ່ບໍ່?
+@plural	{n} more rule: Export writes it.|{n} more rules: Export writes every one.	ມີອີກ {n} ກົດເກນ: ການສົ່ງອອກຈະຂຽນທັງໝົດ.
+@plural	{n} unnamed object left out: name it, or turn on Unnamed Objects in the panel menu.|{n} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	ວັດຖຸທີ່ບໍ່ມີຊື່ {n} ອັນຖືກລະເວັ້ນ: ຕັ້ງຊື່ໃຫ້ພວກມັນ ຫຼື ເປີດ 'ວັດຖຸທີ່ບໍ່ມີຊື່' ໃນເມນູແຜງຄວບຄຸມ.
 	{effect} is already applied	{effect} ຖືກນຳໃຊ້ແລ້ວ
 	{format} Options	ຕົວເລືອກ {format}
 	{kind} Gradient	ການໄລ່ລະດັບສີແບບ {kind}
@@ -2972,7 +2986,7 @@
 	Align center	ຈັດກຶ່ງກາງ
 	Align left	ຈັດຊິດຊ້າຍ
 	Align right	ຈັດຊິດຂວາ
-	All colours are within the CMYK gamut	ທຸກສີຢູ່ໃນຂອບເຂດສີ CMYK
+@msg	All colors are within the CMYK gamut	ທຸກສີຢູ່ໃນຂອບເຂດສີ CMYK
 	Alt	Alt
 	Amount	ຈຳນວນ
 	Area Type Options	ຕົວເລືອກຂໍ້ຄວາມໃນພື້ນທີ່
@@ -2992,7 +3006,7 @@
 	Bristle	ຂົນແປງ
 	Calligraphic	ອັກສອນປະດິດ
 	Cap	ຮູບແບບປາຍເສັ້ນ
-	Center on Artboard	ຈັດກຶ່ງກາງພື້ນທີ່ເຮັດວຽກ
+	Center on Artboard	ຈັດກຶ່ງກາງອາດບອດ
 	Center-Justified Tab	ແທັບຈັດກຶ່ງກາງ
 	Change Screen Mode (F)	ປ່ຽນໂໝດໜ້າຈໍ (F)
 	Character Style	ຮູບແບບຕົວອັກສອນ
@@ -3000,7 +3014,6 @@
 	Client-side (.html)	ຝັ່ງໄຄລແອນ (.html)
 	Cmd	Cmd
 	Collect Links in a Separate Folder	ຮວບຮວມລິ້ງໄວ້ໃນໂຟນເດີແຍກຕ່າງຫາກ
-	Color (,)	ສີ (,)
 	Color Group	ກຸ່ມສີ
 	Color Library	ຄັງສີ
 	Color Management	ການຈັດການສີ
@@ -3013,7 +3026,7 @@
 	Compression › Color › Above Ppi	ການບີບອັດ › ສີ › ສູງກວ່າ PPI
 	Contrast	ຄວາມຄົມຊັດ
 	Convert To Outlines	ປ່ຽນເປັນເສັ້ນໂຄງຮ່າງ
-	Copied the CSS of {rules} object(s)	ຄັດລອກ CSS ຂອງ {rules} ວັດຖຸແລ້ວ
+@msgplural	Copied the CSS of {n} object|Copied the CSS of {n} objects	ຄັດລອກ CSS ຂອງ {n} ວັດຖຸແລ້ວ
 	Copy All Objects	ຄັດລອກວັດຖຸທັງໝົດ
 	Copy Fonts Used in the Document	ຄັດລອກຟອນທີ່ໃຊ້ໃນເອກະສານ
 	Copy Links	ຄັດລອກລິ້ງ
@@ -3033,14 +3046,14 @@
 	Default Printer	ເຄື່ອງພິມເລີ່ມຕົ້ນ
 	Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?
 	Delete this {n} graphic style?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?
-	Discarded {} recovered document(s)	ຍົກເລີກເອກະສານທີ່ກູ້ຄືນໄດ້ {} ສະບັບແລ້ວ
+@msgplural	Discarded {n} recovered document|Discarded {n} recovered documents	ຍົກເລີກເອກະສານທີ່ກູ້ຄືນໄດ້ {n} ສະບັບແລ້ວ
 	Discord	Discord
 	Do Not Move	ບໍ່ຍ້າຍ
 	Document Swatches	ແຖບສີຂອງເອກະສານ
 	Document profile	ໂປຣໄຟລ໌ເອກະສານ
 	Download	ດາວໂຫຼດ
 	Downloaded {what}	ດາວໂຫຼດ {what} ສຳເລັດແລ້ວ
-	Downloaded {} file(s)	ດາວໂຫຼດ {} ໄຟລ໌ແລ້ວ
+@msgplural	Downloaded {n} file|Downloaded {n} files	ດາວໂຫຼດ {n} ໄຟລ໌ແລ້ວ
 	Draw Behind	ແຕ້ມໄວ້ທາງຫຼັງ
 	Draw Inside	ແຕ້ມໄວ້ທາງໃນ
 	Draw Normal	ແຕ້ມແບບປົກກະຕິ
@@ -3048,15 +3061,15 @@
 	Duplicate and Offset 10 pt	ສຳເນົາ ແລະ ຫຍັບຕຳແໜ່ງ 10 pt
 	Edit Toolbar	ແກ້ໄຂແຖບເຄື່ອງມື
 	Edit Views	ແກ້ໄຂມຸມມອງ
-	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ
-	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
+@msgplural	Embedded {n} image|Embedded {n} images	ຝັງຮູບພາບ {n} ຮູບແລ້ວ
+@msgplural	Embedded {n} image; {missing} missing: relink them first|Embedded {n} images; {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
 	English	English
 	Entire Font	ຟອນທັງໝົດ
 	Export Asset	ສົ່ງອອກຊັບສິນ
-	Exported {count} file(s) to {folder}	ສົ່ງອອກ {count} ໄຟລ໌ໄປຍັງ {folder} ສຳເລັດແລ້ວ
+@msgplural	Exported {n} file to {folder}|Exported {n} files to {folder}	ສົ່ງອອກ {n} ໄຟລ໌ໄປຍັງ {folder} ສຳເລັດແລ້ວ
 	Exported {path}	ສົ່ງອອກ {path} ສຳເລັດແລ້ວ
 	Exported {what}	ສົ່ງອອກ {what} ສຳເລັດແລ້ວ
-	Exported {what} with {} note(s): {first}	ສົ່ງອອກ {what} ພ້ອມ {} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
+@msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	ສົ່ງອອກ {what} ພ້ອມ {n} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
 	Exporting {}	ກຳລັງສົ່ງອອກ {}
 	File Dimensions	ຂະໜາດໄຟລ໌
 	Fill (X), double-click for the Color Picker	ສີຖົມ (X), ຄລິກສອງບາດເພື່ອເລືອກສີ
@@ -3085,7 +3098,6 @@
 	General › Placement › X	ທົ່ວໄປ › ການຈັດວາງ › X
 	General › Thumbnails	ທົ່ວໄປ › ຮູບຫຍໍ້
 	Global Process Color, CMYK	ສີໂປຣເຊສທົ່ວໄປ, CMYK
-	Gradient (.)	ການໄລ່ລະດັບສີ (.)
 	Graph Data	ຂໍ້ມູນກຣາຟ
 	Graph Type	ປະເພດກຣາຟ
 	Graph Design	ການອອກແບບກຣາຟ
@@ -3139,8 +3151,8 @@
 	Last Effect: {}	ເອັບເຟັກຫຼ້າສຸດ: {}
 	Latin Extended	ລາຕິນຂະຫຍາຍ
 	Latin-1 Supplement	ລາຕິນ-1 ເພີ່ມເຕີມ
-	Layer	ເລເຍີ
-	Layer Names	ຊື່ເລເຍີ
+	Layer	ເລເຢີ
+	Layer Names	ຊື່ເລເຢີ
 	Left	ຊ້າຍ
 	Left in Front	ຊ້າຍຢູ່ໜ້າ
 	Left-Justified Tab	ແທັບຈັດຊິດຊ້າຍ
@@ -3171,11 +3183,11 @@
 	No Break	ບໍ່ແຍກແຖວ
 	No Thumbnails	ບໍ່ມີຮູບຫຍໍ້
 	No matching fonts	ບໍ່ພົບຟອນທີ່ກົງກັນ
-	No saved views (View → New View…)	ບໍ່ມີມຸມມອງທີ່ບັນທຶກໄວ້ (ມຸມມອງ → ມຸມມອງໃໝ່…)
+	No saved views (View → New View…)	ບໍ່ມີມຸມມອງທີ່ບັນທຶກໄວ້ (ເບິ່ງ → ມຸມມອງໃໝ່…)
 	None (/)	ບໍ່ມີ (/)
 	None (keep transparency)	ບໍ່ມີ (ຮັກສາຄວາມໂປ່ງໃສ)
 	Offset X	ໄລຍະຫ່າງແກນ X
-	Opened with {} note(s): {}	ເປີດພ້ອມ {} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {}
+@msgplural	Opened with {n} note: {first}|Opened with {n} notes: {first}	ເປີດພ້ອມ {n} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
 	Other Libraries	ຄັງອື່ນໆ
 	Out of Gamut Warning	ແຈ້ງເຕືອນສີເກີນຂອບເຂດ (Out of Gamut)
 	Out of Web Color Warning	ແຈ້ງເຕືອນສີທີ່ບໍ່ຮອງຮັບເທິງເວັບ
@@ -3184,13 +3196,12 @@
 	Output White	ສີຂາວຜົນອອກ
 	Output › Mode	ຜົນອອກ › ໂໝດ
 @plural	Packaged {n} file {note} in {folder}|Packaged {n} files {note} in {folder}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder} {note}
-@plural	Packaged {n} file{note}|Packaged {n} files{note}	ສ້າງແພັກເກດ {n} ໄຟລ໌{note}
 	Page information	ຂໍ້ມູນໜ້າ
 	Paragraph Style	ຮູບແບບຫຍໍ້ໜ້າ
 	Part of ArtCraft. MIT OR Apache-2.0. Fonts: Source Sans 3, Inter, JetBrains Mono (OFL). Icons: Lucide (ISC) + VectorCraft.	ສ່ວນໜຶ່ງຂອງ ArtCraft. MIT ຫຼື Apache-2.0. ຟອນ: Source Sans 3, Inter, JetBrains Mono (OFL). ໄອຄອນ: Lucide (ISC) + VectorCraft.
 	Perspective grid presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າຂອງຕາໜ່າງມິຕິ
 	Phone 390×844	ໂທລະສັບ 390×844
-	Place onto a new locked, dimmed template layer below the current layer	ວາງລົງເທິງເລເຍີແມ່ແບບໃໝ່ທີ່ຖືກລັອກ ແລະ ເຮັດໃຫ້ມົວຢູ່ກ້ອງເລເຍີປະຈຸບັນ
+	Place onto a new locked, dimmed template layer below the current layer	ວາງລົງເທິງເລເຢີແມ່ແບບໃໝ່ທີ່ຖືກລັອກ ແລະ ເຮັດໃຫ້ມົວຢູ່ກ້ອງເລເຢີປະຈຸບັນ
 	Point Sample	ຕົວຢ່າງຈຸດ
 	Postcard	ໄປສະນີຍະບັດ
 	Presentation Attributes	ຄຸນລັກສະນະການສະແດງຜົນ
@@ -3212,14 +3223,13 @@
 	Registration marks	ເຄື່ອງໝາຍທາບຕຳແໜ່ງພິມ
 	Regular	ປົກກະຕິ
 	Relink Linked Files to the Document	ເຊື່ອມໂຍງໄຟລ໌ທີ່ເຊື່ອມຕໍ່ໃສ່ເອກະສານຄືນໃໝ່
-	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
-	Relinked {n} image(s); not in that folder: {}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {}
-	Relinked {} image(s)	ເຊື່ອມໂຍງຮູບພາບ {} ຮູບໃໝ່ແລ້ວ
+@msgplural	Relinked {n} image|Relinked {n} images	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
+@msgplural	Relinked {n} image; not in that folder: {names}|Relinked {n} images; not in that folder: {names}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {names}
 	Repeat Options	ຕົວເລືອກການເຮັດຊ້ຳ
 	Reset with Mesh	ຕັ້ງຄ່າໃໝ່ດ້ວຍຕາໜ່າງ
 	Reset with Warp	ຕັ້ງຄ່າໃໝ່ດ້ວຍການບິດຮູບ
 	Reset {}	ຕັ້ງຄ່າ {} ໃໝ່
-	Restored {} recovered document(s): save them to keep them	ກູ້ຄືນເອກະສານໄດ້ {} ສະບັບ: ກະລຸນາບັນທຶກເພື່ອເກັບຮັກສາໄວ້
+@msgplural	Restored {n} recovered document: save it to keep it|Restored {n} recovered documents: save them to keep them	ກູ້ຄືນເອກະສານໄດ້ {n} ສະບັບ: ກະລຸນາບັນທຶກເພື່ອເກັບຮັກສາໄວ້
 	Right	ຂວາ
 	Right in Front	ຂວາຢູ່ໜ້າ
 	Right-Justified Tab	ແທັບຈັດຊິດຂວາ
@@ -3230,7 +3240,7 @@
 	Saved to User Defined: {}	ບັນທຶກລົງໃນສ່ວນກຳນົດເອງແລ້ວ: {}
 	Saved {n} files beside {path}	ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ
 	Saved {path}	ບັນທຶກ {path} ແລ້ວ
-	Saved {path} with {} note(s): {first}	ບັນທຶກ {path} ພ້ອມ {} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
+@msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	ບັນທຶກ {path} ພ້ອມ {n} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
 	Saving	ກຳລັງບັນທຶກ
 	Saving recovery data for {}	ກຳລັງບັນທຶກຂໍ້ມູນກູ້ຄືນສຳລັບ {}
 	Saving {}	ກຳລັງບັນທຶກ {}
@@ -3299,7 +3309,7 @@
 	Unique	ບໍ່ຊ້ຳໃຜ
 	Unite and Simplify	ຮວມ ແລະ ຫຼຸດຄວາມຊັບຊ້ອນ
 	Untitled	ບໍ່ມີຫົວຂໍ້
-	Updated {} image(s)	ອັບເດດຮູບພາບ {} ຮູບແລ້ວ
+@msgplural	Updated {n} image|Updated {n} images	ອັບເດດຮູບພາບ {n} ຮູບແລ້ວ
 	Use the document's swatch: pasted colors take its color.	ໃຊ້ຕົວຢ່າງສີຂອງເອກະສານ: ສີທີ່ວາງຈະປ່ຽນຕາມສີຕົວຢ່າງຂອງເອກະສານ.
 	User Library	ຄັງຂອງຜູ້ໃຊ້
 	User Preset	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າຂອງຜູ້ໃຊ້
@@ -3321,7 +3331,7 @@
 imageTrace	Outline	ເສັ້ນໂຄງຮ່າງ
 @plural	Color Table ({n} color)|Color Table ({n} colors)	ຕາຕະລາງສີ ({n} ສີ)
 @plural	Delete this {n} graphic style?|Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?
-@plural	{n} Layer|{n} Layers	{n} ເລເຍີ
+@plural	{n} Layer|{n} Layers	{n} ເລເຢີ
 @plural	{n} Object|{n} Objects	{n} ວັດຖຸ
 @plural	{n} area highlighted|{n} areas highlighted	ໄຮໄລ້ {n} ພື້ນທີ່
 @plural	{n} color|{n} colors	{n} ສີ
@@ -3399,15 +3409,11 @@ axis	Horizontal	ລວງນອນ
 axis	Vertical	ລວງຕັ້ງ
 axis	Both	ທັງສອງດ້ານ
 	Drag to move	ລາກເພື່ອຍ້າຍ
-	Drag to move out of the set	ລາກເພື່ອເອົາອອກຈາກຊຸດ
 	Drag to float as a toolbar	ລາກເພື່ອແຍກເປັນແຖບເຄື່ອງມືລອຍ
 	Put back in the toolbar	ເອົາກັບຄືນໃສ່ແຖບເຄື່ອງມື
 	Float Panel	ແຍກແຜງໜ້າຕ່າງ
 	Dock Panel	ລັອກຕິດແຜງໜ້າຕ່າງ
-	Drag to float the panel group	ລາກເພື່ອແຍກກຸ່ມແຜງໜ້າຕ່າງ
-	Put back in the dock	ເອົາກັບຄືນບ່ອນລັອກຕິດ
 	Drag to float the toolbar	ລາກເພື່ອແຍກແຖບເຄື່ອງມື
-	Drag to the window's left edge to dock	ລາກໄປຂອບຊ້າຍຂອງໜ້າຕ່າງເພື່ອລັອກຕິດ
 	Float Tool Group	ແຍກກຸ່ມເຄື່ອງມື
 	Services	ບໍລິການ
 	Hide VectorCraft	ເຊື່ອງ VectorCraft
@@ -3475,9 +3481,9 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Saving {_1}	ກຳລັງບັນທຶກ {_1}
 @msg	Sent to {_1}	ສົ່ງໄປຍັງ {_1} ແລ້ວ
 @msg	`to` must be "corner" or "smooth"	`to` ຕ້ອງເປັນ "corner" ຫຼື "smooth"
-@msg	a layer couldn't be read	ບໍ່ສາມາດອ່ານເລເຍີໄດ້
-@msg	it has more than one artboard	ມີກະດານງານຫຼາຍກວ່າໜຶ່ງແຜ່ນ
-@msg	its editing data has no layers	ຂໍ້ມູນການແກ້ໄຂບໍ່ມີເລເຍີ
+@msg	a layer couldn't be read	ບໍ່ສາມາດອ່ານເລເຢີໄດ້
+@msg	it has more than one artboard	ມີອາດບອດຫຼາຍກວ່າໜຶ່ງແຜ່ນ
+@msg	its editing data has no layers	ຂໍ້ມູນການແກ້ໄຂບໍ່ມີເລເຢີ
 @msg	its editing data is damaged	ຂໍ້ມູນການແກ້ໄຂເສຍຫາຍ
 @msg	its type is to come in as outlines, which only its page has	ຂໍ້ຄວາມຖືກຕັ້ງໃຫ້ນຳເຂົ້າເປັນເສັ້ນໂຄງຮ່າງ ເຊິ່ງມີສະເພາະໃນໜ້ານີ້ເທົ່ານັ້ນ
 @msg	{_1} files	ໄຟລ໌ {_1}
@@ -3491,15 +3497,14 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}	ໜ່ວຍປະມວນຜົນກຣາຟິກທີ່ລອງໃຊ້ກ່ອນໜ້ານີ້ບໍ່ສາມາດສະແດງໜ້າຕ່າງໄດ້ VectorCraft ຈຶ່ງເລີ່ມໃໝ່ເທິງ {summary}
 @msg	not a DXF drawing	ບໍ່ແມ່ນໄຟລ໌ແບບແຕ້ມ DXF
 @msg	scale must be a number from {_1} to {_2}, not {s}	ມາດຕາສ່ວນຕ້ອງເປັນຕົວເລກແຕ່ {_1} ຫາ {_2}, ບໍ່ແມ່ນ {s}
-@msg	the artboard to fit must be a positive size up to {_1} pt	ກະດານງານທີ່ຈະປັບໃຫ້ພໍດີຕ້ອງມີຂະໜາດເປັນຄ່າບວກບໍ່ເກີນ {_1} pt
+@msg	the artboard to fit must be a positive size up to {_1} pt	ອາດບອດທີ່ຈະປັບໃຫ້ພໍດີຕ້ອງມີຂະໜາດເປັນຄ່າບວກບໍ່ເກີນ {_1} pt
 @msg	the drawing has no layout `{_1}` (it has {_2})	ແບບແຕ້ມບໍ່ມີໂຄງຮ່າງ `{_1}` (ມີພຽງ: {_2})
 @msg	this is a DWG drawing, which can't be read: save it from the CAD app as an ASCII DXF and open that	ໄຟລ໌ນີ້ເປັນແບບແຕ້ມ DWG ເຊິ່ງບໍ່ສາມາດອ່ານໄດ້: ກະລຸນາບັນທຶກຈາກແອັບ CAD ເປັນ ASCII DXF ແລ້ວເປີດໃໝ່
-@msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	ໃນມາດຕາສ່ວນນີ້ ແບບແຕ້ມມີຂະໜາດ {w} × {h} pt ເຊິ່ງເກີນຂະໜາດຜືນຜ້າໃບ: ເລືອກມາດຕາສ່ວນທີ່ນ້ອຍລົງ ຫຼື ປັບໃຫ້ພໍດີກັບກະດານງານ
+@msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	ໃນມາດຕາສ່ວນນີ້ ແບບແຕ້ມມີຂະໜາດ {w} × {h} pt ເຊິ່ງເກີນຂະໜາດຜືນຜ້າໃບ: ເລືອກມາດຕາສ່ວນທີ່ນ້ອຍລົງ ຫຼື ປັບໃຫ້ພໍດີກັບອາດບອດ
 @msg	the scale is not a usable number	ມາດຕາສ່ວນບໍ່ແມ່ນຕົວເລກທີ່ໃຊ້ການໄດ້
 @msg	the drawing is too large to open	ແບບແຕ້ມໃຫຍ່ເກີນໄປ ຈົນບໍ່ສາມາດເປີດໄດ້
 @msg	scale must be a number from {_1} to {_2}, not {_3}	ມາດຕາສ່ວນຕ້ອງເປັນຕົວເລກແຕ່ {_1} ຫາ {_2}, ບໍ່ແມ່ນ {_3}
 @msg	image '{key}' has no pixels and was left out	ຮູບພາບ '{key}' ບໍ່ມີພິກເຊວ ຈຶ່ງຖືກຕັດອອກ
-@msg	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ
 @msg	object {0} cannot have children	ວັດຖຸ {0} ບໍ່ສາມາດມີລາຍການຍ່ອຍໄດ້
 @msg	range `{s}` is empty	ໄລຍະ `{s}` ວ່າງເປົ່າ
 @msg	range `{s}`: `{part}` names no number	ໄລຍະ `{s}`: `{part}` ບໍ່ໄດ້ລະບຸຕົວເລກ
@@ -3524,7 +3529,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no Live Paint face at that point	ບໍ່ມີພື້ນຜິວ Live Paint ຢູ່ຈຸດນັ້ນ
 @msg	select a Live Paint group	ກະລຸນາເລືອກກຸ່ມ Live Paint
 @msg	select an Image Trace object	ກະລຸນາເລືອກວັດຖຸແປງຮູບພາບ
-@msg	select objects, not layers	ກະລຸນາເລືອກວັດຖຸ, ບໍ່ແມ່ນເລເຍີ
+@msg	select objects, not layers	ກະລຸນາເລືອກວັດຖຸ, ບໍ່ແມ່ນເລເຢີ
 @msg	Blend colors: select at least three objects with filled colours	ປະສົມສີ: ເລືອກວັດຖຸທີ່ມີການຖົມສີຢ່າງໜ້ອຍສາມຊິ້ນ
 @msg	no saved themes	ບໍ່ມີຊຸດຮູບແບບທີ່ບັນທຶກໄວ້
 @msg	`{keep}` is not a side of this axis	`{keep}` ບໍ່ແມ່ນດ້ານຂອງແກນນີ້
@@ -3550,7 +3555,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Release Guides: no guides	ປ່ອຍເສັ້ນແນະນຳ: ບໍ່ມີເສັ້ນແນະນຳ
 @msg	guides are locked	ເສັ້ນແນະນຳຖືກລັອກຢູ່
 @msg	no saved selections	ບໍ່ມີພື້ນທີ່ເລືອກທີ່ບັນທຶກໄວ້
-@msg	no such artboard	ບໍ່ພົບກະດານງານດັ່ງກ່າວ
+@msg	no such artboard	ບໍ່ພົບອາດບອດດັ່ງກ່າວ
 @msg	cannot split an open path at its end point	ບໍ່ສາມາດແບ່ງເສັ້ນພາທເປີດຢູ່ຈຸດສິ້ນສຸດໄດ້
 @msg	closing needs three anchors	ການປິດເສັ້ນຕ້ອງມີຈຸດຍຶດຢ່າງໜ້ອຍສາມຈຸດ
 @msg	empty brush stroke	ເສັ້ນແປງວ່າງເປົ່າ
@@ -3571,10 +3576,10 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Targa files are RGB: colorModel rgb	ໄຟລ໌ Targa ຕ້ອງເປັນ RGB: colorModel rgb
 @msg	antiAlias `{id}`: none, art or type	antiAlias `{id}`: ຕ້ອງເປັນ none, art ຫຼື type
 @msg	background {other}: transparent, white, black or a colour such as "#ff8800"	ພື້ນຫຼັງ {other}: ຕ້ອງເປັນ transparent, white, black ຫຼື ສີເຊັ່ນ "#ff8800"
-@msg	no artboard {i} (0-based; the document has {count})	ບໍ່ມີກະດານງານ {i} (ເລີ່ມຈາກ 0; ເອກະສານມີ {count})
-@msg	no artboards named	ບໍ່ມີກະດານງານທີ່ລະບຸຊື່
-@msg	the document has no artboard	ເອກະສານບໍ່ມີກະດານງານ
-@msg	this format holds one artboard: export several as PDF or with document.exportForScreens	ຮູບແບບນີ້ຮອງຮັບກະດານງານດຽວ: ສົ່ງອອກຫຼາຍແຜ່ນເປັນ PDF ຫຼື ໃຊ້ document.exportForScreens
+@msg	no artboard {i} (0-based; the document has {count})	ບໍ່ມີອາດບອດ {i} (ເລີ່ມຈາກ 0; ເອກະສານມີ {count})
+@msg	no artboards named	ບໍ່ມີອາດບອດທີ່ລະບຸຊື່
+@msg	the document has no artboard	ເອກະສານບໍ່ມີອາດບອດ
+@msg	this format holds one artboard: export several as PDF or with document.exportForScreens	ຮູບແບບນີ້ຮອງຮັບອາດບອດດຽວ: ສົ່ງອອກຫຼາຍແຜ່ນເປັນ PDF ຫຼື ໃຊ້ document.exportForScreens
 @msg	this file was saved without PDF compatibility, and its editing data can't be read ({why})	ໄຟລ໌ນີ້ຖືກບັນທຶກໂດຍບໍ່ມີການຮອງຮັບ PDF ແລະ ບໍ່ສາມາດອ່ານຂໍ້ມູນແກ້ໄຂໄດ້ ({why})
 @msg	the export wrote no file	ການສົ່ງອອກບໍ່ໄດ້ສ້າງໄຟລ໌ໃດໆ
 @msg	{_1} files can be opened but not written (see document.formats)	ໄຟລ໌ {_1} ສາມາດເປີດໄດ້ແຕ່ບໍ່ສາມາດຂຽນທັບໄດ້ (ເບິ່ງ document.formats)
@@ -3614,21 +3619,20 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	stop {i} needs `offset`	ຈຸດຢຸດ {i} ຕ້ອງການ `offset`
 @msg	stop {i} needs a valid `color`	ຈຸດຢຸດ {i} ຕ້ອງການ `color` ທີ່ຖືກຕ້ອງ
 @msg	stop {i}: `{k}` must be a number	ຈຸດຢຸດ {i}: `{k}` ຕ້ອງເປັນຕົວເລກ
-@msg	unknown gradient kind `{k}` (linear, radial, freeform)	ບໍ່ຮູ້ຈັກປະເພດການໄລ່ລະດັບສີ `{k}` (linear, radial, freeform)
 @msg	the art could not be sampled	ບໍ່ສາມາດເກັບຕົວຢ່າງງານສິລະປະໄດ້
 @msg	the art is too light for any dots	ງານສິລະປະສະຫວ່າງເກີນໄປ ຈົນບໍ່ສາມາດສ້າງຈຸດໄດ້
 @msg	the document has no symbols	ເອກະສານບໍ່ມີສັນຍະລັກ
 @msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` ບໍ່ແມ່ນສີ (#rrggbb ຫຼື ຊື່ຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າ)
 @msg	a colour index is 0 to {_1}, not {n}	ດັດຊະນີສີຕ້ອງແມ່ນ 0 ຫາ {_1}, ບໍ່ແມ່ນ {n}
 @msg	a colour is an index, #rrggbb or a preset name, not {v}	ສີຕ້ອງເປັນດັດຊະນີ, #rrggbb ຫຼື ຊື່ຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າ, ບໍ່ແມ່ນ {v}
-@msg	a document needs at least one layer	ເອກະສານຕ້ອງມີຢ່າງໜ້ອຍໜຶ່ງເລເຍີ
+@msg	a document needs at least one layer	ເອກະສານຕ້ອງມີຢ່າງໜ້ອຍໜຶ່ງເລເຢີ
 @msg	no artwork	ບໍ່ມີງານສິລະປະ
 @msg	no selection bounds	ບໍ່ມີຂອບເຂດພື້ນທີ່ເລືອກ
-@msg	the layer has no objects to clip by	ເລເຍີບໍ່ມີວັດຖຸທີ່ຈະໃຊ້ຕັດຂອບ (clip)
-@msg	the layer or group is locked	ເລເຍີ ຫຼື ກຸ່ມຖືກລັອກຢູ່
-@msg	the guide is on a hidden or locked layer	ເສັ້ນແນະນຳຢູ່ໃນເລເຍີທີ່ຖືກເຊື່ອງ ຫຼື ລັອກຢູ່
-@msg	the target layer is locked or hidden	ເລເຍີເປົ້າໝາຍຖືກລັອກ ຫຼື ເຊື່ອງຢູ່
-@msg	the layer to flatten into is hidden	ເລເຍີທີ່ຈະລວມໃສ່ຖືກເຊື່ອງຢູ່
+@msg	the layer has no objects to clip by	ເລເຢີບໍ່ມີວັດຖຸທີ່ຈະໃຊ້ຕັດຂອບ (clip)
+@msg	the layer or group is locked	ເລເຢີ ຫຼື ກຸ່ມຖືກລັອກຢູ່
+@msg	the guide is on a hidden or locked layer	ເສັ້ນແນະນຳຢູ່ໃນເລເຢີທີ່ຖືກເຊື່ອງ ຫຼື ລັອກຢູ່
+@msg	the target layer is locked or hidden	ເລເຢີເປົ້າໝາຍຖືກລັອກ ຫຼື ເຊື່ອງຢູ່
+@msg	the layer to flatten into is hidden	ເລເຢີທີ່ຈະລວມໃສ່ຖືກເຊື່ອງຢູ່
 @msg	there are no objects to release	ບໍ່ມີວັດຖຸທີ່ຈະປົດປ່ອຍ
 @msg	no library `{id}`	ບໍ່ພົບຄັງ `{id}`
 @msg	{path}: not a file	{path}: ບໍ່ແມ່ນໄຟລ໌
@@ -3639,7 +3643,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	select a blend	ກະລຸນາເລືອກກຸ່ມປະສົມ
 @msg	select a gradient mesh	ກະລຸນາເລືອກຕາໜ່າງໄລ່ລະດັບສີ
 @msg	the object has no opacity mask	ວັດຖຸບໍ່ມີໜ້າກາກຄວາມໂປ່ງໃສ
-@msg	Convert to Artboards: selection has no area	ປ່ຽນເປັນກະດານງານ: ສ່ວນທີ່ເລືອກບໍ່ມີພື້ນທີ່
+@msg	Convert to Artboards: selection has no area	ປ່ຽນເປັນອາດບອດ: ສ່ວນທີ່ເລືອກບໍ່ມີພື້ນທີ່
 @msg	Convert to Shape: no rectangles or ellipses selected	ປ່ຽນເປັນຮູບຊົງ: ບໍ່ໄດ້ເລືອກຮູບສີ່ຫຼ່ຽມ ຫຼື ຮູບວົງລີ
 @msg	image would be too large; lower the resolution	ຮູບພາບຈະໃຫຍ່ເກີນໄປ; ກະລຸນາຫຼຸດຄວາມລະອຽດລົງ
 @msg	clipboard is empty	ຄລິບບອດວ່າງເປົ່າ
@@ -3648,7 +3652,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no saved presets	ບໍ່ມີຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າທີ່ບັນທຶກໄວ້
 @msg	compound paths can only contain paths	ເສັ້ນພາທປະສົມສາມາດບັນຈຸໄດ້ສະເພາະເສັ້ນພາທເທົ່ານັ້ນ
 @msg	no bounds	ບໍ່ມີຂອບເຂດ
-@msg	no current layer	ບໍ່ມີເລເຍີປະຈຸບັນ
+@msg	no current layer	ບໍ່ມີເລເຢີປະຈຸບັນ
 @msg	no key object	ບໍ່ມີວັດຖຸຫຼັກ
 @msg	no previous transform	ບໍ່ມີການແປງຮູບຮ່າງກ່ອນໜ້າ
 @msg	nothing to align	ບໍ່ມີຫຍັງໃຫ້ຈັດລຽງ
@@ -3662,7 +3666,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the object already has an opacity mask	ວັດຖຸມີໜ້າກາກຄວາມໂປ່ງໃສຢູ່ແລ້ວ
 @msg	`{name}` is a process colour: tints apply to global and spot colours	`{name}` ເປັນສີໂປຣເຊສ: ຄວາມອ່ອນແກ່ (tint) ໃຊ້ໄດ້ກັບສີທົ່ວໄປ (global) ແລະ ສີພິເສດ (spot) ເທົ່ານັ້ນ
 @msg	`{name}` isn't a colour swatch	`{name}` ບໍ່ແມ່ນຕົວຢ່າງສີ
-@msg	a document needs at least one artboard	ເອກະສານຕ້ອງມີຢ່າງໜ້ອຍໜຶ່ງກະດານງານ
+@msg	a document needs at least one artboard	ເອກະສານຕ້ອງມີຢ່າງໜ້ອຍໜຶ່ງອາດບອດ
 @msg	empty path	ເສັ້ນພາທວ່າງເປົ່າ
 @msg	join needs open paths	ການເຊື່ອມຕໍ່ຕ້ອງໃຊ້ເສັ້ນພາທເປີດ
 @msg	path is already closed	ເສັ້ນພາທຖືກປິດຕິດກັນຢູ່ແລ້ວ
@@ -3688,7 +3692,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	select a repeat	ກະລຸນາເລືອກການເຮັດຊ້ຳ
 @msg	select the art to repeat	ກະລຸນາເລືອກງານສິລະປະທີ່ຈະເຮັດຊ້ຳ
 @msg	the document has no patterns	ເອກະສານບໍ່ມີລວດລາຍ
-@msg	no artboard	ບໍ່ມີກະດານງານ
+@msg	no artboard	ບໍ່ມີອາດບອດ
 @msg	installing from a path is not available on the web; pass the module as `dataBase64`	ການຕິດຕັ້ງຈາກເສັ້ນທາງໄຟລ໌ບໍ່ຮອງຮັບເທິງເວັບ; ກະລຸນາສົ່ງໂມດູນເປັນ `dataBase64`
 @msg	`{key}` must be `auto` or a language code such as `en` or `zh-hant`	`{key}` ຕ້ອງເປັນ `auto` ຫຼື ລະຫັດພາສາ ເຊັ່ນ `en` ຫຼື `zh-hant`
 @msg	`{key}` must be a #rrggbb colour	`{key}` ຕ້ອງເປັນສີຮູບແບບ #rrggbb
@@ -3698,7 +3702,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` ຕ້ອງຢູ່ລະຫວ່າງ {min} ຫາ {max} (ໄດ້ຮັບຄ່າ {x})
 @msg	`{key}` must be one of {_1}	`{key}` ຕ້ອງແມ່ນໜຶ່ງໃນ {_1}
 @msg	unknown preference `{key}`	ບໍ່ຮູ້ຈັກຄ່າທີ່ກຳນົດ `{key}`
-@msg	Data Recovery has nowhere to keep copies: set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)	ການກູ້ຄືນຂໍ້ມູນບໍ່ມີບ່ອນເກັບໄຟລ໌ສຳຮອງ: ຕັ້ງຄ່າທີ່ ການຕັ້ງຄ່າ → ການຈັດການໄຟລ໌ → ການກູ້ຄືນຂໍ້ມູນ → ໂຟນເດີ (recoveryFolder)
+@msg	Data Recovery has nowhere to keep copies: set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)	ການກູ້ຄືນຂໍ້ມູນບໍ່ມີບ່ອນເກັບໄຟລ໌ສຳຮອງ: ຕັ້ງຄ່າທີ່ ການຕັ້ງຄ່າລະບົບ → ການຈັດການໄຟລ໌ → ການກູ້ຄືນຂໍ້ມູນ → ໂຟນເດີ (recoveryFolder)
 @msg	`{area}` is no recovery area name	`{area}` ບໍ່ແມ່ນຊື່ພື້ນທີ່ກູ້ຄືນ
 @msg	`{name}` is no recovery entry name	`{name}` ບໍ່ແມ່ນຊື່ລາຍການກູ້ຄືນ
 @msg	no clock to keep a heartbeat by	ບໍ່ມີໂມງສຳລັບກວດສອບສະຖານະການເຮັດວຽກ
@@ -3708,10 +3712,10 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	recovery copy `{file}`: {e}	ໄຟລ໌ສຳຮອງສຳລັບກູ້ຄືນ `{file}`: {e}
 @msg	{name}: no such recovery entry	{name}: ບໍ່ມີລາຍການກູ້ຄືນດັ່ງກ່າວ
 @msg	Combine Slices: the slices have no bounds	ຮວມປ່ຽງ: ປ່ຽງບໍ່ມີຂອບເຂດ
-@msg	Create from Guides: the document has no artboard	ສ້າງຈາກເສັ້ນແນະນຳ: ເອກະສານບໍ່ມີກະດານງານ
+@msg	Create from Guides: the document has no artboard	ສ້າງຈາກເສັ້ນແນະນຳ: ເອກະສານບໍ່ມີອາດບອດ
 @msg	Create from Guides: the guides make more than {MAX_PIECES} slices	ສ້າງຈາກເສັ້ນແນະນຳ: ເສັ້ນແນະນຳສ້າງປ່ຽງເກີນ {MAX_PIECES} ສ່ວນ
 @msg	Create from Selection: the selection has no area	ສ້າງຈາກສ່ວນທີ່ເລືອກ: ສ່ວນທີ່ເລືອກບໍ່ມີພື້ນທີ່
-@msg	Release: no layer to put the rectangle in	ປ່ອຍ: ບໍ່ມີເລເຍີທີ່ຈະໃສ່ຮູບສີ່ຫຼ່ຽມ
+@msg	Release: no layer to put the rectangle in	ປ່ອຍ: ບໍ່ມີເລເຢີທີ່ຈະໃສ່ຮູບສີ່ຫຼ່ຽມ
 @msg	a slice size must be a positive number of points	ຂະໜາດປ່ຽງຕ້ອງເປັນຈຳນວນຈຸດ (pt) ທີ່ມີຄ່າບວກ
 @msg	divide into 1 to {MAX_PIECES} slices	ແບ່ງອອກເປັນ 1 ຫາ {MAX_PIECES} ປ່ຽງ
 @msg	no slice selected	ບໍ່ໄດ້ເລືອກປ່ຽງ
@@ -3723,14 +3727,14 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no graphic style `{name}`	ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{name}`
 @msg	node {_1} is not text	ໂນດ {_1} ບໍ່ແມ່ນຂໍ້ຄວາມ
 @msg	Text Wrap: select a wrap object	ຕັດຂໍ້ຄວາມອ້ອມຮອບ: ເລືອກວັດຖຸທີ່ຈະຕັດອ້ອມ
-@msg	layers can't be wrap objects	ເລເຍີບໍ່ສາມາດເປັນວັດຖຸຕັດຂໍ້ຄວາມອ້ອມໄດ້
+@msg	layers can't be wrap objects	ເລເຢີບໍ່ສາມາດເປັນວັດຖຸຕັດຂໍ້ຄວາມອ້ອມໄດ້
 @msg	no threaded text selected	ບໍ່ໄດ້ເລືອກຂໍ້ຄວາມທີ່ເຊື່ອມຕໍ່ກັນ
 @msg	Create Outlines: select text objects	ສ້າງເສັ້ນໂຄງຮ່າງ: ເລືອກວັດຖຸຂໍ້ຄວາມ
 @msg	paste unavailable	ບໍ່ສາມາດວາງໄດ້
 @msg	Save for Web: the image is empty	ບັນທຶກສຳລັບເວັບ: ຮູບພາບວ່າງເປົ່າ
 @msg	colorTable.{what}: `{h}` is not a colour such as "#ff8800"	colorTable.{what}: `{h}` ບໍ່ແມ່ນສີ ເຊັ່ນ "#ff8800"
 @msg	colorTable.{what}: at most {MAX_TABLE} colours	colorTable.{what}: ມີສີໄດ້ສູງສຸດ {MAX_TABLE} ສີ
-@msg	no artboard {i} (0-based; the document has {_1})	ບໍ່ມີກະດານງານ {i} (ເລີ່ມຈາກ 0; ເອກະສານມີ {_1})
+@msg	no artboard {i} (0-based; the document has {_1})	ບໍ່ມີອາດບອດ {i} (ເລີ່ມຈາກ 0; ເອກະສານມີ {_1})
 @msg	no selected slice in the image: select slices, or save all of them	ບໍ່ໄດ້ເລືອກປ່ຽງໃນຮູບພາບ: ເລືອກປ່ຽງ ຫຼື ບັນທຶກທັງໝົດ
 @msg	nothing to save: the document has no visible art	ບໍ່ມີຫຍັງໃຫ້ບັນທຶກ: ເອກະສານບໍ່ມີງານສິລະປະທີ່ມອງເຫັນໄດ້
 @msg	percent must be above 0 and at most 6400, not {p}	ເປີເຊັນຕ້ອງຫຼາຍກວ່າ 0 ແລະ ບໍ່ເກີນ 6400, ບໍ່ແມ່ນ {p}
@@ -3754,10 +3758,10 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	`{what}` closes nothing	`{what}` ບໍ່ໄດ້ປິດອັນໃດ
 @msg	`{what}` closes something it didn't open	`{what}` ພະຍາຍາມປິດສິ່ງທີ່ບໍ່ໄດ້ເປີດໄວ້
 @msg	a path has too many points	ເສັ້ນພາທມີຈຸດຫຼາຍເກີນໄປ
-@msg	it ends inside a layer	ສິ້ນສຸດຢູ່ພາຍໃນເລເຍີ
-@msg	it has art outside its layers	ມີງານສິລະປະຢູ່ນອກເລເຍີ
+@msg	it ends inside a layer	ສິ້ນສຸດຢູ່ພາຍໃນເລເຢີ
+@msg	it has art outside its layers	ມີງານສິລະປະຢູ່ນອກເລເຢີ
 @msg	it has more than {MAX_NODES} objects	ມີວັດຖຸຫຼາຍກວ່າ {MAX_NODES} ຊິ້ນ
-@msg	it has no layers	ບໍ່ມີເລເຍີ
+@msg	it has no layers	ບໍ່ມີເລເຢີ
 @msg	it has too many values in a row	ມີຄ່າຫຼາຍເກີນໄປໃນແຖວດຽວ
 @msg	it has {_1}, which VectorCraft doesn't read from it yet	ມີ {_1} ເຊິ່ງ VectorCraft ຍັງບໍ່ທັນຮອງຮັບການອ່ານ
 @msg	its objects are nested too deeply	ວັດຖຸຊ້ອນກັນເລິກເກີນໄປ
@@ -3767,7 +3771,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel	ຮູບພາບທີ່ເຊື່ອມໂຍງຈະສະແດງຕົວຢ່າງຄວາມລະອຽດຕ່ຳທີ່ບັນທຶກໃນໄຟລ໌ ຈົນກວ່າຈະພົບໄຟລ໌ຕົ້ນສະບັບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ໃນແຜງລິ້ງ
 @msg	area type in frames too short for a line of the font it shows in got taller frames ({_1}): their type wouldn't show otherwise	ຂໍ້ຄວາມໃນກອບທີ່ສັ້ນກວ່າໜຶ່ງແຖວຂອງຟອນຖືກຂະຫຍາຍກອບໃຫ້ສູງຂຶ້ນ ({_1}) ບໍ່ດັ່ງນັ້ນຂໍ້ຄວາມຈະບໍ່ສະແດງຜົນ
 @msg	gradient “{name}” isn't defined in the file: a plain colour stands in for it	ບໍ່ມີການກຳນົດສີໄລ່ລະດັບ “{name}” ໃນໄຟລ໌: ຈຶ່ງໃຊ້ສີລຽບແທນ
-@msg	objects with several fills or strokes, effects or brushes came in as their drawn look ({_1}): their appearance isn't editable yet	ວັດຖຸທີ່ມີຫຼາຍສີຖົມ ຫຼື ເສັ້ນຂອບ, ເອັບເຟັກ ຫຼື ແປງ ຖືກນຳເຂົ້າຕາມຮູບຮ່າງທີ່ແຕ້ມ ({_1}): ຮູບລັກສະນະຍັງບໍ່ສາມາດແກ້ໄຂໄດ້ໃນຕອນນີ້
 @msg	patterns nested too deeply are filled with mid-grey	ລວດລາຍທີ່ຊ້ອນກັນເລິກເກີນໄປຈະຖືກຖົມດ້ວຍສີເທົາປານກາງ
 @msg	shadings of an unknown type were left out	ການໄລ່ເງົາທີ່ບໍ່ຮູ້ຈັກປະເພດຖືກຕັດອອກ
 @msg	shadings whose functions are of an unknown type are filled with their middle colour	ການໄລ່ເງົາທີ່ບໍ່ຮູ້ຈັກປະເພດຟັງຊັນຈະຖືກຖົມດ້ວຍສີເຄິ່ງກາງ
@@ -3786,9 +3789,9 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	it has too many text objects	ມີວັດຖຸຂໍ້ຄວາມຫຼາຍເກີນໄປ
 @msg	it has too much text	ມີຂໍ້ຄວາມຫຼາຍເກີນໄປ
 @msg	its editing data doesn't say where its art is	ຂໍ້ມູນການແກ້ໄຂບໍ່ໄດ້ລະບຸຕຳແໜ່ງຂອງງານສິລະປະ
-@msg	its editing data doesn't say where its artboard is	ຂໍ້ມູນການແກ້ໄຂບໍ່ໄດ້ລະບຸຕຳແໜ່ງຂອງກະດານງານ
+@msg	its editing data doesn't say where its artboard is	ຂໍ້ມູນການແກ້ໄຂບໍ່ໄດ້ລະບຸຕຳແໜ່ງຂອງອາດບອດ
 @msg	its editing data is for a different page	ຂໍ້ມູນການແກ້ໄຂເປັນຂອງໜ້າອື່ນ
-@msg	its page has text, and its layers have no text objects to put it in	ໜ້າມີຂໍ້ຄວາມ ແຕ່ເລເຍີບໍ່ມີວັດຖຸຂໍ້ຄວາມທີ່ຈະບັນຈຸ
+@msg	its page has text, and its layers have no text objects to put it in	ໜ້າມີຂໍ້ຄວາມ ແຕ່ເລເຢີບໍ່ມີວັດຖຸຂໍ້ຄວາມທີ່ຈະບັນຈຸ
 @msg	the art on them differs from the page's in {_1}% of it	ງານສິລະປະແຕກຕ່າງຈາກໜ້າເຖິງ {_1}%
 @msg	the art on them differs from the page's in {_1}% of it: they come from its editing data all the same	ງານສິລະປະແຕກຕ່າງຈາກໜ້າເຖິງ {_1}%: ເຖິງຢ່າງໃດກໍຕາມ ຂໍ້ມູນກໍຍັງຖືກດຶງມາຈາກຂໍ້ມູນການແກ້ໄຂ
 @msg	its Windows metafile preview was opened instead, which may simplify the art	ເປີດຕົວຢ່າງ Windows metafile ແທນ ເຊິ່ງອາດເຮັດໃຫ້ງານສິລະປະຖືກຫຼຸດລາຍລະອຽດລົງ
@@ -3815,7 +3818,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the image's pixels don't match its size	ພິກເຊວຂອງຮູບພາບບໍ່ກົງກັບຂະໜາດ
 @msg	{bpp}-bit bitmaps can't be read	ບໍ່ສາມາດອ່ານບິດແມັບແບບ {bpp}-bit ໄດ້
 @msg	not an EMF or WMF file	ບໍ່ແມ່ນໄຟລ໌ EMF ຫຼື WMF
-@msg	its layers use {_1}, which aren't read yet	ເລເຍີມີການໃຊ້ {_1} ເຊິ່ງຍັງບໍ່ຮອງຮັບການອ່ານ
+@msg	its layers use {_1}, which aren't read yet	ເລເຢີມີການໃຊ້ {_1} ເຊິ່ງຍັງບໍ່ຮອງຮັບການອ່ານ
 @msg	the EMF header is damaged	ສ່ວນຫົວ EMF ເສຍຫາຍ
 @msg	damaged	ເສຍຫາຍ
 @msg	the WMF header is damaged	ສ່ວນຫົວ WMF ເສຍຫາຍ
@@ -3825,7 +3828,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	a stream's length isn't a number	ຄວາມຍາວຂອງສະຕຣີມບໍ່ແມ່ນຕົວເລກ
 @msg	bad stream length	ຄວາມຍາວສະຕຣີມບໍ່ຖືກຕ້ອງ
 @msg	PDF writer error: {0}	ເກີດຂໍ້ຜິດພາດໃນການຂຽນ PDF: {0}
-@msg	artboard {0} does not exist	ບໍ່ມີກະດານງານ {0}
+@msg	artboard {0} does not exist	ບໍ່ມີອາດບອດ {0}
 @msg	cannot read PDF: {0}	ບໍ່ສາມາດອ່ານ PDF ໄດ້: {0}
 @msg	invalid PDF setting: {0}	ການຕັ້ງຄ່າ PDF ບໍ່ຖືກຕ້ອງ: {0}
 @msg	page {0} does not exist (the PDF has {1})	ບໍ່ມີໜ້າ {0} (PDF ມີ {1} ໜ້າ)
@@ -3875,7 +3878,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	give corners of the path: anchors where its sides meet at an angle	ກະລຸນາລະບຸມຸມຂອງເສັ້ນພາທ: ຈຸດຍຶດທີ່ດ້ານຕ່າງໆ ມາບັນຈົບກັນເປັນມຸມ
 @msg	select one path, or give its `id`	ເລືອກເສັ້ນພາທໜຶ່ງເສັ້ນ ຫຼື ລະບຸ `id`
 @msg	the drawing is no longer loaded	ແບບແຕ້ມບໍ່ໄດ້ຖືກໂຫຼດອີກຕໍ່ໄປ
-@msg	No saved selections (Select → Save Selection…)	ບໍ່ມີພື້ນທີ່ເລືອກທີ່ບັນທຶກໄວ້ (ເລືອກ → ບັນທຶກພື້ນທີ່ເລືອກ…)
+@msg	No saved selections (Select → Save Selection…)	ບໍ່ມີພື້ນທີ່ເລືອກທີ່ບັນທຶກໄວ້ (ເລືອກ → ບັນທຶກສ່ວນທີ່ເລືອກ…)
 @msg	effect {k} is `{_1}`, not `{id}`	ເອັບເຟັກ {k} ແມ່ນ `{_1}`, ບໍ່ແມ່ນ `{id}`
 @msg	no effect at index {k}	ບໍ່ມີເອັບເຟັກຢູ່ດັດຊະນີ {k}
 @msg	unknown effect `{id}`	ບໍ່ຮູ້ຈັກເອັບເຟັກ `{id}`
@@ -3891,11 +3894,11 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no graphic style `{n}`	ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{n}`
 @msg	select two or more graphic styles to merge	ເລືອກສະໄຕລ໌ກຣາຟິກສອງແບບຂຶ້ນໄປເພື່ອຮວມເຂົ້າກັນ
 @msg	the PDF is no longer loaded	PDF ບໍ່ໄດ້ຖືກໂຫຼດອີກຕໍ່ໄປ
-@msg	no such layer or object	ບໍ່ມີເລເຍີ ຫຼື ວັດຖຸດັ່ງກ່າວ
+@msg	no such layer or object	ບໍ່ມີເລເຢີ ຫຼື ວັດຖຸດັ່ງກ່າວ
 @msg	`{tool}` isn't a Liquify tool	`{tool}` ບໍ່ແມ່ນເຄື່ອງມື Liquify
-@msg	{_1} linked file(s) can't be read here: their previews show	ບໍ່ສາມາດອ່ານໄຟລ໌ທີ່ເຊື່ອມໂຍງ {_1} ໄຟລ໌ຢູ່ນີ້ໄດ້: ຈະສະແດງພາບຕົວຢ່າງແທນ
-@msg	{_1} linked image(s) changed on disk: Update Links shows the new versions	ຮູບພາບທີ່ເຊື່ອມໂຍງ {_1} ຮູບມີການປ່ຽນແປງເທິງດິສກ໌: ອັບເດດລິ້ງເພື່ອສະແດງເວີຊັນໃໝ່
-@msg	Updated {_1} linked file(s) changed on disk	ອັບເດດໄຟລ໌ທີ່ເຊື່ອມໂຍງ {_1} ໄຟລ໌ທີ່ມີການປ່ຽນແປງເທິງດິສກ໌ແລ້ວ
+@msgplural	{n} linked file can't be read here: its preview shows|{n} linked files can't be read here: their previews show	ບໍ່ສາມາດອ່ານໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌ຢູ່ນີ້ໄດ້: ຈະສະແດງພາບຕົວຢ່າງແທນ
+@msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	ຮູບພາບທີ່ເຊື່ອມໂຍງ {n} ຮູບມີການປ່ຽນແປງເທິງດິສກ໌: ອັບເດດລິ້ງເພື່ອສະແດງເວີຊັນໃໝ່
+@msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	ອັບເດດໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌ທີ່ມີການປ່ຽນແປງເທິງດິສກ໌ແລ້ວ
 @msg	pick a colour, gradient or pattern to save as a swatch	ເລືອກສີ, ສີໄລ່ລະດັບ ຫຼື ລວດລາຍເພື່ອບັນທຶກເປັນຕົວຢ່າງສີ
 @msg	choose a location for the package	ເລືອກບ່ອນຈັດເກັບສຳລັບແພັກເກດ
 @msg	missing `folder`	ຂາດຫາຍ `folder`
@@ -3906,7 +3909,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	plane must be left, right or ground	ລະນາບຕ້ອງເປັນ left, right ຫຼື ground
 @msg	missing `id` (see plugin.list)	ຂາດຫາຍ `id` (ເບິ່ງ plugin.list)
 @msg	no plug-in {id} is installed	ບໍ່ໄດ້ຕິດຕັ້ງປລັກອິນ {id}
-@msg	{_1} is a live effect (Effect › Plug-ins)	{_1} ເປັນເອັບເຟັກສົດ (Effect › Plug-ins)
+@msg	{_1} is a live effect (Effect › Plug-ins)	{_1} ເປັນເອັບເຟັກສົດ (ເອັບເຟັກ › ປລັກອິນ)
 @msg	a preset named `{_1}` exists	ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າຊື່ `{_1}` ຢູ່ແລ້ວ
 @msg	no print preset named `{base}`	ບໍ່ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າສຳລັບການພິມຊື່ `{base}`
 @msg	no print preset named `{name}`	ບໍ່ມີຄ່າຕັ້ງໄວ້ລ່ວງໜ້າສຳລັບການພິມຊື່ `{name}`
@@ -3914,7 +3917,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	print settings are not an object	ການຕັ້ງຄ່າການພິມບໍ່ແມ່ນວັດຖຸ
 @msg	no colour group `{g}`	ບໍ່ມີກຸ່ມສີ `{g}`
 @msg	select artwork (or a colour group) to recolor	ເລືອກງານສິລະປະ (ຫຼື ກຸ່ມສີ) ເພື່ອປ່ຽນສີໃໝ່
-@msg	Downloaded {_1} file(s)	ດາວໂຫຼດ {_1} ໄຟລ໌ແລ້ວ
 @msg	Preview in Browser needs the desktop app (the web downloads files instead)	ການສະແດງຕົວຢ່າງໃນບຣາວເຊີຕ້ອງການແອັບເດັສທັອບ (ເທິງເວັບຈະດາວໂຫຼດໄຟລ໌ແທນ)
 @msg	no file system here	ບໍ່ມີລະບົບໄຟລ໌ຢູ່ນີ້
 @msg	nothing to preview	ບໍ່ມີຫຍັງໃຫ້ສະແດງຕົວຢ່າງ
@@ -3939,10 +3941,8 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	unknown panel `{raw}`	ບໍ່ຮູ້ຈັກແຜງໜ້າຕ່າງ `{raw}`
 @msg	x and y must both be numbers	x ແລະ y ຕ້ອງເປັນຕົວເລກທັງສອງ
 @msg	Downloaded {what}	ດາວໂຫຼດ {what} ສຳເລັດແລ້ວ
-@msg	Exported {count} file(s) to {folder}	ສົ່ງອອກ {count} ໄຟລ໌ໄປຍັງ {folder} ແລ້ວ
 @msg	Imported {what}: {_1}	ນຳເຂົ້າ {what} ແລ້ວ: {_1}
 @msg	Installed plug-in {_1}	ຕິດຕັ້ງປລັກອິນ {_1} ແລ້ວ
-@msg	Opened with {_1} note(s): {_2}	ເປີດພ້ອມ {_1} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {_2}
 @msg	Saved {path}	ບັນທຶກ {path} ແລ້ວ
 @msg	no app to open files here	ບໍ່ມີແອັບສຳລັບເປີດໄຟລ໌ຢູ່ນີ້
 @msg	no data	ບໍ່ມີຂໍ້ມູນ
@@ -3953,13 +3953,11 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the document has never been saved	ເອກະສານນີ້ບໍ່ເຄີຍຖືກບັນທຶກມາກ່ອນ
 @msg	the export returned unreadable data	ການສົ່ງອອກສົ່ງຄືນຂໍ້ມູນທີ່ບໍ່ສາມາດອ່ານໄດ້
 @msg	{status} ({e})	{status} ({e})
-@msg	Exported {what} with {_1} note(s): {first}	ສົ່ງອອກ {what} ພ້ອມ {_1} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
-@msg	Saved {path} with {_1} note(s): {first}	ບັນທຶກ {path} ພ້ອມ {_1} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
 @msg	Couldn't open {name}: {e}	ບໍ່ສາມາດເປີດ {name} ໄດ້: {e}
 @msg	Couldn't read {name}: {e}	ບໍ່ສາມາດອ່ານ {name} ໄດ້: {e}
 @msg	Internal error: {msg} (please report this bug)	ເກີດຂໍ້ຜິດພາດພາຍໃນ: {msg} (ກະລຸນາລາຍງານຂໍ້ຜິດພາດນີ້)
 @msg	Opened {url}	ເປີດ {url} ແລ້ວ
-@msg	No saved views (View → New View…)	ບໍ່ມີມຸມມອງທີ່ບັນທຶກໄວ້ (ມຸມມອງ → ມຸມມອງໃໝ່…)
+@msg	No saved views (View → New View…)	ບໍ່ມີມຸມມອງທີ່ບັນທຶກໄວ້ (ເບິ່ງ → ມຸມມອງໃໝ່…)
 @msg	`command` must be a command whose menu item opens a dialog (see ui.menuDialog)	`command` ຕ້ອງເປັນຄຳສັ່ງທີ່ລາຍການເມນູເປີດກ່ອງຂໍ້ຄວາມ (ເບິ່ງ ui.menuDialog)
 @msg	`{key}` must be true or false	`{key}` ຕ້ອງເປັນ true ຫຼື false
 @msg	brightness must be dark|mediumDark|mediumLight|light	brightness ຕ້ອງເປັນ dark|mediumDark|mediumLight|light
@@ -3969,7 +3967,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	missing `name`	ຂາດຫາຍ `name`
 @msg	missing `tool`	ຂາດຫາຍ `tool`
 @msg	missing index	ຂາດຫາຍ index
-@msg	multiple windows land with M11.5	ການເປີດຫຼາຍໜ້າຕ່າງຈະຮອງຮັບໃນ M11.5
 @msg	no PNG encoder	ບໍ່ມີຕົວເຂົ້າລະຫັດ PNG
 @msg	no document open	ບໍ່ມີເອກະສານເປີດຢູ່
 @msg	no effect applied yet	ຍັງບໍ່ມີການນຳໃຊ້ເອັບເຟັກໃດໆ
@@ -3981,7 +3978,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no such view	ບໍ່ມີມຸມມອງດັ່ງກ່າວ
 @msg	printing isn't available here	ບໍ່ສາມາດພິມໄດ້ຢູ່ນີ້
 @msg	select an image	ກະລຸນາເລືອກຮູບພາບ
-@msg	the document has no artboards	ເອກະສານບໍ່ມີກະດານງານ
+@msg	the document has no artboards	ເອກະສານບໍ່ມີອາດບອດ
 @msg	tool (a tool id) is required	ຕ້ອງການເຄື່ອງມື (ລະຫັດເຄື່ອງມື id)
 @msg	unknown tool `{t}`	ບໍ່ຮູ້ຈັກເຄື່ອງມື `{t}`
 @msg	no such action	ບໍ່ມີການກະທຳດັ່ງກ່າວ
@@ -3990,7 +3987,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	select some type first	ກະລຸນາເລືອກຂໍ້ຄວາມກ່ອນ
 @msg	{_1} font families available	ມີຕະກຸນຟອນໃຫ້ໃຊ້ {_1} ຕະກຸນ
 @msg	{_1} has no {_2} style	{_1} ບໍ່ມີຮູບແບບ {_2}
-@msg	Copied the CSS of {rules} object(s)	ຄັດລອກ CSS ຂອງ {rules} ວັດຖຸແລ້ວ
 @msg	Copied the script report	ຄັດລອກລາຍງານສະຄຣິບແລ້ວ
 @msg	Exported {path}	ສົ່ງອອກ {path} ແລ້ວ
 @msg	no CSS to copy: select objects with CSS of their own	ບໍ່ມີ CSS ໃຫ້ຄັດລອກ: ເລືອກວັດຖຸທີ່ມີ CSS ເປັນຂອງຕົນເອງ
@@ -4002,12 +3998,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no library `{key}` (see {list})	ບໍ່ມີຄັງ `{key}` (ເບິ່ງ {list})
 @msg	select a linked image: an embedded one has no file	ເລືອກຮູບພາບທີ່ເຊື່ອມໂຍງ: ຮູບພາບທີ່ຝັງໄວ້ຈະບໍ່ມີໄຟລ໌
 @msg	{path} can't be found: relink it first	ບໍ່ພົບ {path}: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
-@msg	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
-@msg	Relinked {_1} image(s)	ເຊື່ອມໂຍງຮູບພາບ {_1} ຮູບໃໝ່ແລ້ວ
-@msg	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
-@msg	Relinked {n} image(s); not in that folder: {_1}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {_1}
 @msg	Unembedded to {_1}	ຍົກເລີກການຝັງໄປຍັງ {_1} ແລ້ວ
-@msg	Updated {_1} image(s)	ອັບເດດຮູບພາບ {_1} ຮູບແລ້ວ
 @msg	no swatch library `{l}` (see swatch.library.list)	ບໍ່ມີຄັງຕົວຢ່າງສີ `{l}` (ເບິ່ງ swatch.library.list)
 @msg	no user library folder here	ບໍ່ມີໂຟນເດີຄັງຂອງຜູ້ໃຊ້ຢູ່ນີ້
 @msg	Couldn't place {name}: the document it was dropped on was closed	ບໍ່ສາມາດວາງ {name} ໄດ້: ເອກະສານທີ່ລາກໄປໃສ່ຖືກປິດແລ້ວ
@@ -4019,8 +4010,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	there are no printer settings to open here	ບໍ່ມີການຕັ້ງຄ່າເຄື່ອງພິມໃຫ້ເປີດຢູ່ນີ້
 @msg	Couldn't save recovery data: {e}	ບໍ່ສາມາດບັນທຶກຂໍ້ມູນກູ້ຄືນໄດ້: {e}
 @msg	Saved recovery data for {title}	ບັນທຶກຂໍ້ມູນກູ້ຄືນສຳລັບ {title} ແລ້ວ
-@msg	Discarded {_1} recovered document(s)	ຍົກເລີກເອກະສານທີ່ກູ້ຄືນໄດ້ {_1} ສະບັບແລ້ວ
-@msg	Restored {_1} recovered document(s): save them to keep them	ກູ້ຄືນເອກະສານໄດ້ {_1} ສະບັບ: ກະລຸນາບັນທຶກເພື່ອເກັບຮັກສາໄວ້
 @msg	Saving recovery data for {_1}	ກຳລັງບັນທຶກຂໍ້ມູນກູ້ຄືນສຳລັບ {_1}
 @msg	bad shortcut	ປຸ່ມລັດບໍ່ຖືກຕ້ອງ
 @msg	can't parse shortcut `{c}`	ບໍ່ສາມາດແຍກແຍະປຸ່ມລັດ `{c}` ໄດ້
@@ -4058,9 +4047,9 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	every search thread stopped on an internal error (please report this bug)	ທຸກເທຣດການຄົ້ນຫາຢຸດຕິລົງຍ້ອນຂໍ້ຜິດພາດພາຍໃນ (ກະລຸນາລາຍງານຂໍ້ຜິດພາດນີ້)
 @msg	VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it	ໂຟນເດີ Fonts ຂອງ VectorCraft ບໍ່ໄດ້ຕັ້ງຄ່າຢູ່ນີ້: ແອັບເດັສທັອບ ແລະ vectorcraft-cli ເປັນຜູ້ກຳນົດ
 @msg	choose the font files to add	ເລືອກໄຟລ໌ຟອນທີ່ຈະເພີ່ມ
-@msg	{n} font file(s) are now in {folder}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ
-@msg	{n} font file(s) are now in {folder}; {failed} couldn't be added: {reason}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ; ບໍ່ສາມາດເພີ່ມໄດ້ {failed} ໄຟລ໌: {reason}
-@msg	{n} font(s) aren't available here: their text shows in another font	ບໍ່ມີຟອນ {n} ຟອນໃຫ້ໃຊ້ຢູ່ນີ້: ຂໍ້ຄວາມຈະສະແດງດ້ວຍຟອນອື່ນແທນ
+@msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ
+@msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ; ບໍ່ສາມາດເພີ່ມໄດ້ {failed} ໄຟລ໌: {reason}
+@msgplural	{n} font isn't available here: its text shows in another font|{n} fonts aren't available here: their text shows in another font	ບໍ່ມີຟອນ {n} ຟອນໃຫ້ໃຊ້ຢູ່ນີ້: ຂໍ້ຄວາມຈະສະແດງດ້ວຍຟອນອື່ນແທນ
 @msg	not a file	ບໍ່ແມ່ນໄຟລ໌
 @msg	not a font file	ບໍ່ແມ່ນໄຟລ໌ຟອນ
 @msg	that document is no longer open	ເອກະສານນັ້ນບໍ່ໄດ້ເປີດຢູ່ອີກຕໍ່ໄປ
@@ -4069,7 +4058,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	every numbered name for it is taken in the Fonts folder	ຊື່ຕົວເລກທັງໝົດສຳລັບລາຍການນີ້ຖືກໃຊ້ແລ້ວໃນໂຟນເດີ Fonts
 @msg	every numbered name for {name} is taken in the document's folder	ຊື່ຕົວເລກທັງໝົດສຳລັບ {name} ຖືກໃຊ້ແລ້ວໃນໂຟນເດີຂອງເອກະສານ
 @msg	No linked files to look for	ບໍ່ມີໄຟລ໌ທີ່ເຊື່ອມໂຍງໃຫ້ຊອກຫາ
-@msg	Relinked {n} image(s); {name} couldn't be relinked: {reason}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ສາມາດເຊື່ອມໂຍງ {name} ໃໝ່ໄດ້: {reason}
+@msgplural	Relinked {n} image; {name} couldn't be relinked: {reason}|Relinked {n} images; {name} couldn't be relinked: {reason}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ສາມາດເຊື່ອມໂຍງ {name} ໃໝ່ໄດ້: {reason}
 @msg	`id` is the step reference {r}, which only `run` and `command_batch` resolve	`id` ແມ່ນການອ້າງອີງຂັ້ນຕອນ {r} ເຊິ່ງມີພຽງ `run` ແລະ `command_batch` ເທົ່ານັ້ນທີ່ແກ້ໄຂໄດ້
 @msg	`ids` must be an array of object ids, not {v}	`ids` ຕ້ອງເປັນອາເຣຂອງລະຫັດ id ວັດຖຸ, ບໍ່ແມ່ນ {v}
 @msg	`corners` must be an array of anchor indices, not {v}	`corners` ຕ້ອງເປັນອາເຣຂອງດັດຊະນີຈຸດຍຶດ, ບໍ່ແມ່ນ {v}
@@ -4090,7 +4079,6 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the PSD file has an unknown colour mode ({m})	ໄຟລ໌ PSD ມີໂໝດສີທີ່ບໍ່ຮູ້ຈັກ ({m})
 @msg	the PSD file's image data uses an unknown compression ({m})	ຂໍ້ມູນຮູບພາບຂອງໄຟລ໌ PSD ໃຊ້ການບີບອັດທີ່ບໍ່ຮູ້ຈັກ ({m})
 @msg	the PSD image is too large to read ({_1} × {_2} pixels)	ຮູບພາບ PSD ໃຫຍ່ເກີນໄປ ຈົນບໍ່ສາມາດອ່ານໄດ້ ({_1} × {_2} ພິກເຊວ)
-@msg	zipped 32-bit PSD image data with prediction can't be read	ບໍ່ສາມາດອ່ານຂໍ້ມູນຮູບພາບ PSD 32-bit ທີ່ບີບອັດແບບ ZIP ພ້ອມ prediction ໄດ້
 @msg	{depth}-bit PSD files in this colour mode can't be read	ບໍ່ສາມາດອ່ານໄຟລ໌ PSD ແບບ {depth}-bit ໃນໂໝດສີນີ້ໄດ້
 @msg	the PSD file is cut short	ໄຟລ໌ PSD ຖືກຕັດຂາດຕອນ
 @msg	the PSD file's header is damaged	ສ່ວນຫົວຂອງໄຟລ໌ PSD ເສຍຫາຍ
@@ -4254,7 +4242,7 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 	Left Diagonal	ເສັ້ນເນັ່ງຈອມຊ້າຍ
 	Vertical Guide	ເສັ້ນແນະນຳລວງຕັ້ງ
 	Horizontal Guide	ເສັ້ນແນະນຳລວງນອນ
-	Move Guide to Layer	ຍ້າຍເສັ້ນແນະນຳໄປຍັງເລເຍີ
+	Move Guide to Layer	ຍ້າຍເສັ້ນແນະນຳໄປຍັງເລເຢີ
 @msg	invalid native panel set	ຊຸດແຜງໜ້າຕ່າງຕົ້ນສະບັບບໍ່ຖືກຕ້ອງ
 @msg	missing panel layout	ຂາດຫາຍໂຄງຮ່າງແຜງໜ້າຕ່າງ
 @msg	unsupported native docking operation	ບໍ່ຮອງຮັບການດຳເນີນການລັອກແຜງຕົ້ນສະບັບ
@@ -4301,7 +4289,7 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 	Volume	ປະລິມາດ
 3d	Cap	ຝາປິດ
 3d	Solid	ຕັນ
-3d	Hollow	ກວາງ
+3d	Hollow	ກວງ
 3d	Bevel	ມຸມຕັດ (Bevel)
 3d	Rounded	ມົນ
 3d	Space	ໄລຍະຫ່າງ
@@ -4310,7 +4298,6 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 	Bevel both sides	ມຸມຕັດທັງສອງດ້ານ
 	Presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າ
 @msg	An object takes one 3D effect. Edit the existing effect's options, or remove it first.	ວັດຖຸສາມາດໃຊ້ເອັບເຟັກ 3D ໄດ້ພຽງອັນດຽວ. ແກ້ໄຂຕົວເລືອກຂອງເອັບເຟັກເດີມ ຫຼື ລຶບມັນອອກກ່ອນ.
-@msg	{label} currently requires a path or compound path. Convert type, images and groups to paths first.	{label} ໃນຕອນນີ້ຕ້ອງການເສັ້ນພາທ ຫຼື ເສັ້ນພາທປະສົມ. ກະລຸນາແປງຂໍ້ຄວາມ, ຮູບພາບ ແລະ ກຸ່ມ ໃຫ້ເປັນເສັ້ນພາທກ່ອນ.
 @msg	{label} requires a shape with at least two anchors	{label} ຕ້ອງການຮູບຊົງທີ່ມີຈຸດຍຶດຢ່າງໜ້ອຍສອງຈຸດ
 @msg	The shape is too complex for a 3D effect	ຮູບຊົງມີຄວາມຊັບຊ້ອນເກີນໄປສຳລັບເອັບເຟັກ 3D
 @msg	The 3D surface is too complex; simplify the shape	ພື້ນຜິວ 3D ມີຄວາມຊັບຊ້ອນເກີນໄປ; ກະລຸນາຫຼຸດຄວາມຊັບຊ້ອນຂອງຮູບຊົງລົງ
@@ -4349,7 +4336,7 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 @plural	Packaged {n} file|Packaged {n} files	ສ້າງແພັກເກດ {n} ໄຟລ໌
 @plural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder}
 @plural	Packaged {n} file {note}|Packaged {n} files {note}	ສ້າງແພັກເກດ {n} ໄຟລ໌ {note}
-@msg	Click on the canvas to place the artboards (Esc cancels)	ຄລິກໃສ່ພື້ນຜ້າໃບເພື່ອວາງອາຣ໌ດບອດ (Esc ເພື່ອຍົກເລີກ)
+@msg	Click on the canvas to place the artboards (Esc cancels)	ຄລິກໃສ່ພື້ນຜ້າໃບເພື່ອວາງອາດບອດ (Esc ເພື່ອຍົກເລີກ)
 	Swatch libraries	ຄັງຕົວຢ່າງສີ
 	PDF presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າ PDF
 	Tracing presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການດຣາຟ
@@ -4390,4 +4377,4 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 	Show all alternates in the Glyphs panel	ສະແດງຕົວອັກສອນທາງເລືອກທັງໝົດໃນແຜງ Glyphs
 	Low-Latency Drawing	ການແຕ້ມແບບ Low-Latency
 	Rearrange…	ຈັດລຽງໃໝ່…
-	Selected Artboards: {n}	ອາຣ໌ດບອດທີ່ເລືອກ: {n}
+	Selected Artboards: {n}	ອາດບອດທີ່ເລືອກ: {n}
