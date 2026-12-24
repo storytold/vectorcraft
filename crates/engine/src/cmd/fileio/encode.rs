@@ -9,6 +9,7 @@ use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::uncut_strokes;
@@ -507,14 +508,15 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused. A format that draws no template sublayers passes `doc` without them
+/// other visible art is refused. `objects` says whether `left_out` can pick more than layers. A
+/// format that draws no template sublayers passes `doc` without them
 /// ([`Document::without_template_sublayers`]).
-pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
+pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, objects: bool, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let bounds = bounds_without(doc, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let bounds = bounds_without(doc, objects, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
@@ -531,7 +533,9 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
     let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
-    bounds_without(doc, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = format == "hpgl";
+    bounds_without(doc, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
@@ -546,8 +550,16 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// ([`placed_instances`]), with the objects `left_out` picks hidden after placing: the guides cut
 /// the box of the whole art. Where an instance stays one, the art of a symbol with 9-slice guides,
 /// and of the symbols whose instances are in that art at any depth ([`sliced_art`]), is measured
-/// whole.
-fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+/// whole. With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
+/// its art, or whose art a compound shape or an effect around it is made from, is then measured on
+/// a copy of its symbol ([`with_used_symbols`]) with only picked layers taken out, and stays an
+/// instance when its symbol has 9-slice guides.
+fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
+    let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
+    let separator = free_separator(doc);
+    let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
     // The symbols instances show (the first of each name).
     let mut names = HashSet::new();
     let shown: Vec<usize> = doc.symbols.iter().enumerate().filter(|(_, s)| names.insert(s.name.as_str())).map(|(i, _)| i).collect();
@@ -565,7 +577,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     // that make those changes show instead.
     let variant = |symbol: &str, n: &Node| -> Option<String> {
         let k = sets.get(symbol)?.as_ref()?.iter().position(|c| *c == own_changes(n))?;
-        Some(format!("{symbol}\u{0}{k}"))
+        Some(format!("{symbol}{separator}{k}"))
     };
     let mut copies: Vec<(usize, &[&SymbolOverride])> = Vec::new();
     let remapped_doc = sets.values().flatten().any(|v| !v.is_empty()).then(|| {
@@ -584,7 +596,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
             let Some(s) = d.symbols.get(*i).cloned() else { continue };
             for (k, c) in sets.get(s.name.as_str()).into_iter().flatten().flatten().enumerate() {
                 copies.push((d.symbols.len(), c.as_slice()));
-                let name = format!("{}\u{0}{k}", s.name);
+                let name = format!("{}{separator}{k}", s.name);
                 copy_placement(&mut d, &s.name, &name);
                 d.symbols.push(vectorcraft_doc::Symbol { name, ..s.clone() });
             }
@@ -607,34 +619,42 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     let mut empty: HashSet<&str> = HashSet::new();
     while let Some(s) = entries.iter().find_map(|(i, c)| {
         src.symbols.get(*i).filter(|s| {
-            !empty.contains(s.name.as_str())
-                && all_left_out(&vectorcraft_doc::symbol_overrides::root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
+            !is_used(&s.name)
+                && !empty.contains(s.name.as_str())
+                && all_left_out(src, &brushes, &root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
         })
     }) {
         empty.insert(&s.name);
     }
-    let left_out =
-        &|n: &Node| left_out(n) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if empty.contains(symbol.as_str()) && !has_effects(n));
+    let left_out = &|n: &Node| {
+        left_out(n) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if empty.contains(symbol.as_str()) && !has_effects(src, &brushes, n))
+    };
     // The instances whose art goes through 9-slice guides, at any depth, are measured as their art
     // placed by those guides without the objects `left_out` picks, and without a clip group that
     // holds only such objects.
-    let layers = hidden_nodes(&src.layers, left_out);
-    let placing = holding(src, &whole);
+    let layers = hidden_nodes(src, &brushes, &src.layers, left_out, MemberUse::Nothing);
+    let mut placing = holding(src, &whole);
+    placing.retain(|name| !is_used(name));
     let layers = if placing.is_empty() {
         layers
     } else {
         let picked = &|n: &Node| {
-            left_out(n) || matches!(n.kind, NodeKind::Group { clip: true, .. }) && all_left_out(n, left_out, &empty, None, &mut Vec::new())
+            left_out(n)
+                || matches!(n.kind, NodeKind::Group { clip: true, .. }) && all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new())
         };
         let mut budget = 0;
         let from = layers.as_deref().unwrap_or(&src.layers);
-        Some(from.iter().map(|l| placed_instances(src, l, &placing, picked, &mut budget, 0).unwrap_or_else(|| l.clone())).collect())
+        Some(from.iter().map(|l| placed_instances(src, &brushes, l, &placing, picked, &mut budget, 0).unwrap_or_else(|| l.clone())).collect())
     };
+    // An effect around an instance of an `empty` symbol can keep the instance shown.
+    let picked_layer = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
     let symbols: Vec<(usize, Arc<Node>)> = entries
         .iter()
         .filter_map(|(i, c)| {
-            let s = src.symbols.get(*i).filter(|s| !empty.contains(s.name.as_str()) && !whole.contains(s.name.as_str()))?;
-            without_nodes(&s.art, left_out, *c, &mut Vec::new()).map(|art| (*i, art))
+            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
+            let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
+            let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
+            without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
         })
         .collect();
     if layers.is_none() && symbols.is_empty() {
@@ -652,6 +672,13 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
     vectorcraft_render::encode::art_bounds_as_held(&d)
 }
 
+/// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
+/// by it and a suffix is a name that no symbol of `doc` has.
+fn free_separator(doc: &Document) -> String {
+    let longest = |name: &str| name.split(|c| c != '\0').map(str::len).max().unwrap_or(0);
+    "\0".repeat(doc.symbols.iter().map(|s| longest(&s.name)).max().unwrap_or(0) + 1)
+}
+
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.
 fn copy_placement(d: &mut Document, from: &str, to: &str) {
     if let Some(guides) = d.symbol_nine_slice(from) {
@@ -667,11 +694,148 @@ fn copy_placement(d: &mut Document, from: &str, to: &str) {
 /// The names of the symbols of `doc` with 9-slice guides, and of the symbols whose instances are in
 /// the art of those at any depth.
 fn sliced_art(doc: &Document) -> HashSet<&str> {
+    nested_symbol_art(doc, doc.symbols.iter().map(|s| s.name.as_str()).filter(|name| doc.symbol_nine_slice(name).is_some()).collect())
+}
+
+/// What the layers and groups around an object draw with besides what the object draws itself, each
+/// taking in the ones before it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MemberUse {
+    /// Nothing.
+    Nothing,
+    /// The shapes of its paths, type and live objects, which a fill or stroke paints. An image or a
+    /// symbol instance adds none.
+    Shapes,
+    /// Its box too, which a geometry effect and Crop Marks place their result by. The box of a symbol
+    /// instance is there its placed 20 × 20 square ([`Node::geometric_bounds`]), whatever its art.
+    Boxes,
+    /// The art of symbol instances too, which a compound shape and a Pathfinder, 3D or Vector
+    /// Halftone effect are made from.
+    SymbolArt,
+}
+
+impl MemberUse {
+    /// What is drawn with the members of `n`, a layer or group that `self` is drawn with, or what
+    /// an instance's own appearance uses when `self` is `Nothing`. Raster effects and color
+    /// adjustments take nothing. A compound shape without paint of its own draws only for the
+    /// paint or effect of what is around it.
+    fn inside(self, doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Self {
+        use vectorcraft_render::effects;
+        let combined = n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id));
+        let own = if combined || effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n) {
+            Self::SymbolArt
+        } else if effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n) {
+            Self::Boxes
+        } else if vectorcraft_cad::hpgl::write::paints(doc, brushes, n) || has_painting_rows(n) {
+            Self::Shapes
+        } else {
+            Self::Nothing
+        };
+        let used = self.max(own);
+        if n.is_compound_shape() && used != Self::Nothing { Self::SymbolArt } else { used }
+    }
+}
+
+/// `doc` with each instance whose art its own effects use ([`MemberUse::Boxes`],
+/// [`MemberUse::SymbolArt`] or [`has_painting_rows`]), or whose art the layers and groups around it
+/// draw with ([`MemberUse::SymbolArt`]), or that has a Repeater color, made an instance of a copy
+/// of its symbol, in whose art the instances at any depth show such copies too, and the names of
+/// the copies. Compound shapes in dynamic symbol art use the art of their instances, since an
+/// override can give them paint.
+/// `None` when there is no such instance.
+fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -> Option<(Document, HashSet<String>)> {
+    let separator = free_separator(doc);
+    let copy = |symbol: &str| format!("{symbol}{separator}used");
+    let mut used = HashSet::new();
+    let layers: Vec<_> = doc.layers.iter().map(|l| used_instances(doc, brushes, l, MemberUse::Nothing, &copy, &mut used)).collect();
+    let arts: Vec<_> = doc
+        .symbols
+        .iter()
+        .map(|s| {
+            // An override can paint any compound shape in dynamic symbol art.
+            let around = if s.dynamic { MemberUse::Shapes } else { MemberUse::Nothing };
+            // An instance draws the art whatever the visibility of its root.
+            used_instances(doc, brushes, &root_shown(&s.art), around, &copy, &mut used)
+        })
+        .collect();
+    if used.is_empty() {
+        return None;
+    }
+    let mut d = doc.clone();
+    for (l, new) in d.layers.iter_mut().zip(layers) {
+        if let Some(n) = new {
+            *l = n;
+        }
+    }
+    for (s, new) in d.symbols.iter_mut().zip(arts) {
+        if let Some(n) = new {
+            s.art = n;
+        }
+    }
+    let names = nested_symbol_art(doc, used.iter().map(String::as_str).collect());
+    let mut copies = HashSet::new();
+    for s in doc.symbols.iter().filter(|s| names.contains(s.name.as_str())) {
+        let name = copy(&s.name);
+        // The first symbol of a name is the one instances show.
+        if copies.insert(name.clone()) {
+            copy_placement(&mut d, &s.name, &name);
+            let art = remapped(&s.art, &|symbol, _| Some(copy(symbol))).unwrap_or_else(|| s.art.clone());
+            d.symbols.push(vectorcraft_doc::Symbol { name, art, ..s.clone() });
+        }
+    }
+    Some((d, copies))
+}
+
+/// `n`, which `around` is drawn with, with the visible instances in it whose own effects use their
+/// art ([`MemberUse::Boxes`], [`MemberUse::SymbolArt`] or [`has_painting_rows`]), or whose
+/// surroundings draw with their art ([`MemberUse::SymbolArt`]), or that have or receive a Repeater
+/// color, made instances of the symbol `copy` names, and the names of their own symbols added to
+/// `used`; `None` when there is none.
+fn used_instances(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Arc<Node>,
+    around: MemberUse,
+    copy: &dyn Fn(&str) -> String,
+    used: &mut HashSet<String>,
+) -> Option<Arc<Node>> {
+    use vectorcraft_doc::RepeatKind;
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGeometry};
+    if !n.visible {
+        return None;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        if around != MemberUse::SymbolArt
+            && MemberUse::Nothing.inside(doc, brushes, n) < MemberUse::Boxes
+            && !has_painting_rows(n)
+            && n.extras().repeater_color.is_none()
+        {
+            return None;
+        }
+        used.insert(symbol.clone());
+        return remapped(n, &|symbol, _| Some(copy(symbol)));
+    }
+    // A Repeater that samples colors paints its copies with them, a clear gradient included.
+    if let NodeKind::Repeat(spec) = &n.kind
+        && matches!(&spec.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
+            || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    {
+        return with_children(n, &mut |c| {
+            let around = if spec.boundary().is_some_and(|b| Arc::ptr_eq(b, c)) { around } else { MemberUse::SymbolArt };
+            used_instances(doc, brushes, c, around, copy, used)
+        });
+    }
+    let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    let around = if container { around.inside(doc, brushes, n) } else { around };
+    with_children(n, &mut |c| used_instances(doc, brushes, c, around, copy, used))
+}
+
+/// The named symbols and those whose instances are in their art at any depth.
+fn nested_symbol_art<'a>(doc: &'a Document, mut todo: Vec<&'a str>) -> HashSet<&'a str> {
     let mut arts: HashMap<&str, &Arc<Node>> = HashMap::new();
     for s in &doc.symbols {
         arts.entry(s.name.as_str()).or_insert(&s.art);
     }
-    let mut todo: Vec<&str> = arts.keys().copied().filter(|name| doc.symbol_nine_slice(name).is_some()).collect();
     let mut found = HashSet::new();
     while let Some(name) = todo.pop() {
         if !found.insert(name) {
@@ -726,6 +890,7 @@ const MAX_PLACED_DEPTH: usize = 32;
 /// guides cut, and the page can come out larger than the plot.
 fn placed_instances(
     doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
     n: &Arc<Node>,
     placing: &HashSet<&str>,
     picked: &dyn Fn(&Node) -> bool,
@@ -749,13 +914,13 @@ fn placed_instances(
             }
             let art = Arc::new(doc.place_symbol_art(symbol, &art, *xf)?);
             *budget = budget.saturating_add(art.count_with_masks() as u64);
-            let art = placed_instances(doc, &art, placing, picked, budget, depth + 1).unwrap_or(art);
+            let art = placed_instances(doc, brushes, &art, placing, picked, budget, depth + 1).unwrap_or(art);
             let art = if picked(&art) {
                 let mut hidden = (*art).clone();
                 hidden.visible = false;
                 Arc::new(hidden)
             } else {
-                without_nodes(&art, picked, None, &mut Vec::new()).unwrap_or(art)
+                without_nodes(doc, brushes, &art, picked, None, &mut Vec::new()).unwrap_or(art)
             };
             let mut g = (**n).clone();
             g.kind = NodeKind::Group { children: vec![art], clip: false };
@@ -764,7 +929,7 @@ fn placed_instances(
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             let mut out: Option<Vec<Arc<Node>>> = None;
             for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
-                if let Some(new) = placed_instances(doc, c, placing, picked, budget, depth)
+                if let Some(new) = placed_instances(doc, brushes, c, placing, picked, budget, depth)
                     && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
                 {
                     *slot = new;
@@ -788,27 +953,37 @@ fn own_changes(n: &Node) -> Vec<&SymbolOverride> {
 }
 
 /// `n` with each instance at any depth that `variant` gives another symbol (from the instance's
-/// symbol and the instance) made an instance of that symbol; `None` when none is.
+/// symbol and the instance) made an instance of that symbol, keeping its Template Repeater name;
+/// `None` when none is.
 fn remapped(n: &Arc<Node>, variant: &dyn Fn(&str, &Node) -> Option<String>) -> Option<Arc<Node>> {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         let name = variant(symbol, n)?;
         let mut m = (**n).clone();
+        if m.name.as_deref().is_none_or(str::is_empty) {
+            m.name = Some(symbol.clone());
+        }
         if let NodeKind::SymbolInstance { symbol, .. } = &mut m.kind {
             *symbol = name;
         }
         return Some(Arc::new(m));
     }
+    with_children(n, &mut |c| remapped(c, variant))
+}
+
+/// `n` with each child that `change` gives another object for replaced by that object; `None` when
+/// it gives none.
+fn with_children(n: &Node, change: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
     let children = n.children()?;
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate() {
-        if let Some(new) = remapped(c, variant)
+        if let Some(new) = change(c)
             && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
         {
             *slot = new;
         }
     }
     out.map(|c| {
-        let mut m = (**n).clone();
+        let mut m = n.clone();
         if let Some(children) = m.children_mut() {
             *children = c;
         }
@@ -818,20 +993,28 @@ fn remapped(n: &Arc<Node>, variant: &dyn Fn(&str, &Node) -> Option<String>) -> O
 
 /// Whether `n` is hidden, picked by `left_out`, an instance of one of the `empty` symbols, or a
 /// layer or a group holding only such objects (its clipping path among them when it clips). A
-/// Shaper group, or a layer, group or instance with effects, fills or strokes of its own, is none
-/// of these unless it is hidden or picked. In the art of a dynamic symbol (`changed`, the changes
-/// an instance makes to it; `n` is at place `at`), each object is judged with those changes
-/// ([`as_drawn`]).
-fn all_left_out(n: &Node, left_out: &dyn Fn(&Node) -> bool, empty: &HashSet<&str>, changed: Option<&[&SymbolOverride]>, at: &mut Vec<u32>) -> bool {
+/// Shaper group, or a layer, group or instance whose own effect or fill or stroke draws with its
+/// members ([`has_effects`]), is none of these unless it is hidden or picked. In the art of a dynamic
+/// symbol (`changed`, the changes an instance makes to it; `n` is at place `at`), each object is judged
+/// with those changes ([`as_drawn`]).
+fn all_left_out(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    left_out: &dyn Fn(&Node) -> bool,
+    empty: &HashSet<&str>,
+    changed: Option<&[&SymbolOverride]>,
+    at: &mut Vec<u32>,
+) -> bool {
     let m = as_drawn(n, changed, at);
     !n.visible
         || left_out(&m)
-        || !has_effects(&m)
+        || !has_effects(doc, brushes, &m)
             && n.extras().shaper.is_none()
             && match &n.kind {
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().enumerate().all(|(i, c)| {
                     at.push(i as u32);
-                    let out = all_left_out(c, left_out, empty, changed, at);
+                    let out = all_left_out(doc, brushes, c, left_out, empty, changed, at);
                     at.pop();
                     out
                 }),
@@ -903,22 +1086,44 @@ fn as_drawn<'a>(n: &'a Node, changed: Option<&[&SymbolOverride]>, at: &[u32]) ->
     Cow::Owned(m)
 }
 
-/// Whether `n` has a visible effect, fill or stroke of its own, which the objects it holds can
-/// take part in.
-fn has_effects(n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible) || n.appearance.items.iter().any(|i| i.visible())
+/// Whether a fill or stroke of `n` has a visible live-effect plug-in that paints the pieces it
+/// returns, even with clear paint. A symbol instance uses only its topmost fill and stroke, each
+/// when visible and above 0% opacity.
+fn has_painting_rows(n: &Node) -> bool {
+    use vectorcraft_plugins::effect::{paints_output, plugin_id};
+    let paints = |i: &[vectorcraft_doc::Effect]| i.iter().any(|e| e.visible && plugin_id(&e.id).is_some_and(paints_output));
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        n.appearance.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && paints(&f.effects))
+            || n.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && paints(&s.effects))
+    } else {
+        n.appearance.items.iter().any(|i| vectorcraft_render::effects::draws_effects(n, i) && paints(i.effects()))
+    }
+}
+
+/// Whether `n` has a visible effect, or a fill or stroke of its own that paints or whose plug-in
+/// does, which the objects it holds can take part in.
+fn has_effects(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible) || has_painting_rows(n) || vectorcraft_cad::hpgl::write::paints(doc, brushes, n)
 }
 
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
 /// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
 /// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
-/// it, and a Shaper group and a layer or group with effects, fills or strokes of its own keep all
-/// they hold. In the art of a dynamic symbol (`changed`, the changes an instance makes to it, as
-/// for [`all_left_out`]; `n` is at place `at`), each object is judged with those changes
-/// ([`as_drawn`]), and an object taken out leaves an empty group in its place.
-fn without_nodes(n: &Arc<Node>, left_out: &dyn Fn(&Node) -> bool, changed: Option<&[&SymbolOverride]>, at: &mut Vec<u32>) -> Option<Arc<Node>> {
+/// it, and a Shaper group and a layer or group with an effect or a fill or stroke that draws with
+/// its members ([`has_effects`]) keep all they hold. In the art of a dynamic symbol (`changed`, the
+/// changes an instance makes to it, as for [`all_left_out`]; `n` is at place `at`), each object is
+/// judged with those changes ([`as_drawn`]), and an object taken out leaves an empty group in its
+/// place.
+fn without_nodes(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Arc<Node>,
+    left_out: &dyn Fn(&Node) -> bool,
+    changed: Option<&[&SymbolOverride]>,
+    at: &mut Vec<u32>,
+) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
-    if has_effects(&as_drawn(n, changed, at)) || n.extras().shaper.is_some() {
+    if has_effects(doc, brushes, &as_drawn(n, changed, at)) || n.extras().shaper.is_some() {
         return None;
     }
     let mut taken = false;
@@ -931,12 +1136,12 @@ fn without_nodes(n: &Arc<Node>, left_out: &dyn Fn(&Node) -> bool, changed: Optio
             let out = if clipping {
                 // An object that paints nothing still shapes the region.
                 let sublayers = |n: &Node| n.is_layer() && left_out(n);
-                Some(without_nodes(c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+                Some(without_nodes(doc, brushes, c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
             } else if left_out(&as_drawn(c, changed, at)) {
                 taken = true;
                 changed.map(|_| Arc::new(Node::group(c.id, Vec::new())))
             } else {
-                Some(without_nodes(c, left_out, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+                Some(without_nodes(doc, brushes, c, left_out, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
             };
             at.pop();
             out
@@ -1032,11 +1237,25 @@ pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> D
 /// that don't clip, at any depth (what an object it picks holds is not looked at); `None` when it
 /// picks none of them. Clipping layers are looked in too, as their sublayers can be picked. In
 /// their clipping paths only layers are hidden: a hidden member does not shape the region
-/// ([`Node::clip_shapes`]), and an object that paints nothing does.
-pub(super) fn hidden_nodes(nodes: &[Arc<Node>], left_out: &dyn Fn(&Node) -> bool) -> Option<Vec<Arc<Node>>> {
+/// ([`Node::clip_shapes`]), and an object that paints nothing does. What the layers and groups
+/// around `nodes` draw with (`around`) stays: only picked sublayers, images and symbol instances
+/// are hidden in one that paints its members' shapes, and only picked sublayers in one that takes
+/// more of them.
+fn hidden_nodes(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    nodes: &[Arc<Node>],
+    left_out: &dyn Fn(&Node) -> bool,
+    around: MemberUse,
+) -> Option<Vec<Arc<Node>>> {
+    let unused = |n: &Node| match around {
+        MemberUse::Nothing => true,
+        MemberUse::Shapes => matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }),
+        MemberUse::Boxes | MemberUse::SymbolArt => matches!(n.kind, NodeKind::Layer { .. }),
+    };
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, l) in nodes.iter().enumerate() {
-        let new = if left_out(l) {
+        let new = if unused(l) && left_out(l) {
             l.visible.then(|| {
                 let mut n = (**l).clone();
                 n.visible = false;
@@ -1044,9 +1263,10 @@ pub(super) fn hidden_nodes(nodes: &[Arc<Node>], left_out: &dyn Fn(&Node) -> bool
             })
         } else {
             let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
+            let around = around.inside(doc, brushes, l);
             let (clip, members) = children.split_at(usize::from(l.clips()).min(children.len()));
-            let shown_clip = hidden_nodes(clip, &|n| n.is_layer() && left_out(n));
-            let shown = hidden_nodes(members, left_out);
+            let shown_clip = hidden_nodes(doc, brushes, clip, &|n| n.is_layer() && left_out(n), around);
+            let shown = hidden_nodes(doc, brushes, members, left_out, around);
             (shown_clip.is_some() || shown.is_some()).then(|| {
                 let (clip, members) = (shown_clip.as_deref().unwrap_or(clip), shown.as_deref().unwrap_or(members));
                 let mut n = (**l).clone();
@@ -1314,9 +1534,11 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
     {
         return Ok(enc);
     }
-    let left_out = |n: &Node| f.id == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n);
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = f.id == "hpgl";
+    let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
     if use_artboards == Some(false)
-        && let Some((art, q)) = art_page(C, doc, p, left_out)?
+        && let Some((art, q)) = art_page(C, doc, p, plot, left_out)?
     {
         return encode_files(&art, f, &q, base);
     }

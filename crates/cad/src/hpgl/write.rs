@@ -5,7 +5,8 @@
 //! color is a pen: by default pen 1 is the first color the plot draws in, pen 2 the next new one,
 //! and so on; with a pen table each path takes the pen whose color is nearest its own. The plots
 //! of one export ([`export_regions`]) share the numbering. A path's color is its topmost visible
-//! stroke's, else its topmost visible fill's (one at 0% opacity does not count); a gradient is the
+//! stroke's, else its topmost visible fill's (one at 0% opacity does not count, nor does a gradient
+//! whose every color is at 0% opacity, unless brush art draws along it); a gradient is the
 //! average of its stops and a pattern its first visible solid fill (gray without one). Curves are
 //! flattened to straight moves within a tolerance. Type is drawn as its glyph outlines, a gradient
 //! mesh as its outline in the average of its shown points' colors, clipping masks cut what they clip,
@@ -36,6 +37,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use crate::MAX_NEST;
@@ -803,10 +805,12 @@ impl<'a> Walk<'a> {
             self.node(background, false);
         }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
-        let type_stroke = |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
+        let type_stroke =
+            |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
-        paint.stroke = paint.stroke.filter(|s| top_stroke(s).is_some() || type_stroke(s) || strokes_in_pieces(s));
+        let (doc, brushes) = (self.doc, &self.brushes);
+        paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
         if paint.stroke.is_none()
             && let Some(fill) = &paint.fill
         {
@@ -873,7 +877,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let fill = top_fill(n);
-        let paint = match (top_stroke(n), fill) {
+        let paint = match (top_stroke(self.doc, &self.brushes, n), fill) {
             (Some(s), _) => {
                 if s.dash.as_ref().is_some_and(|d| d.is_dashed())
                     || s.brush.is_some()
@@ -1015,14 +1019,22 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Whether a fill or stroke of `n` itself paints in a plot.
+pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    top_fill(n).is_some() || top_stroke(doc, brushes, n).is_some()
+}
+
 /// Whether a plot draws nothing of `n` wherever it is, apart from what every export leaves out
 /// (hidden objects, guides and template layers): an object at 0% opacity, a non-printing layer, a
-/// placed image, a gradient mesh whose every point is at 0% opacity, or a path or compound path
-/// without effects whose fills and strokes paint nothing. An image or a mesh in `doc` with a
-/// visible Crop Marks effect, or with a Vector Halftone effect that makes dots, is not one of them.
-/// A clipping path still clips when the plot draws nothing of it.
-pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none();
+/// placed image, a gradient mesh whose every point is at 0% opacity, or a path, compound path or
+/// type without effects whose fills and strokes paint nothing. A path or compound path with a
+/// live-effect plug-in that paints its returned pieces counts as drawn, including on a clear
+/// gradient. An image or a mesh in `doc` with a visible Crop Marks effect, or with a Vector
+/// Halftone effect that makes dots, also counts as drawn.
+/// A clipping path still clips when the plot draws nothing of it. `brushes` finds the brushes of
+/// strokes in `doc`: calls for the nodes of one document share it.
+pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    let unpainted = || n.appearance.effects.is_empty() && !paints(doc, brushes, n) && !vectorcraft_effects::has_painted_effects(n);
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0
@@ -1031,6 +1043,20 @@ pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
             NodeKind::Image(_) => !adds_art(),
             NodeKind::Mesh(m) => !adds_art() && m.points.iter().all(|p| p.opacity <= 0.0),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
+            // Type whose characters paint nothing is laid out: its own fills and strokes, its type
+            // path or its paragraph shading can still draw. Type with effects counts as drawn.
+            NodeKind::Text(t) => {
+                if !n.appearance.effects.is_empty()
+                    || t.runs.iter().any(|r| draws_color(&r.style.fill) || (r.style.has_stroke() && draws_color(&r.style.stroke)))
+                    || n.appearance.items.iter().any(|i| !i.effects().is_empty())
+                    || t.type_path_appearance().is_some_and(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))
+                    || vectorcraft_effects::needs_bake(n)
+                {
+                    return false;
+                }
+                vectorcraft_effects::outline_text(n)
+                    .is_none_or(|o| !paints(doc, brushes, &o) && !fills_in_pieces(&o) && !strokes_in_pieces(doc, brushes, &o))
+            }
             _ => false,
         }
 }
@@ -1129,18 +1155,25 @@ fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
     own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
-/// The topmost stroke of `n` that paints: visible, with a paint, a weight and some opacity.
-fn top_stroke(n: &Node) -> Option<&StrokeLayer> {
+/// The topmost stroke of `n` that paints: visible, with a paint that draws ([`draws_color`]), a
+/// weight and some opacity. The art of a scatter, art or pattern brush keeps its own colors under
+/// a gradient, so a stroke with one paints under a clear gradient too; `brushes` finds it in `doc`.
+fn top_stroke<'n>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &'n Node) -> Option<&'n StrokeLayer> {
+    let has_art = |s: &StrokeLayer| brushes.stroke(doc, s).is_some_and(|b| !b.art().is_empty());
     n.appearance.items.iter().rev().find_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.opacity > 0.0 => Some(s),
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.opacity > 0.0 && (draws_color(&s.paint) || has_art(s)) => {
+            Some(s)
+        }
         _ => None,
     })
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),
 /// with it and the groups around it shown and not fully transparent.
-fn strokes_in_pieces(n: &Node) -> bool {
-    n.children().is_some_and(|ch| ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_stroke(c).is_some() || strokes_in_pieces(c)))
+fn strokes_in_pieces(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    n.children().is_some_and(|ch| {
+        ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_stroke(doc, brushes, c).is_some() || strokes_in_pieces(doc, brushes, c))
+    })
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a fill that paints ([`top_fill`]),
@@ -1149,10 +1182,11 @@ fn fills_in_pieces(n: &Node) -> bool {
     n.children().is_some_and(|ch| ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_fill(c).is_some() || fills_in_pieces(c)))
 }
 
-/// The paint of the topmost fill of `n` that paints: visible, with a paint and some opacity.
+/// The paint of the topmost fill of `n` that paints: visible, with a paint that draws
+/// ([`draws_color`]) and some opacity.
 fn top_fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().rev().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.opacity > 0.0 => Some(&f.paint),
+        AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && draws_color(&f.paint) => Some(&f.paint),
         _ => None,
     })
 }
