@@ -769,6 +769,11 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id, true)]), plain, "{what} with {id}");
             }
+            // An envelope, a repeat and an Intertwine group have no faces for a 3D effect to build.
+            if !matches!(kind, NodeKind::Blend { .. } | NodeKind::Group { .. }) {
+                let solid = [effect("threeD.extrude", true), effect("pathfinder.add", true)];
+                assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
+            }
             // The fill of a group around it paints the closed subpaths alone.
             let mut inner = Node::new(NodeId(10), kind);
             inner.appearance.effects = vec![effect("pathfinder.add", true)];
