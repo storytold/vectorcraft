@@ -1049,6 +1049,7 @@ fn the_effects_inside_a_live_object_run_before_its_own() {
         assert!(near(w), "{what} in a group: {w}");
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, live).unwrap();
         let baked = crate::bake_document(&d).unwrap();
         let w = baked.node(NodeId(20)).unwrap().geometric_bounds().unwrap().width();
@@ -1370,6 +1371,7 @@ fn a_baked_group_applies_its_live_members_effects_first() {
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
     let g = with_effect(Node::group(NodeId(10), vec![Arc::new(with_effect(blend_of_squares(), offset_10()))]), scaled(50.0));
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, g).unwrap();
     let baked = crate::bake_document(&d).unwrap();
     let w = baked.node(NodeId(10)).unwrap().geometric_bounds().unwrap().width();
