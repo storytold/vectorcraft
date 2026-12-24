@@ -703,7 +703,11 @@ pub(crate) fn type_as_read(k: &Arc<Node>) -> Arc<Node> {
         };
         let scale = |t: &TextObject| t.xf.determinant().abs().sqrt();
         let before = scale(t);
+        // Scale Text Attributes scales some of the lengths of lines, rounds them and gives a paragraph
+        // a tab interval of its own; the text document holds each as it was, by the mean scale.
+        let lines = (t.para.clone(), t.paras.clone(), t.area.clone(), t.path_spacing);
         t.scale_text_attributes();
+        (t.para, t.paras, t.area, t.path_spacing) = lines;
         scale_line_lengths(t, before / scale(t));
         let xf = t.xf;
         match &mut t.kind {
@@ -1667,7 +1671,8 @@ fn same_fill(a: Fill, b: Fill) -> bool {
 /// matches in place and fill, and with `turned` also in width and height and, for at most
 /// [`MAX_OUTLINE_CHECKS`] drawn objects spread from the first to the last, in the outline of its
 /// paths (each within twice the tolerance), which turning an object changes, and where one of the drawn
-/// objects holds type, in the place and drawing of each part ([`same_parts`]); else `None` (also when
+/// objects holds type, in the place and drawing of each part ([`same_parts`]) and in the order of those
+/// that overlap ([`keeps_order`]); else `None` (also when
 /// that matching leaves one out, and when it would take more than [`MAX_OUTLINE_COMPARISONS`]
 /// outline comparisons).
 fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
@@ -1733,6 +1738,8 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
         type_compared.get() <= MAX_TYPE_COMPARED && same_parts(l, d, &anchor_pairs)
     };
     let mut used = vec![false; laid.len()];
+    // The laid object that each drawn one matches.
+    let mut order = Vec::with_capacity(drawn.len());
     let mut worst: f64 = 0.0;
     for (k, d) in drawn.iter().enumerate() {
         let (c, f) = (d.centre, d.fill);
@@ -1752,10 +1759,12 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             });
         let (i, near) = if (turned && compare) || by_parts || !d.texts.is_empty() {
             // Outlines and type are tried nearest first, so that steps crowded in one place don't
-            // spend the comparisons on candidates farther off.
+            // spend the comparisons on candidates farther off. Where the order counts, the one in the
+            // same place of it comes first, so that steps alike and that close don't change places.
             let mut nearest: Vec<(usize, f64)> =
                 candidates.filter(|(_, l)| !turned || close(l.size, d.size)).map(|(i, l)| (i, (l.centre - c).hypot())).collect();
-            nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let elsewhere = |i: usize| by_parts && i != k;
+            nearest.sort_by(|a, b| elsewhere(a.0).cmp(&elsewhere(b.0)).then(a.1.total_cmp(&b.1)));
             nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_types(l, d) && same_drawing(*i, k) && same_turn(l, d, compare)))?
         } else {
             candidates.filter(|(_, l)| same_turn(l, d, false)).map(|(i, l)| (i, (l.centre - c).hypot())).min_by(|a, b| a.1.total_cmp(&b.1))?
@@ -1763,9 +1772,23 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
         if let Some(u) = used.get_mut(i) {
             *u = true;
         }
+        order.push(i);
         worst = worst.max(near);
     }
-    Some(worst)
+    (!by_parts || keeps_order(&laid, &order, &anchor_pairs)).then_some(worst)
+}
+
+/// Are the objects `laid` that overlap painted in the order of their numbers in `order`? Each pair
+/// painted the other way takes one from `pairs`; past them, the order isn't kept.
+fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
+    if order.is_sorted() {
+        return true;
+    }
+    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| l.node.visual_bounds()))).collect();
+    let apart = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| {
+        a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
+    };
+    placed.iter().enumerate().all(|(n, &(i, a))| placed.iter().skip(n + 1).all(|&(j, b)| i < j || (spend(pairs, 1) && apart(a, b))))
 }
 
 #[cfg(test)]
@@ -2228,6 +2251,29 @@ mod tests {
         how_far(&laid, &drawn, true).is_some()
     }
 
+    /// In a blend with type, steps that overlap are the steps laid out only when they are painted in the
+    /// same order; steps apart, and steps alike and close, are whichever is painted first.
+    #[test]
+    fn overlapping_steps_of_a_blend_with_type_are_compared_by_their_order() {
+        let square = |x: f64, c: Color| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0 + x, 40.0, 1_020.0 + x, 60.0));
+            Node::path(NodeId(100), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (what, by, other, alike) in [
+            ("in one place", 0.0, blue, false),
+            ("half over it", 10.0, blue, false),
+            ("apart", 40.0, blue, true),
+            ("alike and close", 0.2, red, true),
+        ] {
+            let laid = [square(0.0, red), square(by, other)];
+            let mut drawn = laid.clone();
+            assert!(drawn_alike(&laid, &drawn), "{what}");
+            drawn.reverse();
+            assert_eq!(drawn_alike(&laid, &drawn), alike, "{what}, the other way");
+        }
+    }
+
     /// In a blend with type, the outline of every step is compared, however many steps there are and
     /// however many anchors each has: none of the steps drawn as another shape of the same box, center
     /// and fill passes.
@@ -2549,6 +2595,7 @@ mod tests {
         for (got, want) in lengths.into_iter().zip([10.0, 6.0, 72.0, 36.0, 8.0]) {
             assert!((got - want).abs() < 1e-9, "{got} for {want}");
         }
+        assert_eq!(t.para.default_tab_interval, None, "no interval of its own is written");
     }
 
     /// A left tab stop at `position`.
