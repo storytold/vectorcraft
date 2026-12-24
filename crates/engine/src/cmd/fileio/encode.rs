@@ -2,7 +2,7 @@
 //! (unknown keys are ignored, so one params object can carry the options of several formats).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
@@ -25,6 +25,9 @@ use super::imagemap::{self, MapKind};
 use super::screens::ScreenSize;
 
 const C: &str = "document.export";
+
+/// The most characters of an object's name that a PSD export's warning quotes.
+const MAX_NOTE_NAME: usize = 40;
 
 /// The params that pick artboards (the fields of [`ArtboardPick`]).
 pub const ARTBOARD_PARAMS: [&str; 3] = ["artboard", "artboards", "range"];
@@ -1378,6 +1381,10 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let doc = &*filled;
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
+            // The objects whose blending with the art below the PSD layers don't keep, once each.
+            let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
+            // The fonts of the type in the PSD files.
+            let mut psd_fonts = BTreeSet::new();
             let total = chosen.len() as u64;
             // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
             let over_limit = match (size, o.ppi, o.scale) {
@@ -1420,7 +1427,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                     )]);
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
+                let bytes = if format == RasterFormat::Psd {
+                    let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                    bytes
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
+                };
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
                     vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
@@ -1437,9 +1451,23 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
-            if format == RasterFormat::Psd {
-                enc.warnings.extend(crate::cmd::fonts::psd_substitution_warning(doc, &regions, &settings.psd));
+            if !lost_blends.is_empty() {
+                // On one line, whatever the names hold.
+                let names: Vec<String> = lost_blends
+                    .iter()
+                    .map(|n| {
+                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
+                            short.push('…');
+                        }
+                        short
+                    })
+                    .collect();
+                let what = super::losses_summary(&names);
+                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
             }
+            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
         }
