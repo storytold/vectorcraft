@@ -384,6 +384,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     if !check_short && !check_neighbours {
         return (0, false);
     }
+    // As the pages draw the art.
+    let doc = &*doc.without_template_sublayers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -471,11 +473,11 @@ fn paints(n: &Node) -> bool {
 /// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
 /// path by the members that draw, and a clip group by the part of them inside its clipping path
 /// together with what the clipping path paints itself ([`clip_paint_drawn`]).
-/// Hidden objects, guides, objects at 0% opacity and paths that paint nothing draw nothing. Art
-/// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
-/// an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
+/// Hidden objects, guides, template layers, objects at 0% opacity and paths that paint nothing draw
+/// nothing. Art with a brushed stroke that draws, in `n` or (outside groups) in the objects it
+/// holds, art with an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
 fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
-    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) {
+    if !n.visible || n.is_guide() || n.is_template() || n.opacity <= 0.0 || !paints(n) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
@@ -510,6 +512,9 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
+        // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
+        // measure as a default square.
+        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
@@ -602,7 +607,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art)?;
+        // A PDF's profiles are its `output.profiles`, on the pages.
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -621,11 +627,17 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     Ok((bytes, notes))
 }
 
+/// How far (points) art may reach past every artboard before it counts as outside them: as far as
+/// PDF import leaves art unclipped past its page ([`vectorcraft_pdf::PAGE_EDGE_TOLERANCE`]), and a
+/// thousandth of a point for rounding.
+const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
+
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-/// Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
 fn has_pasteboard_art(doc: &Document) -> bool {
-    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(1e-6, 1e-6)).collect();
+    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
     while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
@@ -677,13 +689,23 @@ pub(super) fn encode_carrying(
     encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
 }
 
-/// The editing copy for compatible editors, with any losses reported by its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// The editing copy for compatible editors in the form of `version`, with any losses reported by
+/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// worked out in the document's own spaces, whichever document is in front.
+pub(super) fn editor_data(
+    cmd: &str,
+    doc: &Document,
+    version: vectorcraft_eps::AiVersion,
+    embed_profiles: bool,
+) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+        version,
+        embed_profiles,
     };
-    vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
+    let spaces = crate::cmd::colormgmt::doc_cms(doc);
+    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -697,6 +719,10 @@ fn encode_carrying_at(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
+    // native document keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
@@ -758,6 +784,13 @@ fn encode_carrying_at(
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
     let art = pdf_art(doc, set);
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
+        super::export::HiddenArtwork::PdfLayers
+    } else {
+        super::export::HiddenArtwork::Omitted
+    };
+    // Count the type the pages draw, leaving out hidden type the file doesn't write.
+    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the band warning covers the art they write.
     // The pages write the objects within 1 pt of their area.
@@ -766,7 +799,7 @@ fn encode_carrying_at(
         &art,
         &art,
         &shown,
-        if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
+        hidden,
         || write_pages(cmd, &art, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
@@ -822,13 +855,13 @@ fn encode_carrying_at(
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
-        super::export::uncut_strokes_warning_over(&art, &regions, set.create_layers, uncut_before)
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
+    notes.extend(substituted.map(Note::loss));
     Ok((r.bytes, notes))
 }
 

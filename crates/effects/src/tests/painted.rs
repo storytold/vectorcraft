@@ -328,6 +328,7 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("adjust.curves", json!({"points": [[0, 255], [255, 0]]})),
         ("adjust.curves", json!({"points": "0,0; 64,32  255,255"})),
         ("distort.transform", json!({"copies": 2, "reference": 0.0})),
+        ("texture.mosaicTiles", json!({"_scaled": {"tileSize": 120, "groutWidth": 0.5}})),
     ] {
         assert_eq!(check(&e(id, params.clone()), false), Ok(()), "{id} {params}");
     }
@@ -397,6 +398,8 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("adjust.temperatureTint", json!({"tint": -101}), "tint"),
         ("stylize.dropShadow", json!({"mode": "not-a-mode"}), "mode"),
         ("stylize.innerGlow", json!({"mode": "???"}), "mode"),
+        ("texture.mosaicTiles", json!({"_scaled": 2}), "_scaled"),
+        ("texture.patchwork", json!({"_scaled": {"tileSize": 120}}), "_scaled"),
     ] {
         let why = check(&e(id, params.clone()), false).expect_err(&format!("{id} {params}"));
         assert!(why.contains(key), "{id} {params}: {why}");

@@ -13,7 +13,7 @@ fn server() -> Server {
 fn rpc(s: &mut Server, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
     let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
     let reply = s.handle_line(&line).and_then(|r| serde_json::from_str::<Value>(&r).ok());
-    let notes: Vec<Value> = s.take_notifications().iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let notes: Vec<Value> = s.take_notifications().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
     let reply = reply.unwrap_or(Value::Null);
     assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
     assert_eq!(reply["id"], id, "{reply}");

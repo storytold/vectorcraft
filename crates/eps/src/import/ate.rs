@@ -2209,16 +2209,32 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
+    /// A story of `text` with no frame or style, for tests that only look at its characters.
+    #[cfg(test)]
+    pub(super) fn of_characters(text: &str) -> Self {
+        Story {
+            text: text.to_string(),
+            anchor: (0.0, 0.0),
+            lines: vec![],
+            frames: vec![],
+            paras: vec![],
+            runs: vec![],
+            kerns: vec![],
+            path_spacing: None,
+            vertical: false,
+            tabs_left_out: false.into(),
+        }
+    }
+
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
         frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
     }
 
-    /// A lone insertion point with no characters or only ordinary spaces. A layout frame,
-    /// thread, tab, non-breaking space or second paragraph may carry information of its own.
-    pub(super) fn plain_blank_point(&self, frame: usize) -> bool {
-        self.frames.len() == 1 && self.blank_point(frame) && self.text.strip_suffix('\r').unwrap_or(&self.text).bytes().all(|b| b == b' ')
+    /// The story's characters, in all its frames, with `\r` ending paragraphs and `\x03` ending lines.
+    pub(super) fn characters(&self) -> &str {
+        &self.text
     }
 
     /// The first frame's matrix, which carries its layout onto the canvas, else the identity.
@@ -2476,11 +2492,12 @@ impl Story {
 
     /// Area type of one frame that the file lays more lines out in than fit here: in the fallback
     /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
-    /// taller from its bottom (`vectorcraft_text::fit_source_lines`) so the file's lines show.
-    /// Whether it was.
+    /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
+    /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
+    /// of CJK type in a fallback font, #2769), by the least that lays them out. Whether it was.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
         matches!(self.frames.as_slice(), [FrameKind::Area(..)])
-            && vectorcraft_text::fit_source_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
+            && vectorcraft_text::fit_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
@@ -5159,6 +5176,53 @@ mod tests {
         let mut t = area(third.baseline - 20.0 + third.descent / 2.0);
         s.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
         assert!(!s.fit_last_lines(&mut t));
+    }
+
+    /// #2769: the file sets three lines in a frame that is more than a descent too short for them
+    /// here (each line a little taller, as CJK type in a fallback font is): the frame grows from its
+    /// bottom until they all show, and no further.
+    #[test]
+    fn a_frame_more_than_a_descent_too_short_for_the_file_s_lines_is_made_taller() {
+        let text = "one\rtwo\rthree\r";
+        let db = vectorcraft_text::FontDb::global();
+        let area = |height: f64| {
+            let mut t = TextObject::point(Point::ZERO, "one\ntwo\nthree", CharStyle { size: 13.0, ..CharStyle::default() });
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
+            t
+        };
+        let height = |t: &TextObject| if let TextKind::Area { frame } = &t.kind { frame.bounds().map(|b| (b.y0, b.height())) } else { None };
+        let lines = |t: &TextObject| vectorcraft_text::layout(db, t).lines.len();
+        let one_frame = |ys: &[f64]| {
+            let mut s = story(text, ys, &Para::default());
+            s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
+            s
+        };
+        let s = one_frame(&[0.0, 15.6, 31.2]);
+        // The least frame height (to a quarter point) that holds all three lines here, and the
+        // third line's descent: the frame is short by more than that.
+        let full = (1..400).map(|i| i as f64 * 0.25).find(|h| lines(&area(*h)) == 3).unwrap();
+        let descent = vectorcraft_text::layout(db, &area(400.0)).lines[2].descent;
+        let short = full - descent - 1.0;
+        let mut t = area(short);
+        assert_eq!(lines(&t), 2, "the last line is cut off");
+        assert!(s.fit_last_lines(&mut t));
+        let (y0, h) = height(&t).unwrap();
+        assert_eq!(lines(&t), 3, "every line shows");
+        assert!(y0 == 20.0 && h > full - 0.25 && h < full + 0.5, "taller from its bottom, by what the last line needs: {h} (fits at {full})");
+        // A frame the file lays out only two lines in keeps its third line overset, as the file has it.
+        let mut t = area(short);
+        assert!(!one_frame(&[0.0, 15.6]).fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
+        // A frame that holds every line stays as it is.
+        let mut t = area(full + 5.0);
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(full + 5.0).kind);
+        // So does the first frame of a story threaded through two: its lines are both frames'.
+        let mut threaded = one_frame(&[0.0, 15.6, 31.2]);
+        threaded.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
+        let mut t = area(short);
+        assert!(!threaded.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
     }
 
     #[test]
