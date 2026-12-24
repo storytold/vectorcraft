@@ -398,7 +398,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                     return std::sync::Arc::new(art);
                 }
                 let (ig, mut it) = crate::bake::apply_item(item, carried, &g, &ctx);
-                crate::bake::clear_item_effects(&mut it);
+                crate::bake::clear_item_effects(&mut it, ctx.seed);
                 let mut piece = Node::path(n.id, ig, Appearance { items: vec![it], ..Default::default() });
                 if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
                     *r = rule;
@@ -416,6 +416,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         return m;
     }
     let cur = m.as_ref().unwrap_or(n);
+    // Strokes do not clip: an envelope in it clips by its paths.
+    let _paths = crate::reshape::PathShapes::enter();
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
