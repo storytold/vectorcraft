@@ -69,7 +69,7 @@ pub use expand::{
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
     expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
     move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget,
-    with_inner_placement_work, with_placement_work,
+    with_inner_placement_work, with_placement_work, work_left,
 };
 pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]

@@ -31,6 +31,8 @@ struct State {
     beside: bool,
     /// What the 3D art is built for.
     build: Build,
+    /// Inside [`limiting_dropped_work`], how much work dropped evaluations did under a limit on the work.
+    dropped: Option<u64>,
 }
 
 thread_local! {
@@ -44,6 +46,7 @@ thread_local! {
             paths_only: false,
             beside: false,
             build: Build::Vector,
+            dropped: None,
         })
     };
 
@@ -58,8 +61,8 @@ fn with_state<T>(change: impl FnOnce(&mut State), f: impl FnOnce() -> T) -> T {
     struct Restore(State);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let State { nodes, flat, .. } = STATE.get();
-            STATE.set(State { nodes, flat, ..self.0 });
+            let State { nodes, flat, dropped, .. } = STATE.get();
+            STATE.set(State { nodes, flat, dropped: self.0.dropped.and(dropped), ..self.0 });
         }
     }
     let _restore = Restore(STATE.get());
@@ -81,6 +84,13 @@ pub fn drawing_three_d_members<T>(draft: bool, f: impl FnOnce() -> T) -> T {
 /// [`drawing_three_d_members`] have their size and no pixels ([`crate::three_d_bounds_art_in`]).
 pub fn measuring_three_d_members<T>(f: impl FnOnce() -> T) -> T {
     with_state(|s| s.build = Build::Bounds, f)
+}
+
+/// Run `f`, whose limits count the work ([`vectorcraft_doc::live::counts_work`]). A dropped evaluation
+/// gives its work back to them, so `f` tries no more 3D art of members once the dropped evaluations in it
+/// have made [`crate::SYMBOL_ART_MAX_NODES`] objects.
+pub(crate) fn limiting_dropped_work<T>(f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.dropped = s.dropped.or(Some(0)), f)
 }
 
 /// Run `f` with the 3D effects of members running after the effects of the groups and layers around them.
@@ -330,8 +340,9 @@ fn without_three_d(n: &mut Node) {
 /// do, without `doc`, which evaluates only the region that clipping art covers; when `n` is not one whose
 /// members' 3D art follows ([`reshapes_three_d_members`]); when the 3D art made since the outermost
 /// evaluation started has no room for a member, past [`crate::SYMBOL_ART_MAX_NODES`] objects, after which
-/// no more is built; and when an effect of `n` or of an object in it cannot be applied in full
-/// ([`crate::try_whole_effects`]) or a limit of [`super::members_as_drawn`] leaves a member as it is.
+/// no more is built; once dropped evaluations have made too much ([`limiting_dropped_work`]); and when an
+/// effect of `n` or of an object in it cannot be applied in full ([`crate::try_whole_effects`]) or a
+/// limit of [`super::members_as_drawn`] leaves a member as it is.
 /// `evaluate` then runs on `n` itself, without another try inside it, so nested groups and symbols do
 /// not multiply the work.
 pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, evaluate: impl Fn(&Node) -> T) -> T {
@@ -353,6 +364,10 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
         if !n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)) {
             return evaluate(n);
         }
+        if STATE.get().dropped.is_some_and(|dropped| dropped >= crate::SYMBOL_ART_MAX_NODES) {
+            note_members_left();
+            return keeping_three_d_members(|| evaluate(n));
+        }
         let counts = (DRAWN.get(), DRAWN_PLACED.get(), DRAWN_IMAGES.get());
         let (nested, inlines) = (crate::bake::nested_counts(), crate::reshape::inline_counts());
         let whole = || {
@@ -360,7 +375,17 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
             draw_members(doc, &mut drawn, STATE.get().paths_only)?;
             Ok(evaluate(&drawn))
         };
-        let attempt = || with_state(|s| s.attempt = true, || crate::try_whole_effects(whole)).unwrap_or(Err(NoRoom));
+        let attempt = || {
+            let left = || vectorcraft_doc::live::work_left().unwrap_or(0);
+            let before = left();
+            let art = with_state(|s| s.attempt = true, || crate::try_whole_effects(whole)).unwrap_or(Err(NoRoom));
+            if art.is_err() {
+                let state = STATE.get();
+                let work = before.saturating_sub(left()) as u64;
+                STATE.set(State { dropped: state.dropped.map(|dropped| dropped.saturating_add(work)), ..state });
+            }
+            art
+        };
         if let Ok(art) = crate::geometry::dropping_failed_outlines(|| vectorcraft_doc::live::undoing_failed_work(attempt)) {
             return art;
         }
@@ -398,6 +423,12 @@ pub(super) fn with_three_d_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
     let out = f();
     STATE.set(before);
     out
+}
+
+/// Run `f` in [`limiting_dropped_work`] as if dropped evaluations could make `left` more objects.
+#[cfg(test)]
+pub(super) fn with_dropped_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.dropped = Some(crate::SYMBOL_ART_MAX_NODES - left), f)
 }
 
 /// Run `f` as if the evaluation running had room for `left` more objects in the flat outlines for clicks.

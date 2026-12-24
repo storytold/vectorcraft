@@ -63,8 +63,10 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     // The file's art can itself be an object that evaluation replaces.
     let mut art = Node::group(NodeId(0), vec![Arc::new(file.art())]);
     crate::group::counted_in(nodes, || crate::group::members_as_drawn(Some(&host), &mut art));
-    members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
-    masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
+    crate::group::limiting_dropped_work(|| {
+        members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
+        masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
+    });
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
     art.children_mut()?.pop().map(Arc::unwrap_or_clone)
 }
@@ -80,7 +82,9 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
 /// do the masks of the objects that `shown` turns down. It gets the object's place in `n`, as the
-/// index of a member at each level: copies in a repeat share their ids.
+/// index of a member at each level: copies in a repeat share their ids. The 3D effects in Render
+/// Settings › Rendered on the members of the groups that effects reshape give their image inside
+/// [`crate::drawing_three_d_members`], and their shaded faces outside it.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
@@ -88,7 +92,8 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
     let nodes = SymbolNodes::default();
-    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown, left: Some(left) }, (0, Some(parent_knockout)));
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left) };
+    crate::group::limiting_dropped_work(|| masks_as_art(doc, n, &drawn, &nodes, &mut owner, (0, Some(parent_knockout))));
     !nodes.spent()
 }
 

@@ -1295,7 +1295,13 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
 /// that effects make on the way, those that a later effect takes away again included? The others
 /// take the objects of the result.
 pub fn counts_work() -> bool {
-    PLACEMENT_BUDGET.get().is_some_and(|limit| limit.work)
+    work_left().is_some()
+}
+
+/// How many objects the placement limit running here has left, when it limits the work
+/// ([`counts_work`]).
+pub fn work_left() -> Option<usize> {
+    PLACEMENT_BUDGET.get().filter(|limit| limit.work).map(|limit| limit.left)
 }
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the

@@ -1,6 +1,6 @@
 //! The geometry effects of a group or layer reshape the art that its members' 3D effects draw.
 
-use super::super::three_d::{BUILT, keeping_three_d_members, with_flat_room, with_three_d_room};
+use super::super::three_d::{BUILT, keeping_three_d_members, with_dropped_room, with_flat_room, with_three_d_room};
 use super::*;
 use crate::solids::Build;
 
@@ -393,6 +393,34 @@ fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_ef
         assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning);
         d.remove(NodeId(10)).unwrap();
     }
+}
+
+/// When a limit on the work refuses the copies of the 3D art, the group draws as it does with its members' 3D
+/// effects after its own, in the room that the dropped copies give back. Once the dropped evaluations have
+/// made too many objects, the next group builds no 3D art.
+#[test]
+fn dropped_3d_art_leaves_a_limit_on_the_work_its_room_and_has_a_limit_of_its_own() {
+    use vectorcraft_doc::live::with_inner_placement_work;
+    let d = doc();
+    let copies = || effect("distort.transform", serde_json::json!({"moveH": 200, "copies": 3}));
+    let draw = || drawn_group(&d, vec![square_with(1, vec![extrude()])], copies());
+    let within = |room: usize, f: &dyn Fn() -> Node| {
+        let mut left = room;
+        let art = with_inner_placement_work(&mut left, || (f(), 0)).map(|(art, _)| art);
+        (art, room - left)
+    };
+    let (flat, flat_work) = within(100_000, &|| keeping_three_d_members(draw));
+    let (solid, solid_work) = within(100_000, &draw);
+    assert_eq!((three_d_left(&solid.unwrap()), solid_work > flat_work), (0, true), "{solid_work} and {flat_work} objects");
+
+    let flat = format!("{:?}", flat.unwrap());
+    with_dropped_room(1, || {
+        for tried in [1, 0] {
+            let (count, (art, work)) = built(|| within(solid_work - 1, &draw));
+            assert_eq!((count, work), (tried, flat_work));
+            assert_eq!(format!("{:?}", art.unwrap()), flat);
+        }
+    });
 }
 
 /// A group whose rendered member is hidden, or is in a hidden nested group, shows no faces of it and has no
