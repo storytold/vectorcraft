@@ -13538,7 +13538,7 @@ by its whole frame, also where its pixels are transparent, and a pattern fill co
 clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
 its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
 the two together, so its own opacity, blend mode and opacity mask do not uncover the end. The own fill of a group or a
-layer covers by the shapes of its members, whatever these paint, but no end in that group or layer, and none while the
+layer covers by the shapes of its members as the fill's effects draw them, whatever these paint, but no end in that group or layer, and none while the
 path being drawn is in it. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
 than Normal, an object, a group or a layer with an opacity mask that is not disabled, and the frame of an image whose

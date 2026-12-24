@@ -2557,6 +2557,26 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
             art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
             check(&format!("the own fill of a group in a symbol moved by {by}, at {opacity}"), &placed(&art), over && hides);
         }
+        // The same effect on the fill itself, in a clip group whose clipping path has a stroke that an
+        // effect moves: its members and its fill are then tested without the drawn art of the group.
+        for (by, over) in [(2, true), (60, false)] {
+            let shift = |by| vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+            let mut clip = square(mask);
+            clip.set_clipping_path(true);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            clip.appearance.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(shift(2)));
+            let mut group = Node::group(element, vec![Arc::new(clip), Arc::new(faded.clone())]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            own_fill(&mut group, opacity);
+            group.appearance.items.iter_mut().for_each(|i| i.effects_mut().push(shift(by)));
+            let d = above(group);
+            check(&format!("a clip group's own fill that its effect moves by {by}, at {opacity}"), &d, over && hides);
+            // Asked again elsewhere: inside the clipping path the moved fill covers, past it nothing is drawn.
+            let again = |x| still_hides(&d, element, below, pt(x, 50.0), HitOptions::default());
+            assert_eq!([again(30.0), again(80.0), again(101.0)], [over && hides, hides, false], "asked again, moved by {by}, at {opacity}");
+        }
     }
     // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
     // and neither does that of a group with a member that is passed over.

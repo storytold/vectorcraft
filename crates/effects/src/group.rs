@@ -809,7 +809,7 @@ fn is_container(n: &Node) -> bool {
 }
 
 /// The top fill of `a` that paints: hidden fills and fills of no paint are skipped.
-pub(crate) fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
+fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
     a.items.iter().rev().find(|i| i.is_fill() && paints(i))
 }
 
@@ -914,7 +914,7 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
 /// opacity and blend mode as one layer, as one fill would. `None` when it paints nothing.
-fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
+pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     if !paints(item) || shapes.is_empty() {
         return None;
     }

@@ -37,6 +37,31 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// The shape of a piece that a plug-in on a group's own fill returns is given at the piece's opacity
+/// times the fill's and in the piece's blending mode, as it is drawn.
+#[test]
+fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
+    let id = "test.effects.look.groupfill";
+    let piece = json!({"path": shapes::rectangle(Rect::new(120.0, 40.0, 140.0, 60.0)), "opacity": 0.5, "blend": "Multiply"});
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
+    let module = wat::parse_str(tpl::returning(&manifest, &json!({ "objects": [piece] }).to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let mut group = Node::group(NodeId(9), vec![std::sync::Arc::new(member)]);
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.opacity = 0.8;
+    fill.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    let painted = crate::image_paint(None, &group);
+    vectorcraft_plugins::registry::remove(id);
+    let [(path, _, item)] = painted.as_slice() else { panic!("one piece: {painted:?}") };
+    assert_eq!(craft_geom::Shape::bounding_box(path), Rect::new(120.0, 40.0, 140.0, 60.0));
+    assert!((item.opacity() - 0.4).abs() < 1e-6, "{}", item.opacity());
+    assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

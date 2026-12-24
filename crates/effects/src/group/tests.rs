@@ -2899,8 +2899,9 @@ fn a_groups_own_fill_follows_a_clip_groups_clipping_path_not_its_hidden_art() {
     assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "the clipping path's region: {b:?}");
 }
 
-/// The shapes that a group's own fills paint are given once each, however many fills and strokes the
-/// group has, and not at all without a fill that paints.
+/// The shapes that a group's own fills paint are given once each, however many fills without effects
+/// and strokes the group has, and not at all without a fill that paints. A fill with a geometry effect
+/// gives its own shapes, moved by that effect.
 #[test]
 fn the_painted_shapes_of_a_group_come_once_for_all_of_its_fills() {
     let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()));
@@ -2916,9 +2917,32 @@ fn the_painted_shapes_of_a_group_come_once_for_all_of_its_fills() {
     }
     g.appearance.items.push(hidden);
     let painted = crate::image_paint(None, &g);
-    let lefts: Vec<f64> = painted.iter().map(|(bp, ..)| craft_geom::Shape::bounding_box(bp).x0).collect();
-    assert_eq!(lefts, [0.0, 20.0]);
+    let lefts = |painted: &[(craft_geom::BezPath, FillRule, AppearanceItem)]| -> Vec<f64> {
+        painted.iter().map(|(bp, ..)| craft_geom::Shape::bounding_box(bp).x0).collect()
+    };
+    assert_eq!(lefts(&painted), [0.0, 20.0]);
     assert!(painted.iter().all(|(_, _, item)| *item == fill(0.4)), "the topmost fill that shows");
+
+    let mut moved = fill(0.8);
+    if let AppearanceItem::Fill(f) = &mut moved {
+        f.opacity = 0.5;
+    }
+    g.appearance.items.push(moved);
+    // The second effect makes a copy, an object of its own also where it lies over the original.
+    for (params, expected) in [
+        (serde_json::json!({"moveH": 5.0}), vec![5.0, 25.0]),
+        (serde_json::json!({"moveH": 5.0, "copies": 1, "strokes": true}), vec![0.0, 5.0, 20.0, 25.0]),
+    ] {
+        let last = g.appearance.items.last_mut().unwrap();
+        *last.effects_mut() = vec![Effect { id: "distort.transform".into(), params: params.clone(), visible: true }];
+        let painted = crate::image_paint(None, &g);
+        let (own, plain): (Vec<_>, Vec<_>) = painted.into_iter().partition(|(_, _, item)| !item.effects().is_empty());
+        assert_eq!(lefts(&plain), [0.0, 20.0], "the fills without effects");
+        let mut moved = lefts(&own);
+        moved.sort_by(f64::total_cmp);
+        assert_eq!(moved, expected, "{params}");
+        assert!(own.iter().all(|(_, _, item)| item.opacity() == 0.5), "at the opacity of the fill, {params}");
+    }
 }
 
 #[test]

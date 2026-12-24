@@ -151,10 +151,15 @@ impl HitOptions {
 
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
         if self.hides_below {
-            let solid = |f: &FillLayer| f.visible && !f.paint.is_none() && self.paints_over(f.opacity, f.blend);
-            return appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if solid(f) && !paint_shows_below(&f.paint)));
+            return appearance.items.iter().any(|i| self.hides_with(i));
         }
         if self.painted_coverage { appearance.has_drawn_fill() } else { appearance.has_visible_fill() }
+    }
+
+    /// Is `item` a fill that hides what lies below it, as [`Self::hides_below`] says?
+    fn hides_with(self, item: &AppearanceItem) -> bool {
+        let solid = |f: &FillLayer| f.visible && !f.paint.is_none() && self.paints_over(f.opacity, f.blend);
+        matches!(item, AppearanceItem::Fill(f) if solid(f) && !paint_shows_below(&f.paint))
     }
 
     /// Does an object or a fill with this opacity and blend mode hide what lies below it? In an
@@ -224,8 +229,9 @@ fn shows_pixels(doc: &Document, n: &Node, im: &ImageObject) -> bool {
 
 /// The shapes that an image's own fills and strokes paint, or the fills and strokes of the art of a
 /// symbol instance whose own fill or stroke has a geometry effect, or the shapes of its members that
-/// the own fills of a group or layer paint, each once with the topmost of these fills. Each shape has
-/// its fill rule and the fill or stroke that paints it (none for fills and strokes that paint nothing). Effects are evaluated
+/// the own fills of a group or layer paint: each once with the topmost of the fills without effects,
+/// and once with each fill that has effects, as these draw it. Each shape has its fill rule and the
+/// fill or stroke that paints it (none for fills and strokes that paint nothing). Effects are evaluated
 /// above this crate, so the engine registers one with [`set_image_paint`]. It looks up swatches and
 /// patterns in the document it is given.
 pub type ImagePaint = fn(Option<&Document>, &Node) -> Vec<(BezPath, FillRule, AppearanceItem)>;
@@ -3186,15 +3192,20 @@ fn hit_children(
 /// With [`HitOptions::hides_below`], what a click at `p` hits of the own fills of `n`, a group or
 /// layer, which paint the shapes of its members whatever those members paint ([`image_paint`]).
 /// `None` for other objects, for a compound shape, whose area its fills paint ([`compound_area`]),
-/// for a Shaper group, and for a container that holds the object looked at ([`AroundHidden`]). All
-/// of the fills paint the same shapes, so one that hides what is below it ([`HitOptions::hits_fill`])
-/// does so in each of them.
+/// for a Shaper group, and for a container that holds the object looked at ([`AroundHidden`]). The
+/// fills without effects paint the same shapes, so one that hides what is below it
+/// ([`HitOptions::hides_with`]) does so in each of them. A fill with effects hides by its own shapes,
+/// in a clip group or a clipping layer only inside its clipping path.
 fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && n.extras().shaper.is_none();
     if !opt.hides_below || opt.outline || opt.path_only || !container || !opt.hits_fill(&n.appearance) || AroundHidden::holds(n.id) {
         return None;
     }
-    image_paint(Some(symbols.document()), n).iter().any(|(bp, rule, _)| fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
+    let plain_hides = n.appearance.items.iter().any(|i| i.effects().is_empty() && opt.hides_with(i));
+    let hides = |item: &AppearanceItem| if item.effects().is_empty() { plain_hides } else { opt.hides_with(item) };
+    let painted = image_paint(Some(symbols.document()), n);
+    let shown = || n.children().and_then(|c| c.first()).filter(|_| n.clips()).is_none_or(|clip| click_reaches_clipped(clip, p, false));
+    (painted.iter().any(|(bp, rule, item)| hides(item) && fill_contains(bp, *rule, p)) && shown()).then_some(HitKind::Fill)
 }
 
 /// Can art with the id of group or layer `n`, its own fills or the area it draws its members as, hide
