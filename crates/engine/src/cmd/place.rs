@@ -836,7 +836,8 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
 /// of every layer, visible. The group is unlocked, as the objects of other layers arrive. That of a
 /// clipping layer clips in its place, and hidden sublayers become hidden groups. Guides and
 /// template sublayers are left out, as [`art_of`] does with those of other layers. What the added
-/// levels nest too deep in the group is merged, as importers do, with a warning.
+/// levels nest too deep in the group is merged, and symbol instances and pattern paints they draw too
+/// deep are left out, as importers do, with a warning.
 pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
     /// Turns layer `n` into a group, and its sublayers into groups in it.
     fn into_group(n: &mut Node) {
@@ -850,7 +851,6 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: 
         }
         n.kind = NodeKind::Group { children, clip: *clip };
     }
-    let (mut grouped, mut merged) = (false, false);
     for i in 0..doc.layers.len() {
         if doc.layers[i].knockout != Knockout::On || (placed && !placeable(&doc.layers[i])) {
             continue;
@@ -864,24 +864,31 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: 
         if group.children().is_none_or(Vec::is_empty) {
             continue;
         }
+        // A layer is 1 deep, what it holds 2.
+        let mut art = vec![Arc::new(group)];
+        doc.limit_art_noting(&mut art, 2 + usize::from(placed), warnings);
         let layer = Arc::make_mut(&mut doc.layers[i]);
         layer.set_clips(false);
         if let Some(children) = layer.children_mut() {
-            *children = vec![Arc::new(group)];
-            // A layer is 1 deep, what it holds 2.
-            merged |= vectorcraft_doc::depth::limit(children, 2 + usize::from(placed));
+            *children = art;
         }
-        grouped = true;
     }
-    if grouped {
-        // What the group's level nests too deep in other ways: the art of symbols and patterns.
-        doc.limit_depth_noting(warnings);
+}
+
+/// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
+/// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
+/// as it is, and the edit refuses it.
+fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<()> {
+    /// Does `n` hold a visible object besides clipping paths?
+    fn holds_art(n: &Node) -> bool {
+        n.visible && n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| holds_art(c)))
     }
-    // Reading the file may have merged objects, and warned, already.
-    let note = vectorcraft_doc::depth::merged_note();
-    if merged && !warnings.contains(&note) {
-        warnings.push(note);
+    let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(()) };
+    // Placing only empty groups, or the frame that clips the art, is no use.
+    if d.limit_art_noting(children, depth + 1, warnings) && !holds_art(group) {
+        return Err(EngineError::Other(crate::TOO_DEEP.into()));
     }
+    Ok(())
 }
 
 /// A clipping path of rectangle `r`, with id `id`.
@@ -1455,18 +1462,12 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if let Art::Vector { src, nodes, .. } = &mut loaded.art {
         symbols::fit(src, nodes, m, PLACE)?;
     }
+    let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
-        let symbols = d.symbol_boxes();
-        let size = if measure_svg_art {
-            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
-        } else {
-            node.geometric_bounds_with(&symbols)
-        }
-        .unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
@@ -1476,6 +1477,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        if vector {
+            let depth = into.and_then(|p| d.ancestry(p)).map_or(1, |up| up.len() + 1);
+            limit_placed(d, &mut node, depth, &mut warnings)?;
+        }
+        let symbols = d.symbol_boxes();
+        let size = if measure_svg_art {
+            svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
+        } else {
+            node.geometric_bounds_with(&symbols)
+        }
+        .unwrap_or_default();
         let id = d.insert(into, index, node)?;
         let slice_ids: Vec<u64> = slices.into_iter().map(|(r, o)| super::slices::add_slice(d, r, o).0).collect();
         // Template art is locked: nothing to select.

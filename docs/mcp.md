@@ -7245,6 +7245,9 @@ A page knockout group that needs masks comes back as one knockout group in `Laye
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
 members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
 and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
+When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
+groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
+left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.

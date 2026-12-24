@@ -119,7 +119,7 @@ pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
     RootUnits::of(root, ImportSizing::Legacy).unit == Unit::Points
 }
 
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
+pub(crate) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Refuse the one `feConvolveMatrix` usvg cannot handle: an `order` whose two sides overflow the
 /// `order_x * order_y` u32 multiply its parser makes (`usvg-0.48.1/src/parser/filter.rs:673`, and
@@ -186,7 +186,6 @@ pub(crate) fn import_finding(
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    let unchanged = crate::export::knockouts_intact(svg);
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
     let mut resolved = None;
@@ -196,7 +195,8 @@ pub(crate) fn import_finding(
     };
     // The hash leaves the metadata out, but a style sheet in it, which export never writes, applies.
     let styled = |m: roxmltree::Node| m.tag_name().name() == "metadata" && m.descendants().any(|n| n.tag_name().name() == "style");
-    let intact = unchanged && !written.as_ref().unwrap_or(&xml).descendants().any(styled);
+    let original = written.as_ref().unwrap_or(&xml);
+    let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.

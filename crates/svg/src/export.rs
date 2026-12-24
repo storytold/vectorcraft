@@ -106,7 +106,7 @@ fn export_scoped(
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     }
-    let knockouts = knockout_hash(&out.svg);
+    let knockouts = knockouts_value(&out.svg).and_then(|_| knockout_hash(&parse(&out.svg)?));
     if let Some((at, hash)) = &knockouts {
         out.svg.replace_range(at.clone(), hash);
     }
@@ -116,36 +116,57 @@ fn export_scoped(
     (out, ids)
 }
 
-/// Where the root element's [`KNOCKOUTS`] value is in `svg` and the hash of the text around that
-/// value and outside the `<metadata>`, with each CRLF and lone CR counted as a line feed. `None` without the root attribute.
-fn knockout_hash(svg: &str) -> Option<(std::ops::Range<usize>, String)> {
+/// The XML of `svg`, an exported file. (However deep its elements nest: import may read them deeper
+/// on another platform.)
+fn parse(svg: &str) -> Option<usvg::roxmltree::Document<'_>> {
+    let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    usvg::roxmltree::Document::parse_with_options(svg, opts).ok()
+}
+
+/// Where the root element's [`KNOCKOUTS`] value is in `svg`. `None` without the attribute.
+fn knockouts_value(svg: &str) -> Option<std::ops::Range<usize>> {
     let open = format!(" {KNOCKOUTS}=\"");
     let root_start = svg.find("<svg")?;
     let (root, _) = svg[root_start..].split_once('>')?;
     let start = root_start + root.find(&open)? + open.len();
-    let (head, rest) = svg.split_at(start);
-    let (value, rest) = rest.split_at(rest.find('"')?);
-    let (body, tail) = rest.split_once("<metadata>").and_then(|(body, meta)| Some((body, meta.split_once("</metadata>")?.1))).unwrap_or((rest, ""));
-    let hash = [head, body, tail]
+    Some(start..start + svg[start..].find('"')?)
+}
+
+/// [`knockouts_value`] in the text of `xml`, and the hash of the text around that value and outside
+/// the `<metadata>` elements, with each CRLF and lone CR counted as a line feed.
+fn knockout_hash(xml: &usvg::roxmltree::Document) -> Option<(std::ops::Range<usize>, String)> {
+    let svg = xml.input_text();
+    let value = knockouts_value(svg)?;
+    let mut parts = vec![svg.get(..value.start)?];
+    let mut from = value.end;
+    for metadata in xml.descendants().filter(|n| n.has_tag_name((crate::import::SVG_NS, "metadata"))) {
+        let range = metadata.range();
+        // One inside another is left out with it, and one from an entity is in the DTD's text.
+        if range.start >= from {
+            parts.push(svg.get(from..range.start)?);
+            from = range.end;
+        }
+    }
+    parts.push(svg.get(from..)?);
+    let hash = parts
         .iter()
         .flat_map(|part| part.split("\r\n").flat_map(|s| s.split('\r')).enumerate().flat_map(|(i, s)| [if i > 0 { "\n" } else { "" }, s]))
         .fold(FNV_SEED, |h, part| fnv1a_from(h, part.as_bytes()));
-    Some((start..start + value.len(), format!("{hash:016x}")))
+    Some((value, format!("{hash:016x}")))
 }
 
-/// Is `svg` as export wrote it, so that the groups marked with [`KNOCKOUT`] still hold the elements
-/// of a knockout group and the masks marked `knockout` ([`MASK_FLAGS`]) still hide what the elements
-/// above them knock out? (Line endings and the metadata aside.)
-pub(crate) fn knockouts_intact(svg: &str) -> bool {
-    knockout_hash(svg).is_some_and(|(at, hash)| svg.get(at) == Some(&*hash))
+/// Is the text of `xml` as export wrote it, so that the groups marked with [`KNOCKOUT`] still hold
+/// the elements of a knockout group and the masks marked `knockout` ([`MASK_FLAGS`]) still hide what
+/// the elements above them knock out? (Line endings and the metadata aside.)
+pub(crate) fn knockouts_intact(xml: &usvg::roxmltree::Document) -> bool {
+    knockout_hash(xml).is_some_and(|(at, hash)| xml.input_text().get(at) == Some(&*hash))
 }
 
 /// After replacing the unique placeholder prefix or the value of [`KNOCKOUTS`], recompute the
 /// editing body hash so that `editing(&svg).unwrap().intact` remains valid when
 /// `preserve_editing` is enabled.
 fn update_editing_hash(svg: &mut String) {
-    let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let Some(xml) = usvg::roxmltree::Document::parse_with_options(svg, opts).ok() else { return };
+    let Some(xml) = parse(svg) else { return };
     let Some(el) = xml.descendants().find(|n| n.tag_name().namespace() == Some(EDITING_NS) && n.tag_name().name() == "document") else { return };
     let (Some(old_h), Some(meta)) = (el.attribute("hash"), el.parent_element()) else { return };
     let r = meta.range();

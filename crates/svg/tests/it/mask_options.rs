@@ -630,9 +630,17 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
     assert!(edited != svg && edited.contains(marked), "{svg}");
     let (back, _) = import_with_report(&edited).unwrap();
     assert_eq!((on(&back), masks(&back).len()), (0, 1), "{edited}");
-    // Text in the metadata is no change either; a style sheet there applies to the art, so it is one.
-    for (added, want) in [("<note>Proofed</note>", (1, 0)), ("<style>.proof{opacity:1}</style>", (0, 1))] {
-        let edited = svg.replace("</svg>", &format!("<metadata>{added}</metadata></svg>"));
+    // Metadata is no change either, however its element is written; a style sheet there applies to
+    // the art, so it is one, and so is art between comments that hold metadata tags.
+    for (added, want) in [
+        ("<metadata><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata id=\"proof\"><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata><![CDATA[</metadata>]]><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata/><metadata>Proofed</metadata>", (1, 0)),
+        ("<metadata><style>.proof{opacity:1}</style></metadata>", (0, 1)),
+        ("<!--<metadata>--><rect width=\"9\" height=\"9\"/><!--</metadata>-->", (0, 1)),
+    ] {
+        let edited = svg.replace("</svg>", &format!("{added}</svg>"));
         assert!(edited != svg && edited.contains(marked), "{svg}");
         let (back, _) = import_with_report(&edited).unwrap();
         assert_eq!((on(&back), masks(&back).len()), want, "{edited}");

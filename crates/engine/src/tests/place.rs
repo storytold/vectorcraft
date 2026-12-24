@@ -1966,3 +1966,119 @@ fn a_knockout_layer_nested_near_the_depth_limit_is_placed() {
     });
     assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1));
 }
+
+/// A session with a rectangle in a group, both by id.
+fn session_with_a_group() -> (Session, Value, Value) {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = top_children(&s)[0].clone();
+    let square = group.children().unwrap()[0].id;
+    (s, json!(group.id.0), json!(square.0))
+}
+
+/// Art that fits at the top level is one level deeper in a group, isolated or holding the object
+/// Replace swaps: it is merged there with a warning, not refused.
+#[test]
+fn a_knockout_layer_is_placed_in_a_group_within_the_depth_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 4 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    for (how, merged) in [("top level", 0), ("isolated", 1), ("replace", 1)] {
+        let (mut s, group, square) = session_with_a_group();
+        let extra = match how {
+            "top level" => json!({}),
+            "isolated" => {
+                s.execute("object.isolate", &json!({"id": group})).unwrap();
+                json!({})
+            }
+            _ => {
+                s.execute("select.set", &json!({"ids": [square]})).unwrap();
+                json!({"replace": true})
+            }
+        };
+        let placed = place(&mut s, "deep.svg", svg.as_bytes(), extra);
+        let warnings = placed["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), merged, "{how}: {warnings:?}");
+        let art = node(&s, &placed["ids"][0]);
+        let (mut knockouts, mut paths) = (0, 0);
+        art.walk(&mut |n| {
+            knockouts += usize::from(n.knockout == Knockout::On);
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+        });
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1), "{how}");
+        assert_eq!(doc.ancestry(art.id).unwrap().len(), 2 + merged, "{how}");
+    }
+}
+
+/// The group that takes the place of a knockout layer, the group Place makes and the group it goes
+/// into count for how deep the art of a symbol draws: an instance too deep there is left out with a
+/// warning, and the rest is placed. With nothing else in the art, Place fails and changes nothing.
+#[test]
+fn a_symbol_a_placed_knockout_layer_draws_too_deep_is_left_out() {
+    use vectorcraft_doc::{MAX_DEPTH, Symbol, depth};
+    // In the file the instance is 2 deep, placed at the top level 4 and in a group 5.
+    for (height, in_group, kept, alone) in
+        [(124, false, 1, false), (125, false, 0, false), (123, true, 1, false), (124, true, 0, false), (125, false, 0, true), (124, true, 0, true)]
+    {
+        let mut d = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let path = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look.clone());
+        let instance =
+            |d: &mut Document, i: usize| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Default::default() });
+        // Four symbols, each holding the next: three 31 deep and the last as deep as is left.
+        for i in 0..4 {
+            let (mut art, groups) = if i < 3 { (instance(&mut d, i + 1), 30) } else { (path(&mut d), height - 3 * 31 - 1) };
+            assert!(groups < MAX_DEPTH);
+            for _ in 0..groups {
+                art = Node::group(d.alloc_id(), vec![art.into()]);
+            }
+            d.symbols.push(Symbol { name: format!("s{i}"), art: art.into(), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        if !alone {
+            let square = path(&mut d);
+            d.insert(Some(layer), usize::MAX, square).unwrap();
+        }
+        let top = instance(&mut d, 0);
+        d.insert(Some(layer), usize::MAX, top).unwrap();
+        Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+        assert!(!d.too_deep(None), "the file is within the limit");
+        let native = vectorcraft_format::save(&d, false);
+        let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+        let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+        let (mut s, group, _) = session_with_a_group();
+        if in_group {
+            s.execute("object.isolate", &json!({"id": group})).unwrap();
+        }
+        if alone {
+            let before = Arc::clone(&s.doc().unwrap().doc);
+            let error = s.execute("file.place", &file("symbols.svg", svg.as_bytes())).unwrap_err();
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{error}");
+            continue;
+        }
+        let placed = place(&mut s, "symbols.svg", svg.as_bytes(), json!({}));
+        let what = format!("{height} deep, in a group: {in_group}: {}", placed["warnings"]);
+        let warned = placed["warnings"].as_array().unwrap().iter().filter(|w| **w == json!(depth::symbols_note())).count();
+        let (mut paths, mut instances) = (0, 0);
+        node(&s, &placed["ids"][0]).walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        });
+        assert_eq!((warned, paths, instances), (1 - kept, 1, kept), "{what}");
+        assert!(!s.doc().unwrap().doc.too_deep(None), "{what}");
+    }
+}
