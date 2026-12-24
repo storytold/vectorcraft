@@ -370,6 +370,7 @@ fn a_distorted_image_is_its_mesh_with_clips_and_its_nearest_parallelogram_withou
         crate::scene::Op::Image { xf, .. } => Some(*xf),
         _ => None,
     });
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(placed.unwrap().as_coeffs().iter().zip(near.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{placed:?} against {near:?}");
 }
 
@@ -416,6 +417,7 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // The part's first pixel names where it starts in the image.
         let (x0, y0) = (f64::from(part.rgba[0] / 4), f64::from(part.rgba[1] / 4));
         let want = *full * Affine::translate((x0, y0));
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{xf:?} against {want:?}");
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
@@ -515,6 +517,7 @@ fn ruby_is_written_with_its_type() {
     assert!(reading >= 3, "the reading has ink: {reading}");
     let doc = |ruby: bool| doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(typed(ruby))))]);
     let moves = |d: &Document| count(&kinds(&emf_records(&emf(d).bytes)), 27 /* EMR_MOVETOEX */);
+    // test-lint: allow mirror the difference is counted in the type's own layout, not in the file
     assert_eq!(moves(&doc(true)), moves(&doc(false)) + reading, "the reading's contours are written");
     assert!(wmf(&doc(true)).bytes.len() > wmf(&doc(false)).bytes.len(), "WMF writes the reading too");
 }

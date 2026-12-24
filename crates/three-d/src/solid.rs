@@ -478,12 +478,12 @@ impl DepthPlane {
         let [nx, ny, nz] = self.normal;
         let (x, y) = (p.x - self.center.x, p.y - self.center.y);
         let z = match self.eye {
-            None => (nz.abs() > 1e-9).then(|| (self.offset - nx * x - ny * y) / nz)?,
+            None => (nz.abs() > 1e-9).then_some((self.offset - nx * x - ny * y) / nz)?,
             Some(e) => {
                 // On the ray through `p`, the point at depth z is at (x, y) × (e - z) / e.
                 let a = (nx * x + ny * y) / e;
                 let den = nz - a;
-                let z = (den.abs() > 1e-9).then(|| (self.offset - a * e) / den)?;
+                let z = (den.abs() > 1e-9).then_some((self.offset - a * e) / den)?;
                 (z < e).then_some(z)?
             }
         };
