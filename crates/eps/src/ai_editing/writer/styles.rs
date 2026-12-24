@@ -1185,9 +1185,11 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
 /// another outline with `version` 1, which the reader gives every Free Distort: one onto corners
 /// that make no parallelogram, or any with a later effect that works from each anchor or segment,
 /// as only `version` 0 splits the outline into pieces? Pucker & Bloat at 0 and Round Corners at 0
-/// leave the outline as it is; Zig Zag at 0 still draws a curve through its ridges. A hidden effect
-/// counts, as it can be shown again. The effects of a fill or stroke that paints nothing don't
-/// count: its style text leaves it out ([`Writer::style_text`]).
+/// leave the outline as it is; Zig Zag at 0 still draws a curve through its ridges. A Warp or Twist
+/// moves every point of the outline by one map, in pieces of its own, so it draws the same outline
+/// but for the rounding of those pieces, and doesn't count. A hidden effect counts, as it can be
+/// shown again. The effects of a fill or stroke that paints nothing don't count: its style text
+/// leaves it out ([`Writer::style_text`]).
 fn distorts_apart(ap: &Appearance) -> bool {
     let apart = |own: &[Effect]| {
         let mut split = false;

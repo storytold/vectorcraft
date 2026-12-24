@@ -11710,7 +11710,8 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
     // A slanting Free Distort that bends the outline splits it into pieces, which a Pucker & Bloat,
     // Round Corners or a Free Distort of each point after it changes one by one; one that moves each
     // point, or comes last, warns of nothing, and so does one before a Pucker & Bloat or Round Corners
-    // at 0. Zig Zag at 0 draws a curve through its ridges, and a hidden effect can be shown again.
+    // at 0. Zig Zag at 0 draws a curve through its ridges, and a hidden effect can be shown again. A
+    // Warp or Twist maps the outline itself, whatever its pieces, so one after it warns of nothing.
     let slant = |version: u32| fx("distort.freeDistort", json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]], "version": version}));
     let bloat = |amount: f64| fx("distort.puckerBloat", json!({"amount": amount}));
     let round = |radius: f64| fx("stylize.roundCorners", json!({"radius": radius}));
@@ -11725,6 +11726,8 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
         (vec![slant(0), vectorcraft_doc::Effect { visible: false, ..bloat(50.0) }], true),
         (vec![slant(0), corner()], true),
         (vec![slant(0), bloat(0.0), corner()], true),
+        (vec![slant(0), fx("warp.flag", json!({"bend": 50.0, "version": 1}))], false),
+        (vec![slant(0), fx("distort.twist", json!({"angle": 45.0}))], false),
         (vec![slant(1), bloat(50.0)], false),
         (vec![slant(1), corner()], false),
         (vec![bloat(50.0), slant(0)], false),
