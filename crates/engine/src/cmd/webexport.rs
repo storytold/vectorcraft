@@ -1359,7 +1359,7 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     }
     let mut doc = doc.clone();
     drop_templates(&mut doc.layers);
-    super::fileio::uncut_strokes_warning_over(&doc, written, false, before)
+    super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the

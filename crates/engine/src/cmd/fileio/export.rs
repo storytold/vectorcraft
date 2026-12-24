@@ -321,32 +321,84 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     Some(rest)
 }
 
+/// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
+/// names no other art. One that clips to nothing becomes an empty group, which hides the clipped art
+/// too. A file that leaves out a hidden clipping path still clips by its outline.
+pub(crate) fn keep_clip_outline(n: &mut Node) {
+    let kind = match without_lobe_fallback(|| vectorcraft_render::effects::clip_outline(n)) {
+        Some((outline, rule)) => {
+            NodeKind::Path { path: craft_geom::PathData::from_bezpath(&outline), rule, live: None, clipping: true, guide: false }
+        }
+        None => NodeKind::Group { children: vec![], clip: false },
+    };
+    let mut kept = Node::new(n.id, kind);
+    kept.visible = n.visible;
+    *n = kept;
+}
+
+/// `doc` without the disabled opacity masks in its layers, symbols and patterns, which draw nothing.
+/// `None` when it has none.
+fn without_disabled_masks(doc: &Document) -> Option<Document> {
+    fn has_any(n: &Node) -> bool {
+        n.extras().mask.as_ref().is_some_and(|m| m.disabled || has_any(&m.art)) || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c)))
+    }
+    fn strip(n: &mut Arc<Node>) {
+        if !has_any(n) {
+            return;
+        }
+        let n = Arc::make_mut(n);
+        if n.extras().mask.is_some() {
+            let mask = &mut n.extras_mut().mask;
+            mask.take_if(|m| m.disabled);
+            if let Some(m) = mask {
+                strip(&mut m.art);
+            }
+        }
+        n.children_mut().into_iter().flatten().for_each(strip);
+    }
+    let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    if !parts.into_iter().any(|n| has_any(n)) {
+        return None;
+    }
+    let mut drawn = doc.clone();
+    drawn.layers.iter_mut().for_each(strip);
+    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art));
+    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(strip);
+    Some(drawn)
+}
+
 /// The warning for white strokes left in halftone dots since the count was `before`, when the
 /// artwork of `doc` over `regions`, with only the symbols and patterns that artwork uses, may hold a
-/// live halftone that leaves them there. With none, the count goes back to `before`, so a caller that
-/// reads it later gives no warning either. An empty region list checks the whole document.
-pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::Rect], hidden_layers: bool, before: u64) -> Option<&'static str> {
+/// live halftone that leaves them there. `hidden` says which hidden objects count. With no such
+/// halftone, the count goes back to `before`, so a caller that reads it later gives no warning
+/// either. An empty region list checks the whole document.
+pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, before: u64) -> Option<&'static str> {
     use vectorcraft_render::addons::halftone::{art, restore_uncut_strokes, uncut_strokes};
     use vectorcraft_render::effects::addons::halftone::{HALFTONE, has_halftone};
 
     // `as_drawn` is the document when `n` is drawn as it is stored, so that its halftone can be made
     // again: symbols, tiles, the members of live objects and art under another effect are placed or
-    // changed first.
+    // changed first. A member of a live object (`shown`) and a symbol's root can draw while hidden.
     fn may_leave_strokes(
         n: &Node,
         as_drawn: Option<&Document>,
         brushed: &dyn Fn(&AppearanceItem) -> bool,
-        hidden_layers: bool,
-        live_member: bool,
+        hidden: HiddenArtwork,
+        shown: bool,
     ) -> bool {
-        if !n.visible && !live_member && !(hidden_layers && matches!(n.kind, NodeKind::Layer { .. })) {
+        let written = match hidden {
+            HiddenArtwork::Omitted => false,
+            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::Included => true,
+        };
+        if !(n.visible || shown || written) {
             return false;
         }
-        // Placed documents, inline graphics and type frames can bring in a halftone that is not
-        // looked for here.
+        // Placed documents and type frames can bring in a halftone that is not looked for here. An
+        // inline graphic draws a symbol, whose art is looked at with the other symbols.
         let brings_art = match &n.kind {
             NodeKind::PlacedDocument(_) => true,
-            NodeKind::Text(t) => t.type_path_appearance().is_some() || t.runs.iter().any(|r| r.inline.is_some()),
+            NodeKind::Text(t) => t.type_path_appearance().is_some(),
             _ => false,
         };
         let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
@@ -365,17 +417,20 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
         }
         let live = vectorcraft_doc::live::is_live(n);
         let as_drawn = as_drawn.filter(|_| !live);
-        let within = |m: &Node| may_leave_strokes(m, as_drawn, brushed, hidden_layers, live);
-        n.children().is_some_and(|ch| ch.iter().any(|c| within(c))) || n.extras().mask.as_ref().is_some_and(|m| within(&m.art))
+        let within = |m: &Node| may_leave_strokes(m, as_drawn, brushed, hidden, live);
+        n.children().is_some_and(|ch| ch.iter().any(|c| within(c))) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && within(&m.art))
     }
 
     let warning = crate::cmd::rasterfx::uncut_strokes_warning(before)?;
-    let hidden = if hidden_layers { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
-    let artwork = raster_art_over_any(doc, regions);
+    let mut artwork = raster_art_over_any(doc, regions);
+    // A symbol or pattern that only disabled masks name is not drawn.
+    if let Some(drawn) = without_disabled_masks(&artwork) {
+        artwork = Cow::Owned(drawn);
+    }
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
-    let tiles = artwork.patterns.iter().flat_map(|p| &p.art);
-    let mut placed = artwork.symbols.iter().map(|s| &s.art).chain(tiles);
+    let tiles = artwork.patterns.iter().flat_map(|p| &p.art).map(|n| (n, false));
+    let mut placed = artwork.symbols.iter().map(|s| (&s.art, true)).chain(tiles);
     // Whether a stroke's brush has art with a halftone, or with art of its own that can have one.
     let brushes = vectorcraft_brush::BrushLookup::default();
     let known = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -398,8 +453,10 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
         known.borrow_mut().insert(key, held);
         held
     };
-    let written = placed.any(|n| may_leave_strokes(n, None, &brushed, hidden_layers, false))
-        || without_lobe_fallback(|| artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), &brushed, hidden_layers, false)));
+    // Making the dots again reports nothing of its own.
+    let in_layers = || artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), &brushed, hidden, false));
+    let written = placed.any(|(n, shown)| may_leave_strokes(n, None, &brushed, hidden, shown))
+        || without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(in_layers));
     if !written {
         restore_uncut_strokes(before);
     }
