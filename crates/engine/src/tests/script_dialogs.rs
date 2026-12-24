@@ -196,6 +196,42 @@ fn a_framed_run_waits_at_each_dialog_and_takes_the_persons_answer() {
     assert_eq!(r["dialogs"][1]["answer"], "Ann");
 }
 
+/// A run goes on with the file access of the caller that answers its dialog as well: inside the automation roots after an
+/// answer given in them, and as it began after a person's.
+#[test]
+fn a_run_goes_on_in_the_scope_of_the_caller_that_answers_its_dialog() {
+    let dir = vectorcraft_testkit::TempDir::new("script-dialog-scope");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let window = "var w = new Window('dialog', 'Go?'); w.add('button', undefined, 'OK'); w.show();";
+    for waits in ["confirm('Go?');", window, "File.openDialog('Go?');"] {
+        for confined in [true, false] {
+            let mut s = one_doc();
+            framed(&mut s, &format!("var t = Folder.temp.fsName + '/t.svg'; {waits} vc.run('document.export', {{path: t, format: 'svg'}});"));
+            let window = s.script_window().map(|w| w.find("OK").expect("the dialog's button"));
+            crate::file_access::confine(roots.as_ref().filter(|_| confined), || match window {
+                Some(ok) => s.script_window_answer(crate::script::UiEvent::Click(ok)).unwrap(),
+                None if s.script_picker().is_some() => assert!(s.script_pick(crate::script::files::PickAnswer::Deny)),
+                None => assert!(s.script_answer(DialogAnswer::Confirm(true))),
+            });
+            let r = pump(&mut s).expect("the run ends");
+            assert_eq!(r.is_err(), confined, "a file outside the roots is written only after a person's answer: {r:?}");
+        }
+    }
+}
+
+/// An event queued in the automation roots, which the run takes later and outside them, holds the run to them as well.
+#[test]
+fn an_event_queued_in_the_automation_roots_confines_the_run() {
+    let dir = vectorcraft_testkit::TempDir::new("script-queued-scope");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let mut s = one_doc();
+    framed(&mut s, "var t = Folder.temp.fsName + '/t.svg'; confirm('Go?'); vc.run('document.export', {path: t, format: 'svg'});");
+    crate::file_access::confine(roots.as_ref(), || s.script_answer_queued());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    let r = pump(&mut s).expect("the run ends");
+    assert!(r.is_err(), "the file outside the roots is not written: {r:?}");
+}
+
 #[test]
 fn prompt_cancel_returns_null() {
     let mut s = one_doc();

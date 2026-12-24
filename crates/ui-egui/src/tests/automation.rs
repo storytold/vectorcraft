@@ -1980,6 +1980,301 @@ fn automation_cannot_approve_a_plugin_install() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// Runs what the saves and the dialogs still have to do, as the next frames would.
+fn later_frames(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    for _ in 0..3 {
+        crate::io::save::wait_for_checks(app);
+        crate::background::wait_all(app);
+        crate::dialogs::host::pump(app, &ctx);
+    }
+}
+
+/// A new document that the person saved at `path` and has changed since.
+fn changed_document(app: &mut VectorcraftApp, path: &Path) {
+    let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    app.run("file.saveAs", json!({"path": s(path.to_path_buf())})).unwrap();
+    later_frames(app);
+    app.run("shape.rectangle", rect).unwrap();
+}
+
+/// The person's OK of the top dialog with `fields` set.
+fn person_confirms(app: &mut VectorcraftApp, fields: &[(&str, Value)]) {
+    let top = open_dialogs(app).pop().expect("an open dialog").id;
+    answer_dialog(app, top, fields, true);
+    later_frames(app);
+}
+
+/// Closes the messages that tell why a save was refused, if any.
+fn close_messages(app: &mut VectorcraftApp) {
+    while let Some(message) = open_dialogs(app).pop() {
+        answer_dialog(app, message.id, &[], true);
+        later_frames(app);
+    }
+}
+
+/// What a waiting command may reach once it goes on: whether it is confined to automation roots, and whether it runs as
+/// automation.
+type Access = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+
+/// A continuation that records its access in `seen`.
+fn record(seen: &Access) -> impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + Send + use<> {
+    let seen = seen.clone();
+    move |app| {
+        seen.lock().unwrap().push((vectorcraft_engine::file_access::current().is_some(), app.automation_asked()));
+        Ok(Value::Null)
+    }
+}
+
+/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does.
+#[test]
+fn a_package_a_request_confirms_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-package");
+    changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    app.run("ui.packageDialog", json!({})).unwrap();
+    let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
+    assert!(r.to_string().contains("outside the write root"), "{r}");
+    assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+
+    person_confirms(&mut app, &[]);
+    assert!(base.join("outside/pack/doc.vectorcraft").is_file(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does.
+#[test]
+fn a_batch_a_request_confirms_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-batch");
+    let step = json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 5, "height": 5}});
+    app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
+    crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
+    let fields = json!([
+        {"field": "folder", "value": s(base.join("in"))},
+        {"field": "destination", "value": "folder"},
+        {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
+    ]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
+    assert!(r.to_string().contains("outside the write root"), "{r}");
+
+    person_confirms(&mut app, &[]);
+    assert!(base.join("outside/batch").is_dir(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Save in the Save Changes question, given by a request, does not write a document outside the write root, which stays
+/// open with its changes. The person's Save writes and closes it.
+#[test]
+fn save_changes_a_request_answers_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-save-changes");
+    crate::io::save::use_inline_watch(&mut app);
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.close", json!({"index": 0})).unwrap()["pending"], crate::unsaved::KIND);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "save", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    later_frames(&mut app);
+    assert!(std::fs::read(&path).unwrap() == before, "the file outside the write root is not written");
+    assert_eq!(app.session.active().map(|d| d.is_dirty()), Some(true), "the document stays open with its changes");
+    close_messages(&mut app);
+
+    app.run("file.close", json!({"index": 0})).unwrap();
+    person_confirms(&mut app, &[("choice", json!("save"))]);
+    assert!(app.session.documents().is_empty(), "the person's Save closes the document");
+    assert!(std::fs::read(&path).unwrap() != before, "and writes its file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A request's Save with Apply to All also holds the documents that Close All goes on to in a later frame: the first
+/// save waits on a question the person answers, and the second document is outside the write root.
+#[test]
+fn save_changes_for_all_keeps_the_later_documents_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-save-all");
+    crate::io::save::use_inline_watch(&mut app);
+    let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+    changed_document(&mut app, &first);
+    changed_document(&mut app, &second);
+    let before = std::fs::read(&second).unwrap();
+    std::fs::write(&first, "changed by another app").unwrap();
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap()["pending"], crate::unsaved::KIND);
+    let fields = json!([{"field": "choice", "value": "save"}, {"field": "applyToAll", "value": true}]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(open_dialogs(&app).len(), 1, "the first save asks about the file that changed on disk");
+
+    person_confirms(&mut app, &[("choice", json!("proceed"))]);
+    assert!(std::fs::read(&first).unwrap() != b"changed by another app", "the first document is saved");
+    assert!(std::fs::read(&second).unwrap() == before, "the file outside the write root is not written");
+    assert_eq!(app.session.documents().len(), 1, "the second document stays open");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The question about a file that changed on disk, asked by the person's own save, writes nothing outside the write root
+/// when a request answers Replace. The person's Replace writes the file.
+#[test]
+fn a_changed_file_a_request_replaces_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-changed-file");
+    crate::io::save::use_inline_watch(&mut app);
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let other = "changed by another app";
+    std::fs::write(&path, other).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    later_frames(&mut app);
+    assert!(std::fs::read(&path).unwrap() == other.as_bytes(), "the file outside the write root is not written");
+    close_messages(&mut app);
+
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    person_confirms(&mut app, &[("choice", json!("proceed"))]);
+    assert!(std::fs::read(&path).unwrap() != other.as_bytes(), "the person's Replace writes the file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A hidden window runs no dialog pump, so the save takes the answer to its question in the tick: Replace, given by a
+/// request, writes nothing outside the write root there either.
+#[test]
+fn a_changed_file_a_request_replaces_in_a_hidden_window_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-changed-file-hidden");
+    crate::io::save::use_inline_watch(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let other = "changed by another app";
+    std::fs::write(&path, other).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().expect("the question is answered at once");
+    assert_eq!(r["ok"], true, "{r}");
+    app.tick(&ctx);
+    crate::background::wait_all(&mut app);
+    assert!(std::fs::read(&path).unwrap() == other.as_bytes(), "the file outside the write root is not written");
+    close_messages(&mut app);
+    let again = app.run("file.save", json!({}));
+    assert!(again.is_ok(), "the tick took the answer, so that save is over: {again:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The commands the person's own questions wait with (a confirmation, a replaced file, several replaced files) go on
+/// inside the roots and as automation when a request answers, and with the person's access when the person does.
+#[test]
+fn a_question_the_person_asked_goes_on_confined_when_a_request_answers_it() {
+    let (mut app, tx, base) = confined("confirm-question");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    let copy = base.join("outside/copy.vectorcraft");
+    let ask_copy = |app: &mut VectorcraftApp| {
+        crate::dialogs::confirm::ask(app, "Save a copy?", "", "file.saveCopy", json!({"path": s(copy.clone())}));
+    };
+    ask_copy(&mut app);
+    request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    later_frames(&mut app);
+    assert!(!copy.exists(), "no copy outside the write root");
+    // The refused save tells why in a dialog of its own, or in the status bar.
+    close_messages(&mut app);
+    ask_copy(&mut app);
+    person_confirms(&mut app, &[]);
+    assert!(copy.is_file(), "the person's OK is not confined");
+
+    let seen = Access::default();
+    for by_person in [false, true] {
+        for files in [false, true] {
+            if files {
+                let then = Box::new(record(&seen));
+                crate::dialogs::confirm::ask_replace_files_noting(&mut app, doc, &[s(copy.clone())], &[], "", then);
+            } else {
+                crate::file_asks::ask_replace(&mut app, &s(copy.clone()), "copy.vectorcraft", record(&seen));
+            }
+            if by_person {
+                person_confirms(&mut app, &[("choice", json!("proceed"))]);
+            } else {
+                let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            assert_eq!(seen.lock().unwrap().pop(), Some((!by_person, !by_person)), "files: {files}, by the person: {by_person}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An OK that a request gave and the app answers only after several frames keeps the dialog pumps confined until it is
+/// answered. One the person gave does not.
+#[test]
+fn a_held_ok_from_a_request_stays_confined_until_it_is_answered() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldAcrossFrames";
+    let (mut app, tx, base) = confined("held-frames");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let access = |app: &mut VectorcraftApp| {
+        let mut seen = None;
+        app.with_dialog_origin(|app| seen = Some((vectorcraft_engine::file_access::current().is_some(), app.automation_asked())));
+        seen
+    };
+    for by_person in [false, true] {
+        let host = app.dialogs().unwrap();
+        let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
+        let id = host.with(|h| h.open(dialog));
+        assert_eq!(access(&mut app), Some((false, false)), "nothing was answered yet");
+        if by_person {
+            host.with(|h| h.confirm_by_id(&ctx, id));
+        } else {
+            let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+            tx.send(req).unwrap();
+            app.run_control(&ctx);
+        }
+        for frame in 0..3 {
+            assert_eq!(access(&mut app), Some((!by_person, !by_person)), "frame {frame}, by the person: {by_person}");
+        }
+        host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).unwrap().answer_ok(Err("Try again".into())));
+        access(&mut app);
+        assert_eq!(access(&mut app), Some((false, false)), "a refused OK is over");
+        host.with(|h| h.cancel_by_id(&ctx, id));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's OK of one dialog, first seen after a request set a field of another, keeps the person's access. A write
+/// that fails in the pump of a request's answer is told in a message, since the request may have its reply already.
+#[test]
+fn a_request_on_another_dialog_does_not_confine_the_persons_held_ok() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldByThePerson";
+    let (mut app, tx, base) = confined("held-by-person");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
+    let id = host.with(|h| h.open(dialog));
+    let (req, _reply) = ControlRequest::new("ui.dialog.set", json!({"dialog": "missing", "field": "a", "value": 1}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    host.with(|h| h.confirm_by_id(&ctx, id));
+    app.with_dialog_origin(|app| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the pump after a request is confined");
+        crate::io::report_write_error(app, false, "/docs/Poster.vectorcraft", "the disk is full");
+    });
+    assert_eq!(app.told.0.len(), 1, "a message waits for the dialog to close");
+    app.with_dialog_origin(|app| {
+        assert!(vectorcraft_engine::file_access::current().is_none(), "the person's held OK is not confined");
+        assert!(!app.automation_asked(), "nor taken for automation's");
+    });
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// An app with a control channel and a new document.
 fn controlled() -> (VectorcraftApp, std::sync::mpsc::Sender<ControlRequest>) {
     let (tx, rx) = std::sync::mpsc::channel();

@@ -104,8 +104,12 @@ or the relative path `./-folder`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
-and window captures. The person at the keyboard is not: files opened from the command line, Finder or a
-file dialog, and everything done with the mouse and keyboard, work as usual. The preferences that move
+window captures, and what a dialog does once a request answers it (`ui.dialog.confirm`, or `ui.dialog.set` with
+`action: "confirm"`): Package, Batch, an answer to Save Changes and the documents it goes on to, a question the
+person's own command asked, and the rest of a running script whose dialog a request answered. The person at the
+keyboard is not: files opened from the command line, Finder or a file dialog, and everything done with the mouse and
+keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request, or while
+the app still carries out a request's OK, is confined as the request is. The preferences that move
 folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app

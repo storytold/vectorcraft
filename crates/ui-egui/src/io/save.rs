@@ -55,6 +55,8 @@ struct SaveDone {
     /// The file-access scope and automation flag of the request that started the save: the steps
     /// [`pump`] runs once the flow answers run under them, not under the desktop's access of that frame.
     asked: (ScopeHandle, bool),
+    /// A control request answered the changed-on-disk question, so the rest of the save is automation's.
+    answered_by_control: bool,
     then: Option<Done>,
 }
 
@@ -631,21 +633,32 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         app.saves.held = true;
         return;
     }
+    // An answer to the changed-on-disk question holds the rest of the save to the access of the caller that gives it.
+    let question = app.saves.done.get(&uid).and_then(|d| d.question).filter(|_| !app.saves.ready.contains_key(&uid));
+    if question.is_some_and(|id| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.open_serial(id).is_none()))) {
+        // A hidden window runs no dialog pump: its tick takes the answer here.
+        let (answered, automated) = app.answered_access();
+        if let Some(done) = app.saves.done.get_mut(&uid) {
+            let asked = done.asked.0.clone();
+            done.asked.0 = answered.run(|| asked.within_current());
+            done.answered_by_control |= automated;
+        }
+    }
+    let answered = app.saves.done.get(&uid).is_some_and(|d| d.answered_by_control);
     let (scope, automated) = app.saves.done.get(&uid).map_or_else(|| (ScopeHandle::capture(), app.automation_asked()), |d| d.asked.clone());
-    let r = scope.run(|| {
-        file_asks::as_automated(app, automated, |app| {
-            // The document now uses another file (a Save As finished meanwhile): the comparison is
-            // dropped and its save cancelled, without asking about the old file.
-            let file = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
-            if app.saves.checks.get(&uid).is_some_and(|c| file.as_deref().map(Path::new) != Some(c.path.as_path())) {
-                app.saves.drop_check(uid);
-                let step = app.saves.flows.get_mut(&uid).and_then(|f| f.cancel(app.host.files()));
-                return step.map(|step| run_step(app, uid, step));
-            }
-            let step = next_step(app, uid)?;
-            Some(run_step(app, uid, step))
-        })
-    });
+    let go_on = |app: &mut VectorcraftApp| {
+        // The document now uses another file (a Save As finished meanwhile): the comparison is
+        // dropped and its save cancelled, without asking about the old file.
+        let file = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
+        if app.saves.checks.get(&uid).is_some_and(|c| file.as_deref().map(Path::new) != Some(c.path.as_path())) {
+            app.saves.drop_check(uid);
+            let step = app.saves.flows.get_mut(&uid).and_then(|f| f.cancel(app.host.files()));
+            return step.map(|step| run_step(app, uid, step));
+        }
+        let step = next_step(app, uid)?;
+        Some(run_step(app, uid, step))
+    };
+    let r = scope.run(|| app.after_reply(answered, |app| file_asks::as_automated(app, automated, go_on)));
     if let Some(Err(e)) = r
         && e != "cancelled"
     {
@@ -996,6 +1009,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         compared_stamp,
         asked_about: None,
         asked: (ScopeHandle::capture(), app.automation_asked()),
+        answered_by_control: false,
         then,
     };
     app.saves.done.insert(uid, done);
@@ -1052,7 +1066,7 @@ pub(crate) fn report_write_error(app: &mut VectorcraftApp, export: bool, path: &
 /// [`report_write_error`] over the open dialog `over` when there is one, at once: the dialog the write was asked from
 /// shows again when the message closes.
 fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, export: bool, path: &str, e: &str) {
-    if app.ui.answering_control {
+    if app.reply_tells() {
         return;
     }
     let name = fileio::file_name(path);
@@ -2376,6 +2390,9 @@ fn write_plan(
     // Capture the caller before background work leaves the request: it must never open a panel
     // or error dialog later, when answering_control has been reset.
     let by_control = app.automation_asked();
+    // A save that automation asked for tells why it failed in the reply. One that a request only let go on, by answering
+    // its question, tells the user.
+    let told_in_reply = by_control && (app.file_asks.automated() || !app.dialog_work.after_reply());
     // Ask whether the save may replace files and resolve recent paths under the request's scope.
     let asked_scope = ScopeHandle::capture();
     // The watcher records the written file only when this scope may read it.
@@ -2484,7 +2501,7 @@ fn write_plan(
         // once for a refused automatic save ([`crate::autosave::save_ended`]).
         let quiet = crate::autosave::save_ended(app, uid, &failed, r.is_err());
         let mut r = r.inspect_err(|e| {
-            if !by_control && !quiet {
+            if !told_in_reply && !quiet {
                 report_write_error(app, false, &failed, e);
             }
         })?;

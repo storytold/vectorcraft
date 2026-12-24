@@ -126,6 +126,12 @@ pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl
     r
 }
 
+/// Run `f`, which waited for an answer, under the `scope` and `automated` it was asked with and in the scope of the caller
+/// that answers: what a person asked for keeps to the automation roots when a control request answers it.
+pub(crate) fn as_answered<R>(app: &mut VectorcraftApp, scope: ScopeHandle, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    scope.within_current().run(|| as_automated(app, automated, f))
+}
+
 /// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web,
 /// and none when the file service ([`VectorcraftApp::files_host`]) has no picker (every pick answers Cancelled).
 pub(crate) fn can(app: &VectorcraftApp, kind: PickKind) -> bool {
@@ -458,7 +464,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     });
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
     if let Some(DialogResult::Ok(mut answer)) = files
@@ -469,7 +475,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         let ReplaceFiles { scope, automated, then, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
 }

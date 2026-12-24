@@ -13,6 +13,7 @@ use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::SaveMode;
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::{VectorcraftApp, io};
 
@@ -57,6 +58,14 @@ pub(crate) struct Closing {
     then: Then,
     /// The document whose save waits on a later frame (its Save As or a replace question).
     saving: Option<u64>,
+    /// The file-access scope and automation flag of the caller that gave the last answer, or asked to close before one
+    /// came: what goes on in a later frame ([`finish_save`]) runs under them.
+    answered: (ScopeHandle, bool),
+}
+
+/// The file-access scope and automation flag of the caller.
+fn access(app: &VectorcraftApp) -> (ScopeHandle, bool) {
+    (ScopeHandle::capture(), app.automation_asked())
 }
 
 /// Nothing closes while a file dialog's sheet is on the window (macOS): what asked for it runs
@@ -130,7 +139,7 @@ fn ask(app: &mut VectorcraftApp, i: usize, then: Then) -> Result<Value, String> 
     let front = app.session.active().map(|d| d.uid).filter(|f| then == Then::Close && *f != uid);
     let guard = CloseGuard::new(then.scope(), uids);
     show_question(app, &guard, uid)?;
-    app.closing = Some(Closing { guard, front, then, saving: None });
+    app.closing = Some(Closing { guard, front, then, saving: None, answered: access(app) });
     Ok(json!({ "pending": KIND }))
 }
 
@@ -211,6 +220,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
+    closing.answered = access(app);
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
     let step = if all { closing.guard.answer_all(answer) } else { closing.guard.answer(answer) };
@@ -232,6 +242,12 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     let failure = unsaved.map(|d| unsaved_close_status(app, d));
     let Some(mut closing) = app.closing.take() else { return };
     closing.saving = None;
+    let (scope, automated) = closing.answered.clone();
+    scope.run(|| app.after_reply(automated, |app| go_on(app, uid, closing, failure)));
+}
+
+/// Closes document `uid`, whose save ended with `failure` or none, and carries the operation on.
+fn go_on(app: &mut VectorcraftApp, uid: u64, mut closing: Closing, failure: Option<String>) {
     let step = match (position(app, uid), failure) {
         (Some(i), None) => match close_now(app, i, closing.front) {
             Ok(_) => closing.guard.saved(),
@@ -317,7 +333,7 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
 pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
     let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
     let _ = guard.answer(CloseAnswer::Save);
-    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid) });
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid), answered: access(app) });
 }
 
 #[cfg(test)]

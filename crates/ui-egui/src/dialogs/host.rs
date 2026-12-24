@@ -204,8 +204,13 @@ macro_rules! pumps {
     ($app:ident, $ctx:ident; $($(#[$attr:meta])* $path:path),+ $(,)?) => { $( $(#[$attr])* $path($app, $ctx); )+ };
 }
 
-/// Runs once per frame after the shell pass: every dialog module's pump, then the held dialogs.
+/// Runs once per frame after the shell pass: every dialog module's pump, then the held dialogs. The work of a dialog
+/// that a control request answered runs as that request ([`VectorcraftApp::with_dialog_origin`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    app.with_dialog_origin(|app| pump_dialogs(app, ctx));
+}
+
+fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // The dialog modules see the rollbacks of the dialogs a replaced graphics context took with it.
     retire_other_contexts(app);
     sync(app);
