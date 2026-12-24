@@ -204,6 +204,13 @@ fn linked(n: &Node) -> Option<(&LinkInfo, &str, Option<Shown>)> {
     }
 }
 
+/// Whether `node`, or anything it holds, its mask art included, links to a file.
+pub(crate) fn holds_link(node: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| found |= linked(n).is_some());
+    found
+}
+
 /// Every linked file of `d` with the ids of the objects showing it, wherever they are stored (for
 /// [`crate::link_watch`]): an image placed from a DCS file has its plate files of their own too,
 /// beside its file.
@@ -4241,6 +4248,22 @@ pub(crate) fn note_given(d: &mut Document, mut before: BTreeMap<NodeId, ShownFil
                 }
             }
             _ => d.link_given.set(id, LinkGiven::new()),
+        }
+    }
+}
+
+/// Gives `preview` the links that an edit made in `base`, which was `before`, for the objects that
+/// show the same file in both: the same edit made links of its own in `preview`, and either document
+/// can be the one that stays. Another object can have the id of one that only `base` holds.
+pub(crate) fn share_new_links(preview: &mut Document, base: &Document, before: &Document) {
+    let new = base.link_given.new_since(&before.link_given);
+    if new.is_empty() {
+        return;
+    }
+    let (in_base, in_preview) = (shown_files(base), shown_files(preview));
+    for (id, link) in new {
+        if in_base.get(&id).zip(in_preview.get(&id)).is_some_and(|(a, b)| same_file(a, b)) {
+            preview.link_given.set(id, link);
         }
     }
 }

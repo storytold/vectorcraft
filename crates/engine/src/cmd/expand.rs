@@ -1139,7 +1139,7 @@ fn fresh_ids(d: &mut Document, n: &mut Node) {
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
             let c = Arc::make_mut(c);
-            c.id = d.alloc_id();
+            d.set_fresh_id(c);
             fresh_ids(d, c);
         }
     });

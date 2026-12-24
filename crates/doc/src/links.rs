@@ -77,6 +77,19 @@ impl LinksGiven {
     pub fn set(&mut self, id: NodeId, link: LinkGiven) {
         Arc::make_mut(&mut self.0).insert(id, link);
     }
+
+    /// The new links that these have and `before` does not, with their objects.
+    pub fn new_since(&self, before: &Self) -> Vec<(NodeId, LinkGiven)> {
+        if Arc::ptr_eq(&self.0, &before.0) {
+            return vec![];
+        }
+        let new = |(id, link): (&NodeId, &LinkGiven)| {
+            let LinkGiven::New(number) = link else { return None };
+            let had = matches!(before.get(*id), Some(LinkGiven::New(old)) if old == number);
+            (!had).then(|| (*id, link.clone()))
+        };
+        self.0.iter().filter_map(new).collect()
+    }
 }
 
 /// A linked file as an object shows it.

@@ -398,6 +398,20 @@ impl Document {
         id
     }
 
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
+    }
+
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
     }

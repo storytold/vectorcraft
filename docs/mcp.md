@@ -3779,8 +3779,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds
   a profile other than the document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
-  profile. `convert` converts the pixels into the document's profile with the intent and black point compensation, at
-  the 8 or 16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
+  profile. An image whose profile is unusable (see `convert`) keeps that profile under both, without a warning.
+  `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
+  16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` leaves an image whose profile is unusable (damaged, or of other colors than the image's) as it is,
   and so does each policy an image that is too large to change; the reply's `warnings` say so. They also say when inks
@@ -3791,9 +3792,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
-  PSB file is read without its profile, and a JPEG 2000 or HEIC file is converted to sRGB through its own when it is
-  read. A HEIC file without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
-  with the sRGB curve, and its numbers are read as sRGB with any other description. Both are stored without a profile.
+  PSB file is read without its profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
+  as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
+  with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
+  can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
+  numbers are read as sRGB, and inks are converted through the color settings.
   The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
@@ -26328,10 +26332,10 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
   percentage. With `match: "distance"` (the default), it is a percentage of the RGB distance from black to white. With
   `match: "channels"`, it is a percentage of 255 steps on the one of red, green and blue that differs most, so a
-  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. A pixel of a 16-bit image
-  that rounds to one of `colors` at 8 bits is cleared at any tolerance. `softness` (0 to 100,
-  default 10) is the band past the tolerance over which pixels fade from cleared to kept. These ranges and defaults
-  are VectorCraft's own.
+  tolerance of `t / 255 × 100` clears the colors within `t` 8-bit steps on every channel. With
+  `background: "colors"`, a pixel of a 16-bit image that rounds to one of `colors` at 8 bits counts as that color at any
+  tolerance; `contiguous` still decides whether it is cleared. `softness` (0 to 100, default 10) is the band
+  past the tolerance over which pixels fade from cleared to kept. These ranges and defaults are VectorCraft's own.
 - A value outside 0 to 100, a `background` other than `edges`, `corners` or `colors`, a `match` other than `distance`
   or `channels`, a `contiguous` that is not true or false, or a `colors` that lists no color, more than 16, or one that
   is not a color or has an alpha part is refused, and the document stays as it was.

@@ -2794,6 +2794,125 @@ fn a_link_made_again_is_not_the_link_an_embed_was_given_for() {
     assert!(s.still_linked(job.links()).is_empty(), "placed again");
 }
 
+/// A copy of a linked image has a link of its own: a copy made again after the first one was undone
+/// takes its id, and is not the one an embed was given for. The image copied keeps its link.
+#[test]
+fn a_copy_made_again_is_not_the_link_an_embed_was_given_for() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-copied-again");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let first = image_nodes(&s)[0].id;
+    let of_first = s.prepare_embed(&json!({"ids": [first.0]})).unwrap();
+    select(&mut s, &[first]);
+    exec(&mut s, "edit.copy", json!({}));
+    for command in ["edit.paste", "edit.pasteInFront", "edit.duplicate"] {
+        select(&mut s, &[first]);
+        let copied = exec(&mut s, command, json!({}))["ids"].clone();
+        let job = s.prepare_embed(&json!({"ids": copied})).unwrap();
+        assert_eq!(json!(s.still_linked(job.links())), copied, "{command}");
+
+        exec(&mut s, "edit.undo", json!({}));
+        assert!(s.still_linked(job.links()).is_empty(), "{command}: undone");
+        select(&mut s, &[first]);
+        assert_eq!(exec(&mut s, command, json!({}))["ids"], copied, "{command}: the id is used again");
+        assert!(s.still_linked(job.links()).is_empty(), "{command}: made again");
+        assert_eq!(s.still_linked(of_first.links()), [first.0], "{command}: the image copied");
+        exec(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// A patch that gives a linked image another file makes a new link, and one that changes something else
+/// of the image keeps the link it had. Both hold for a placed image and for a copy of one.
+#[test]
+fn a_patch_makes_a_new_link_when_it_gives_another_file() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-patched");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let placed = image_nodes(&s)[0].id;
+    select(&mut s, &[placed]);
+    let copy = exec(&mut s, "edit.duplicate", json!({}))["ids"][0].as_u64().unwrap();
+    let replace = |s: &mut Session, node: &serde_json::Value| {
+        let mut patch = exec(s, "document.inspect", json!({}));
+        let base = json!({"uid": patch["uid"].take(), "revision": patch["revision"].take(), "identity": patch["identity"].take(), "replace": [node]});
+        exec(s, "document.patch", base);
+    };
+    for id in [placed.0, copy] {
+        let job = s.prepare_embed(&json!({"ids": [id]})).unwrap();
+        let mut node = exec(&mut s, "document.node", json!({"id": id}));
+        node["name"] = json!("Photo");
+        replace(&mut s, &node);
+        assert_eq!(s.still_linked(job.links()), [id], "renamed");
+        node["kind"]["link"]["path"] = json!(dir.join("other.png").to_str().unwrap());
+        replace(&mut s, &node);
+        assert!(s.still_linked(job.links()).is_empty(), "another file");
+        exec(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.still_linked(job.links()), [id], "undone");
+    }
+}
+
+/// A patch keeps the links of what it does not change: an object's new mask art that comes with the id
+/// of a linked image leaves the image its link, and an image that a patch beneath an interaction puts in
+/// has one link, also after the interaction is canceled.
+#[test]
+fn a_patch_keeps_the_links_of_what_it_does_not_change() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-patched-beside");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("green.png");
+    std::fs::write(&path, green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    let below = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let placed = image_nodes(&s)[0].id;
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let patch = |s: &mut Session, mut params: serde_json::Value| {
+        let base = exec(s, "document.inspect", json!({}));
+        for key in ["uid", "revision", "identity"] {
+            params[key] = base[key].clone();
+        }
+        exec(s, "document.patch", params)
+    };
+    let image = exec(&mut s, "document.node", json!({"id": placed.0}));
+
+    let job = s.prepare_embed(&json!({"ids": [placed.0]})).unwrap();
+    let (mut masked, mut art) = (exec(&mut s, "document.node", json!({"id": below.0})), image.clone());
+    art["kind"]["link"]["path"] = json!(dir.join("other.png").to_str().unwrap());
+    masked["mask"] = json!({"art": art});
+    patch(&mut s, json!({"replace": [masked]}));
+    let mask_art = s.doc().unwrap().doc.node(below).unwrap().extras().mask.as_ref().unwrap().art.id;
+    assert_ne!(mask_art, placed, "the mask art has an id of its own");
+    assert_eq!(s.still_linked(job.links()), [placed.0], "the image beside it");
+
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"ids": [below.0], "dx": 5, "dy": 0})).unwrap();
+    let new = patch(&mut s, json!({"insert": [{"parent": layer.0, "node": image}]}))["ids"][0].clone();
+    let job = s.prepare_embed(&json!({"ids": [new]})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(json!(s.still_linked(job.links())), json!([new]), "the interaction is canceled");
+
+    // Mask art sent with the id of a copy that only the interaction's preview holds.
+    s.begin_interaction("Duplicate").unwrap();
+    let copy = s.preview("edit.duplicate", &json!({"ids": [placed.0]})).unwrap()["ids"][0].clone();
+    let job = s.prepare_embed(&json!({"ids": [copy]})).unwrap();
+    let mut masked = exec(&mut s, "document.node", json!({"id": below.0}));
+    masked["mask"]["art"]["id"] = copy.clone();
+    masked["mask"]["art"]["kind"]["link"]["path"] = json!(dir.join("third.png").to_str().unwrap());
+    patch(&mut s, json!({"replace": [masked]}));
+    assert_eq!(json!(s.still_linked(job.links())), json!([copy]), "the copy in the preview");
+    s.cancel_interaction().unwrap();
+}
+
 /// The link of an image in a document read from a file is told by that file: Update Link keeps it, a
 /// relink to another file and back makes a new one, and undo brings the first one back. So it is for an
 /// image in a stored brush's art.
