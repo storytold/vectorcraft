@@ -1663,14 +1663,16 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
 /// transparency, opacity mask and remaining (raster) effects. A single piece
 /// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped. `None` for other kinds of objects.
+/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
         let m = evaluate_container(Some(d), &m).unwrap_or(m);
         return Some(bake_pieces(d, m));
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
-    m.appearance.effects.retain(|e| e.visible);
+    // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.
+    m.appearance.effects.retain(|e| e.visible && !is_pathfinder(&e.id));
     let mut pieces = vec![];
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);

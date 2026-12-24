@@ -6261,6 +6261,61 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
 }
 
+/// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
+/// are in the font's own encoding (#9375): GBK for SimSun and its kin, Big5 for MingLiU and its kin,
+/// with `TE`'s encoding left out and `\r` still ending a paragraph. Re-encoded by its `TZ`'s pairs, the font
+/// decodes byte by byte, as does a font that isn't Chinese.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["[128/Adieresis\nTE\n".to_string(), plain("SimSun"), plain("MicrosoftYaHei"), plain("DFKaiShu-SB-Estd-BF"), plain("PMingLiU")]
+        .concat()
+        + "%AI3_BeginEncoding: _SimHei SimHei\n[ 214/Udieresis\n/_SimHei/SimHei 0 0 1 TZ\n%AI3_EndEncoding TrueType\n";
+    // 中文 is D6D0 CEC4 in GBK, A4A4 A4E5 in Big5.
+    assert_eq!(legacy_chars(&setup, &["_SimSun", "_MicrosoftYaHei"], "\\326\\320\\316\\304PET"), ["中文PET", "中文PET"]);
+    assert_eq!(legacy_chars(&setup, &["_DFKaiShu-SB-Estd-BF", "_PMingLiU"], "\\244\\244\\244\\345"), ["中文", "中文"]);
+    // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
+    assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
+    let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    assert_eq!(texts.iter().map(|t| (t.plain_text(), t.paragraph_count())).collect::<Vec<_>>(), [("中\n文".to_string(), 2)]);
+}
+
+/// The Traditional face of a family with a Simplified one is in Big5, and a font whose name only
+/// starts like a Chinese one decodes byte by byte. In a plain Chinese font, a string with bytes that
+/// aren't valid in its encoding keeps its two-byte characters, and decodes byte by byte when it has
+/// none. The euro sign that GBK has at the single byte 0x80 is not one of them.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_keeps_strings_its_encoding_does_not_cover() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["STSongti-SC-Regular", "STSongti-TC-Regular", "DFKaiSho-W5", "SimSun"].map(plain).concat();
+    assert_eq!(legacy_chars(&setup, &["_STSongti-SC-Regular"], "\\326\\320\\316\\304"), ["中文"]);
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular", "_DFKaiSho-W5"], "\\244\\244\\244\\345"), ["中文", "¤¤¤å"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 1"), ["café 1"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 1"), ["中\u{FFFD} 1"]);
+    // € is 80 or A2E3 in GBK, and only A3E1 in Big5, where 80 isn't valid.
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular"], "\\243\\341 \\200"), ["€ \u{FFFD}"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 \\200"), ["café €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320 \\200"), ["中 €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 \\200"), ["中\u{FFFD} €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\242\\343\\351 \\200"), ["€\u{FFFD} €"]);
+}
+
+/// Strings in a font with a Chinese name decode byte by byte unless its `TZ` leaves them in the
+/// font's own encoding: with `useDefault` 1, or with no `TZ`, they are in `TE`'s, and a face for
+/// characters outside GBK and Big5, or a name that ends in a CMap that isn't read, has another
+/// encoding. A plain Chinese font set after one of these still decodes by its own.
+#[test]
+fn legacy_type_in_a_chinese_font_without_its_own_encoding_decodes_byte_by_byte() {
+    let declared = |f: &str, te: u8| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 {te} TZ\n%AI3_EndEncoding AdobeType\n");
+    let own = ["SimSun-ExtB", "SimSun-ExtG,Bold", "SimSun-Identity-H", "SimSun-Identity-V", "SimSun"];
+    let setup = declared("SimHei", 1) + &own.map(|f| declared(f, 0)).concat();
+    let fonts = ["_SimHei", "_KaiTi", "_SimSun-ExtB", "_SimSun-ExtG,Bold", "_SimSun-Identity-H", "_SimSun-Identity-V", "_SimSun"];
+    let got = legacy_chars(&setup, &fonts, "\\326\\320\\316\\304");
+    assert_eq!(got, ["ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "中文"]);
+}
+
 /// A font whose `TZ` gives encoding pairs is not a composite font, even when its name ends in a
 /// CMap name: its strings decode byte by byte, and the font keeps its whole name. A `TZ` without
 /// encoding pairs only names a composite font.

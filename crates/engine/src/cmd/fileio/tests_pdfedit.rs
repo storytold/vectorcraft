@@ -739,6 +739,80 @@ fn ai_files_carry_an_editing_copy_for_other_apps() {
     assert!(s.execute("document.export", &json!({"format": "ai", "editingData": "no"})).is_err());
 }
 
+/// The size in bytes of the ICC profile that the editing copy for other apps of the file `bytes`
+/// carries, if any.
+fn editing_copy_profile(bytes: &[u8]) -> Option<usize> {
+    let private = vectorcraft_pdf::illustrator_data(bytes, None).expect("the editing copy for other apps");
+    let program = vectorcraft_eps::decode_ai_private(private.as_slice()).unwrap();
+    let program = String::from_utf8_lossy(&program);
+    let (before, _) = program.split_once(" /Int (AI12 Document Profile Size)")?;
+    assert!(before.contains("(AI12 Document Profile Data)"));
+    Some(before.rsplit("%_").next().unwrap().parse().unwrap())
+}
+
+/// Saving a `.ai` file with `embedProfiles` on writes the profile assigned for the document's color
+/// mode into the editing copy for other apps, which still reads back, and off leaves it out.
+#[test]
+fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
+    use vectorcraft_color::cms;
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    for (mode, name) in [("rgb", cms::DISPLAY_P3), ("cmyk", cms::GENERIC_CMYK)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": mode})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 30})).unwrap();
+        s.execute("edit.assignProfile", &json!({mode: name})).unwrap();
+        let before = outline(&s.doc().unwrap().doc);
+        let size = Some(cms::icc_bytes(name).unwrap().len());
+        let path = tmp(&scratch, &format!("{mode}.ai"));
+        for (options, want) in [
+            (json!({"embedProfiles": true}), size),
+            (json!({"embedProfiles": false}), None),
+            (json!({"embedProfiles": true, "aiVersion": "14"}), size),
+            (json!({"embedProfiles": false, "aiVersion": "14"}), None),
+            (json!({"embedProfiles": true, "pdfCompatible": false}), size),
+        ] {
+            let mut p = options.clone();
+            p["path"] = json!(path);
+            s.execute("document.save", &p).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(editing_copy_profile(&bytes), want, "{mode} {options}");
+            assert_eq!(outline(&editing_copy(&bytes)), before, "{mode} {options}");
+        }
+        let exported = s.execute("document.export", &json!({"format": "ai"})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&exported)), size, "{mode}: on by default");
+        // No profile assigned: the working space isn't written as one.
+        s.execute("edit.assignProfile", &json!({mode: null})).unwrap();
+        let untagged = s.execute("document.export", &json!({"format": "ai"})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&untagged)), None, "{mode}");
+        s.execute("edit.assignProfile", &json!({mode: name})).unwrap();
+        // Art outside the artboard gives a PDF an editing copy too.
+        s.execute("shape.rectangle", &json!({"x": 220, "y": 20, "width": 40, "height": 30})).unwrap();
+        let pdf = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&pdf)), None, "{mode}: a PDF has output.profiles");
+    }
+}
+
+/// The editing copy's colors are in the saved document's own spaces, whichever document is in front
+/// while it is written.
+#[test]
+fn the_editing_copy_converts_colors_in_the_documents_own_spaces() {
+    use vectorcraft_color::{Color, Paint, cms};
+    let mut doc = vectorcraft_doc::Document::new(200.0, 100.0);
+    doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+    // Lab is written as RGB numbers.
+    let paint = Paint::solid(Color::lab(60.0, 40.0, 20.0));
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Lab".into(), paint, global: false, spot: false });
+    let written = |front: &str| {
+        cms::with_active(cms::for_document(Some(front), None), || {
+            let (data, _) = super::pdf::editor_data("test", &doc, vectorcraft_eps::AiVersion::Current, true).unwrap();
+            let program = String::from_utf8_lossy(&vectorcraft_eps::decode_ai_private(data.data.as_slice()).unwrap()).into_owned();
+            // From the palette on: the header has the time of writing.
+            program.split_once("%AI5_BeginPalette").expect("a palette").1.to_string()
+        })
+    };
+    assert_eq!(written(cms::WIDE_GAMUT_RGB), written(cms::DISPLAY_P3));
+}
+
 /// A `.ai` whose editing copy for other apps differs from the VectorCraft document it carries (the
 /// copy leaves the live effect out) opens in VectorCraft from the VectorCraft document.
 #[test]

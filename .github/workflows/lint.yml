@@ -1,0 +1,250 @@
+# Runs the CI gate's lint leg (`cargo xtask ci checks`) alone on one pull request, for a push whose
+# commit message has `[skip ci]`, and reports it on the pull request's head commit as the commit
+# status `lint`. Start it with `gh workflow run lint.yml -f pr=<number>`.
+name: Lint
+run-name: "Lint #${{ inputs.pr }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        type: string
+        required: true
+
+permissions: {}
+
+# A dispatched run on main can write main's cache entries unless this says otherwise, and the `lint`
+# job runs the pull request's code. GitHub's cache service enforces it.
+cache-mode: read
+
+# A newer run for the same pull request cancels the older one, and starts after the older one's
+# `report` job has ended.
+concurrency:
+  group: lint-${{ inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  # As in the shared gate: no default branch name hint from the `git init` of actions/checkout.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  # Picks the commits once; every other job uses these. Like a `pull_request` run, the lint job
+  # checks GitHub's merge of the head with the base branch. A head that has no such merge commit
+  # (the pull request conflicts) is linted alone, against its merge base.
+  resolve:
+    name: resolve pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.commits.outputs.head }}
+      ref: ${{ steps.commits.outputs.ref }}
+      base: ${{ steps.commits.outputs.base }}
+      what: ${{ steps.commits.outputs.what }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Pick the commits
+        id: commits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::pr must be a pull request number"
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          ref=
+          # GitHub makes the merge commit in the background, so it can be missing or belong to an
+          # older head for a few seconds after a push.
+          for attempt in 1 2 3 4 5 6; do
+            pull=$(gh api "$repo/pulls/$PR" \
+              --jq '[.state, .head.sha, .base.sha, (.mergeable | tostring), (.merge_commit_sha // "none")] | join(" ")')
+            read -r state head base mergeable merge <<<"$pull"
+            if [ "$state" != open ]; then
+              echo "::error::pull request #$PR is $state"
+              exit 1
+            fi
+            if [ "$mergeable" = false ]; then break; fi
+            if [ "$mergeable" = true ] && [ "$merge" != none ]; then
+              parents=$(gh api "$repo/git/commits/$merge" --jq '[.parents[].sha] | join(" ")')
+              read -r first second _ <<<"$parents"
+              if [ "$second" = "$head" ]; then
+                ref=$merge
+                base=$first
+                break
+              fi
+            fi
+            if [ "$attempt" -lt 6 ]; then sleep 10; fi
+          done
+          if [ -n "$ref" ]; then
+            what="head merged with base ${base::7}"
+          else
+            ref=$head
+            base=$(gh api "$repo/compare/$base...$head?per_page=1" --jq .merge_base_commit.sha)
+            if [ "$mergeable" = false ]; then
+              what="head alone: it conflicts with the base branch"
+            else
+              what="head alone: GitHub has no merge commit for it"
+            fi
+          fi
+          for sha in "$head" "$ref" "$base"; do
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::expected a commit SHA, got '$sha'"
+              exit 1
+            fi
+          done
+          echo "Pull request #$PR, head $head: linting $ref ($what), compared with $base."
+          {
+            echo "head=$head"
+            echo "ref=$ref"
+            echo "base=$base"
+            echo "what=$what"
+          } >> "$GITHUB_OUTPUT"
+
+  # The two jobs that write the commit status never check out or run the pull request's code.
+  pending:
+    name: report start
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Set the status to pending
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          WHAT: ${{ needs.resolve.outputs.what }}
+        run: |
+          set -euo pipefail
+          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context=lint -f state=pending -f description="Running on the $WHAT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  # The steps, inputs and environment of the shared gate's `lint` leg (craft-common-actions
+  # gate.yml) as ci.yml's `gate` job calls it, so keep the values below in step with ci.yml. That
+  # workflow checks out the commit of its own run, so it cannot lint a pull request from here.
+  # This job runs the pull request's code: its token only reads, and it saves no cache.
+  lint:
+    name: lint (ubuntu-24.04)
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+          persist-credentials: false
+
+      # `cargo xtask test-lint` and the check below compare the change with this commit.
+      - name: Fetch the base commit
+        shell: bash
+        env:
+          TEST_LINT_BASE: ${{ needs.resolve.outputs.base }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$TEST_LINT_BASE"
+          echo "TEST_LINT_BASE=$TEST_LINT_BASE" >> "$GITHUB_ENV"
+
+      - name: Unreached Rust files
+        uses: storytold/craft-common-actions/actions/unreached-rs@main
+        with:
+          mode: diff
+          allow: |
+            **/fixtures/**
+            crates/plugins/example-panel/**
+          base: ${{ needs.resolve.outputs.base }}
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          # Same craft-fonts commit as ci.yml and release.yml.
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-debug: "0"
+          dev-strip: "true"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: wasm32-unknown-unknown
+          tools: cargo-nextest@0.9.150
+          # Restores the entry that the lint leg of main's CI saves.
+          cache-job: lint
+          cache-save: "false"
+          writes: "false"
+          caller-setup: "false"
+
+      - name: Gate
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci checks
+
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+  # Runs after a failure and a cancellation too, so no status stays pending.
+  report:
+    name: report result
+    needs: [resolve, pending, lint]
+    if: ${{ always() && needs.resolve.outputs.head != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Set the status to the result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          WHAT: ${{ needs.resolve.outputs.what }}
+          RESULT: ${{ needs.lint.result }}
+        run: |
+          set -euo pipefail
+          case "$RESULT" in
+            success) state=success text="Passed on the $WHAT" ;;
+            failure) state=failure text="Failed on the $WHAT" ;;
+            *) state=failure text="Canceled before it finished; start the Lint workflow again" ;;
+          esac
+          for attempt in 1 2 3 4; do
+            if gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+              -f context=lint -f state="$state" -f description="$text" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; then
+              exit 0
+            fi
+            echo "::warning::Setting the status failed (attempt $attempt)."
+            sleep 5
+          done
+          echo "::error::The lint status could not be set."
+          exit 1
