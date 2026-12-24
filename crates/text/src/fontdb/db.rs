@@ -36,6 +36,9 @@ impl FontDb {
     /// A database holding the bundled fonts, whose system font scan reads `font_dirs` (folders,
     /// read with their subfolders, and font files) and nothing else.
     pub fn with_font_dirs(font_dirs: Vec<PathBuf>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Self { type1_dirs: Some(font_dirs.clone()), ..Self::new(font_dirs_catalog(font_dirs)) };
+        #[cfg(target_arch = "wasm32")]
         Self::new(font_dirs_catalog(font_dirs))
     }
 
@@ -43,7 +46,11 @@ impl FontDb {
     /// for tests that hold a scan until they let it go on.
     #[cfg(test)]
     pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
-        Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(font_dirs.clone()),
+            ..Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
+        }
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -56,7 +63,13 @@ impl FontDb {
     /// names, as [`FontDb::global`]'s does, with the lister complete or not; for tests.
     #[cfg(test)]
     pub(crate) fn for_platform_lister_test(env: FontEnv, lister: craft::font_catalog::Lister, complete: bool) -> Self {
-        Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+        #[cfg(not(target_arch = "wasm32"))]
+        let dirs = craft::font_catalog::font_dirs(&env);
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(dirs),
+            ..Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+        }
     }
 
     fn new(catalog: Catalog) -> Self {
@@ -83,6 +96,10 @@ impl FontDb {
             custom_classes: Mutex::new(HashMap::new()),
             host: Default::default(),
             host_families_given: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_cache: Mutex::new(None),
         }
     }
 

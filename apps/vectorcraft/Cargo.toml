@@ -15,7 +15,7 @@ wgpu = ["eframe/wgpu", "dep:vectorcraft-overlay-gpu", "dep:winsafe"]
 accessibility = ["eframe/accesskit"]
 
 [dependencies]
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
