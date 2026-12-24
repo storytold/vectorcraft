@@ -7,7 +7,9 @@ use super::*;
 mod clipfx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
+mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
@@ -2521,6 +2523,26 @@ fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("path.offsetPath", "offset"), None);
     assert_eq!(length_range("stylize.glowingEdges", "edgeBrightness"), None);
     assert_eq!(length_range("no.such", "edgeWidth"), None);
+}
+
+/// The effects that draw a texture surface have the range they keep its scaling and relief within.
+#[test]
+fn a_texture_surfaces_scaling_and_relief_have_a_range() {
+    for id in ["artistic.roughPastels", "artistic.underpainting", "sketch.conteCrayon", "texture.texturizer"] {
+        assert_eq!(texture_surface_range(id, "scaling"), Some(50.0..=200.0), "{id}");
+        assert_eq!(texture_surface_range(id, "relief"), Some(0.0..=50.0), "{id}");
+        // The effect draws a number past an end as that end.
+        for (key, past, end) in [("scaling", 20.0, 50.0), ("scaling", 300.0, 200.0), ("relief", -5.0, 0.0), ("relief", 80.0, 50.0)] {
+            assert_eq!(crate::pixel::parse(id, &json!({key: past})), crate::pixel::parse(id, &json!({key: end})), "{id}: {key} {past}");
+        }
+    }
+    assert_eq!(texture_surface_range("distort.glass", "scaling"), Some(50.0..=200.0));
+    assert_eq!(texture_surface_range("distort.glass", "relief"), None, "Glass has no relief");
+    // Other parameters, a relief without a texture and unknown effects have none.
+    assert_eq!(texture_surface_range("distort.glass", "distortion"), None);
+    assert_eq!(texture_surface_range("sketch.notePaper", "relief"), None);
+    assert_eq!(texture_surface_range("texture.patchwork", "relief"), None);
+    assert_eq!(texture_surface_range("no.such", "scaling"), None);
 }
 
 #[test]

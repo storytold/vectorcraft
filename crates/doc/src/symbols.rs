@@ -224,6 +224,9 @@ pub struct SymbolBoxes<'a> {
     consulted: RefCell<Option<HashSet<String>>>,
     /// The most any measure has read from these boxes since [`Self::reading`] started.
     reads: Cell<Reads>,
+    /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
+    /// it was made at.
+    placed_resources: RefCell<Option<(u64, Option<Arc<Document>>)>>,
 }
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
@@ -412,6 +415,7 @@ impl Document {
             outline_placements: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
+            placed_resources: RefCell::default(),
         }
     }
 
@@ -507,11 +511,38 @@ pub fn symbols_read() -> usize {
     SYMBOLS_READ.with(Cell::get)
 }
 
+/// How many art boxes symbol boxes have measured on this thread (the `symbol-read-count`
+/// feature, dev-dependencies only).
+#[cfg(any(test, feature = "symbol-read-count"))]
+#[doc(hidden)]
+pub fn art_boxes_measured() -> usize {
+    ART_BOXES_MEASURED.with(Cell::get)
+}
+
 impl<'a> SymbolBoxes<'a> {
     /// The document whose symbols these are.
     pub fn document(&self) -> &'a Document {
         self.note(Reads::Symbols);
         self.doc
+    }
+
+    /// A copy of the document with the symbols, patterns, images and swatches of its placed files
+    /// that are read already, under the names the art of a placed document asks for once an effect
+    /// or a live object expands it. Files are not read for it. `None` when the document holds all of
+    /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
+    /// Made once, and again after a file is read or a read is let go
+    /// ([`crate::placed_document::reads_revision`]).
+    pub fn placed_resources(&self) -> Option<Arc<Document>> {
+        if crate::placed_document::crossed() {
+            return None;
+        }
+        let doc = self.document();
+        let revision = crate::placed_document::reads_revision();
+        let mut kept = self.placed_resources.borrow_mut();
+        match &*kept {
+            Some((made_at, d)) if *made_at == revision => d.clone(),
+            _ => kept.insert((revision, doc.with_read_resources().map(Arc::new))).1.clone(),
+        }
     }
 
     /// Runs `measure`, and returns with its result the most it read from these boxes.
@@ -613,7 +644,7 @@ impl<'a> SymbolBoxes<'a> {
     pub(crate) fn art(&self, name: &str) -> Option<ArtBox> {
         let cached = self.measured.borrow().get(name).copied();
         let b = cached.unwrap_or_else(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "symbol-read-count"))]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
             let b =
                 self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
