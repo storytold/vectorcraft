@@ -661,7 +661,7 @@ fn list_by_name(h: &Host, a: &[Data]) -> Answer {
     let (of, para) = list_of(h, arg(a, 0))?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     if name.len() > super::super::MAX_TEXT_BYTES {
-        return Err(HostError::Range("the name is too long".into()));
+        return Err(HostError::Range(super::super::NAME_TOO_LONG.into()));
     }
     let (doc, names) = listed(h, &of, para)?;
     match names.iter().find(|n| *n == name) {
@@ -679,6 +679,11 @@ fn list_index(h: &Host, a: &[Data]) -> Answer {
         },
         _ => Err(HostError::Type("give a name or an index".into())),
     }
+}
+
+/// `collection[key]`: a position, or a name as `getByName` reads it.
+fn list_key(h: &Host, a: &[Data]) -> Answer {
+    super::super::at_key(a, |a| list_at(h, a), |a| list_by_name(h, a))
 }
 
 /// The document of a document's collection; a range's collection cannot be changed.
@@ -791,7 +796,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("add", method(l, list_add), returns(item, &[("name", "string")])),
                 ("removeAll", method(l, list_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, list_at)),
+            Some(function(l, list_key)),
         )
     };
     let mut chars = named(vec![("typename", get(l, attrs_typename_char), typed("string"))]);

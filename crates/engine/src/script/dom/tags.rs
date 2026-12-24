@@ -182,6 +182,11 @@ fn tags_index(h: &Host, a: &[Data]) -> Answer {
     }
 }
 
+/// `tags[key]`: a position, or a name as `getByName` reads it.
+fn tags_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| tags_at(h, a), |a| tags_by_name(h, a))
+}
+
 /// `tags.add()`: a new tag with an empty name and value after the item's other tags.
 fn tags_add(h: &Host, a: &[Data]) -> Answer {
     let item = match owner_of(h, arg(a, 0))? {
@@ -305,5 +310,5 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("parent", get(l, tag_parent), typed("PageItem")),
         ("remove", method(l, tag_remove), returns("undefined", &[])),
     ]);
-    vec![class("Tags", None, tags, Some(super::function(l, tags_at))), class("Tag", None, tag, None)]
+    vec![class("Tags", None, tags, Some(super::function(l, tags_key))), class("Tag", None, tag, None)]
 }

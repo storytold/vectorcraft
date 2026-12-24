@@ -176,6 +176,8 @@ const SOURCE_STAYS: &str = "a tracing's source image cannot leave its tracing";
 pub const STALE_DOCUMENT: &str = "Stale document";
 /// The error of `index` and `getByName` when nothing matches.
 pub const NOT_FOUND: &str = "Not found";
+/// The error of a `getByName` that refuses a name longer than any object of its collection has.
+const NAME_TOO_LONG: &str = "the name is too long";
 /// The error for a view whose document no longer has a window, or that came from an earlier run.
 pub const STALE_VIEW: &str = "Stale view";
 /// The most objects one read of a selection gives, and the most a selection assignment takes.
@@ -2370,10 +2372,12 @@ fn probing(a: &[Data]) -> bool {
 }
 
 /// The answer of an indexer called with a name, from `found`, the collection's `getByName`: a
-/// name nothing has gives `undefined` for `name in collection` ([`probing`]) and throws otherwise.
+/// name nothing has gives `undefined` for `name in collection` ([`probing`]) and throws otherwise,
+/// and so does a name too long for any object to have.
 fn by_name_or_probe(a: &[Data], found: Answer) -> Answer {
     match found {
         Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
+        Err(HostError::Range(e)) if e == NAME_TOO_LONG && probing(a) => Ok(Data::Undefined),
         r => r,
     }
 }
@@ -2402,6 +2406,19 @@ fn named_or_undefined(found: Answer) -> Answer {
     match found {
         Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
         r => r,
+    }
+}
+
+/// The answer of the indexer of a collection whose members have names, called with `a`: `by_name`,
+/// the collection's `getByName`, answers a name ([`by_name_or_probe`]) and the text of a number that
+/// is not an array index ([`number_named`]), and `at` answers a position.
+fn at_key(a: &[Data], at: impl FnOnce(&[Data]) -> Answer, by_name: impl FnOnce(&[Data]) -> Answer) -> Answer {
+    if let Data::String(_) = arg(a, 1) {
+        return by_name_or_probe(a, by_name(a));
+    }
+    match number_named(a) {
+        Some(named) => named_or_undefined(by_name(&named)),
+        None => at(a),
     }
 }
 
@@ -3043,6 +3060,27 @@ pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> 
         command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
     }
     command(h, "edit.clear", params)
+}
+
+/// Deletes the objects `ids` of `doc`, which the caller found may be deleted, in one command: a clip
+/// group or layer that loses its clipping path releases its mask, and an image that would be left
+/// first in an ordinary group named as a tracing stops the deletion, as `pageItems.removeAll()` and
+/// `remove()` do.
+fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
+    if ids.is_empty() {
+        return Ok(Data::Undefined);
+    }
+    let (released, tracing) = with_doc(h, doc, |_, st| {
+        let released = masks_cleared_by(&st.doc, ids);
+        let tracing = release_makes_tracing(&st.doc, &released, ids) || removal_makes_tracing(&st.doc, ids);
+        (released, tracing)
+    });
+    if tracing {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
+    let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
+    atomically(h, |h| on_doc(h, doc.uid, true, |h| clear_releasing(h, &released, &params)))?;
+    Ok(Data::Undefined)
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.

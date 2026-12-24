@@ -5026,13 +5026,14 @@ through `$`:
   [Accessing and referencing objects](https://ai-scripting.docsforadobe.dev/scriptingJavascript/objectReferences/)
   shows. A read with a name that nothing has, a name the collection class lacks as a member included, throws
   `Not found`; `"name" in pageItems` is false then, and assigning to such a name throws `Not found` too
-  (VectorCraft's own rule). A read with the text of a number that is not an array index, such as
-  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, on the document's collections, a layer's, group's or
-  compound path's collections and `artboards`, looks for an object of that name and gives `undefined`
+  (VectorCraft's own rule). Every collection that has `getByName` is read this way: `documents`, `textFonts`, the
+  document's collections, a layer's, group's or compound path's collections, `tags`, and a text range's
+  `characterStyles` and `paragraphStyles`. A read of one with the text of a number that is not an array index, such as
+  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, looks for an object of that name and gives `undefined`
   when nothing has it; assigning to such a name is then ignored outside strict mode and throws a `TypeError` in
   strict mode code or with `#strict on`, instead of `Not found`. This applies only to the text JavaScript writes for that number: `pageItems["1.50"]` is a
   plain name and throws `Not found` when nothing has it. `"-1" in pageItems` is true when an object has that name; `index(key)` takes a number as
-  a position only (VectorCraft's own rule). `JSON.stringify` does not read `toJSON` from a collection this way. `name` and `note`
+  a position only (VectorCraft's own rule). `JSON.stringify` does not read `toJSON` from a collection this way, and a promise resolved with a collection, as `await` and an `async` function's `return` do, does not read `then` from it. `name` and `note`
   take a number or a Boolean as the text `String(value)` gives. `String(object)` gives
   `[PathItem Logo]` for a page item named `Logo` (`[PathItem ]` with no name), `[Document <name>]`,
   `[Layer <name>]`, `[Artboard <name>]`, `[Application]`, `[PageItems]`, `[Layers]`, `[GroupItems]`,
@@ -5066,11 +5067,13 @@ through `$`:
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
   and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
-  locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
+  locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()`, `symbolItems.removeAll()`,
+  `placedItems.removeAll()` and `rasterItems.removeAll()`, and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
   so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
-  throw `Only Image Trace can make a tracing` and delete nothing. `textFrames.removeAll()` and the `removeAll()` of a
+  throw `Only Image Trace can make a tracing` and delete nothing. The `removeAll()` of `textFrames`,
+  `symbolItems`, `placedItems` and `rasterItems` and that of a
   group's `pageItems`, `groupItems` or `compoundPathItems` throw the same error and delete nothing when they would
   leave an image at the bottom of an ordinary group named `Image Trace`. The `removeAll()` of a layer's or group's
   `pageItems`, and of any `groupItems` or `compoundPathItems`, does not release a mask: it throws as described
@@ -5784,7 +5787,10 @@ through `$`:
   pattern) or black when the fill is None, and `spots.add()` the current fill, converted to the document's color
   space unless it is Lab, or black when it is not a solid color. None and Registration cannot change or be removed,
   and `removeAll()` keeps them; the Default Graphic Style cannot be renamed or removed, and
-  `graphicStyles.removeAll()` keeps it. A color group takes solid
+  `graphicStyles.removeAll()` keeps it. `symbolItems.removeAll()` deletes every instance in one step and keeps the
+  symbols; when an instance is hidden or locked, or in a hidden or locked layer or group, it throws `cannot delete
+  hidden or locked symbol instances`, when one is on a locked artboard it throws `cannot delete objects on a locked
+  artboard`, and it then deletes nothing. A color group takes solid
   colors only; `SwatchGroup.remove()` deletes the group with its swatches, and its `removeAll()` deletes the swatches
   and keeps the group. `spots` lists Registration and the spot colors. A spot's color, set through `Spot.color` or
   `Swatch.color`, takes an `RGBColor`, a `CMYKColor` or a `LabColor` in a document of either color space, and the spot

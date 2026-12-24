@@ -86,6 +86,35 @@ fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     assert_eq!((undo_steps(&s), char_names(&s)), (undo, Vec::<String>::new()));
 }
 
+/// `characterStyles` and `paragraphStyles`, a document's and a text range's, read with a name give
+/// the style `getByName` gives, and a name none of their styles has throws as it does and is not
+/// `in` them.
+#[test]
+fn style_collections_read_with_a_name_give_the_named_style() {
+    let (mut s, _) = doc_with("Hello");
+    let out = log(
+        &mut s,
+        &format!(
+            "{DOC} cs.add('Body'); cs.add('-1'); ps.add('Lead'); ps.add('Rest'); ps.getByName('Lead').applyTo(tf.textRange);\
+             var used = tf.textRange.paragraphStyles, m = [];\
+             vc.log([cs['Body'].name, cs['Body'].typename, cs['-1'].name, cs[-1].name, ps['Lead'].name, ps['Lead'].typename, used['Lead'].name]);\
+             vc.log(['Body' in cs, 'Lead' in cs, '' in cs, 'Rest' in ps, 'Rest' in used, cs['1.5'] === undefined, cs['1'].name]);\
+             try {{ cs['Lead']; }} catch (e) {{ m.push(e.message); }}\
+             try {{ used['Rest']; }} catch (e) {{ m.push(e.message); }}\
+             try {{ ps['no such'] = 1; }} catch (e) {{ m.push(e.message); }}\
+             vc.log(m);"
+        ),
+    );
+    assert_eq!(
+        out,
+        [
+            json!(["Body", "CharacterStyle", "-1", "-1", "Lead", "ParagraphStyle", "Lead"]),
+            json!([true, false, false, true, false, true, "Body"]),
+            json!(["Not found", "Not found", "Not found"])
+        ]
+    );
+}
+
 /// Names are trimmed; an empty name, one past 256 characters and one with a control character
 /// are refused with nothing changed.
 #[test]
