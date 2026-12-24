@@ -3205,6 +3205,7 @@ fn a_masked_members_own_effects_run_first_in_export_and_shape_art() {
     assert!((w - 60.0).abs() < 1e-6, "shape art: {w}");
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, g).unwrap();
     let baked = crate::bake_document(&d).unwrap();
     let w = baked.node(NodeId(10)).unwrap().geometric_bounds().unwrap().width();

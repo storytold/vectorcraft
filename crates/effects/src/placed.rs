@@ -229,34 +229,29 @@ fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T
     made.filter(|_| fits).map(|(art, _)| art)
 }
 
-/// Applies the geometry effects of the members of `n` ([`crate::group::members_as_drawn`]) and
-/// takes the objects they make, opacity masks included, from `nodes`: `false` when `nodes` refuses
-/// them, with only some of the effects applied. Objects that [`draws`] leaves out with `knockout`,
-/// that of `n`, stay as they are.
+/// Applies the geometry effects of the members of `n`
+/// ([`crate::group::members_as_drawn_without_masks`]) and takes the objects they make, opacity masks
+/// included, from `nodes`: `false` when `nodes` refuses them, with only some of the effects applied.
+/// Objects that [`draws`] leaves out with `knockout`, that of `n`, stay as they are.
 fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout: Option<bool>) -> bool {
     let mut undrawn = vec![];
     undrawn_members(n, knockout, &mut vec![], &mut undrawn);
-    // Effects are not applied to hidden members, and the groups around these keep their members. The
-    // live objects in mask art are evaluated whatever its visibility, so an empty group stands for it.
+    // Effects are not applied to hidden members, and the groups around these keep their members.
     let mut aside = vec![];
     for path in undrawn {
         if let Some(c) = member_at(n, &path) {
-            let was = c.clone();
-            if path.last() == Some(&MASK_STEP) {
-                *c = Arc::new(Node::group(was.id, vec![]));
-            } else {
-                Arc::make_mut(c).visible = false;
-            }
-            aside.push((path, was));
+            aside.push((path, c.clone()));
+            Arc::make_mut(c).visible = false;
         }
     }
-    // The art of instances with effects of their own is checked against the room before it is made.
-    // The placement limit takes it with the rest, so it comes out of `nodes` once.
+    // The placement limit takes the art of instances with effects of their own before it is made, except
+    // inside a limit on the objects of a result, where the room bounds it. It comes out of `nodes` once.
+    // [`masks_as_art`] draws the masks of the members that show.
     let instances = SymbolNodes::default();
     instances.restart_with(nodes.left());
     let room = instances.left();
     let mut fits = within(nodes, || {
-        crate::group::counted_in(&instances, || crate::group::members_as_drawn(Some(doc), n));
+        crate::group::counted_in(&instances, || crate::group::members_as_drawn_without_masks(Some(doc), n));
         // A refused instance makes no art, so a placement limit around this one keeps its room.
         let made = if instances.spent() { 0 } else { usize::try_from(room - instances.left()).unwrap_or(usize::MAX) };
         ((), made)
@@ -274,14 +269,8 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
     fits
 }
 
-/// The step of a path from [`undrawn_members`] into the art of an object's opacity mask.
-const MASK_STEP: usize = usize::MAX;
-
 /// Adds to `out` the indices, from `n` down, of the visible objects in it that [`draws`] leaves out
-/// with `knockout`, that of `n`. The linked opacity masks of the other members, whose art takes its
-/// effects with them, are searched too ([`MASK_STEP`]), with a hidden root as an enabled mask draws it
-/// ([`vectorcraft_doc::OpacityMask::drawn_art`]). The art of a disabled mask draws nothing, and nor
-/// does that of a mask that does not show ([`shows_through_mask`]). `path` leads to `n`.
+/// with `knockout`, that of `n`. `path` leads to `n`.
 fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     let inside = member_knockout(n, knockout);
     for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(_, c)| c.visible) {
@@ -290,15 +279,6 @@ fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out:
         path.push(i);
         if draws(c, Some(k)) {
             undrawn_members(c, Some(k), path, out);
-            if let Some(mask) = c.extras().mask.as_deref().filter(|m| m.linked) {
-                path.push(MASK_STEP);
-                if !mask.disabled && shows_through_mask(c, Some(k)) && draws(&mask.drawn_art(), IN_MASK) {
-                    undrawn_members(&mask.art, IN_MASK, path, out);
-                } else {
-                    out.push(path.clone());
-                }
-                path.pop();
-            }
         } else {
             out.push(path.clone());
         }
@@ -309,7 +289,7 @@ fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out:
 /// The object of `n` that `path`, from [`undrawn_members`], leads to.
 fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
     let (first, rest) = path.split_first()?;
-    let c = if *first == MASK_STEP { &mut n.extras_if_any()?.mask.as_mut()?.art } else { n.children_mut()?.get_mut(*first)? };
+    let c = n.children_mut()?.get_mut(*first)?;
     if rest.is_empty() { Some(c) } else { member_at(Arc::make_mut(c), rest) }
 }
 
@@ -317,7 +297,7 @@ fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
 /// that hold instances or geometry effects by their evaluated art. Applies the geometry effects of the
 /// members of each replacement before recursively replacing its instances, so effects around
 /// an instance leave its art as the canvas draws it. `nodes` limits replacements and the art made of
-/// instances with effects of their own ([`crate::group::counted_in`]), and `shown` names
+/// instances with effects of their own ([`members_as_drawn`]), and `shown` names
 /// the enclosing symbols. Objects that [`draws`] leaves out with `knockout` stay as they are.
 fn members_as_art(
     doc: &Document,
