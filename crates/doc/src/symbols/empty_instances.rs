@@ -5,18 +5,21 @@
 //! overrides.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_color::Paint;
 
 use super::{SymbolBoxes, without_hidden_members};
+use crate::document_ext::{add_shown_symbol_names, symbol_names};
 use crate::symbol_overrides::{PaintKey, paint_key};
 use crate::{Document, Node, NodeKind, Symbol, SymbolOverride};
 
-/// Finds the symbol instances of a document's art that draw nothing.
+/// Finds the symbol instances in objects, and in the art of a document's symbols, that draw nothing.
 pub struct EmptyInstances<'a> {
     boxes: SymbolBoxes<'a>,
+    /// The objects to measure, which may not be in the document.
+    objects: &'a [Node],
     /// Each symbol's art with the empty instances and the guides in it hidden, by symbol name.
     arts: HashMap<String, Arc<Node>>,
     /// Whether the symbol draws something, by symbol name and the paints overridden in it.
@@ -26,11 +29,17 @@ pub struct EmptyInstances<'a> {
     own: HashMap<(String, PaintKey), String>,
     /// The number tried last for the name of such a symbol.
     named: usize,
+    /// The names such a symbol can't have: those of the document's symbols, of the symbols that
+    /// instances show, which may be missing, and of the symbols made so far. Read for the first
+    /// symbol made.
+    taken: Option<HashSet<String>>,
 }
 
 impl<'a> EmptyInstances<'a> {
-    pub fn new(doc: &'a Document) -> Self {
-        Self { boxes: doc.symbol_boxes(), arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0 }
+    /// For `objects`, whose instances show the symbols of `doc`. No symbol made for an instance gets
+    /// the name of a missing symbol that an instance in them shows.
+    pub fn new(doc: &'a Document, objects: &'a [Node]) -> Self {
+        Self { boxes: doc.symbol_boxes(), objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
     }
 
     /// `n` hidden when it is an empty instance, or a blend, envelope or repeat of such instances
@@ -76,10 +85,17 @@ impl<'a> EmptyInstances<'a> {
             None => {
                 let mut art = Arc::unwrap_or_clone(self.art(name)?);
                 crate::symbol_overrides::apply(&mut art, overrides);
+                let taken = self.taken.get_or_insert_with(|| {
+                    let mut names = symbol_names(self.boxes.document());
+                    for n in self.objects {
+                        add_shown_symbol_names(n, &mut names);
+                    }
+                    names
+                });
                 let own = loop {
                     self.named += 1;
                     let own = format!("{name} {}", self.named);
-                    if self.boxes.symbol(&own).is_none() {
+                    if taken.insert(own.clone()) {
                         break own;
                     }
                 };
@@ -253,7 +269,7 @@ mod tests {
         let mut d = doc();
         for (name, shows) in [("Shown", true), ("Hidden", false), ("Nested", false), ("Loop", true), ("Clipped", false), ("Missing", false)] {
             let n = instance(&mut d, name);
-            assert_eq!(EmptyInstances::new(&d).hidden_in(&n).visible, shows, "{name}");
+            assert_eq!(EmptyInstances::new(&d, &[]).hidden_in(&n).visible, shows, "{name}");
         }
     }
 
@@ -263,7 +279,7 @@ mod tests {
         let mut n = Node::clone(&instance(&mut d, "Clipped"));
         for (paint, shows) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
             n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
-            assert_eq!(EmptyInstances::new(&d).hidden_in(&n).visible, shows);
+            assert_eq!(EmptyInstances::new(&d, &[]).hidden_in(&n).visible, shows);
         }
     }
 
@@ -272,7 +288,7 @@ mod tests {
         let mut d = doc();
         let mut n = Node::clone(&instance(&mut d, "Clipped"));
         n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
-        let mut empty = EmptyInstances::new(&d);
+        let mut empty = EmptyInstances::new(&d, &[]);
         let _ = empty.hidden_in(&n);
         let known = empty.shows.len();
         for gray in [0.25, 0.5] {
@@ -282,13 +298,32 @@ mod tests {
         assert_eq!(empty.shows.len(), known);
     }
 
+    /// "Shown 1" is missing and shown by an object, and "Shown 2" by an instance in a symbol's art.
+    /// Neither gets the art of the symbol made for the first object.
+    #[test]
+    fn a_symbol_made_for_an_instance_takes_no_missing_symbols_name() {
+        let mut d = doc();
+        let held = vec![instance(&mut d, "Shown 2")];
+        symbol(&mut d, "Holder", held, false);
+        let mut own = Node::clone(&instance(&mut d, "Shown"));
+        own.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(Paint::None), ..Default::default() }];
+        let missing = instance(&mut d, "Shown 1");
+        let group = Node::group(d.alloc_id(), vec![missing]);
+        let objects = [own, group, Node::clone(&instance(&mut d, "Holder"))];
+        let mut empty = EmptyInstances::new(&d, &objects);
+        assert!(empty.hidden_in(&objects[0]).visible);
+        assert!(!empty.hidden_in(&objects[1]).children().unwrap()[0].visible, "the missing symbol of an object");
+        assert!(!empty.hidden_in(&objects[2]).visible, "the missing symbol in a symbol's art");
+        assert_eq!(empty.into_symbols().1, [("Shown 3".to_string(), "Shown".to_string())]);
+    }
+
     #[test]
     fn empty_members_are_hidden_in_their_places() {
         let mut d = doc();
         let members = vec![instance(&mut d, "Hidden"), square(&mut d, true), instance(&mut d, "Shown")];
         let inner = Arc::new(Node::group(d.alloc_id(), members));
         let group = Node::group(d.alloc_id(), vec![inner]);
-        let mut empty = EmptyInstances::new(&d);
+        let mut empty = EmptyInstances::new(&d, std::slice::from_ref(&group));
         let out = empty.hidden_in(&group);
         let inner = out.children().unwrap()[0].children().unwrap();
         assert_eq!(inner.iter().map(|n| n.visible).collect::<Vec<_>>(), [false, true, true]);

@@ -513,7 +513,7 @@ impl Clipboard {
     /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {
         let mut d = self.symbols_document();
-        let mut empty = EmptyInstances::new(&d);
+        let mut empty = EmptyInstances::new(&d, &self.nodes);
         let art: Vec<Node> = self
             .nodes
             .iter()
