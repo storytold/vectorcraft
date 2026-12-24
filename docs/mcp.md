@@ -6171,9 +6171,10 @@ VectorCraft reads them by these rules of its own:
   `SyntaxError`, which the script can catch. An earlier scripting reference describes the line on page 321
   (https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf):
   it names the engine that runs the script, with a name written as a JavaScript identifier. So the name, quoted or
-  not, has only letters, digits, `_` and `$` and does not start with a digit (`#engine library`, `#engine "$lib"`).
-  The `export` and `import` statements that reference describes for sharing names between engines are syntax errors
-  in a script; a later script reads what an engine holds by naming that engine.
+  not, starts with a letter of any script, `_` or `$`, and holds only the characters an identifier may hold: those,
+  digits and combining marks among them (`#engine library`, `#engine "$lib"`, `#engine größe`). The `export` and
+  `import` statements that reference describes for sharing names between engines are syntax errors in a script; a
+  later script reads what an engine holds by naming that engine.
 - Any other `#name` ends the run with an unknown-directive error. A `//@` line with another name is a comment.
 - A script run from a file reads its included files and the files `$.evalFile` runs only in that file's folder and
   the folders below it. A path with a `..` name, a path that leads out of the folder through a link or a junction, a
@@ -6348,8 +6349,8 @@ no engines, and the engines it left are dropped when their own thread next uses 
 
 - The name in a `#targetengine` line is either a name of ASCII letters, digits and `_` that does not start with a digit,
   or a name in single or double quotes of 1 to 64 bytes of UTF-8 without control characters. The name in an `#engine`
-  line has at most 64 bytes too, and with or without quotes it holds only letters, digits, `_` and `$` and does not start
-  with a digit: `#engine $lib` names an engine, and `#engine "my lib"` ends the run with an error. Names are matched as
+  line has at most 64 bytes too, and with or without quotes it is written as a JavaScript identifier, letters of any
+  script included: `#engine $lib` names an engine, and `#engine "my lib"` ends the run with an error. Names are matched as
   written: `Session` and `session` are two engines. `main` is the engine of a script without either line, which is new
   for each run.
 - Only the script itself has the line, once, before its code and its `#include` lines; blanks, comments and the other

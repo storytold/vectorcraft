@@ -26,8 +26,9 @@
 //! - `#engine name` names the engine as `#targetengine` does, with the same place and length rules,
 //!   and a script has one of the two lines. Its name, quoted or not, is written as a JavaScript
 //!   identifier, as the page that describes it asks (<https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf>,
-//!   page 321): letters, digits, `_` and `$`, not starting with a digit. The `export` and `import`
-//!   statements that page describes for sharing names between engines are syntax errors.
+//!   page 321): it starts with a letter of any script, `_` or `$`, and digits and combining marks may
+//!   follow ([`is_identifier_name`]). The `export` and `import` statements that page describes for
+//!   sharing names between engines are syntax errors.
 //! - The last `#strict on` or `#strict off` of the script and the files it includes sets the checks
 //!   for the whole run; without one they are off. A write to a property that has only a getter is
 //!   checked as a read-only one, the objects that take no new properties are those that are not

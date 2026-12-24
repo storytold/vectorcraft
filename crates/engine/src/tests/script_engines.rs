@@ -99,7 +99,9 @@ fn an_engine_line_names_the_engine_as_targetengine_does() {
     assert_eq!(log(&mut s, "#engine $lib\nvc.log(q);"), json!([3]), "the quotes are optional");
     log(&mut s, "#engine main\nvar m = 1;");
     assert_eq!(log(&mut s, "#engine main\nvc.log(typeof m);"), json!(["undefined"]), "main is new for each run");
-    assert_eq!(names(&mut s), ["library", "$lib"]);
+    // A letter of any script, and a combining mark after it.
+    assert_eq!(log(&mut s, "#engine größe\u{301}\nvc.log($.engineName);"), json!(["größe\u{301}"]));
+    assert_eq!(names(&mut s), ["library", "$lib", "größe\u{301}"]);
 }
 
 #[test]
