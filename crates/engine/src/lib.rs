@@ -617,6 +617,9 @@ pub struct Session {
     /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
     /// press ends.
     pub(crate) ended_gesture: bool,
+    /// The press under way, from its press to its release, also after a move that shows the button
+    /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
+    pub(crate) press_drag: Option<tooling::PressDrag>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
