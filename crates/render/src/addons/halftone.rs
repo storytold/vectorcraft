@@ -116,6 +116,13 @@ impl Read {
 /// ([`sample`]), and with Clip to Art, the paper taken out of the pixels on its outline
 /// ([`Samples::within`]). `draft` samples 3D effects at Low quality.
 pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
+    // Taking the white strokes out of a live object replaces the placed documents in it with the
+    // art of their files, which draws with the files' images, patterns and symbols.
+    let placed = {
+        let symbols = doc.symbol_boxes();
+        nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+    };
+    let doc = placed.as_deref().unwrap_or(doc);
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
     let brushes = BrushLookup::default();
     let rules = Rules {
