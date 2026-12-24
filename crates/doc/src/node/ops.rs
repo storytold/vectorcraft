@@ -104,22 +104,29 @@ impl Node {
     }
 
     /// The effects that a plain group carries when it takes the place of this object, which is no
-    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]). A visible 3D
-    /// effect that builds faces from the object gives a Pathfinder effect something to combine, and
-    /// then the group carries all of them. That is one on a path, a compound path or type, or on a
-    /// visible fill or stroke of it, and one on a symbol instance or a blend itself. Other objects,
-    /// envelopes and repeats among them, have no faces.
+    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]), or all of them
+    /// when a Pathfinder effect combines the object's faces ([`Self::runs_pathfinder`]).
     pub fn effects_as_group(&self) -> Vec<crate::Effect> {
+        let group = matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if !group && self.runs_pathfinder() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+    }
+
+    /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
+    /// is no clip group it combines the members. Any other object gives it something to combine only
+    /// with a visible 3D effect that builds faces from the object: one on a path, a compound path or
+    /// type, or on a visible fill or stroke of it, and one on a symbol instance, a blend or a clip
+    /// group itself. The rest, envelopes and repeats among them, have no faces.
+    pub(crate) fn runs_pathfinder(&self) -> bool {
         let three_d = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id.starts_with("threeD."));
-        let on_object = three_d(&self.appearance.effects);
-        let faces = match self.kind {
+        let on_object = || three_d(&self.appearance.effects);
+        match self.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
-                on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
+                on_object() || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } => on_object,
+            NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Group { clip: true, .. } => on_object(),
             _ => false,
-        };
-        if faces { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+        }
     }
 
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
