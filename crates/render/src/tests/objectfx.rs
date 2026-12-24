@@ -671,6 +671,45 @@ fn an_envelope_draws_the_shadow_of_an_intertwine_group_deeper_in_it() {
     }
 }
 
+/// Outline view draws a template layer in a symbol's art in Preview, in an envelope too: the shadow
+/// of an Intertwine group in that layer draws in a view that holds only the shadow.
+#[test]
+fn an_outline_view_draws_the_shadow_of_an_intertwine_group_in_an_envelopes_template_layer() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"})));
+    let mut layer = Node::layer(NodeId(600), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template, children, .. } = &mut layer.kind else { panic!("a layer") };
+    (*template, *children) = (true, vec![Arc::new(woven)]);
+    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(Node::group(NodeId(601), vec![Arc::new(layer)])) });
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(lum(whole.pixel(70, 30)) < 100, "the shadow is drawn");
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "the shadow is drawn in a view of it alone");
+}
+
+/// The effects of an Intertwine group in the art of a symbol with 9-slice guides reach as far as the
+/// guides stretch the group. The instance is twice as high as its symbol, whose middle cell then
+/// stretches three times: the group is 60 points high around y 60, and a Transform effect that
+/// scales it to 900% draws it down to y 330. At twice its height it would end at y 240.
+#[test]
+fn an_envelope_draws_an_intertwine_group_as_far_as_nine_slice_guides_stretch_it() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"scaleV": 900})));
+    let frame = Node::path(NodeId(600), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());
+    let xf = Affine::scale_non_uniform(1.0, 2.0);
+    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf }), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(Node::group(NodeId(601), vec![Arc::new(frame), Arc::new(woven)])) });
+    d.set_symbol_nine_slice("Woven", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let whole = Renderer::new().render(&d, 60, 400, Affine::IDENTITY, &opts);
+    assert!(lum(whole.pixel(30, 315)) < 100, "the group is drawn down to y 330");
+    assert_eq!(lum(whole.pixel(30, 340)), WHITE, "and no farther");
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-25.0, -310.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "it is drawn in a view of its lower end alone");
+}
+
 /// The area of a compound shape in an envelope follows the Transform effect of an Intertwine group
 /// in it, so a view that holds only where the effect moves the group draws the area there.
 #[test]
