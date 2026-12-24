@@ -1,7 +1,9 @@
 //! SVG Options across each other: every styling, id mode and tspan mode reads back, and linked
 //! images are named after their bytes (and are formats browsers show).
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use std::sync::Arc;
+
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_svg::{ExportOptions, ImageMode, ObjectIds, Styling, export, export_full, import};
@@ -108,4 +110,88 @@ fn cmyk_tiffs_are_written_as_png() {
     assert!(export(&d, &ExportOptions::default()).contains("href=\"data:image/png;base64,"));
     let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, ..Default::default() }, None);
     assert!(linked.linked[0].name.ends_with(".png"), "{}", linked.linked[0].name);
+}
+
+/// Internal CSS also writes the fill and stroke as presentation attributes, which the style rules
+/// override: a reader that skips `<style>` leaves an unfilled shape and a hole unpainted, draws
+/// strokes, and paints a filled shape in its color and opacity, not in the initial opaque black
+/// fill. The opacity of a stroke written as a group (a line with its arrowhead, brush art) and of
+/// an object stays too, and kept hidden art stays hidden. A reader of the style sheet draws what
+/// presentation attributes draw (#10564).
+#[test]
+fn internal_css_paint_reads_without_the_style_sheet() {
+    use craft_svg::tree::draw::resvg;
+    use vectorcraft_doc::{Arrowhead, FillLayer, StrokeLayer};
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let stroke = StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 6.0) };
+    let outline = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let filled = |color: Color, opacity: f32| {
+        let fill = FillLayer { opacity, ..FillLayer::new(Paint::solid(color)) };
+        Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }
+    };
+    // The stroke is under the fill, which covers its inner half (`paint-order`).
+    let mut red = filled(Color::rgb8(255, 0, 0), 1.0);
+    red.items.insert(0, AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 6.0)));
+    let faded = filled(Color::rgb8(255, 0, 0), 0.25);
+    for (r, a) in [(Rect::new(10.0, 10.0, 60.0, 60.0), outline), (Rect::new(70.0, 70.0, 90.0, 90.0), red), (Rect::new(70.0, 10.0, 90.0, 30.0), faded)]
+    {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(r), a);
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    // A green frame: both rectangles run the same way, so only the even-odd rule leaves the hole.
+    let children = [Rect::new(10.0, 70.0, 40.0, 95.0), Rect::new(18.0, 76.0, 32.0, 89.0)]
+        .map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default())));
+    let mut frame = Node::new(d.alloc_id(), NodeKind::Compound { children: children.to_vec(), rule: FillRule::EvenOdd });
+    frame.appearance = filled(Color::rgb8(0, 255, 0), 1.0).into();
+    d.insert(Some(l), usize::MAX, frame).unwrap();
+    // Faded strokes written as groups: a line with its arrowhead, and brush art.
+    let faded_line = |width: f64| StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), width) };
+    let arrow = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..faded_line(4.0) };
+    let brush = StrokeLayer { brush: Some("Tapered Stroke".into()), ..faded_line(4.0) };
+    for (stroke, from, to) in [(arrow, (68.0, 50.0), (92.0, 50.0)), (brush, (5.0, 3.0), (95.0, 3.0))] {
+        let line = shapes::line(Point::new(from.0, from.1), Point::new(to.0, to.1));
+        let n = Node::path(d.alloc_id(), line, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    // A black object at half opacity, and a hidden one inside the unfilled shape.
+    let black = |id, r| Node::path(id, shapes::rectangle(r), filled(Color::rgb8(0, 0, 0), 1.0));
+    let mut half = black(d.alloc_id(), Rect::new(45.0, 70.0, 60.0, 95.0));
+    half.opacity = 0.5;
+    d.insert(Some(l), usize::MAX, half).unwrap();
+    let mut hidden = black(d.alloc_id(), Rect::new(18.0, 18.0, 28.0, 28.0));
+    hidden.visible = false;
+    d.insert(Some(l), usize::MAX, hidden).unwrap();
+    let render = |svg: &str| {
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
+        let mut pm = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+        pm.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+        pm
+    };
+    let at = |pm: &resvg::tiny_skia::Pixmap, x: u32, y: u32| pm.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
+    let css = export(&d, &ExportOptions { styling: Styling::InternalCss, hidden_layers: true, ..Default::default() });
+    let (start, end) = (css.find("<style").expect("a style sheet"), css.find("</style>").expect("its end") + "</style>".len());
+    let bare = render(&format!("{}{}", &css[..start], &css[end..]));
+    let [r, g, b] = at(&bare, 35, 35);
+    assert!(r > 240 && g > 240 && b > 240, "the unfilled shape stays unpainted: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 80, 80);
+    assert!(r > 200 && g < 60 && b < 60, "the filled shape keeps its color: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 80, 20);
+    assert!(r > 200 && g > 150 && b > 150, "the faded fill keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 14, 82);
+    assert!(r < 60 && g > 200 && b < 60, "the frame keeps its color: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 25, 82);
+    assert!(r > 240 && g > 240 && b > 240, "the frame's hole stays unpainted: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 10, 35);
+    assert!(b > 240 && r > 90 && r < 165 && g > 90 && g < 165, "the faded stroke is drawn: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 73, 50);
+    assert!(b > 240 && r > 90 && r < 165 && g > 90 && g < 165, "the line with an arrowhead keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 52, 82);
+    assert!(r > 90 && r < 165 && g == r && b == r, "the object keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 23, 23);
+    assert!(r > 240 && g > 240 && b > 240, "the hidden object stays hidden: {:?}", [r, g, b]);
+    let plain = render(&export(&d, &ExportOptions { hidden_layers: true, ..Default::default() }));
+    assert!(bare.data() == plain.data(), "without the style sheet, the picture presentation attributes give");
+    assert!(render(&css).data() == plain.data(), "with the style sheet, the picture presentation attributes give");
 }
