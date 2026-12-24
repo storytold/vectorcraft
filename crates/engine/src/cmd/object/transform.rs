@@ -1048,18 +1048,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
     let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
-    // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-    let (gx, gy) = (dx, dy);
-    let (dx, dy) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
     // The canvas records its resolved grid displacement so actions replay the move independently
-    // of the current snapping preference and Transform panel reference point.
-    let (dx, dy) = if crate::cmd::given(p, "gridDelta").is_some() {
+    // of the current snapping preference and Transform panel reference point. It is an offset on the
+    // page, which guides and art both move by.
+    let ((dx, dy), (gx, gy)) = if crate::cmd::given(p, "gridDelta").is_some() {
         let delta = point_param(p, "gridDelta")
             .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
-        (delta.x, delta.y)
+        ((delta.x, delta.y), (delta.x, delta.y))
     } else {
-        (dx, dy)
+        // Guides keep to the page's axes; art and anchors move along the constrain angle's.
+        (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
     };
     let objects = transforms_objects(p);
     if objects && !s.doc()?.selection.anchors.is_empty() {

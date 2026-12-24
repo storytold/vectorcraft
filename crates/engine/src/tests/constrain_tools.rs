@@ -288,6 +288,69 @@ fn transform_again_repeats_a_nudge_of_guides_along_the_page_axes() {
     }
 }
 
+/// A nudge to the grid (`gridDelta`) moves ruler guides by the same page displacement as the art, and
+/// Transform Again moves a guide selected after it by that displacement too, not by the Keyboard
+/// Increment.
+#[test]
+fn a_nudge_to_the_grid_moves_guides_by_its_displacement() {
+    let nudge = json!({"dx": 1, "dy": 0, "gridDelta": [9, 0]});
+    for angle in [0, 90] {
+        for whole in [false, true] {
+            for guides_first in [false, true] {
+                let why = format!("{angle}°, whole {whole}, guides selected first {guides_first}");
+                let (mut s, _, path) = turned_axes(angle);
+                if whole {
+                    s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+                } else {
+                    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0]]})).unwrap();
+                }
+                if guides_first {
+                    add_guides(&mut s, &[0, 1]);
+                }
+                s.execute("object.nudge", &nudge).unwrap();
+                let nudged = if guides_first { 59.0 } else { 50.0 };
+                assert_eq!(guide_positions(&s), [nudged, 50.0], "{why}: the guides after the nudge");
+                assert_eq!(first_anchor(&s, path), Point::new(109.0, 200.0), "{why}: the art after the nudge");
+                if !guides_first {
+                    add_guides(&mut s, &[0, 1]);
+                }
+                s.execute("object.transformAgain", &json!({})).unwrap();
+                assert_eq!(guide_positions(&s), [nudged + 9.0, 50.0], "{why}: the guides after the repeat");
+                assert_eq!(first_anchor(&s, path), Point::new(118.0, 200.0), "{why}: the art after the repeat");
+            }
+        }
+        let (mut s, ..) = turned_axes(angle);
+        add_guides(&mut s, &[0, 1]);
+        s.execute("object.nudge", &nudge).unwrap();
+        assert_eq!(guide_positions(&s), [59.0, 50.0], "{angle}°: guides selected alone");
+    }
+}
+
+/// A nudge of a pixel-aligned path's anchors that the pixel-grid snap takes back, beside a guide
+/// that runs along the arrow, records no undo step; a guide across the arrow moves in one.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_beside_a_guide_along_it_records_no_undo_step() {
+    let mut s = new_doc();
+    set_pref(&mut s, "keyboardIncrement", json!(0.25));
+    let id = NodeId(s.execute("path.create", &json!({"d": "M10 10 L20 10 L20 20 L10 20 Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    for vertical in [true, false] {
+        s.execute("guide.add", &json!({"vertical": vertical, "pos": 50})).unwrap();
+    }
+    for (guide, want, more) in [(1, [50.0, 50.0], 0), (0, [50.25, 50.0], 1)] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]]})).unwrap();
+        add_guides(&mut s, &[guide]);
+        let (before, steps) = (s.doc().unwrap().doc.node(id).cloned(), history(&s).0);
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(guide_positions(&s), want, "guide {guide}");
+        assert_eq!(history(&s).0, steps + more, "guide {guide}");
+        assert_eq!(s.doc().unwrap().doc.node(id).cloned(), before, "guide {guide}: the path stays on the pixel grid");
+    }
+}
+
 /// An arrow key that neither bends the selected curved segment nor moves the selected guide, which
 /// runs along it, records no undo step; a guide across the arrow moves in one.
 #[test]
