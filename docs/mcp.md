@@ -22443,14 +22443,17 @@ A paragraph style can also give its paragraphs' characters attributes: `charAttr
 language, font_family, font_style, fill, …}`), and `paraStyle.list` and `library.get` return it.
 
 - `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there. For an
-  attribute that the type's character style sets, they take the value new type in that paragraph style has.
+  attribute that the type's character style sets, they take the value new type in that paragraph style has. A character
+  style that sets `font_family` or `font_style` counts as setting the whole font: both, `fontAxes` and the font's
+  version and PostScript name take that value, also where the type has a font or style of its own.
   Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
   Character Style] gives new type, so a later change of that style still reaches the type. Where no style sets
   `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
   sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
 - A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then
   what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
-  Paragraph Style], which new type gets too.
+  Paragraph Style], which new type gets too. `features` is one attribute: the list of the topmost style that sets it
+  replaces the lists under it, and a feature it does not name is at the font's default.
 - `paraStyle.apply` and a changed paragraph style give the characters the new values where they had what the
   paragraph's old style gave them; character styles and attributes set on the characters stay. With `clearOverrides`,
   every character attribute that the old or the new style sets becomes what the new style and the character's own style

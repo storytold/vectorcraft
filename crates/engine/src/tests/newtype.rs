@@ -178,6 +178,17 @@ fn attrs_are_checked_and_give_way_to_the_named_params() {
     assert_eq!((st.size, st.tracking, st.font_family.as_str(), st.font_style.as_str()), (12.0, 50.0, "Inter", "Regular"));
 }
 
+/// `attrs` take the PostScript name of a font, as `charStyle.new` does. Checked against the
+/// attributes of selected type, which leave it out, it was refused as unknown.
+#[test]
+fn attrs_take_a_fonts_postscript_name() {
+    let mut s = session();
+    let attrs = json!({"font_family": "Test", "font_postscript": "Test-Custom"});
+    let id = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "a", "attrs": attrs}))["id"].as_u64().unwrap();
+    let st = style(&s, id);
+    assert_eq!((st.font_family.as_str(), st.font_postscript.as_deref()), ("Test", Some("Test-Custom")));
+}
+
 /// Each preview starts from the settings chosen before it, a canceled one puts them back, and a
 /// kept one stays without an undo step.
 #[test]

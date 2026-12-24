@@ -1129,7 +1129,7 @@ pub(super) fn with_checked_char_attrs(
     kept: &Map<String, Value>,
     c: &str,
 ) -> Result<CharStyle> {
-    let full = char_attrs(&checked_char_style(d, attrs, Some(kept), c)?);
+    let full = char_run_attrs(&checked_char_style(d, attrs, Some(kept), c)?);
     let stored = attrs
         .keys()
         .map(|k| full.get(k).map(|v| (k.clone(), v.clone())).ok_or_else(|| bad(c, format!("unknown attribute `{k}`"))))

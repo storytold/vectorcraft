@@ -296,6 +296,37 @@ fn type_that_follows_its_styles_together_marks_no_override() {
     assert!(overridden(&mut app, Kind::Para, "Plain"));
 }
 
+/// The Variable Font settings of a paragraph style that names no font are for the font under it. Type
+/// in another font does not lack them, and Clear Overrides leaves it as it is, so the Paragraph Styles
+/// panel marks no override there. Type in that font without them is marked.
+#[test]
+fn a_paragraph_styles_font_settings_are_no_override_in_another_font() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"fontAxes": {"wght": 500}}})).unwrap();
+    let clear = |app: &mut VectorcraftApp, command: &str, name: &str| {
+        app.run(command, json!({"name": name, "id": id.0, "clearOverrides": true})).unwrap();
+    };
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "font": "Emphasis Serif"})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the settings are another font's");
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    // Clearing the overrides of the Normal character style brings its font back, with the settings.
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    clear(&mut app, "charStyle.apply", textstyles::NORMAL_CHAR);
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    // Its own font again, but without the settings.
+    let normal = CharStyle::default();
+    for (font, style) in [("Emphasis Serif", "Regular"), (normal.font_family.as_str(), normal.font_style.as_str())] {
+        app.run("text.setRangeStyle", json!({"id": id.0, "font": font, "style": style})).unwrap();
+    }
+    assert!(overridden(&mut app, Kind::Para, "Lead"), "type in the style's font lacks its settings");
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+}
+
 /// New Paragraph Style from selected type shows the type's character attributes and makes a style that
 /// gives them as the dialog's fields leave them.
 #[test]

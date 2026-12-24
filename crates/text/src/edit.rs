@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use vectorcraft_doc::text::{INLINE_CHAR, TypeChanges, TypeStyles};
-use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, ParaStyle, RubySpan, TextObject, TextRun, TypeFragment};
 
 /// Is `s` exactly one object replacement character (an inline graphic run's text)?
 pub fn is_inline_text(s: &str) -> bool {
@@ -451,6 +451,43 @@ pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str,
     let edit = ParagraphEdit::of(t, start, end);
     let caret = replace_text(t, start, end, insert, None);
     edit.follow(t, caret, true, styles);
+    caret
+}
+
+/// What [`replace_styled`] puts in the place of the bytes it replaces.
+#[derive(Default)]
+pub struct Replacement<'a> {
+    /// The text, in the look of the text around it, when there are no `runs`.
+    pub insert: &'a str,
+    pub runs: Option<&'a [TextRun]>,
+    /// The attributes of each paragraph the new text is in. Without them, a split paragraph's new
+    /// one continues its style and a merge keeps the first paragraph's.
+    pub paras: Option<Vec<ParaStyle>>,
+    /// All the ruby of the text after the edit. Without it, the ruby moves with the text.
+    pub ruby: Option<Vec<RubySpan>>,
+}
+
+/// The edit `text.editRange` makes: [`replace_text`] with `new`, after which the characters follow
+/// the paragraph style they are then in, those of `new.runs` excepted ([`ParagraphEdit`]). The Type
+/// tool keeps its session's text by the same edit.
+pub fn replace_styled(t: &mut TextObject, start: usize, end: usize, new: Replacement<'_>, styles: &TypeStyles) -> usize {
+    let edit = ParagraphEdit::of(t, start, end);
+    let caret = replace_text(t, start, end, new.insert, new.runs);
+    if let Some(paras) = new.paras {
+        let first = t.paragraphs_in(edit.start, edit.start).start;
+        let mut own = t.paragraph_styles();
+        for (own, mut given) in own.iter_mut().skip(first).zip(paras) {
+            given.keep_spacing_in_range();
+            *own = given;
+        }
+        t.set_paragraph_styles(own);
+    }
+    // No runs bring no look of their own.
+    edit.follow(t, caret, new.runs.is_none_or(<[TextRun]>::is_empty), styles);
+    if let Some(ruby) = new.ruby {
+        t.ruby = ruby;
+        t.normalize_ruby();
+    }
     caret
 }
 
