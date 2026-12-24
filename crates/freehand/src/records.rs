@@ -383,12 +383,26 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
             Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: false, postscript: true }))
         }
         "LineTable" => line_table(x),
-        // FreeHand MX stores a separate block of glyph placement metadata for path text.
-        "PathTextLineInfo" if x.version == 11 => skip_rec(x, 46),
+        // A separate block of glyph placement metadata for path text. FreeHand 9 and MX files
+        // store 46 bytes, and FreeHand 10 is read with the same size. No version 8 or 10 file with
+        // one was checked, and version 8 is refused.
+        "PathTextLineInfo" if x.version >= 9 => skip_rec(x, 46),
         "AGDSelection" => agd_selection(x),
         "Extrusion" => extrusion(x),
         "PathText" => path_text(x),
-        _ => Err("the FreeHand file has a record whose size is not known".into()),
+        _ => unknown_record(name),
+    }
+}
+
+/// Refuse a record whose size is not known. The sentence names the content when the record type
+/// stands for something a person can find in the drawing.
+fn unknown_record(name: &str) -> Result<Rec, Error> {
+    match name {
+        "PathTextLineInfo" => Err("the FreeHand file has text on a path, which cannot be read from this FreeHand version".into()),
+        "TextEffs" => Err("the FreeHand file has text effects, which cannot be read".into()),
+        "ImageImport" => Err("the FreeHand file has a placed image, which cannot be read from this FreeHand version".into()),
+        "ContourFill" | "NewContourFill" => Err("the FreeHand file has a contour gradient, which cannot be read from this FreeHand version".into()),
+        _ => Err(crate::unknown_size()),
     }
 }
 
@@ -661,8 +675,9 @@ fn block(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         }
         ids.get(5).copied().unwrap_or(0)
     } else if x.version == 10 {
-        let _ = x.c.u16()?;
-        let mut ids = [0u32; 21];
+        // The sixth id is the layer list, as in the other versions, and the seventh is the current
+        // layer. The first slot is an id too, so it can hold the escaped form.
+        let mut ids = [0u32; 22];
         for slot in &mut ids {
             *slot = x.c.id()?;
         }
@@ -949,7 +964,7 @@ fn radial(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 
 fn contour(x: &mut Ctx<'_, '_>, mx_layout: bool) -> Result<Rec, Error> {
     if x.version < 10 {
-        return Err(crate::unknown_size());
+        return unknown_record("NewContourFill");
     }
     let c1 = x.c.id()?;
     let c2 = x.c.id()?;
@@ -1186,7 +1201,7 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 
 fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if x.version <= 8 {
-        return Err(crate::unknown_size());
+        return unknown_record("ImageImport");
     }
     let _ = x.c.id()?;
     let _ = x.c.id()?;
@@ -1502,13 +1517,49 @@ mod tests {
     }
 
     #[test]
-    fn mx_path_text_line_info_leaves_the_next_record_readable() {
-        let mut bytes = vec![0; 46];
-        bytes.extend_from_slice(&[0, 0, 0, 7]);
-        let mut cursor = Cur::new(&bytes);
-        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
-        assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)));
-        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    fn path_text_line_info_leaves_the_next_record_readable() {
+        for version in 9..=11 {
+            let mut bytes = vec![0; 46];
+            bytes.extend_from_slice(&[0, 0, 0, 7]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+            assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)), "v{version}");
+            assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version}");
+        }
+    }
+
+    #[test]
+    fn a_version_10_block_with_an_escaped_first_id_keeps_the_layer_list() {
+        for first in [&[0, 7][..], &[0xff, 0xff, 0xf0, 0x00]] {
+            let mut bytes = first.to_vec();
+            for id in 2..=22u16 {
+                bytes.extend_from_slice(&id.to_be_bytes());
+            }
+            bytes.extend_from_slice(&[0; 5]);
+            bytes.extend_from_slice(&[0, 0, 0, 7]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 10, limits: &Limits::default(), nodes: 0, items: 0 };
+            assert!(matches!(read_one(&mut ctx, "Block"), Ok(Rec::Block { layers: 6 })), "{first:?}");
+            assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{first:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_unknown_size_names_its_content() {
+        for (name, version, content) in [
+            ("PathTextLineInfo", 8, "text on a path"),
+            ("TextEffs", 11, "text effects"),
+            ("ImageImport", 8, "a placed image"),
+            ("ContourFill", 9, "a contour gradient"),
+            ("NewContourFill", 9, "a contour gradient"),
+            ("Other", 11, "a record whose size is not known"),
+        ] {
+            let bytes = [0; 128];
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+            let error = read_one(&mut ctx, name).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("the FreeHand file has {content}")), "{name}: {error}");
+        }
     }
     #[test]
     fn mx_fill_markers_leave_their_holders_and_next_record_aligned() {
