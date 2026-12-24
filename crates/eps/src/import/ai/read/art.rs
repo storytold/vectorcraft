@@ -369,12 +369,20 @@ impl<'a> Reader<'a> {
         }
         let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
         let bbox = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
-        let Some(bbox) = bbox.filter(|b| b.width() > 0.0 && b.height() > 0.0) else {
+        // Nothing is drawn.
+        let Some(bbox) = bbox.filter(|b| b.width() > 0.0 || b.height() > 0.0) else {
             self.left_out_of_symbol();
             return Ok(());
         };
-        // Art past the PDF's artboard, which a page with an editor's private data keeps unclipped.
-        if in_symbol && !read.document.artboards.first().is_some_and(|a| a.rect.inflate(0.01, 0.01).contains_rect(bbox)) {
+        // A level or upright line has no box to fit to the object's.
+        if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
+            return Ok(());
+        }
+        // Art past the PDF's artboard, its strokes included, which a page with an editor's private
+        // data keeps unclipped.
+        let page = read.document.artboards.first().map(|a| a.rect.inflate(0.01, 0.01));
+        if in_symbol && !page.is_some_and(|page| art.iter().filter_map(Node::visual_bounds).all(|b| page.contains_rect(b))) {
             self.left_out_of_symbol();
             return Ok(());
         }
@@ -415,8 +423,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Leave non-native art out with `warning`. In a symbol's art, the symbol is left out instead,
-    /// and its instances come in as the page draws them.
+    /// and its instances come in as the page draws them. A pattern isn't kept without it
+    /// when the page's art can take its place ([`Self::keep_pattern`]).
     fn foreign_left_out(&mut self, warning: &str) {
+        self.foreign_incomplete = true;
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {

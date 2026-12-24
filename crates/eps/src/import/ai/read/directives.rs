@@ -558,8 +558,12 @@ impl<'a> Reader<'a> {
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
     /// defined in the version 7 form.
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
+        // A placed PDF left out makes the tile incomplete when the page's art can take the place of
+        // what the pattern paints. Without page art, that would leave the whole file unread, so the
+        // tile is kept without the PDF, with the warning.
+        let without_foreign = sub.foreign_incomplete && self.page_art;
         // Both open rasters and images dropped earlier leave the tile incomplete.
-        let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
+        let whole = whole && sub.raster.is_none() && !sub.images_incomplete && !without_foreign;
         let Some(head) = sub.pattern.take() else { return };
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
         let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
@@ -569,6 +573,12 @@ impl<'a> Reader<'a> {
             let shown = self.global_names.get(Global::Pattern, &head.name);
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
+            // Why the swatch is missing.
+            if without_foreign {
+                for w in &sub.warnings {
+                    self.warn(w);
+                }
+            }
             return;
         };
         let art: Vec<Arc<Node>> = frame
@@ -1497,6 +1507,38 @@ mod tests {
             reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
             let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, kept, "{nodes}");
+        }
+    }
+
+    /// A pattern whose placed PDF is left out isn't kept in a file with page art, as its tile would
+    /// draw without it: a PDF there is no room for, one that needs a password, and one that draws
+    /// only a level line, which has no box to fit. Without page art it is kept, and either way a
+    /// warning says what is left out. The same pattern with a PDF that is read is kept.
+    #[test]
+    fn a_pattern_whose_placed_pdf_is_left_out_isnt_kept() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+        let squares: String = (0..5).map(|i| format!("0.{i} 0 1 rg 1 {} 4 1 re f ", 2 + i)).collect();
+        let locked = pdf(&[PdfPage::new(10.0, 10.0, &squares)], Some("pw"));
+        let squares = tiny_pdf(10.0, &squares);
+        let line = tiny_pdf(10.0, "1 0 0 RG 1 4 m 5 4 l S");
+        for (what, pdf, nodes, left_out) in [
+            ("read", &squares, 0, false),
+            ("no room", &squares, MAX_NODES - 5, true),
+            ("a password", &locked, 0, true),
+            ("a level line", &line, 0, true),
+        ] {
+            for page_art in [true, false] {
+                let mut reader = Reader::new(b"");
+                reader.nodes = nodes;
+                reader.page_art = page_art;
+                let art = format!("0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}", placed_pdf(pdf, 0.0, 30.0));
+                reader.define_pattern(format!("(P) 0 0 20 20\n0 A\n0 Xw\n0 Ae\n{art}E\n").as_bytes());
+                let kept = reader.doc.patterns.iter().any(|p| p.name == "P");
+                assert_eq!(kept, !(left_out && page_art), "{what}, page art: {page_art}");
+                let warned = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
+                assert_eq!(warned, left_out, "{what}, page art: {page_art}: {:?}", reader.warnings);
+            }
         }
     }
 

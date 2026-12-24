@@ -8705,6 +8705,24 @@ fn non_native_art_on_a_layer_keeps_its_turn_and_transparency() {
     }
 }
 
+/// A page with an editor's private data keeps art past it unclipped, so a symbol whose placed PDF
+/// strokes past such a page isn't kept, though the path itself is within it. A thinner stroke of
+/// the same path, which stays on the page, is.
+#[test]
+fn a_symbol_whose_placed_pdf_strokes_past_its_page_isnt_kept() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    for (width, kept) in [(1, true), (8, false)] {
+        let page = PdfPage {
+            entries: "/PieceInfo << /Editor << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+            ..PdfPage::new(10.0, 10.0, &format!("1 0 0 RG {width} w 1 2 4 6 re S"))
+        };
+        let defs = symbols(&symbol("Stroked", &placed_pdf(&pdf(&[page], None), -8104.0, 8257.0), 5));
+        let body = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{}", layer(""));
+        let r = read(stream(&body).as_bytes()).unwrap();
+        assert_eq!(r.doc.symbols.len(), usize::from(kept), "{width} pt: {:?}", r.warnings);
+    }
+}
+
 /// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
 /// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
 /// one with a pattern or a spot ink, which the document doesn't have; one with an image that isn't

@@ -596,6 +596,8 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
+    /// The content of a placed PDF was left out.
+    foreign_incomplete: bool,
     /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
     /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
     /// lines are.
@@ -995,6 +997,7 @@ impl<'a> Reader<'a> {
             stop_spots: Vec::new(),
             raster: None,
             images_incomplete: false,
+            foreign_incomplete: false,
             image_hidden: false,
             image_link: None,
             place: None,
