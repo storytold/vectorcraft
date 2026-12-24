@@ -223,7 +223,7 @@ fn script_target_other_app_does_not_route() {
     for (source, message) in [
         ("#target\nvc.log(1);", "#target needs a value"),
         ("#targetengine \"session\"", "#targetengine must come before the script's code and #include lines"),
-        ("#engine \"main\"", "unsupported script directive: #engine"),
+        ("#engine \"main\"", "#engine must come before the script's code and #include lines"),
         ("#strict maybe", "#strict takes on or off"),
         ("#frobnicate 1", "unknown script directive: #frobnicate"),
         ("#include \"x.jsxinc", "unterminated quote in #include"),

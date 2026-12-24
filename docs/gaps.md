@@ -948,7 +948,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   `Document.patterns`, `loadAction` and members of the page item, text and layer classes among them); AppleScript and
   VBScript hosts; most steps with values, and recorded menu items, of action sets loaded from `.aia` files; Toggle
   Dialog On/Off in the Actions panel; and Batch's Place Object in Same Document and Log Errors To File. The
-  `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
+  `export` and `import` statements between script engines are not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.

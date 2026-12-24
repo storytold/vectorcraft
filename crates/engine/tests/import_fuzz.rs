@@ -8110,6 +8110,7 @@ const SCRIPT_PIECES: &[&str] = &[
     "#target acme",
     "//@include 'a.jsxinc'",
     "#includepath 'x;..'",
+    "#engine '$lib'",
     "#pragma",
     "app",
     "activeDocument",

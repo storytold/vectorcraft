@@ -5,7 +5,9 @@ use crate::Need;
 
 // The preprocessor directives, written `#name` or `//@name`:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/
-pub(crate) const DIRECTIVES: &[&str] = &["include", "includepath", "script", "strict", "target", "targetengine"];
+// `#engine` is on page 321 of an earlier scripting reference:
+// https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf
+pub(crate) const DIRECTIVES: &[&str] = &["engine", "include", "includepath", "script", "strict", "target", "targetengine"];
 
 // The `$` object's environment and file functions:
 // https://extendscript.docsforadobe.dev/extendscript-tools-features/dollar-object/

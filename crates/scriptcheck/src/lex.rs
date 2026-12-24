@@ -273,7 +273,7 @@ pub(crate) fn expr_after(kind: T, text: &str) -> bool {
 
 /// `rest`, the text after `//@`, starts with a directive's name.
 fn names_directive(rest: &str) -> bool {
-    let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
     let name = rest.get(..end).unwrap_or_default();
     catalog::DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
 }
@@ -457,8 +457,10 @@ impl<'s> Lexer<'s> {
 
     /// A line that starts with `#` and then `rest` is a private name here, not a preprocessor line:
     /// the line is inside braces or in the code of an XML literal, and the name `rest` starts with
-    /// is not a directive's. The name runs over every character a name may hold, written out or as
-    /// an escape, so `#include$size` is not `#include`.
+    /// is not a directive's, or is `engine`, whose line comes before a script's code and so is
+    /// never inside braces, while a class may have a member `#engine`. The name runs over every
+    /// character a name may hold, written out or as an escape, so `#include$size` is not
+    /// `#include`.
     pub fn private_line(&self, rest: &str) -> bool {
         let in_code = !self.braces.is_empty() || self.deeper_braces > 0 || !self.xml.is_empty();
         let mut end = 0;
@@ -472,7 +474,7 @@ impl<'s> Lexer<'s> {
             end += len;
         }
         let name = rest.get(..end).unwrap_or_default();
-        in_code && !catalog::DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
+        in_code && !catalog::DIRECTIVES.iter().any(|d| *d != "engine" && d.eq_ignore_ascii_case(name))
     }
 
     fn digits(&mut self, ok: fn(char) -> bool) {

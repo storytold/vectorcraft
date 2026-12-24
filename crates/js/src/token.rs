@@ -288,10 +288,13 @@ impl Punct {
 
 /// A preprocessor line's directive: `#include`, `#includepath`, `#script`, `#strict`, `#target`
 /// and `#targetengine`, as the public JavaScript Tools Guide lists them
-/// (<https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/>).
-/// Only the names are taken from it.
+/// (<https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/>),
+/// and `#engine`, as an earlier scripting reference lists it, on page 321
+/// (<https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf>).
+/// Only the names are taken from them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DirectiveName {
+    Engine,
     Include,
     IncludePath,
     Script,
@@ -302,7 +305,8 @@ pub enum DirectiveName {
 
 impl DirectiveName {
     /// Every directive a preprocessor line can name.
-    pub const ALL: [DirectiveName; 6] = [
+    pub const ALL: [DirectiveName; 7] = [
+        DirectiveName::Engine,
         DirectiveName::Include,
         DirectiveName::IncludePath,
         DirectiveName::Script,
@@ -318,6 +322,7 @@ impl DirectiveName {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            DirectiveName::Engine => "engine",
             DirectiveName::Include => "include",
             DirectiveName::IncludePath => "includepath",
             DirectiveName::Script => "script",
@@ -332,7 +337,7 @@ impl DirectiveName {
 /// that names a directive. It is read and kept, never run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Directive {
-    /// The directive, when the name is one of the six (`#name` lines with another name are kept
+    /// The directive, when the name is one of the seven (`#name` lines with another name are kept
     /// with `None`).
     pub known: Option<DirectiveName>,
     /// The name as written.

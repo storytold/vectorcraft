@@ -4552,8 +4552,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   every function inherits (`call`, `apply`, `bind`, `prototype`, `valueOf`, `constructor` and the other
   `Object.prototype` members)) counts as native code; reading another of its members by name, such as
   `ExternalObject.search` or `ExternalObject['AdobeXMPScript']`, does not.
-- `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
-  and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
+- `directives` lists the `#engine`, `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine`
+  lines, and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
 - `features` lists the platform features the script uses by id (such as `file.write`, `scriptui.dialog`,
   `menuCommand` or `e4x`), each with a count and its lines.
@@ -6165,8 +6165,15 @@ VectorCraft reads them by these rules of its own:
   the line: the engine it names lasts for the application session, and a later script that names it sees the globals
   and functions earlier ones left. A script without the line, and `#targetengine main`, get a new engine for each
   run, as before. The rest are VectorCraft's own rules, described under Script engines below.
-- `#engine` ends the run with an unsupported-directive error, and any other `#name` with an unknown-directive error.
-  A `//@` line with another name is a comment.
+- `#engine name` and `//@engine name` name the engine as `#targetengine` does, with the same place and length rules, and
+  a script has one of the two lines. A `//@engine` line in an included or evaluated file, or after the script's first
+  code, ends the run as a `//@targetengine` line there does. An earlier scripting reference describes the line on page 321
+  (https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf):
+  it names the engine that runs the script, with a name written as a JavaScript identifier. So the name, quoted or
+  not, has only letters, digits, `_` and `$` and does not start with a digit (`#engine library`, `#engine "$lib"`).
+  The `export` and `import` statements that reference describes for sharing names between engines are syntax errors
+  in a script; a later script reads what an engine holds by naming that engine.
+- Any other `#name` ends the run with an unknown-directive error. A `//@` line with another name is a comment.
 - A script run from a file reads its included files and the files `$.evalFile` runs only in that file's folder and
   the folders below it. A path with a `..` name, a path that leads out of the folder through a link or a junction, a
   Windows device name or stream, and a computer on the network are refused, and so is every path for a script given as
@@ -6189,7 +6196,7 @@ VectorCraft's own, and `vc.api.has("dollar")` is true where they are available:
 | `build`, `version` | VectorCraft's version |
 | `buildDate` | `null` |
 | `decimalPoint` | `","` for a locale whose language writes a decimal comma (such as `de`, `fr`, `ru`), otherwise `"."` |
-| `engineName` | the name `#targetengine` gave the engine the script runs in, or `"VectorCraft"` without that line |
+| `engineName` | the name `#targetengine` or `#engine` gave the engine the script runs in, or `"VectorCraft"` without either line |
 | `error` | the last `Error` object the run threw, caught or not, or `null` before one |
 | `flags` | `0`, or `512` while localization is on; only `0` and `512` can be set, and setting `512` turns `$.localize` on |
 | `gc()` | does nothing; the interpreter collects its own garbage |
@@ -6334,8 +6341,8 @@ This example creates up to 1,000 labels in one run. Make more room between large
 
 ### Script engines
 
-A named engine (`#targetengine`) keeps its globals and functions between the runs that name it, until it is dropped
-or the session ends. Engines stay on the thread that made them: a session used on another thread starts there with
+A named engine (`#targetengine` or `#engine`) keeps its globals and functions between the runs that name it, until it
+is dropped or the session ends. Engines stay on the thread that made them: a session used on another thread starts there with
 no engines, and the engines it left are dropped when their own thread next uses engines. These are VectorCraft's own rules:
 
 - The name is either a name of ASCII letters, digits and `_` that does not start with a digit, or a name in single or
