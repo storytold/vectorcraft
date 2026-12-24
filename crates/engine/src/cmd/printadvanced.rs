@@ -117,7 +117,7 @@ pub(crate) fn prepare_noting(
     o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript.is_some());
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
-    o.over_white = postscript.map(|level| OverWhite::of(&printed, level == Level::Three));
+    o.over_white = postscript.map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));

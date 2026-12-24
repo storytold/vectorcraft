@@ -326,9 +326,14 @@ fn plan_keeping(
         if fading
             && !tiles
             && g.iter().all(|&i| {
+                let around: Vec<&Node> = clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c)).collect();
+                let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
                 !o.shows_transparency(&sc.doc, &plain[i])
-                    && !clip_ancestors(src, roots[i]).into_iter().any(|c| src.node(c).is_some_and(clip_paints))
-                    && images_over_paper(&plain[i], src, o, &mut painted_under)
+                    && !around.iter().any(|c| clip_paints(c))
+                    && around
+                        .iter()
+                        .try_fold(anywhere, |shown, c| bounds_in_clip(c, shown))
+                        .is_none_or(|shown| images_over_paper(&plain[i], src, o, shown, &mut painted_under))
             })
         {
             out.kept.extend(g.iter().map(|&i| roots[i]));
@@ -1047,11 +1052,20 @@ fn clip_paints(n: &Node) -> bool {
         })
 }
 
+/// The part of `shown` inside the bounds of the clipping path of clip group or clipping layer `n`;
+/// all of `shown` for other art. `None` when the clipping path has no outline, which hides the art
+/// it clips.
+fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
+    let Some(path) = n.children().and_then(|children| children.first()).filter(|_| n.clips()) else { return Some(shown) };
+    effects::clip_outline(path).map(|(outline, _)| craft_geom::Shape::bounding_box(&outline).intersect(shown))
+}
+
 /// Whether no image in `n` (plain art of `src`) that [`FlattenOptions::draws_see_through_image`]
 /// counts is over other art, neither over `under`, where the art below `n` paints, nor over art in
-/// `n`. Where `n` paints is added to `under`. `false` too for art whose paint isn't followed here
-/// and for images of neither `src` nor its placed documents, which stand for effects.
-fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, under: &mut Vec<Rect>) -> bool {
+/// `n`. `shown`: the bounds of the clipping paths around `n`. Where `n` paints inside them is added
+/// to `under`. `false` too for art whose paint isn't followed here and for images of neither `src`
+/// nor its placed documents, which stand for effects.
+fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, under: &mut Vec<Rect>) -> bool {
     if !n.visible || n.is_guide() {
         return true;
     }
@@ -1059,16 +1073,17 @@ fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, under: &mut V
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             !clip_paints(n)
                 && !n.appearance.items.iter().any(effects::paints)
-                && children.iter().skip(usize::from(n.clips())).all(|c| images_over_paper(c, src, o, under))
+                && bounds_in_clip(n, shown)
+                    .is_none_or(|shown| children.iter().skip(usize::from(n.clips())).all(|c| images_over_paper(c, src, o, shown, under)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) => {
             if matches!(n.kind, NodeKind::Mesh(_)) || n.appearance.items.iter().any(effects::paints) {
-                under.extend(painted(n));
+                under.extend(painted(n).map(|b| b.intersect(shown)));
             }
             true
         }
         NodeKind::Image(im) => {
-            let Some(b) = painted(n) else { return true };
+            let Some(b) = painted(n).map(|b| b.intersect(shown)) else { return true };
             let covers = |u: &Rect| u.x1.min(b.x1) - u.x0.max(b.x0) > 1e-6 && u.y1.min(b.y1) - u.y0.max(b.y0) > 1e-6;
             let placed = im.key.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX);
             let clear = (placed || src.images.contains_key(&im.key)) && !(o.draws_see_through_image(n) && under.iter().any(covers));

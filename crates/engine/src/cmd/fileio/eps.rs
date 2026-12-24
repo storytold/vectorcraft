@@ -426,7 +426,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
-    set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three));
+    set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     // Template layers are not written, so transparency in them does not count.
