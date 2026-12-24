@@ -888,7 +888,9 @@ impl Parts<'_> {
         if self.below.is_empty() || self.base.page_knockout {
             return false;
         }
-        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { super::drawn_bounds(symbols, n).and_then(|b| self.pixels(b)) };
+        // With its brush art, as `draw` measures the layers.
+        let painted = || craft_geom::union_opt(super::drawn_bounds(symbols, n), fx::brush_art_bounds(symbols, n));
+        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { painted().and_then(|b| self.pixels(b)) };
         bounds.is_some_and(|b| self.below.iter().any(|r| r.x0 < b.x1 && b.x0 < r.x1 && r.y0 < b.y1 && b.y0 < r.y1))
     }
 
