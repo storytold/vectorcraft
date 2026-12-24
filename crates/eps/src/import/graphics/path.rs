@@ -1,4 +1,4 @@
-use super::paint::{polygon, shading_extent};
+use super::paint::{EXTENT_ARRAYS, polygon, shading_extent};
 use super::state::{ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
@@ -239,7 +239,7 @@ impl Interp<'_> {
         }
         // Not extended, a gradient paints only between its ends, which each mask reads again.
         if let Some((sh, _)) = self.g.shading.clone() {
-            self.spend_numbers(&sh)?;
+            self.spend_numbers(&sh, &EXTENT_ARRAYS)?;
         }
         let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
@@ -437,7 +437,7 @@ impl Interp<'_> {
     /// `execform`: the form's `PaintProc` run with its matrix, clipped to its box.
     pub(super) fn exec_form(&mut self) -> Res {
         let d = self.pop_dict()?;
-        self.spend_numbers(&d)?;
+        self.spend_numbers(&d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let m = get("Matrix").and_then(|o| o.items().and_then(|i| crate::import::interp::matrix_of(&i.borrow()))).unwrap_or(Affine::IDENTITY);
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();

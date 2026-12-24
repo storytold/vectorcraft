@@ -104,10 +104,6 @@ const MAX_READONLY: usize = 1 << 16;
 /// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
 
-/// The entries of shading, function, pattern, form and image dictionaries that hold an array of
-/// numbers (see [`Interp::spend_numbers`]).
-const NUMBER_ARRAYS: [&str; 12] = ["Domain", "Range", "Size", "Encode", "Decode", "Bounds", "C0", "C1", "Coords", "Extend", "BBox", "MaskColor"];
-
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
@@ -650,12 +646,13 @@ impl<'a> Interp<'a> {
         self.spend_bytes(room)
     }
 
-    /// Count reading the number arrays of shading, function, pattern, form or image dictionary `d`
-    /// ([`NUMBER_ARRAYS`]), which the program may give any length.
-    pub fn spend_numbers(&mut self, d: &DictRef) -> Res {
+    /// Count reading the arrays under `keys` in shading, function, pattern, form or image dictionary
+    /// `d`, which the program may give any length. `keys` names only what the caller reads: a
+    /// dictionary may have others.
+    pub fn spend_numbers(&mut self, d: &DictRef, keys: &[&str]) -> Res {
         let n: usize = {
             let d = d.borrow();
-            NUMBER_ARRAYS.iter().filter_map(|k| d.get(&Key::name(k))?.items()).map(Shared::len).sum()
+            keys.iter().filter_map(|k| d.get(&Key::name(k))?.items()).map(Shared::len).sum()
         };
         self.spend_items(n)
     }

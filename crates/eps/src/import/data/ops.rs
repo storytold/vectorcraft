@@ -986,13 +986,13 @@ impl Interp<'_> {
 
     /// The dictionary form of `image` and `imagemask`.
     fn image_dict(&mut self, d: &DictRef, mask: bool) -> Res<Spec> {
-        self.spend_numbers(d)?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let num = |k: &str| get(k).and_then(|o| o.as_num());
         let kind = num("ImageType").unwrap_or(1.0);
         if kind != 1.0 && kind != 4.0 {
             return ps_err("rangecheck", "ImageType");
         }
+        self.spend_numbers(d, if kind == 4.0 { &["Decode", "MaskColor"] } else { &["Decode"] })?;
         let size = |k: &str| num(k).filter(|v| *v >= 1.0 && *v <= 65_535.0).map(|v| v as usize).ok_or(PsError::Ps("rangecheck", k.to_string()));
         let (w, h) = (size("Width")?, size("Height")?);
         let bpc = if mask { 1 } else { num("BitsPerComponent").unwrap_or(8.0) as u8 };

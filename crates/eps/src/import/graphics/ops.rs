@@ -1,4 +1,4 @@
-use super::paint::{is_mesh, polygon, shading_extent};
+use super::paint::{EXTENT_ARRAYS, is_mesh, polygon, shading_extent};
 use super::state::{GState, Space};
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_DASHES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
@@ -552,6 +552,7 @@ impl Interp<'_> {
         if let Some(g) = self.gradient(&d, m)? {
             let area = self.clip_bounds()?;
             // Not extended, it paints only between its ends.
+            self.spend_numbers(&d, &EXTENT_ARRAYS)?;
             let extent = shading_extent(&d, m, area);
             let path = match &extent {
                 Some(pts) if pts.len() < 3 => return Ok(()),

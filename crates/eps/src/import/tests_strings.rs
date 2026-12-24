@@ -338,6 +338,64 @@ fn operators_that_go_through_a_long_array_count_its_elements() {
     }
 }
 
+/// Only the arrays that are read count: a long one under a key that the shading, function, pattern,
+/// form or image doesn't use costs nothing, and the same one under a key it uses does.
+#[test]
+fn a_long_array_counts_only_where_it_is_read() {
+    let read = 65536 / 16;
+    let axial = |sh: &str, f: &str| {
+        format!("<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] {sh} /Function << /FunctionType 2 /Domain [0 1] /N 1 {f} >> >>")
+    };
+    let stitched = |f: &str| {
+        format!(
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] {f} \
+             /Functions [<< /FunctionType 2 /Domain [0 1] /N 1 >>] >> >>"
+        )
+    };
+    let sampled = |f: &str| {
+        format!(
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 0 /Domain [0 1] /Range [0 1] \
+             /Size [2] /BitsPerSample 8 /DataSource <00ff> {f} >> >>"
+        )
+    };
+    let by_function = |sh: &str| format!("<< /ShadingType 1 /ColorSpace /DeviceGray {sh} /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>");
+    let mesh = |sh: &str| {
+        format!("<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /DataSource () {sh} >>")
+    };
+    let selected = |sh: String| format!("<< /PatternType 2 /Shading {sh} >> matrix makepattern");
+    let tiling = |more: &str| format!("<< /PatternType 1 /PaintType 1 {more} /XStep 9 /YStep 9 /PaintProc {{ pop }} >> matrix makepattern");
+    let form = |more: &str| format!("<< {more} /PaintProc {{ pop }} >>");
+    let image = |more: &str| format!("<< /Width 1 /Height 1 /BitsPerComponent 8 /ImageMatrix [1 0 0 1 0 0] /DataSource <00> {more} >>");
+    for (unused, used, op) in [
+        (axial("", "/Coords a"), axial("", "/C0 a"), Op::ShFill),
+        (axial("", "/Encode a"), axial("", "/Domain a"), Op::ShFill),
+        (axial("/Decode a", ""), axial("/Extend a", ""), Op::ShFill),
+        (selected(axial("", "/Coords a")), selected(axial("", "/C1 a")), Op::SetPattern),
+        (stitched("/Bounds [] /Encode [0 1] /C0 a"), stitched("/Bounds [] /Encode a"), Op::ShFill),
+        (sampled("/Bounds a"), sampled("/Decode a"), Op::ShFill),
+        (by_function("/Decode a"), by_function("/Domain a"), Op::ShFill),
+        (mesh("/Decode [0 1 0 1 0 1] /Domain a"), mesh("/Decode a"), Op::ShFill),
+        (tiling("/BBox [0 0 9 9] /Coords a"), tiling("/BBox a"), Op::SetPattern),
+        (form("/BBox [0 0 9 9] /Coords a"), form("/BBox a"), Op::ExecForm),
+        (image("/ImageType 1 /MaskColor a"), image("/ImageType 4 /MaskColor a"), Op::Image),
+        (image("/ImageType 1 /Encode a"), image("/ImageType 1 /Decode a"), Op::Image),
+    ] {
+        let spent = |operands: &str| {
+            let src = format!("/a 65536 array def {operands}");
+            let mut it = after(src.as_bytes());
+            let left = it.ops_left();
+            // A `BBox` that isn't four numbers is an error of the pattern, found once it is read.
+            assert!(it.op(op).is_ok() || operands.contains("/BBox a"), "{operands} {op:?}");
+            let spent = left - it.ops_left();
+            it.release();
+            spent
+        };
+        let (without, with) = (spent(&unused.replace(" a", " [0 1]")), spent(&unused));
+        assert_eq!(without, with, "{unused} {op:?}");
+        assert!(spent(&used) >= read, "{used} {op:?}");
+    }
+}
+
 /// The most bytes the program may still ask for.
 fn memory_left(it: &mut Interp) -> usize {
     let (mut least, mut most) = (0usize, 1usize << 31);

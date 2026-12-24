@@ -124,7 +124,6 @@ impl Interp<'_> {
 
     /// The object [`Self::mesh_fill`] adds; `None` when the shading has no mesh to draw.
     pub fn mesh_art(&mut self, sh: &DictRef, m: Affine) -> Res<Option<Node>> {
-        self.spend_numbers(sh)?;
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
@@ -165,6 +164,7 @@ impl Interp<'_> {
 
     /// A function-based shading (type 1) sampled on a grid over its domain.
     fn function_mesh(&mut self, sh: &DictRef, space: &Space, m: Affine) -> Res<Option<Vec<GradientMesh>>> {
+        self.spend_numbers(sh, &["Domain"])?;
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let domain: Vec<f64> = get("Domain").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, x1, y0, y1] = <[f64; 4]>::try_from(domain).unwrap_or([0.0, 1.0, 0.0, 1.0]);
@@ -209,6 +209,7 @@ impl Interp<'_> {
             return ps_err("rangecheck", "BitsPerCoordinate");
         };
         let flag = if flags { bits("BitsPerFlag").ok_or(PsError::Ps("rangecheck", "BitsPerFlag".into()))? } else { 0 };
+        self.spend_numbers(sh, &["Decode"])?;
         let decode: Vec<f64> = get("Decode").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         Ok(Vertices::Packed(Packed { bytes, at: 0, flag, coord, comp, decode }))
     }
