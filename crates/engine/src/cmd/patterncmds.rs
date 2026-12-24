@@ -1229,7 +1229,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
     let original = n.id;
-    n.id = d.alloc_id();
+    d.set_fresh_id(n);
     if let Some(copies) = tracked.get_mut(&original) {
         copies.push(n.id);
     }

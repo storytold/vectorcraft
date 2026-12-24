@@ -2301,16 +2301,16 @@ pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, 
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub(super) const CLIP_KEYWORD: &str = "VectorCraft clip";
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
-const MAX_PNG_CLIP: usize = 16 << 20;
+pub(super) const MAX_PNG_CLIP: usize = 16 << 20;
 
 /// `img`, a PNG made from a PSD or PSB file, with `clip`, the clipping path that file names in the
 /// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
 /// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
 /// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
+pub(super) fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
     let Some(clip) = clip else { return img };
     let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
     let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);

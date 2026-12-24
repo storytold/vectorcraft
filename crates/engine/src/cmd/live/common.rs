@@ -129,7 +129,7 @@ pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
 /// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids.
 pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
     if n.id == NodeId(0) {
-        n.id = d.alloc_id();
+        d.set_fresh_id(n);
     }
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {

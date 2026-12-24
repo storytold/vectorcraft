@@ -45,6 +45,8 @@ pub fn freehand_input_limit() -> usize {
     vectorcraft_freehand::Limits::default().max_input
 }
 pub(crate) mod imagemap;
+mod imagepolicy;
+pub use imagepolicy::ImagePolicies;
 pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
