@@ -34,7 +34,7 @@ const KEPT: usize = 8;
 /// or left white strokes in the dots, and the local and mounted brush libraries.
 /// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
 /// was sampled inside ([`crate::pattern::serves_depth`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Option<u32>);
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool), Option<PlacedBrushIdentity>, Option<u32>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -231,16 +231,17 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
-    let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+    // The library, and whether its open paths draw without their fills.
+    let brushes = (doc.unknown.get(vectorcraft_brush::DOC_KEY), doc.hides_open_fills());
     let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
-    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nested_at): &Kept| {
+    let same = |(node, was, drafted, _, key, _, _, (stored, hidden), mounts, nested_at): &Kept| {
         was.0 == found.0
             && *drafted == draft
             && *key == trim
             && serves_depth(*nested_at, depth)
             && node == n
-            && stored.as_ref() == brushes
+            && (stored.as_ref(), *hidden) == brushes
             && *mounts == mounted
     };
     if let Some(at) = cache.iter().position(same) {
@@ -271,7 +272,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     let nested_at = (nesting_grays() != grays).then_some(depth);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nested_at));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, (brushes.0.cloned(), brushes.1), mounted, nested_at));
     cache.truncate(KEPT);
     art
 }

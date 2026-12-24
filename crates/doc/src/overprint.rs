@@ -223,7 +223,9 @@ const RESHAPING_EFFECTS: [&str; 12] = [
 /// Any other effect (a shadow, a glow, a raster effect, a color adjustment, a plug-in effect)
 /// paints colors of its own.
 pub fn reshapes_only(id: &str) -> bool {
-    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p)) || RESHAPING_EFFECTS.contains(&id)
+    ["warp.", "convertToShape.", "addon.path."].iter().any(|p| id.starts_with(p))
+        || RESHAPING_EFFECTS.contains(&id)
+        || crate::open_fills::is_part_effect(id)
 }
 
 /// Whether `n` is an image with no pixels of its own and a colorize paint.

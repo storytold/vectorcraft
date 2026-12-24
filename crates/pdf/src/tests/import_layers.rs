@@ -1032,6 +1032,13 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
     assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
     let gap = d.artboards[1].rect.x0 - d.artboards[0].rect.x1;
     assert!(gap < 100.0, "{gap}");
+    // So does art in two clips to one open path.
+    let open = "-5 -5 m 305 -5 l 305 105 l -5 105 l W n";
+    let art = format!("q {open} {open} {art} Q");
+    let d = open_trimmed(&[ai_page(&art), ai_page(&format!("1 0 0 1 -200 0 cm {art}"))], &[], "");
+    let mut drawn = 0;
+    d.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
 }
 
 /// A shape past the artboard filled with a gradient keeps its size on each of several artboards:

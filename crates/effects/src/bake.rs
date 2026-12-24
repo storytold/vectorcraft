@@ -30,7 +30,7 @@ use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
-use crate::group::{has_own_paint, paints};
+use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
     outline_nested_text, paint_type_clip, reshape_leaves,
@@ -1441,7 +1441,7 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     let (g, rule, ctx, mut m) = leaf_base(n)?;
     m.appearance.effects.retain(|e| e.visible);
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it);
         it.effects_mut().retain(|e| e.visible);
@@ -1601,7 +1601,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !geometric && !n.appearance.items.iter().any(outlined) {
         return Ok(None);
     }
-    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| paints(item)).count().saturating_add(1)) {
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| makes_piece(item)).count().saturating_add(1)) {
         return Ok(None);
     }
     let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
@@ -1613,7 +1613,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         Arc::new(p)
     };
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it);
         pieces.push(match (&it, outline) {

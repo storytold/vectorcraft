@@ -240,7 +240,7 @@ impl SeparationLosses {
 fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
-    let mut kept = doc.clone();
+    let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };

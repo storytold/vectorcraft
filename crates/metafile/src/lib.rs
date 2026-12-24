@@ -142,8 +142,9 @@ fn export_regions_with(
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let baked = with_baked_lobe_fallbacks(|| bake(doc));
-    let doc = baked.as_ref().unwrap_or(doc);
+    let drawn = doc.with_open_fills_hidden();
+    let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
+    let doc = baked.as_ref().unwrap_or(&drawn);
     regions
         .iter()
         .map(|r| {
@@ -193,6 +194,8 @@ pub enum Painted {
         /// A dash pattern that draws dashes (points).
         dash: Option<vectorcraft_doc::Dash>,
     },
+    /// An open path that Document Setup leaves unfilled and that has no stroke.
+    Nothing { path: craft_geom::BezPath },
 }
 
 /// The visible art of a document, layer by layer ([`painted_layers`]).
@@ -228,8 +231,9 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);
-    let doc = baked.as_ref().unwrap_or(doc);
+    let drawn = doc.with_open_fills_hidden();
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&drawn, false, layers);
+    let doc = baked.as_ref().unwrap_or(&drawn);
     let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
     let mut out = PaintedLayers::default();
     for (layer, ops) in doc.layers.iter().zip(by_layer) {
@@ -247,6 +251,7 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
                     miter: pen.miter,
                     dash: pen.dash,
                 }),
+                scene::Op::Unpainted { path } => painted.push(Painted::Nothing { path }),
                 scene::Op::Image { .. } => out.images = true,
                 scene::Op::Clip { .. } | scene::Op::Unclip => {}
             }

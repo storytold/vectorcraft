@@ -177,7 +177,9 @@ fn to_objects(clip: &Clipboard) -> Payload {
 }
 
 pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
-    let writer = write::Writer::new(clip, offer_limit);
+    // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
+    let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
+    let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);
     vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 

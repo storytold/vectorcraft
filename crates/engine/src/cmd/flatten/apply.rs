@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushLookup};
 use vectorcraft_doc::coverage;
+use vectorcraft_doc::open_fills::OpenFill;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
@@ -46,6 +47,25 @@ pub(super) struct Flat {
     raster: Option<Raster>,
     /// When the group is one block of type over several lines: its lines, to group the regions by.
     lines: Option<Lines>,
+    /// The open paths in it that Document Setup › Don't Fill Open Paths leaves unpainted: they stay
+    /// as paths without paint ([`unpainted_paths`]).
+    outlines: Vec<PathData>,
+}
+
+/// The visible open paths in `n` (as plain art) that only paint nothing because Don't Fill Open Paths
+/// took their fill ([`Appearance::keeps_outline`]), pushed onto `out`.
+fn unpainted_paths(n: &Node, out: &mut Vec<PathData>) {
+    if !n.visible {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if n.appearance.keeps_outline() {
+                out.extend(super::super::pathops::node_path(n).map(|(path, _)| path).filter(|path| !path.is_empty()));
+            }
+        }
+        _ => n.children().into_iter().flatten().for_each(|c| unpainted_paths(c, out)),
+    }
 }
 
 /// The lines of a block of type: document space → its line space, where each line spans a band
@@ -236,6 +256,7 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
+    let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
     // colors name the files' swatches.
@@ -286,6 +307,11 @@ fn plan_keeping(
         transparent: transparent.map(|(id, _)| *id).collect(),
         swatches: vec![],
         output_regions: regions.map(<[Rect]>::to_vec),
+    };
+    let outlines = |g: &[usize]| {
+        let mut out = vec![];
+        g.iter().for_each(|&i| unpainted_paths(&plain[i], &mut out));
+        out
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -364,8 +390,9 @@ fn plan_keeping(
                 return Err(error);
             }
             if !hidden.is_empty() {
+                let outlines = outlines(&hidden);
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
-                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None });
+                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines });
             }
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
@@ -446,7 +473,7 @@ fn plan_keeping(
             underlap(&mut flat_regions);
             vectorcraft_doc::cancel::check()?;
         }
-        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines });
+        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines: outlines(&g) });
     }
     let mut resolved = std::collections::BTreeMap::new();
     for flat in &mut out.flat {
@@ -3085,7 +3112,7 @@ pub(super) fn apply_with_repeat_placement(
         // A group always has objects.
         let Some(top) = place_of(d, &f.roots) else { continue };
         // Art that is hidden entirely or paints nothing is removed.
-        if f.regions.is_empty() && f.raster.is_none() {
+        if f.regions.is_empty() && f.raster.is_none() && f.outlines.is_empty() {
             if one_pass {
                 flat.extend(f.roots.iter().map(|r| (*r, vec![])));
             } else {
@@ -3096,6 +3123,13 @@ pub(super) fn apply_with_repeat_placement(
             continue;
         }
         let mut children = vec![];
+        for path in f.outlines {
+            let mut n = shape_node(d, path, None);
+            // The mark belongs only in a document made for output.
+            let open = if d.hides_open_fills() { OpenFill::Outline } else { OpenFill::Kept };
+            n.appearance.items = vec![AppearanceItem::Fill(FillLayer { open, ..FillLayer::new(Paint::None) })];
+            children.push(Arc::new(n));
+        }
         // The image goes under the regions, reaching past its own ([`image_underlap`]): their edges
         // then fall on matching pixels instead of on what is behind the group.
         if let Some(r) = f.raster {

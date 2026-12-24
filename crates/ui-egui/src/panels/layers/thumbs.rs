@@ -51,9 +51,10 @@ pub(crate) fn retain_open(ctx: &egui::Context, uids: &[u64]) {
 /// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
 /// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
 /// CMYK document, whose nodes are drawn through ink planes, plus the active color settings,
-/// profiles and stroke trimming.
+/// profiles and stroke trimming, and Document Setup › Don't Fill Open Paths.
 fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, trim: u64) -> Revision {
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk, crate::panels::color_key(), trim))
+    let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
+    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, drawn, crate::panels::color_key(), trim))
 }
 
 /// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
@@ -759,6 +760,22 @@ mod tests {
             let missing = NodeThumbs::new(&cmyk, |_| None);
             assert_eq!(missing.revision(&NodeThumb { uid: 1, node: n.id }, &request), Revision::default());
         });
+    }
+
+    /// Document Setup › Don't Fill Open Paths changes the picture of a row whose object is unchanged.
+    #[test]
+    fn rows_are_drawn_again_when_open_paths_stop_being_filled() {
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let (off, n) = doc_with(|id| rect(id.0));
+        let mut edited = (*off).clone();
+        edited.setup.dont_fill_open_paths = true;
+        let on = Arc::new(edited);
+        assert!(Arc::ptr_eq(&n, &node_arc(&on, n.id).unwrap()), "the row's object is unchanged");
+        let row = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+        let ctx = egui::Context::default();
+        let layers = |doc: &Arc<Document>| LayerThumbs::new(&ctx, doc, None).revision(&row, &request);
+        assert_ne!(layers(&off), layers(&on));
+        assert_eq!(layers(&on), layers(&on));
     }
 
     /// A deferred picture retains its requested settings even when another frame changes them.

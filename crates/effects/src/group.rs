@@ -823,6 +823,13 @@ pub fn paints(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
+/// paint, or does it stand for an open path that a vector file holds unpainted
+/// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
+pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
+    paints(item) || matches!(item, AppearanceItem::Fill(f) if f.open == vectorcraft_doc::open_fills::OpenFill::Outline)
+}
+
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
 /// one that has a paint can, a stroke of no weight included (Rasterize's white background draws
 /// for it), and those of any visible one of a symbol instance, whose art takes them on its own

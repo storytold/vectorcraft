@@ -5369,6 +5369,7 @@ impl Lerp {
         if n.contents_label().is_some() {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
         }
+        crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;

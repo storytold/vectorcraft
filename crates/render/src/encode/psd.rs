@@ -416,6 +416,8 @@ const MAX_LAYER_BYTES: u64 = u32::MAX as u64;
 /// ([`MAX_LAYER_BYTES`]): an error as soon as the layers drawn so far hold more, before the rest are
 /// drawn and all of them copied into the file.
 pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions, layer_bytes: u64) -> Result<Vec<u8>, String> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);

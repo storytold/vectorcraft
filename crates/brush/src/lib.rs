@@ -1172,7 +1172,7 @@ impl BrushLookup {
             .entry(name.to_owned())
             .or_insert_with(|| {
                 let prepared = doc.mounted_brush_art(key, name);
-                let mut brush = stored_brush(source, prepared.map_or(name, |(original, _)| original))?;
+                let mut brush = as_drawn(source, stored_brush(source, prepared.map_or(name, |(original, _)| original))?);
                 if let Some((_, art)) = prepared {
                     replace_brush_art(&mut brush, art);
                 } else {
@@ -1275,10 +1275,24 @@ fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
 }
 
 fn stored_library(doc: &Document) -> Vec<Brush> {
-    match doc.unknown.get(DOC_KEY) {
+    let library = match doc.unknown.get(DOC_KEY) {
         Some(v) => parse_library(v),
         None => defaults().to_vec(),
+    };
+    library.into_iter().map(|brush| as_drawn(doc, brush)).collect()
+}
+
+/// `brush` of `doc`'s library as it is drawn: in a document that draws its open paths without their
+/// fills ([`Document::hides_open_fills`]), so does the brush's art.
+fn as_drawn(doc: &Document, mut brush: Brush) -> Brush {
+    if doc.hides_open_fills() {
+        for art in brush.art_mut() {
+            if let std::borrow::Cow::Owned(drawn) = doc.piece_with_open_fills_hidden(art) {
+                *art = drawn;
+            }
+        }
     }
+    brush
 }
 
 /// Parse a stored library value (malformed entries are skipped, values kept within their
