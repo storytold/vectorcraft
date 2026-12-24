@@ -2262,6 +2262,17 @@ fn type_in_an_unavailable_font_names_that_font() {
     }
 }
 
+/// Accented Latin type in a font with a Chinese font's name that isn't installed is written in the
+/// file's encoding (`useDefault` 1), and reopens as the same characters, not as GBK.
+#[test]
+fn latin_type_in_an_unavailable_chinese_font_reopens_unchanged() {
+    let text = String::from_utf8(write(&typed_in("SimSun Unavailable Probe", "ÖÐÎÄ", |_| ())).bytes).unwrap();
+    assert!(text.contains("/_SimSunUnavailableProbe") && text.contains(" 0 0 1 TZ\n"), "{text}");
+    assert!(text.contains("(\\326\\320\\316\\304) Tx\n"), "{text}");
+    let back = crate::import(text.as_bytes()).unwrap().document;
+    assert_eq!(texts(&back).iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), ["ÖÐÎÄ"]);
+}
+
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
 /// Variable Font settings is written in the font's style, with the warning that they are left out.
 #[test]

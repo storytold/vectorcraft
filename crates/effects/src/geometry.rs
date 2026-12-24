@@ -913,6 +913,34 @@ pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::T
     if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
 }
 
+thread_local! {
+    /// Is the art evaluated now art that does not draw ([`HiddenArt`])?
+    static HIDDEN_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, the art evaluated does not draw. When the caller requires complete outlines
+/// ([`try_live_outlines`]), an envelope then leaves a stroke too complex to outline completely as it
+/// is, and the evaluation does not fail for it ([`Self::bake`]).
+pub(crate) struct HiddenArt(bool);
+
+impl HiddenArt {
+    pub(crate) fn enter() -> Self {
+        Self(HIDDEN_ART.replace(true))
+    }
+
+    /// The art of `bake`, which outlines strokes for an envelope to bend; `None` in hidden art when
+    /// the caller requires complete outlines and one of them is not.
+    pub(crate) fn bake(bake: impl FnOnce() -> Option<vectorcraft_doc::Node>) -> Option<vectorcraft_doc::Node> {
+        if HIDDEN_ART.get() && requires_complete_outlines() { try_live_outlines(bake).ok().flatten() } else { bake() }
+    }
+}
+
+impl Drop for HiddenArt {
+    fn drop(&mut self) {
+        HIDDEN_ART.set(self.0);
+    }
+}
+
 /// Has a live stroke outline failed in the current evaluation that requires complete outlines
 /// ([`try_live_outlines`])? `false` outside one.
 pub fn live_outlines_failed() -> bool {

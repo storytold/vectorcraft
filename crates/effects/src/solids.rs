@@ -2981,14 +2981,14 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
         )?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
-        remaining = past_effect(&n.appearance.effects, index);
+        remaining = past_effect(&n.appearance.effects, index, n.id.0);
     } else {
         let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&n.appearance.effects);
+        remaining = crate::without_geometry(&n.appearance.effects, n.id.0);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too.
         let mut paints = paints;
-        crate::raster::follow_paints(&mut paints, &n.appearance.effects);
+        crate::raster::follow_paints(&mut paints, n);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
@@ -3039,7 +3039,7 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
     let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, false, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
-    let remaining = past_effect(&n.appearance.effects, index);
+    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
@@ -3384,17 +3384,17 @@ pub fn graphic_bounds(doc: &Document, name: &str) -> Option<Rect> {
     graphics::art_bounds(doc, name)
 }
 
-/// `effects` without the 3D effect at `index` and the geometry effects before it, which shape the
-/// art it projects. Each raster effect before it follows the Transform effects among those
-/// ([`crate::without_geometry`]), unless a Transform effect after it makes copies or moves at
-/// random ([`crate::raster::holds_back`]); the effects after it stay as they are.
-pub(crate) fn past_effect(effects: &[Effect], index: usize) -> Vec<Effect> {
+/// `effects`, those of the object `seed` names, without the 3D effect at `index` and the geometry
+/// effects before it, which shape the art it projects. Each raster effect before it follows the
+/// Transform effects among those ([`crate::without_geometry`]), unless a Transform effect after it
+/// makes copies ([`crate::raster::holds_back`]); the effects after it stay as they are.
+pub(crate) fn past_effect(effects: &[Effect], index: usize, seed: u64) -> Vec<Effect> {
     let (before, after) = effects.split_at(index.min(effects.len()));
     let after = after.get(1..).unwrap_or_default();
     let kept: Vec<Effect> = if after.iter().any(crate::raster::holds_back) {
         before.iter().filter(|e| !is_geometry(&e.id)).cloned().collect()
     } else {
-        crate::without_geometry(before)
+        crate::without_geometry(before, seed)
     };
     kept.into_iter().chain(after.iter().cloned()).collect()
 }
