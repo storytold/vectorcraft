@@ -1183,17 +1183,52 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     add_look(s, "Pen", path_kind(path, None), look, None)
 }
 
-/// The shown, unlocked layer or group `text.create`'s `parent` names, if it names one.
-fn text_parent(s: &Session, p: &Value) -> Result<Option<NodeId>> {
-    const C: &str = "text.create";
-    let Some(parent) = object_param(p, "parent", C)? else { return Ok(None) };
+/// The shown, unlocked layer or group that command `cmd`'s `parent` names, if it names one.
+fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    let Some(parent) = object_param(p, "parent", cmd)? else { return Ok(None) };
     let d = &s.doc()?.doc;
-    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
+    let Some(n) = d.node(parent) else { return Err(bad(cmd, format!("no layer or group {}", parent.0))) };
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
-        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
+        return Err(bad(cmd, format!("{} is not a layer or group", parent.0)));
     }
     if !d.is_editable(parent) {
-        return Err(bad(C, "the layer or group is hidden or locked"));
+        return Err(bad(cmd, "the layer or group is hidden or locked"));
+    }
+    Ok(Some(parent))
+}
+
+/// The layer or group that command `cmd`'s `parent` names for a placed file or symbol instance, as
+/// [`parent_param`] gives it. Refused are the objects that make what they show from a source of their
+/// own (a graph, a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a
+/// flare and a plug-in's generated art), an Objects on Path group, which would move the object along
+/// its path, and every group inside one.
+pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    let Some(parent) = parent_param(s, p, cmd)? else { return Ok(None) };
+    let d = &s.doc()?.doc;
+    for n in d.ancestry(parent).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
+        let what = if n.extras().graph.is_some() {
+            "a graph, which draws its art from its data"
+        } else if n.extras().shaper.is_some() {
+            "a Shaper group, whose contents are made from its source art"
+        } else if vectorcraft_tools::builder::is_live_paint(n) {
+            "a Live Paint group, which takes paths only"
+        } else if n.is_compound_shape() {
+            "a compound shape, which draws the shapes of its members only"
+        } else if super::is_trace_group(n) {
+            "an Image Trace object, which draws its art from its source image"
+        } else if n.extras().dimension.is_some() {
+            "a dimension, which draws its art from what it measures"
+        } else if n.extras().flare.is_some() {
+            "a flare, which draws its art from its options"
+        } else if n.extras().objects_on_path.is_some() {
+            "an Objects on Path group, which places its members along its path"
+        } else if n.extras().generated.is_some() {
+            "a plug-in's generated art, which is drawn from its options"
+        } else {
+            continue;
+        };
+        let inside = if n.id == parent { "is" } else { "is inside" };
+        return Err(bad(cmd, format!("{} {inside} {what}", parent.0)));
     }
     Ok(Some(parent))
 }
@@ -1236,7 +1271,7 @@ fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_d
 }
 
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
-    let parent = text_parent(s, p)?;
+    let parent = parent_param(s, p, "text.create")?;
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
