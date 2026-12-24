@@ -84,8 +84,7 @@ fn a_moved_repeater_looks_at_the_kept_blend_answers_once_a_frame() {
 }
 
 /// A group in a clip group, moved in each frame: the frames let go of the versions they no longer
-/// draw. A frame that is started and never ended, as those of pattern tiles are, lets go of the
-/// answers kept for them too.
+/// draw. A frame that is started and never ended lets go of the answers kept for them too.
 #[test]
 fn kept_blend_answers_release_old_group_versions() {
     let _fonts = fonts_steady();
